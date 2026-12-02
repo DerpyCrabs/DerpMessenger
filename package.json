@@ -1,0 +1,51 @@
+{
+  "name": "derp-messenger",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "start": "node server/start.mjs",
+    "mcp": "node server/mcp.mjs",
+    "test": "node --test client/tests/*.test.mjs server/tests/*.test.mjs server/rocket/*.test.ts",
+    "test:rocket": "ROCKET_INTEGRATION=1 node --import ./server/tests/sandbox-rate-limit.mjs --test --test-concurrency=1 server/rocket/*.test.ts server/tests/rocket-auth.test.mjs",
+    "test:telegram": "vp -C telegram run test && vp run test:ui:telegram",
+    "build:telegram": "node telegram/server/build.mjs",
+    "test:telegram-server": "sh -c 'cd telegram && vp run test:server'",
+    "test:ui": "vp build && python3 client/tests/production/run.py",
+    "check": "tsrs --project tsconfig.json && tsrs --project server/tsconfig.json",
+    "test:components": "vp test run --config client/tests/vitest.config.ts",
+    "test:mixed": "node telegram/server/build-ui-fixture.mjs && DERP_MIXED_TEST=1 TELEGRAM_API_ID=1 TELEGRAM_API_HASH=00000000000000000000000000000000 node --import ./server/tests/sandbox-rate-limit.mjs --test server/tests/mixed.integration.test.mjs",
+    "test:ui:mixed": "vp build && DERP_TEST_MIXED_UI=1 python3 client/tests/production/telegram.py",
+    "test:ui:telegram": "vp build && python3 client/tests/production/telegram.py"
+  },
+  "dependencies": {
+    "@effect/platform-browser": "4.1.7",
+    "@effect/platform-node": "4.1.7",
+    "@effect/ui": "file:vendor/effect-ui-0.0.0.tgz",
+    "@telegram/widget-sandbox": "file:telegram/vendor/telegram-widget-sandbox-0.6.0.tgz",
+    "@telegram/widget-sandbox-quickjs": "file:telegram/vendor/telegram-widget-sandbox-quickjs-0.32.0-fork.tgz",
+    "effect": "4.1.7",
+    "fflate": "^0.8.3",
+    "lottie-web": "^5.13.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "^26.6.11",
+    "@types/qrcode": "^1.5.6",
+    "fake-indexeddb": "6.2.8",
+    "tailwindcss": "4.3.5",
+    "vite-plus": "1.8.0",
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+    "parse5": "8.0.1",
+    "htmlparser2": "10.1.0",
+    "linkedom": "0.18.13"
+  },
+  "engines": {
+    "node": "^24.11.0 || >=26.0.0"
+  }
+}

@@ -1,0 +1,161 @@
+@reference "../tailwind.css";
+
+.telegram-management-overlay {
+  @apply fixed inset-0;
+  z-index: 12;
+  @apply grid place-items-center;
+  background: rgb(0 0 0 / 0.42);
+  @apply p-3;
+}
+.telegram-management-panel {
+  @apply flex flex-col;
+  width: min(100%, 440px);
+  max-height: min(85dvh, 680px);
+  @apply overflow-hidden;
+  border: 1px solid var(--pref-line);
+  @apply rounded-xl;
+  background: var(--pref-panel);
+  color: var(--pref-text);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 0.2);
+}
+.telegram-management-header {
+  @apply flex items-center justify-between min-h-12 py-1 pl-4 pr-3;
+  border-bottom: 1px solid var(--pref-line);
+}
+.telegram-management-panel .settings-scroll {
+  @apply overflow-auto;
+  overscroll-behavior: contain;
+  @apply min-h-0;
+}
+.telegram-management-panel .folder-settings {
+  @apply p-2;
+}
+.telegram-management-panel .folder-settings h3 {
+  font-size: 14px;
+  @apply mt-3 mb-1 mx-2;
+}
+.telegram-management-panel :is(.folder-help, .folder-error) {
+  @apply m-2;
+  color: var(--pref-muted);
+}
+.telegram-management-panel .folder-error {
+  color: var(--pref-error);
+}
+.telegram-management-panel
+  :is(.folder-main, .folder-back, .settings-navigation-row, .folder-choice) {
+  @apply flex gap-3 items-center min-h-10 text-left py-2 px-2 w-full rounded-md;
+}
+.telegram-management-panel
+  :is(.folder-main, .folder-back, .settings-navigation-row, .folder-choice):hover {
+  background: var(--pref-hover);
+}
+.telegram-management-panel .folder-row {
+  @apply flex items-center;
+}
+.telegram-management-panel .folder-main span {
+  @apply flex-1;
+}
+.telegram-management-panel small {
+  @apply block;
+  color: var(--pref-muted);
+}
+.telegram-management-panel .folder-field {
+  @apply grid gap-1 m-2;
+}
+.telegram-management-panel :is(.folder-field, .folder-link) input {
+  @apply w-full p-2;
+  color: var(--pref-text);
+  background: var(--pref-raised);
+  border: 1px solid var(--pref-line);
+  @apply rounded-md;
+}
+.telegram-management-panel .folder-footer {
+  @apply sticky bottom-0 flex justify-end gap-2;
+  background: var(--pref-panel);
+  @apply p-2;
+  border-top: 1px solid var(--pref-line);
+}
+.telegram-management-panel :is(.folder-footer, .folder-link) button {
+  @apply min-h-8 py-1 px-3;
+  background: var(--pref-raised);
+  @apply rounded-md;
+}
+.telegram-management-panel .folder-link {
+  @apply p-2 grid gap-2;
+}
+.telegram-management-panel .telegram-management-avatar {
+  @apply w-7 h-7 rounded-full overflow-hidden grid place-items-center;
+  background: var(--pref-raised);
+  @apply shrink-0;
+}
+.telegram-management-avatar img {
+  @apply w-full h-full object-cover;
+}
+.telegram-management-panel img[aria-hidden] {
+  @apply w-4 h-4 flex-none;
+  filter: invert(0.8);
+}
+.pref-light .telegram-management-panel img[aria-hidden],
+[data-theme="light"] .telegram-management-panel img[aria-hidden] {
+  filter: invert(0.25);
+}
+.telegram-management-panel :is(.chat-management-body, .participants-body, .admin-log-body) {
+  @apply overflow-auto p-2 min-h-0;
+}
+.telegram-management-panel
+  :is(.chat-management-row, .participant-row, .participant-permission, .management-choice) {
+  @apply w-full min-h-10 flex items-center gap-3 p-2 rounded-md text-left;
+}
+.telegram-management-panel :is(.chat-management-row, .participant-row):hover {
+  background: var(--pref-hover);
+}
+.telegram-management-panel :is(.chat-management-row, .participant-row) > span:first-child {
+  @apply flex-1;
+}
+.telegram-management-panel :is(.management-choice, .participant-permission) > input {
+  @apply w-4 h-4 ml-auto;
+}
+.telegram-management-panel .create-chat-field {
+  @apply grid gap-1 m-2;
+}
+.telegram-management-panel .create-chat-field :is(input, textarea, select),
+.telegram-management-panel .admin-log-toolbar input {
+  @apply box-border w-full;
+  border: 1px solid var(--pref-line);
+  @apply p-2 rounded-md;
+  background: var(--pref-raised);
+  color: var(--pref-text);
+}
+.telegram-management-panel :is(.participant-tabs, .admin-log-toolbar, .participant-profile) {
+  @apply flex items-center gap-1 p-1;
+}
+.telegram-management-panel .participant-tabs {
+  @apply overflow-x-auto;
+}
+.telegram-management-panel .participant-tabs button,
+.telegram-management-panel .admin-log-filters button {
+  @apply py-1 px-2 rounded-md whitespace-nowrap;
+}
+.telegram-management-panel [aria-pressed="true"] {
+  background: var(--pref-hover);
+}
+.telegram-management-panel :is(.admin-log-event, .admin-log-detail) {
+  @apply py-2 px-2;
+}
+.telegram-management-panel .text-red-400,
+.telegram-management-panel .invite-link-danger {
+  color: var(--pref-error);
+}
+.telegram-management-panel .management-help {
+  @apply p-2;
+}
+
+.telegram-management-header .icon-button {
+  @apply grid place-items-center w-8 h-8 rounded-md;
+}
+.telegram-management-header .icon-button:hover {
+  background: var(--pref-hover);
+}
+.telegram-management-panel.admin-log-panel {
+  width: min(100%, 560px);
+}

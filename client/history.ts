@@ -1,0 +1,299 @@
+import { HistoryCache, type CachedPage } from "./history-cache.ts";
+import { ApiRequestError, api, chatPath } from "./api.ts";
+import type { Message, History } from "./types";
+
+export function mergeMessages(messages: Message[]) {
+  const byId = new Map<string, Message>();
+  for (const m of messages) {
+    const prev = byId.get(m.id);
+    if (prev && prev.parent && !m.parent) {
+      byId.set(m.id, {
+        ...m,
+        parent: prev.parent,
+        ...(prev.replyQuote && !m.replyQuote ? { replyQuote: prev.replyQuote } : {}),
+      });
+    } else {
+      byId.set(m.id, m);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
+}
+
+function isAbortError(error: unknown) {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+export class Conversation {
+  id = "";
+  messages: Message[] = [];
+  cursor: string | null = null;
+  anchor = "";
+  loading = false;
+  error = "";
+  private revision = 0;
+  private pages = 1;
+  private render: () => void;
+  private readonly cache: HistoryCache;
+  private readonly fresh = new Set<string>();
+  private readonly renderKeys = new Map<string, string>();
+  private readonly liveRecent = new Map<string, { message: Message; seenAt: number }[]>();
+  private changeVersion = 0;
+  private loadingTimer?: ReturnType<typeof setTimeout>;
+  private controller?: AbortController;
+  showLoading = false;
+  constructor(render: () => void, cache = new HistoryCache()) {
+    this.cache = cache;
+    this.render = render;
+  }
+  private abortActive() {
+    this.controller?.abort();
+    this.controller = undefined;
+  }
+  close() {
+    this.abortActive();
+    clearTimeout(this.loadingTimer);
+    return this.cache.close();
+  }
+  get hasConfirmedHead() {
+    return !this.loading && !this.error && !this.anchor && this.fresh.has(this.id);
+  }
+  invalidate(id?: string, accountId?: string) {
+    if (id) this.fresh.delete(id);
+    else if (accountId) {
+      for (const key of this.fresh) if (key.startsWith(accountId + ":")) this.fresh.delete(key);
+    } else this.fresh.clear();
+    if ((!id || this.id === id) && (!accountId || this.id.startsWith(accountId + ":")))
+      this.changeVersion++;
+  }
+  hydrate(id: string, page: History) {
+    if (!id || this.fresh.has(id)) return;
+    const cached: CachedPage = {
+      id,
+      messages: mergeMessages(page.messages),
+      cursor: page.cursor,
+      savedAt: Date.now(),
+    };
+    this.cache.remember(cached);
+    if (this.id === id && !this.anchor && !this.messages.length) {
+      this.restore(cached);
+    }
+  }
+  hasCached(id: string) {
+    return Boolean(id && this.cache.peek(id));
+  }
+  renderKeyFor(id: string) {
+    return this.renderKeys.get(id) ?? id;
+  }
+  applyDelivered(chatId: string, message: Message, requestId?: string) {
+    if (requestId && message.id && !message.id.startsWith("outbox:")) {
+      this.renderKeys.set(message.id, "outbox:" + requestId);
+      if (this.renderKeys.size > 200) {
+        this.renderKeys.delete(this.renderKeys.keys().next().value!);
+      }
+    }
+    const now = Date.now();
+    const recent = (this.liveRecent.get(chatId) ?? []).filter(
+      (entry) => now - entry.seenAt < 15_000 && entry.message.id !== message.id,
+    );
+    recent.push({ message, seenAt: now });
+    this.liveRecent.set(chatId, recent.slice(-20));
+    const existing = this.cache.peek(chatId);
+    if (existing) {
+      this.cache.remember({
+        ...existing,
+        messages: mergeMessages([...existing.messages, message]),
+        savedAt: now,
+      });
+    }
+    if (this.id === chatId && !this.anchor) {
+      this.messages = mergeMessages([...this.messages, message]);
+      this.rememberView();
+      this.render();
+    }
+  }
+  select(id: string) {
+    if (id === this.id) return;
+    this.abortActive();
+    this.revision++;
+    this.id = id;
+    this.anchor = "";
+    clearTimeout(this.loadingTimer);
+    this.showLoading = false;
+    const cached = this.cache.peek(id);
+    this.messages = cached?.messages ?? [];
+    this.cursor = cached?.cursor ?? null;
+    this.pages = cached?.pages ?? 1;
+    this.error = "";
+    this.loading = !!id && !cached;
+    if (!id) return;
+    if (!cached) {
+      this.loadingTimer = setTimeout(() => {
+        if (this.id === id && this.loading) {
+          this.showLoading = true;
+          this.render();
+        }
+      }, 300);
+    }
+    if (cached && this.fresh.has(id)) return;
+    void this.reload();
+  }
+  private restore(page: CachedPage) {
+    this.cache.remember(page);
+    this.messages = page.messages;
+    this.cursor = page.cursor;
+    this.pages = page.pages ?? 1;
+    this.loading = this.showLoading = false;
+    clearTimeout(this.loadingTimer);
+    this.render();
+  }
+  retain(ids: Set<string>) {
+    if (this.id && !ids.has(this.id)) this.select("");
+    for (const id of this.fresh) if (!ids.has(id)) this.fresh.delete(id);
+    return this.cache.retain(ids);
+  }
+  private rememberView() {
+    if (this.anchor || this.messages.length > 500) return;
+    this.cache.remember({
+      id: this.id,
+      messages: this.messages,
+      cursor: this.cursor,
+      pages: this.pages,
+      savedAt: Date.now(),
+    });
+  }
+  private failed(error: unknown) {
+    if (isAbortError(error)) return;
+    this.error = error instanceof Error ? error.message : String(error);
+    if (!(error instanceof ApiRequestError) || ![401, 403, 404].includes(error.status)) return;
+    this.messages = [];
+    this.cursor = null;
+    this.fresh.delete(this.id);
+    void this.cache.remove(this.id);
+  }
+  async around(mid: string) {
+    this.anchor = mid;
+    this.pages = 1;
+    await this.reload();
+  }
+  async latest() {
+    this.anchor = "";
+    this.pages = 1;
+    await this.reload();
+  }
+  async reload() {
+    if (!this.id) return;
+    this.abortActive();
+    const controller = new AbortController();
+    this.controller = controller;
+    const version = ++this.revision;
+    if (!this.anchor) this.fresh.delete(this.id);
+    const changeVersion = this.changeVersion;
+    let offline = false;
+    let newest: History | undefined;
+    let cursor: string | null = null;
+    let staleInvalidation = false;
+    const all: Message[] = [];
+    try {
+      for (let i = 0; i < this.pages; i++) {
+        const query = new URLSearchParams({ count: "50" });
+        if (cursor) query.set("cursor", cursor);
+        const path = i === 0 && this.anchor
+          ? "/messages/" + encodeURIComponent(this.anchor) + "/around?"
+          : "/messages?";
+        const page: History = await api(
+          chatPath(this.id, path + query),
+          "GET",
+          undefined,
+          controller.signal,
+        );
+        if (version !== this.revision) return;
+        if (i === 0 && !this.anchor) newest = page;
+        offline ||= !!page.offline;
+        all.push(...page.messages);
+        if (!page.cursor || page.cursor === cursor) {
+          cursor = null;
+          break;
+        }
+        cursor = page.cursor;
+      }
+      if (changeVersion !== this.changeVersion) {
+        staleInvalidation = true;
+        return;
+      }
+      if (offline) {
+        this.fresh.delete(this.id);
+        if (!this.anchor && this.cache.peek(this.id)) return;
+      }
+      const now = Date.now();
+      const loadedIds = new Set(all.map((m) => m.id));
+      const pendingRecent = !this.anchor
+        ? (this.liveRecent.get(this.id) ?? []).filter(
+            (entry) => now - entry.seenAt < 15_000 && !loadedIds.has(entry.message.id),
+          )
+        : [];
+      if (pendingRecent.length) this.liveRecent.set(this.id, pendingRecent);
+      else this.liveRecent.delete(this.id);
+      this.messages = mergeMessages([...all, ...pendingRecent.map((e) => e.message)]);
+      this.cursor = cursor;
+      if (this.anchor && !offline) {
+        const cachedTailId = this.cache.peek(this.id)?.messages.at(-1)?.id;
+        if (cachedTailId && this.messages.some((m) => m.id === cachedTailId)) {
+          this.anchor = "";
+          newest = { messages: this.messages, cursor };
+        }
+      }
+      if (newest && !offline) {
+        this.fresh.add(this.id);
+        void this.cache.write(this.id, {
+          messages: mergeMessages([...newest.messages, ...pendingRecent.map((e) => e.message)]),
+          cursor: newest.cursor,
+        });
+        this.rememberView();
+      }
+      this.error = "";
+    } catch (e) {
+      if (version === this.revision) this.failed(e);
+    } finally {
+      if (this.controller === controller) this.controller = undefined;
+      if (version === this.revision) {
+        clearTimeout(this.loadingTimer);
+        this.showLoading = this.loading = false;
+        this.render();
+        if (staleInvalidation) void this.reload();
+      }
+    }
+  }
+  async older() {
+    if (!this.cursor || this.loading) return;
+    this.abortActive();
+    const controller = new AbortController();
+    this.controller = controller;
+    this.loading = true;
+    const version = ++this.revision;
+    const cursor = this.cursor;
+    this.render();
+    try {
+      const page: History = await api(
+        chatPath(this.id, "/messages?" + new URLSearchParams({ count: "50", cursor })),
+        "GET",
+        undefined,
+        controller.signal,
+      );
+      if (version !== this.revision) return;
+      this.messages = mergeMessages([...page.messages, ...this.messages]);
+      this.cursor = page.cursor === cursor ? null : page.cursor;
+      this.pages++;
+      this.rememberView();
+      this.error = "";
+    } catch (e) {
+      if (version === this.revision) this.failed(e);
+    } finally {
+      if (this.controller === controller) this.controller = undefined;
+      if (version === this.revision) {
+        clearTimeout(this.loadingTimer);
+        this.showLoading = this.loading = false;
+        this.render();
+      }
+    }
+  }
+}

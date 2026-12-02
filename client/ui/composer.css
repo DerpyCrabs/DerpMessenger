@@ -1,0 +1,551 @@
+@reference "../tailwind.css";
+
+/* Elevated T3 Code / Telegram Composer with Diego Haz concentric radii (16px outer - 6px pad = 10px controls). */
+.workspace form.composer {
+  --composer-control-size: 34px;
+  @apply items-end gap-1.5;
+  position: relative;
+  z-index: 3;
+  padding: 6px;
+  border-radius: 16px;
+  background: var(--pref-panel);
+  border: 1px solid var(--hairline, var(--pref-line));
+  box-shadow: var(--shadow-composer);
+  transition:
+    border-color 140ms var(--ease-ui, ease),
+    box-shadow 140ms var(--ease-ui, ease);
+}
+.workspace[data-density="compact"] form.composer {
+  --composer-control-size: 28px;
+  padding: 5px;
+  border-radius: 14px;
+}
+@media (pointer: coarse) {
+  .workspace form.composer,
+  .workspace[data-density="compact"] form.composer {
+    --composer-control-size: 44px;
+  }
+}
+.workspace form.composer:has(textarea:focus) {
+  border-color: color-mix(in srgb, var(--pref-focus) 48%, var(--pref-line));
+}
+.workspace form.composer textarea:focus,
+.workspace form.composer textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.workspace form.composer > :is(.tool, button[type="submit"]) {
+  width: var(--composer-control-size);
+  height: var(--composer-control-size);
+  border-radius: 10px;
+  @apply p-0;
+}
+.workspace[data-density="compact"] form.composer > :is(.tool, button[type="submit"]) {
+  border-radius: 9px;
+}
+.workspace form.composer button[type="submit"] {
+  background: var(--pref-focus);
+  color: var(--accent-fg, var(--pref-bg));
+  transition:
+    transform 120ms var(--ease-ui, ease),
+    filter 120ms ease,
+    background-color 120ms ease;
+}
+@media (hover: hover) and (pointer: fine) {
+  .workspace form.composer button[type="submit"]:enabled:hover {
+    background: var(--pref-focus);
+    filter: brightness(1.08);
+  }
+}
+.workspace form.composer button[type="submit"]:enabled:active {
+  transform: scale(0.94);
+}
+.workspace form.composer button[type="submit"]:disabled {
+  background: var(--pref-raised);
+  color: var(--pref-muted);
+  opacity: 0.55;
+  @apply cursor-default;
+}
+.workspace form.composer textarea {
+  @apply box-border min-w-0 max-h-33 overflow-y-auto;
+  min-height: var(--composer-control-size);
+  height: var(--composer-control-size);
+  padding: 6px 4px;
+  line-height: 22px;
+}
+.workspace[data-density="compact"] form.composer textarea {
+  padding: 3px 4px;
+  line-height: 20px;
+}
+.workspace .composer .reply {
+  @apply relative flex items-center gap-2 w-full;
+  min-height: 32px;
+  padding: 4px 5px 4px 15px;
+  margin-bottom: 2px;
+  border-radius: 10px;
+  background: var(--pref-raised);
+  color: var(--pref-muted);
+  font-size: 12.5px;
+  text-align: left;
+}
+.workspace .composer .reply::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--pref-focus);
+}
+.workspace .composer .reply > .icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--pref-focus);
+}
+.workspace .composer .reply > .reply-text,
+.workspace .composer .reply > span:not(.icon) {
+  @apply flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left;
+  color: var(--pref-text);
+  line-height: 1.35;
+}
+.workspace .composer .reply .tool {
+  @apply flex-none w-6.5 h-6.5 p-0;
+  margin-left: 0;
+  border-radius: 7px;
+  color: var(--pref-muted);
+}
+.workspace .composer .reply progress + .tool {
+  margin-left: auto;
+}
+.workspace .composer .reply .tool .icon {
+  width: 14px;
+  height: 14px;
+}
+.workspace .conversation[data-dropping="true"] {
+  outline: 2px dashed var(--pref-focus);
+  outline-offset: -6px;
+  background: color-mix(in srgb, var(--pref-focus) 5%, var(--canvas-chat, var(--pref-bg)));
+}
+.workspace .composer .composer-attach-dock {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 6px;
+  margin-bottom: 4px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--pref-raised) 82%, var(--pref-panel, var(--pref-bg)));
+  border: 1px solid var(--hairline, var(--pref-line));
+}
+.workspace .composer .composer-attach-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.workspace .composer .composer-attach-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--pref-muted);
+}
+.workspace .composer .composer-attach-summary .attach-count {
+  font-weight: 600;
+  color: var(--pref-text);
+}
+.workspace .composer .composer-attach-summary .attach-size {
+  font-variant-numeric: tabular-nums;
+}
+.workspace .composer .composer-attach-summary .attach-hint {
+  font-size: 11px;
+  opacity: 0.72;
+  padding-left: 6px;
+  border-left: 1px solid var(--hairline, var(--pref-line));
+}
+.workspace .composer .composer-attach-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace .composer .attach-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--pref-bg) 72%, transparent);
+  border: 1px solid var(--hairline, var(--pref-line));
+}
+.workspace .composer .attach-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 0;
+  background: transparent;
+  color: var(--pref-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.workspace .composer .attach-mode-btn .icon {
+  width: 12.5px;
+  height: 12.5px;
+}
+.workspace .composer .attach-mode-btn:hover {
+  color: var(--pref-text);
+}
+.workspace .composer .attach-mode-btn.active {
+  background: color-mix(in srgb, var(--pref-focus) 20%, var(--pref-raised));
+  color: var(--pref-focus);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--pref-focus) 38%, transparent);
+}
+.workspace .composer .attach-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline, var(--pref-line));
+  background: var(--pref-panel, var(--pref-bg));
+  color: var(--pref-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.workspace .composer .attach-bar-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+.workspace .composer .attach-bar-btn:hover {
+  color: var(--pref-text);
+  background: var(--pref-hover);
+}
+.workspace .composer .attach-bar-btn.danger:hover {
+  color: var(--danger, #ef4444);
+  border-color: color-mix(in srgb, var(--danger, #ef4444) 40%, transparent);
+}
+.workspace .composer .composer-attachments {
+  @apply flex items-center gap-2.5 w-full overflow-x-auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
+}
+.workspace .composer .composer-attach-item {
+  cursor: grab;
+  transition: transform 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+}
+.workspace .composer .composer-attach-item:active {
+  cursor: grabbing;
+}
+.workspace .composer .composer-attach-item.dragging {
+  opacity: 0.4;
+  transform: scale(0.95);
+}
+.workspace .composer .composer-attach-item[data-drop-side="before"] {
+  box-shadow: -3px 0 0 0 var(--pref-focus);
+}
+.workspace .composer .composer-attach-item[data-drop-side="after"] {
+  box-shadow: 3px 0 0 0 var(--pref-focus);
+}
+.workspace .composer .composer-thumb {
+  position: relative;
+  flex: none;
+  width: 96px;
+  height: 96px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--hairline, var(--pref-line));
+  background: var(--pref-bg);
+}
+.workspace .composer .composer-thumb-open {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: inherit;
+}
+.workspace .composer .composer-thumb > img,
+.workspace .composer .composer-thumb > video,
+.workspace .composer .composer-thumb-open > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.workspace .composer .composer-order-badge {
+  position: absolute;
+  top: 5px;
+  left: 5px;
+  z-index: 2;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(12 14 18 / 0.74);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+.workspace .composer .composer-order-badge.chip-order {
+  top: 4px;
+  left: 4px;
+  min-width: 16px;
+  height: 16px;
+  font-size: 9.5px;
+}
+.workspace .composer .composer-thumb-size {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(12 14 18 / 0.68);
+  color: #f4f7fb;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 140ms ease;
+}
+.workspace .composer .composer-thumb:hover .composer-thumb-size {
+  opacity: 1;
+}
+.workspace .composer .composer-thumb-badge {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: rgb(12 14 18 / 0.68);
+  color: #fff;
+  pointer-events: none;
+}
+.workspace .composer .composer-thumb-badge .icon {
+  width: 11px;
+  height: 11px;
+}
+.workspace .composer .composer-thumb-actions {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  z-index: 2;
+  display: flex;
+  gap: 3px;
+}
+.workspace .composer .composer-thumb .thumb-btn {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  background: rgb(12 14 18 / 0.76);
+  color: #f4f7fb;
+  backdrop-filter: blur(4px);
+}
+.workspace .composer .composer-thumb .thumb-btn .icon {
+  width: 12.5px;
+  height: 12.5px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .workspace .composer .composer-thumb .thumb-btn:hover {
+    background: rgb(12 14 18 / 0.94);
+    color: #fff;
+  }
+}
+.workspace .composer .composer-file-chip {
+  position: relative;
+  overflow: hidden;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 64px;
+  min-width: 196px;
+  max-width: 268px;
+  padding: 7px 9px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline, var(--pref-line));
+  background: var(--pref-panel, var(--pref-bg));
+}
+.workspace .composer .composer-file-preview {
+  flex: none;
+  width: 46px;
+  height: 46px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--pref-raised);
+  border: 1px solid var(--hairline, var(--pref-line));
+}
+.workspace .composer .composer-file-preview > img,
+.workspace .composer .composer-file-preview > video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+.workspace .composer .composer-file-icon {
+  flex: none;
+  width: 44px;
+  height: 46px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  background: var(--accent-soft);
+  color: var(--pref-focus);
+}
+.workspace .composer .composer-file-icon .icon {
+  width: 15px;
+  height: 15px;
+}
+.workspace .composer .composer-file-ext {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  line-height: 1;
+}
+.workspace .composer .composer-file-meta {
+  @apply flex flex-col min-w-0 flex-1;
+  gap: 2px;
+  line-height: 1.25;
+}
+.workspace .composer .composer-file-meta strong {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--pref-text);
+  @apply overflow-hidden text-ellipsis whitespace-nowrap;
+}
+.workspace .composer .composer-file-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace .composer .composer-file-meta small {
+  font-size: 11px;
+  color: var(--pref-muted);
+  font-variant-numeric: tabular-nums;
+}
+.workspace .composer .composer-file-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--pref-focus) 16%, transparent);
+  color: var(--pref-focus);
+}
+.workspace .composer .composer-chip-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.workspace .composer .composer-file-chip .chip-btn {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--pref-muted);
+}
+.workspace .composer .composer-file-chip .chip-btn:hover {
+  background: var(--pref-hover);
+  color: var(--pref-text);
+}
+.workspace .composer .composer-file-chip .chip-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+.workspace .composer .composer-thumb-progress {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgb(10 12 16 / 0.48);
+  backdrop-filter: blur(1.5px);
+}
+.workspace .composer .composer-thumb-progress.queued {
+  background: rgb(10 12 16 / 0.36);
+}
+.workspace .composer .composer-progress-ring {
+  position: relative;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  padding: 3px;
+  display: grid;
+  place-items: center;
+  background: conic-gradient(
+    var(--pref-focus) var(--progress, 0%),
+    rgb(255 255 255 / 0.22) 0
+  );
+  transition: background 120ms linear;
+}
+.workspace .composer .composer-progress-ring .progress-cancel {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  background: rgb(14 17 22 / 0.86);
+  color: #f4f7fb;
+}
+.workspace .composer .composer-progress-ring .progress-cancel .icon {
+  width: 14px;
+  height: 14px;
+}
+.workspace .composer .composer-file-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: color-mix(in srgb, var(--pref-text) 10%, transparent);
+  pointer-events: none;
+}
+.workspace .composer .composer-file-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--pref-focus);
+  border-radius: 0 2px 2px 0;
+  transition: width 120ms linear;
+}
+.workspace .composer .picker button {
+  @apply flex items-center gap-2 py-1.5 px-3 min-h-8;
+  border-radius: 8px;
+}
+.workspace .composer .picker .icon {
+  @apply w-4 h-4;
+  color: var(--pref-muted);
+}

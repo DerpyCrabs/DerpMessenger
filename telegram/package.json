@@ -1,0 +1,53 @@
+{
+  "name": "televecha",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "prepare": "effect-tsgo patch --no-typescript --oxlint",
+    "check": "tsc --noEmit && vp check",
+    "fmt": "vp fmt",
+    "fetch:telegram-tl": "node scripts/fetch-telegram-tl.mjs",
+    "check:telegram-tl-sources": "node scripts/fetch-telegram-tl.mjs --check",
+    "generate:telegram-tl": "node scripts/generate-telegram-tl.mjs",
+    "tvbug": "node scripts/inspect-tvbug.mjs",
+    "check:telegram-tl": "node scripts/generate-telegram-tl.mjs --check",
+    "test": "vp test --config vitest.config.ts --run",
+    "test:coverage": "vp test --config vitest.config.ts --run --coverage",
+    "test:watch": "vp test --config vitest.config.ts",
+    "test:all": "vp run check:telegram-tl && vp run test && vp run test:server",
+    "build:server": "node server/build.mjs",
+    "test:server": "vp run build:server && tsc -p server/tsconfig.json && vp test --config server/vitest.config.ts --run"
+  },
+  "dependencies": {
+    "@effect/platform-browser": "4.1.0",
+    "@noble/ciphers": "^2.4.0",
+    "effect": "4.1.0",
+    "fflate": "^0.8.3",
+    "effectweb": "0.16.1"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.63.0",
+    "@effectweb/query": "0.16.1",
+    "@playwright/test": "^1.64.1",
+    "@types/node": "^26.6.6",
+    "@vitest/coverage-v8": "^5.0.5",
+    "@voidzero-dev/vite-plus-core": "1.4.0",
+    "fake-indexeddb": "^6.2.7",
+    "oxfmt": "0.75.0",
+    "oxlint": "1.90.0",
+    "oxlint-tsgolint": "7.0.2005",
+    "typescript": "7.0.2",
+    "vite-plus": "1.4.0"
+  },
+  "overrides": {
+    "htmlparser2": "10.1.0",
+    "linkedom": "0.18.13",
+    "parse5": "8.0.1",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.4.0"
+  },
+  "engines": {
+    "node": ">=22.14"
+  }
+}

@@ -1,0 +1,23 @@
+@reference "./tailwind.css";
+
+.composer .mention-options {
+  @apply absolute;
+  z-index: 5;
+  @apply top-auto inset-x-0;
+  bottom: calc(100% + --spacing(1));
+  max-height: min(32vh, 260px);
+  @apply overflow-auto p-1;
+  @apply bg-panel;
+  @apply border border-solid border-line;
+  @apply rounded-lg;
+}
+.mention-options [role="option"] {
+  @apply flex items-center w-full gap-2 text-start p-2 rounded-sm;
+}
+.mention-options [aria-selected="true"],
+.mention-options [role="option"]:hover {
+  @apply bg-surface-hover;
+}
+.mention-options small {
+  @apply text-muted;
+}

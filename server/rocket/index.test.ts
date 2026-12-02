@@ -1,0 +1,354 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { RocketClient, RocketError } from "./index.ts";
+import { decodeEvent, streamUpdates, type RocketEvent } from "./updates.ts";
+import { connectRocket } from "../rocket-provider.mjs";
+import { PROVIDER_CAPABILITIES } from "../provider-contract.ts";
+
+test("credentials and server redirects are confined to the configured origin", async () => {
+  assert.throws(
+    () => new RocketClient("http://example.org", { userId: "x", authToken: "y" }),
+    TypeError,
+  );
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url!);
+    res.writeHead(307, { Location: "/observe" }).end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const login = RocketClient.login("http://127.0.0.1:" + addr.port, "name", "private");
+    await assert.rejects(login, (err) => err instanceof RocketError && err.status === 502);
+    assert.deepEqual(paths, ["/api/v1/login"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("DDP message, deletion and account notifications use the requested room and user", () => {
+  const rooms = new Set(["r"]);
+  const message = {
+    _id: "m",
+    rid: "r",
+    msg: "hello",
+    ts: "2020-01-01T00:00:00.000Z",
+    u: { _id: "u", username: "user" },
+  };
+  const frame = { collection: "stream-room-messages", fields: { eventName: "r", args: [message] } };
+  assert.deepEqual(decodeEvent(frame, "u", rooms), { type: "message", roomId: "r", message });
+  assert.equal(decodeEvent(frame, "u", new Set()), undefined);
+  assert.equal(
+    decodeEvent(
+      { ...frame, fields: { eventName: "r", args: [{ ...message, rid: "other" }] } },
+      "u",
+      rooms,
+    ),
+    undefined,
+  );
+  assert.deepEqual(
+    decodeEvent(
+      {
+        collection: "stream-notify-room",
+        fields: { eventName: "r/deleteMessage", args: [{ _id: "m" }] },
+      },
+      "u",
+      rooms,
+    ),
+    { type: "delete", roomId: "r", messageId: "m" },
+  );
+  const sub = {
+    collection: "stream-notify-user",
+    fields: { eventName: "u/subscriptions-changed", args: ["removed", { rid: "r" }] },
+  };
+  assert.deepEqual(decodeEvent(sub, "u", rooms), {
+    type: "rooms",
+    collection: "subscriptions",
+    action: "removed",
+    item: { rid: "r" },
+  });
+  assert.equal(decodeEvent(sub, "other", rooms), undefined);
+});
+
+test("DDP room-level nosub drops only the rejected room without tearing down the account stream", async (t) => {
+  const OriginalWebSocket = globalThis.WebSocket;
+  const sent: Record<string, unknown>[] = [];
+  class FakeSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    readyState = FakeSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(_url: URL | string) {
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw: string) {
+      const frame = JSON.parse(raw) as Record<string, unknown>;
+      sent.push(frame);
+      if (frame.msg === "connect") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "connected" }) }));
+      } else if (frame.msg === "method" && frame.method === "login") {
+        queueMicrotask(() =>
+          this.onmessage?.({
+            data: JSON.stringify({ msg: "result", id: "auth", result: { id: "u1" } }),
+          }),
+        );
+      } else if (frame.msg === "sub") {
+        const params = frame.params as [string, boolean];
+        const isForbidden = params[0].startsWith("forbidden");
+        queueMicrotask(() => {
+          if (isForbidden) {
+            this.onmessage?.({ data: JSON.stringify({ msg: "nosub", id: frame.id }) });
+          } else {
+            this.onmessage?.({ data: JSON.stringify({ msg: "ready", subs: [frame.id] }) });
+          }
+        });
+      }
+    }
+    close() {
+      this.readyState = FakeSocket.CLOSED;
+    }
+  }
+  t.mock.property(globalThis, "WebSocket", FakeSocket as unknown as typeof WebSocket);
+  const controller = new AbortController();
+  const activity = new EventTarget();
+  const events: RocketEvent[] = [];
+  const ready = Promise.withResolvers<void>();
+  const running = streamUpdates(
+    "http://127.0.0.1:4287",
+    { userId: "u1", authToken: "tok" },
+    ["forbidden", "healthy"],
+    (ev) => {
+      events.push(ev);
+      if (ev.type === "ready") ready.resolve();
+    },
+    controller.signal,
+    activity,
+  );
+  await ready.promise;
+  // Typing for dropped room is ignored; typing for healthy room works.
+  activity.dispatchEvent(
+    new CustomEvent("typing", { detail: { id: "healthy", name: "me", active: true } }),
+  );
+  assert.ok(sent.some((f) => f.method === "stream-notify-room"));
+  controller.abort();
+  await running;
+  assert.equal(events[0]?.type, "ready");
+  assert.equal(globalThis.WebSocket !== OriginalWebSocket, true);
+});
+
+test("Rocket.Chat provider caches room types & message room IDs and returns 422 for self-only delete", async (t) => {
+  const paths: string[] = [];
+  const readBodies: Record<string, unknown>[] = [];
+  const server = createServer((req, res) => {
+    const url = req.url!;
+    paths.push(url);
+    res.setHeader("Content-Type", "application/json");
+    if (url.startsWith("/api/v1/subscriptions.get")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          update: [{ rid: "r1", t: "c", name: "general", unread: 0, tunread: ["t-unread"] }],
+        }),
+      );
+    } else if (url.startsWith("/api/v1/rooms.get")) {
+      res.end(JSON.stringify({ success: true, update: [{ _id: "r1", t: "c", name: "general" }] }));
+    } else if (url.startsWith("/api/v1/channels.members")) {
+      res.end(JSON.stringify({ success: true, members: [{ _id: "u2", username: "bob" }], total: 1 }));
+    } else if (url.startsWith("/api/v1/rooms.history")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          messages: [{ _id: "m1", rid: "r1", msg: "hi", ts: "2024-01-01T00:00:00.000Z", u: { _id: "u1", username: "me" } }],
+        }),
+      );
+    } else if (url.startsWith("/api/v1/chat.react")) {
+      res.end(JSON.stringify({ success: true }));
+    } else if (url.startsWith("/api/v1/subscriptions.read")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        readBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        res.end(JSON.stringify({ success: true }));
+      });
+    } else if (url.startsWith("/api/v1/chat.getThreadsList")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          threads: [
+            {
+              _id: "t-unread",
+              rid: "r1",
+              msg: "actually unread",
+              ts: "2024-01-01T00:02:00.000Z",
+              u: { _id: "u2", username: "bob" },
+              unread: true,
+            },
+            {
+              _id: "t-receipt-only",
+              rid: "r1",
+              msg: "old thread with delivery receipt flag",
+              ts: "2024-01-01T00:01:00.000Z",
+              u: { _id: "u2", username: "bob" },
+              unread: true,
+            },
+          ],
+          count: 2,
+          offset: 0,
+          total: 2,
+        }),
+      );
+    } else if (url.startsWith("/api/v1/video-conference.info")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          _id: "call-1",
+          rid: "r1",
+          providerName: "jitsi",
+          title: "Daily Standup",
+          status: 1,
+          url: "https://jitsi.bcs.ru/DailyStandup123",
+          users: [{ _id: "u2", name: "Bob", username: "bob" }],
+        }),
+      );
+    } else if (url.startsWith("/api/v1/video-conference.join")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          url: "https://jitsi.bcs.ru/DailyStandup123?jwt=abc",
+          providerName: "jitsi",
+        }),
+      );
+    } else if (url.startsWith("/api/v1/users.info")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          user: {
+            _id: "u-osipov",
+            username: "osipovdv",
+            name: "Осипов Даниил Викторович",
+            status: "online",
+            statusText: "В отпуске до 15.12 🌴",
+            utcOffset: 3,
+          },
+        }),
+      );
+    } else if (url.startsWith("/api/v1/im.create")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          room: { _id: "dm-osipov", rid: "dm-osipov" },
+        }),
+      );
+    } else if (url.startsWith("/api/v1/chat.readThread")) {
+      res.end(JSON.stringify({ success: true }));
+    } else if (url.startsWith("/api/v1/chat.getThreadMessages")) {
+      if (paths.filter((p) => p.includes("chat.getThreadMessages")).length === 1) {
+        res.writeHead(503).end(JSON.stringify({ success: false, error: "busy" }));
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          success: true,
+          messages: [
+            {
+              _id: "rep1",
+              rid: "r1",
+              tmid: "t-cold",
+              msg: "reply",
+              ts: "2024-01-01T00:01:00.000Z",
+              u: { _id: "u2", username: "bob" },
+            },
+          ],
+          count: 1,
+          offset: 0,
+          total: 1,
+        }),
+      );
+    } else {
+      res.writeHead(404).end(JSON.stringify({ success: false }));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const provider = await connectRocket({
+    id: "rc-1",
+    source: "Rocket.Chat",
+    name: "me",
+    url: "http://127.0.0.1:" + addr.port,
+    session: { userId: "u1", authToken: "tok" },
+  });
+
+  await provider.rooms();
+  const afterRooms = paths.length;
+  await provider.members("r1", { count: 10, offset: 0 });
+  // roomType must reuse cached type without re-fetching rooms.get / subscriptions.get.
+  assert.equal(paths.slice(afterRooms).filter((p) => p.includes("rooms.get")).length, 0);
+
+  await provider.history("r1", { count: 10 });
+  const afterHistory = paths.length;
+  await provider.react("r1", "m1", ":thumbsup:", true);
+  // verifyRoom must reuse message room ID learned from history without extra chat.getMessage.
+  assert.equal(paths.slice(afterHistory).filter((p) => p.includes("chat.getMessage")).length, 0);
+
+  // Cold thread read retries transient 503 and verifies room from thread replies without chat.getMessage.
+  // Reading a thread must be strictly read-only (must NOT implicitly call chat.readThread).
+  const beforeThread = paths.length;
+  const threadPage = await provider.thread("r1", "t-cold", { count: 10 });
+  assert.equal(threadPage.messages.length, 1);
+  assert.equal(threadPage.messages[0]?.id, "rep1");
+  assert.equal(paths.slice(beforeThread).filter((p) => p.includes("chat.getMessage")).length, 0);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(paths.slice(beforeThread).filter((p) => p.includes("chat.readThread")).length, 0);
+  // Explicitly marking a single thread read calls chat.readThread without marking the whole room read.
+  await provider.read("r1", { threadId: "t-cold" });
+  assert.equal(paths.slice(beforeThread).filter((p) => p.includes("chat.readThread")).length, 1);
+  await assert.rejects(() => provider.thread("r-other", "t-cold", { count: 10 }), { status: 404 });
+
+  // Threads list uses subscription tunread (not message read-receipt doc.unread), and read() forwards readThreads.
+  const threadsBefore = await provider.threads("r1", { count: 10 });
+  assert.equal(threadsBefore.messages.find((m) => m.id === "t-unread")?.threadUnread, true);
+  assert.equal(threadsBefore.messages.find((m) => m.id === "t-receipt-only")?.threadUnread, false);
+  await provider.read("r1", { readThreads: true });
+  assert.deepEqual(readBodies, [{ rid: "r1", readThreads: true }]);
+  const threadsAfter = await provider.threads("r1", { count: 10 });
+  assert.equal(threadsAfter.messages.find((m) => m.id === "t-unread")?.threadUnread, false);
+
+  // Video conference info & join validate room ownership and return safe Jitsi URLs.
+  const vcInfo = await provider.videoConferenceInfo("r1", "call-1");
+  assert.equal(vcInfo.url, "https://jitsi.bcs.ru/DailyStandup123");
+  assert.equal(vcInfo.providerName, "jitsi");
+  assert.equal(vcInfo.ended, false);
+  assert.equal(vcInfo.users.length, 1);
+  const vcJoin = await provider.videoConferenceJoin("r1", "call-1", {});
+  assert.equal(vcJoin.url, "https://jitsi.bcs.ru/DailyStandup123?jwt=abc");
+  await assert.rejects(() => provider.videoConferenceInfo("r-other", "call-1"), { status: 404 });
+
+  // User info resolves statusText & utcOffset with caching, and openDirectMessage creates/returns DM chatId.
+  const beforeUserInfo = paths.length;
+  const userInfo = await provider.userInfo("@osipovdv");
+  assert.equal(userInfo.name, "Осипов Даниил Викторович");
+  assert.equal(userInfo.status, "online");
+  assert.equal(userInfo.statusText, "В отпуске до 15.12 🌴");
+  assert.equal(userInfo.utcOffset, 3);
+  await provider.userInfo("osipovdv");
+  assert.equal(paths.slice(beforeUserInfo).filter((p) => p.includes("users.info")).length, 1);
+  const dm = await provider.openDirectMessage("osipovdv");
+  assert.equal(dm.chatId, "rc-1:dm-osipov");
+
+  // Self-only delete throws ApiError(422), not plain Error.
+  assert.throws(() => provider.remove("r1", "m1", false), { status: 422 });
+  assert.equal(PROVIDER_CAPABILITIES["Rocket.Chat"].deleteForSelf, false);
+  assert.equal(PROVIDER_CAPABILITIES.Telegram.deleteForSelf, true);
+});

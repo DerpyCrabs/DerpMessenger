@@ -1,0 +1,121 @@
+@reference "../tailwind.css";
+
+.workspace .folder-dialog {
+  @apply fixed;
+  inset: 0;
+  @apply m-auto p-dialog;
+  width: min(400px, calc(100vw - 24px));
+  height: fit-content;
+  max-height: min(600px, calc(100dvh - 32px));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 44px #0005;
+  @apply overflow-hidden;
+}
+.folder-dialog[open] {
+  @apply flex flex-col gap-dialog;
+}
+.folder-dialog::backdrop {
+  background: #0006;
+}
+.folder-dialog header,
+.folder-dialog footer {
+  @apply flex items-center p-0 gap-dialog;
+  background: var(--panel);
+}
+.folder-dialog header { @apply min-h-7; }
+.folder-dialog h2 {
+  font-size: 15px;
+  font-weight: 600;
+  @apply m-0 flex-1;
+}
+.folder-dialog .folder-body {
+  @apply min-h-0 overflow-y-auto p-0;
+}
+.folder-dialog label {
+  @apply grid gap-dialog leading-none mt-0 mb-dialog mx-0;
+  font-size: 12px;
+}
+.folder-dialog input {
+  @apply w-full p-2;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  border-radius: 6px;
+  color: var(--text);
+}
+.folder-dialog .folder-row {
+  @apply flex w-full items-center p-2 min-h-9 gap-2 text-start;
+  border-radius: 6px;
+}
+.folder-dialog .folder-row > span:not(.icon):not(.folder-check) {
+  @apply flex-1;
+}
+.folder-dialog .folder-row small {
+  max-width: 42%;
+  @apply whitespace-nowrap overflow-hidden text-ellipsis;
+  color: var(--muted);
+}
+.folder-dialog .folder-row .icon {
+  @apply w-4 h-4;
+  color: var(--muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .folder-dialog .folder-row:hover {
+    background: var(--raised);
+  }
+}
+.folder-dialog h3 {
+  @apply mt-3 mb-1 mx-2;
+  font-size: 12px;
+  color: var(--muted);
+}
+.folder-dialog .folder-check {
+  @apply grid place-items-center;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.folder-dialog [aria-checked="true"] .folder-check {
+  background: var(--derp-accent);
+  border-color: var(--derp-accent);
+  color: var(--derp-accent-ink);
+}
+.folder-dialog [aria-checked="true"] .folder-check .icon {
+  color: inherit;
+  width: 13px;
+}
+.folder-dialog footer {
+  @apply justify-end;
+}
+.folder-dialog footer button,
+.folder-dialog .folder-delete {
+  @apply py-1.5 px-3;
+  border-radius: var(--derp-radius-control);
+}
+.folder-dialog .folder-primary {
+  background: var(--derp-accent);
+  border: 1px solid transparent;
+  color: var(--derp-accent-ink);
+  font-weight: 600;
+}
+.folder-dialog .folder-primary:hover:not(:disabled) {
+  background: var(--derp-accent-hover);
+}
+.folder-dialog .folder-delete {
+  color: var(--derp-error);
+}
+.folder-dialog .folder-delete:hover:not(:disabled) {
+  background: var(--derp-error-soft);
+}
+.folder-dialog button:disabled {
+  opacity: 0.45;
+}
+.folder-dialog .folder-body {
+  @apply text-start;
+}
+.folder-dialog .folder-body label {
+  @apply text-start;
+}

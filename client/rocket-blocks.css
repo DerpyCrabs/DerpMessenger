@@ -1,0 +1,26 @@
+@reference "./tailwind.css";
+
+.rocket-block-section {
+  @apply grid;
+  justify-items: start;
+  @apply gap-1;
+}
+.rocket-block-actions {
+  @apply flex flex-wrap items-center gap-1;
+}
+.rocket-block-actions :is(button, select, input:not([type="checkbox"], [type="radio"])),
+.rocket-block-section :is(button, select) {
+  @apply py-1 px-2 max-w-full;
+}
+.rocket-dialog {
+  @apply p-dialog gap-dialog;
+  max-height: min(80dvh, 640px);
+  @apply overflow-auto;
+}
+.rocket-dialog > footer { @apply p-0 min-h-0 border-0 bg-transparent; }
+.rocket-directory {
+  @apply grid gap-1 overflow-auto;
+}
+.rocket-directory > button {
+  @apply text-start;
+}

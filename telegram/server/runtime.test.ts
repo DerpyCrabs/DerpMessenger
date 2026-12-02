@@ -1,0 +1,170 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { Effect } from 'effect';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openTelegramAccount } from './runtime';
+import { createFixtureTelegramTransport } from '../src/telegram/transports/fixtureTransport';
+import { telegramProvider } from '../../server/telegram/provider';
+import type { TransportSessionStorage } from '../src/telegram/persistence/store';
+
+const dirs: string[] = [];
+afterEach(async () => {
+  vi.unstubAllGlobals();
+  await Promise.all(dirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+});
+it('runs two-factor login, dialog discovery, history, sending, gap recovery and restart against the upstream test transport', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-test-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/?scenario=auth') });
+  let restored: unknown;
+  const deletionScopes: boolean[] = [];
+  let stickerDownloads = 0;
+  const fixture = Effect.fn(function* (store: TransportSessionStorage) {
+    restored = yield* store.loadTransportSession;
+    if (restored) window.location.search = '';
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    yield* store.saveTransportSession({ fixtureSession: true });
+    return { ...transport, downloadSticker: (sticker: Parameters<typeof transport.downloadSticker>[0]) => {
+      stickerDownloads++;
+      return transport.downloadSticker(sticker);
+    }, deleteMessages: (...args: Parameters<typeof transport.deleteMessages>) => {
+      deletionScopes.push(args[2]);
+      return transport.deleteMessages(...args);
+    } };
+  });
+  const options = { directory, apiId: 1, apiHash: 'fixture' };
+  const runtime = await openTelegramAccount(options, fixture);
+  const provider = telegramProvider(runtime);
+  try {
+    expect(await provider.status()).toEqual({ state: 'phone' });
+    await expect(provider.rooms()).rejects.toThrow('login required');
+    expect(await provider.requestCode('+15550123456')).toEqual({ state: 'code' });
+    expect(await provider.submitCode('22222')).toEqual({ state: 'password' });
+    expect(await provider.submitPassword('correct')).toEqual({
+      state: 'authorized',
+      userId: '900000001',
+    });
+    await provider.accountTools({ action: 'gifs' });
+    const previews = await Promise.all([provider.stickerAsset('gif-1'), provider.stickerAsset('gif-1')]);
+    expect(await previews[0].text()).toEqual(await previews[1].text());
+    expect(stickerDownloads).toBe(1);
+    expect(provider.syncStatus()).toMatchObject({ phase: 'ready', online: true });
+    const room = (await provider.rooms()).find((r) => r.id === 'u:101')!;
+    expect(room.name).toBeTruthy();
+    expect(JSON.stringify(room)).not.toContain('accessHash');
+    expect((await provider.history(room.id, { count: 5 })).messages).toHaveLength(5);
+    const sent = await provider.send(room.id, 'hello from server', { randomId: '117' });
+    expect(sent.text).toBe('hello from server');
+    expect((await provider.history(room.id, { count: 5 })).messages.at(-1)?.id).toBe(sent.id);
+    expect(JSON.stringify(sent)).not.toContain('accessHash');
+    expect(
+      (await provider.search(room.id, 'hello from server')).messages.some((m) => m.id === sent.id),
+    ).toBe(true);
+    expect(
+      (await provider.around(room.id, sent.id, { count: 10 })).messages.some(
+        (m) => m.id === sent.id,
+      ),
+    ).toBe(true);
+    expect(
+      (await provider.searchAll('hello from server', { count: 10 })).messages.some(
+        (m) => m.id === sent.id && m.peerId === room.id,
+      ),
+    ).toBe(true);
+    await expect(provider.edit(room.id, '79', 'invalid edit')).rejects.toThrow('Editing is unavailable');
+    const edited = await provider.edit(room.id, sent.id, 'edited from server');
+    expect(edited.text).toBe('edited from server');
+    expect((await provider.history(room.id, { count: 5 })).messages.find((m) => m.id === sent.id)?.text)
+      .toBe('edited from server');
+    await provider.react(room.id, sent.id, '👍');
+    expect((await provider.history(room.id, { count: 5 })).messages.at(-1)?.myEmoji).toContain('👍');
+    await provider.remove(room.id, sent.id, false);
+    const revoke = await provider.send(room.id, 'remove for everyone', { randomId: '118' });
+    const replied = await provider.send(room.id, 'reply in dm', {
+      randomId: '119',
+      threadId: revoke.id,
+    });
+    expect(replied.parent).toBe(revoke.id);
+    expect(replied.topicId).toBeUndefined();
+    await provider.remove(room.id, revoke.id, true);
+    expect(deletionScopes).toEqual([false, true]);
+    expect((await provider.history(room.id, { count: 5 })).messages.some((m) => m.id === sent.id)).toBe(false);
+    await provider.read(room.id);
+    const state = await provider.state();
+    expect((await provider.sync(state)).type).toBe('complete');
+  } finally {
+    await provider.close();
+  }
+  const file = await stat(join(directory, 'transport.sqlite'));
+  expect(file.mode & 0o777).toBe(0o600);
+  const reopened = await openTelegramAccount(options, fixture);
+  try {
+    expect(restored).toEqual({ fixtureSession: true });
+    const restoredProvider = telegramProvider(reopened);
+    await restoredProvider.accountTools({ action: 'gifs' });
+    expect((await restoredProvider.stickerAsset('gif-1')).status).toBe(200);
+    expect(stickerDownloads).toBe(1);
+    expect((await reopened.history('u:101', 4)).messages).toHaveLength(4);
+  } finally {
+    await reopened.logout();
+  }
+});
+
+it('shares first-page reads across callers, surfaces live updates and preserves the raw history cursor', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-history-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const original = transport.getHistory;
+    return {
+      ...transport,
+      getHistory: (peer, limit, before) => original(peer, limit, before).pipe(
+        Effect.map((page) => {
+          if (before || peer.id !== 'u:101') return page;
+          // MTProto can include unsupported messages with IDs but no renderable body.
+          return { ...page, messages: page.messages.slice(1) };
+        }),
+      ),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  try {
+    const control = window.__televechaFixture!;
+    const beforeReads = control.stats.readHistory;
+    const beforeLoads = control.stats.getHistory;
+    const [full, short] = await Promise.all([runtime.history('u:101'), runtime.history('u:101', 4)]);
+    expect(control.stats.getHistory).toBe(beforeLoads + 1);
+    expect(full.nextBeforeMessageId).toBeLessThan(full.messages[0]!.id);
+    expect(short.messages).toEqual(full.messages.slice(-4));
+    expect(short.nextBeforeMessageId).toBe(short.messages[0]!.id);
+    expect(short.hasOlder).toBe(true);
+    const older = await runtime.history('u:101', 4, short.nextBeforeMessageId);
+    expect(older.messages).toHaveLength(4);
+    expect(older.messages.every((m) => m.id < short.nextBeforeMessageId!)).toBe(true);
+    const loads = control.stats.getHistory;
+    control.receiveMessage({ ...full.messages.at(-1)!, text: 'received after cache fill' });
+    await vi.waitFor(async () => {
+      expect((await runtime.history('u:101', 4)).messages.at(-1)?.text).toBe('received after cache fill');
+    });
+    expect(control.stats.getHistory).toBe(loads);
+    expect(control.stats.readHistory).toBe(beforeReads);
+    control.failNextHistory('g:303', 'upstream history failure');
+    await expect(runtime.history('g:303')).rejects.toThrow('upstream history failure');
+  } finally {
+    await runtime.close();
+  }
+  window.location.search = '?scenario=connect-fails-once';
+  const offline = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  try {
+    expect(offline.syncStatus().online).toBe(false);
+    const page = await offline.history('u:101', 4);
+    expect(page.messages.at(-1)?.text).toBe('received after cache fill');
+    expect(page.hasOlder).toBe(true);
+    expect((await offline.history('u:101', 4, page.nextBeforeMessageId)).messages)
+      .toHaveLength(4);
+    expect(window.__televechaFixture!.stats.getHistory).toBe(0);
+  } finally {
+    await offline.close();
+  }
+});

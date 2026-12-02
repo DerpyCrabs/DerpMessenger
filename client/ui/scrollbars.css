@@ -1,0 +1,32 @@
+/* Thin themed scrollbars (derp-media-server / T3 Code style) for clear desktop scroll affordance. */
+.preferences-theme,
+.preferences-theme * {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--pref-line) 78%, transparent) transparent;
+}
+.preferences-theme::-webkit-scrollbar,
+.preferences-theme *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.preferences-theme::-webkit-scrollbar-track,
+.preferences-theme *::-webkit-scrollbar-track {
+  background: transparent;
+}
+.preferences-theme::-webkit-scrollbar-thumb,
+.preferences-theme *::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--pref-line) 74%, transparent);
+  border-radius: 999px;
+}
+.preferences-theme::-webkit-scrollbar-thumb:hover,
+.preferences-theme *::-webkit-scrollbar-thumb:hover {
+  background: var(--pref-control-edge);
+}
+.preferences-theme .folder-rail,
+.preferences-theme .source-accounts {
+  scrollbar-width: none;
+}
+.preferences-theme .folder-rail::-webkit-scrollbar,
+.preferences-theme .source-accounts::-webkit-scrollbar {
+  display: none;
+}

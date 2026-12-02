@@ -1,0 +1,1449 @@
+@reference "../tailwind.css";
+
+@layer base {
+  * {
+    @apply box-border;
+  }
+  [hidden] {
+    display: none;
+  }
+  body {
+    @apply m-0;
+    font: 14px/1.5 var(--derp-font-sans);
+  }
+  h1,
+  h2,
+  h3,
+  p,
+  blockquote,
+  dl,
+  dd {
+    @apply m-0;
+  }
+  h1 {
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 600;
+    letter-spacing: 0;
+  }
+  h2 {
+    font-size: 16px;
+    letter-spacing: -0.25px;
+  }
+  h3 {
+    font-size: 14px;
+  }
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+  button {
+    @apply cursor-pointer;
+    background: transparent;
+    border: 0;
+    border-radius: var(--derp-radius-control);
+    @apply py-1.5 px-3;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    button:hover {
+      background: var(--hover);
+    }
+  }
+  button.selected {
+    background: var(--hover);
+  }
+  button,
+  input,
+  select,
+  summary,
+  a {
+    touch-action: manipulation;
+  }
+  input,
+  select,
+  textarea {
+    background: var(--raised);
+    border: 1px solid var(--derp-control-edge);
+    border-radius: var(--derp-radius-input);
+    @apply py-2 px-3 min-w-0;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--derp-subtle);
+  }
+  button:disabled {
+    opacity: 0.45;
+  }
+  small,
+  time {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  a {
+    color: var(--derp-accent-text);
+  }
+}
+.workspace {
+  --bg: var(--pref-bg);
+  --panel: var(--pref-panel);
+  --raised: var(--pref-raised);
+  --hover: var(--pref-hover);
+  --line: var(--pref-line);
+  --muted: var(--pref-muted);
+  --focus: var(--pref-focus);
+  --text: var(--pref-text);
+  --current: color-mix(in srgb, var(--pref-text) 12%, var(--pref-panel));
+  @apply flex;
+  height: 100dvh;
+  @apply overflow-hidden;
+  color: var(--text);
+  background: var(--bg);
+  color-scheme: dark;
+}
+.workspace[data-theme="light"] {
+  color-scheme: light;
+}
+.icon {
+  width: 18px;
+  height: 18px;
+  @apply inline-block flex-none;
+  background: currentColor;
+  mask: var(--icon) center/contain no-repeat;
+}
+.tool {
+  @apply inline-grid place-items-center flex-none w-9 h-9 p-1.5;
+  color: var(--muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .tool:hover {
+    color: var(--text);
+  }
+}
+.sidebar,
+.conversation,
+.inspector {
+  @apply flex flex-col min-w-0 min-h-0;
+}
+.sidebar {
+  width: clamp(248px, 26vw, 320px);
+  @apply flex-none;
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+}
+.list-controls {
+  @apply pt-3 pb-2 px-3;
+}
+.account,
+.top,
+.tabs,
+.actions,
+.room,
+.body header,
+.composer {
+  @apply flex items-center;
+}
+.list-controls input {
+  @apply w-full h-9 px-3;
+  background: var(--raised);
+  border-radius: 8px;
+}
+nav {
+  @apply py-1 px-2 flex-1 overflow-auto;
+}
+.room {
+  @apply w-full text-left gap-3;
+  height: 59px;
+  @apply py-2 px-2;
+}
+.room.current {
+  background: var(--current);
+}
+.room-label {
+  @apply min-w-0 flex-1;
+}
+.room-label :is(strong, small) {
+  @apply block overflow-hidden text-ellipsis whitespace-nowrap;
+}
+.room-label strong {
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+.room > .icon {
+  width: 13px;
+  height: 13px;
+  color: var(--muted);
+}
+.room-icon,
+.avatar,
+.big-icon {
+  @apply grid place-items-center flex-none;
+  width: 35px;
+  height: 35px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+.tg,
+.tone1 {
+  background: #283b49;
+  color: #a6cfe7;
+}
+.rc,
+.tone3 {
+  background: #3f3949;
+  color: #cfc1e6;
+}
+.tone2 {
+  background: #32423b;
+  color: #c4dbcb;
+}
+.tone0 {
+  background: #494032;
+  color: #e2c9a3;
+}
+.avatar {
+  @apply w-8 h-8;
+  font-size: 11px;
+  border-radius: 50%;
+}
+.account {
+  background: var(--panel);
+  @apply py-2 px-4 gap-2;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.account button {
+  @apply ml-auto;
+}
+.conversation {
+  @apply flex-1;
+}
+.top {
+  background: var(--panel);
+  @apply h-12 box-border flex-none items-center p-2 gap-2;
+  box-shadow: inset 0 -1px var(--line);
+}
+.pinned-bar {
+  @apply flex items-center gap-2 px-2 shrink-0;
+}
+.pinned-bar > button:first-child {
+  @apply flex flex-1 min-w-0 items-center gap-2 px-2 h-9 text-start;
+}
+.pinned-bar strong {
+  @apply shrink-0;
+}
+.conversation > .top > div {
+  @apply flex-1 min-w-0;
+}
+.top h2 {
+  @apply whitespace-nowrap overflow-hidden text-ellipsis;
+}
+.top > button:not(.tool) {
+  font-size: 12px;
+}
+.top small {
+  font-size: 11px;
+}
+.tabs {
+  height: 38px;
+  @apply gap-1 py-0 px-3;
+  border-bottom: 1px solid var(--line);
+}
+.tabs button {
+  @apply h-full;
+  border-radius: 0;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+.tabs .active {
+  border-color: var(--text);
+  color: var(--text);
+}
+.timeline,
+.thread-body {
+  @apply flex-1 overflow-auto;
+}
+.timeline {
+  padding: --spacing(4) clamp(--spacing(4), 3vw, --spacing(12));
+}
+.date,
+.message,
+.event {
+  max-width: var(--chat-column);
+  @apply my-0 mx-auto;
+}
+.date {
+  @apply flex items-center gap-3;
+  font-size: 11px;
+  color: var(--muted);
+  @apply mb-2;
+}
+.date:after {
+  content: "";
+  @apply flex-1;
+  height: 1px;
+  background: var(--line);
+}
+.message {
+  @apply relative flex items-start gap-3 py-3 px-0;
+}
+.body {
+  @apply min-w-0 flex-1;
+}
+.body header {
+  @apply gap-2;
+  min-height: 21px;
+}
+.body header strong {
+  font-size: 13px;
+}
+.body header time {
+  font-size: 11px;
+}
+.message .body p {
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  @apply whitespace-pre-wrap;
+  overflow-wrap: anywhere;
+  @apply my-1 mx-0;
+}
+.message-more {
+  @apply static flex-none self-center bg-transparent;
+  opacity: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .message:hover .message-more {
+    opacity: 1;
+  }
+}
+.message:focus-within .message-more {
+  opacity: 1;
+}
+
+.actions {
+  @apply gap-1 flex-wrap;
+}
+.actions:empty {
+  @apply hidden;
+}
+.actions button {
+  @apply inline-flex items-center gap-1 mt-1;
+  color: var(--muted);
+  background: var(--raised);
+  min-height: 26px;
+  font-size: 12px;
+}
+.actions .icon {
+  width: 14px;
+  height: 14px;
+}
+.actions.menu {
+  @apply fixed overflow-y-auto;
+  z-index: 5;
+  @apply grid;
+  width: 190px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 26px #0005;
+  @apply p-1 gap-0;
+}
+.actions.menu button {
+  @apply m-0;
+  background: none;
+  color: var(--text);
+  @apply py-1.5 px-2 text-left;
+}
+@media (hover: hover) and (pointer: fine) {
+  .actions.menu button:hover {
+    background: var(--hover);
+  }
+}
+.picture {
+  @apply block p-0;
+  border-radius: 8px;
+  @apply overflow-hidden max-w-full;
+}
+.picture img {
+  @apply block w-full;
+  height: 175px;
+  @apply object-cover;
+}
+.album {
+  @apply grid;
+  grid-template-columns: 1.5fr 1fr;
+  max-width: 480px;
+  @apply gap-1 mt-2 mb-1 mx-0;
+  border-radius: 9px;
+  @apply overflow-hidden;
+}
+.album .picture {
+  border-radius: 0;
+}
+.card,
+.file,
+pre {
+  background: var(--panel);
+  border-radius: 8px;
+}
+.card {
+  @apply grid gap-2;
+  width: min(100%, 360px);
+  @apply py-3 px-4 my-1.5 mx-0;
+  border: 1px solid var(--line);
+}
+.card button,
+.choices button,
+.details > button {
+  background: var(--raised);
+  @apply text-left;
+  min-height: 33px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .card button:hover,
+  .choices button:hover,
+  .details > button:hover {
+    background: var(--hover);
+  }
+}
+.poll button {
+  border: 1px solid var(--line);
+}
+.file {
+  @apply inline-flex gap-2 p-2;
+  color: var(--text);
+}
+.file b {
+  color: var(--focus);
+}
+.sticker {
+  font-size: 64px;
+}
+blockquote,
+pre {
+  @apply py-2 px-3 my-1.5 mx-0;
+}
+blockquote {
+  @apply py-1 px-2 border-0 bg-surface-raised text-ink;
+}
+pre {
+  @apply overflow-auto;
+}
+.body video {
+  width: min(100%, 360px);
+  border-radius: 8px;
+}
+.body .round video {
+  width: 140px;
+  height: 140px;
+  @apply object-cover;
+  border-radius: 50%;
+}
+.body audio {
+  @apply max-w-full;
+}
+.event,
+.empty,
+.notice {
+  color: var(--muted);
+}
+.event {
+  @apply py-2 px-0;
+}
+.event time {
+  @apply mr-3;
+}
+dl {
+  @apply grid;
+  grid-template-columns: auto 1fr;
+  @apply gap-y-1 gap-x-3;
+}
+.card table {
+  border-collapse: collapse;
+}
+.card th,
+.card td {
+  @apply p-1;
+  border-bottom: 1px solid var(--line);
+}
+.card hr {
+  @apply w-full;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.composer {
+  @apply relative flex-wrap gap-1 flex-none;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 10px;
+  @apply p-1.5;
+  margin: --spacing(2) clamp(--spacing(3), 2vw, --spacing(8)) --spacing(4);
+}
+.composer input[name="message"],
+.composer textarea {
+  @apply flex-1;
+  background: none;
+  border: 0;
+  @apply p-2;
+}
+.composer button[type="submit"] {
+  @apply w-9 h-9 grid place-items-center;
+  background: var(--text);
+  color: var(--bg);
+}
+.picker {
+  @apply absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  @apply grid;
+  min-width: 155px;
+  @apply p-1;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px #0004;
+}
+.picker button {
+  @apply text-left;
+}
+.reply {
+  @apply w-full whitespace-nowrap overflow-hidden text-ellipsis;
+  color: var(--muted);
+}
+.inspector {
+  width: clamp(250px, 26vw, 360px);
+  background: var(--bg);
+  border-left: 1px solid var(--line);
+}
+.inspector .top {
+  @apply justify-between;
+}
+.details,
+.thread-body {
+  @apply p-4 overflow-auto;
+}
+.big-icon {
+  background: var(--raised);
+  @apply mb-2;
+}
+.details h3 {
+  font-size: 13px;
+  font-weight: 600;
+  @apply mt-3 mb-1 mx-0;
+}
+.details p {
+  color: var(--muted);
+  @apply my-1 mx-0;
+}
+.details > button {
+  @apply flex w-full items-center min-h-8 m-0 py-1 px-2;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 13px;
+  @apply text-start;
+}
+.choices,
+.choices form,
+.choices label {
+  @apply grid;
+  align-content: start;
+  @apply gap-1;
+}
+.inspector .composer {
+  @apply m-2;
+}
+dialog {
+  @apply fixed;
+  inset: 0;
+  @apply m-0 p-4 w-full h-full;
+  max-height: none;
+  max-width: none;
+  z-index: 5;
+  border: 0;
+  background: #111114f7;
+  @apply text-right;
+}
+dialog img {
+  @apply block w-full;
+  height: 90%;
+  @apply object-contain;
+}
+.mobile {
+  @apply hidden;
+}
+@media (max-width: 940px) {
+  .inspector {
+    @apply absolute;
+    z-index: 3;
+    inset: 0 0 0 auto;
+    width: min(360px, 100vw);
+    box-shadow: -10px 0 35px #0004;
+  }
+}
+@media (max-width: 640px) {
+  .sidebar {
+    @apply hidden;
+  }
+  .mobile {
+    @apply grid;
+  }
+  .list-open .sidebar {
+    @apply flex w-full;
+  }
+  .list-open :is(.conversation, .inspector) {
+    @apply hidden;
+  }
+  .timeline {
+    @apply p-3;
+  }
+  .album img {
+    height: 122px;
+  }
+  .inspector {
+    @apply w-full;
+  }
+  .composer {
+    @apply mt-1.5 mb-3 mx-3;
+  }
+  .message-more {
+    opacity: 1;
+    background: none;
+  }
+  .top button {
+    @apply shrink-0;
+  }
+}
+@media (pointer: coarse) {
+  .message-more {
+    opacity: 1;
+    background: none;
+  }
+  .tool {
+    @apply w-10 h-10;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button {
+    transition: background-color 140ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+}
+.composer textarea {
+  @apply h-9;
+  line-height: 22px;
+  resize: none;
+}
+.body blockquote p {
+  @apply m-0 overflow-hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.body blockquote strong {
+  font-size: 12px;
+}
+.reply {
+  @apply flex items-center gap-2;
+}
+.reply .tool {
+  @apply ml-auto;
+}
+.poll-options {
+  @apply grid w-full gap-1;
+}
+@media (max-width: 640px) {
+  .inspector-open .conversation,
+  .inspector-open .sidebar {
+    @apply hidden;
+  }
+  .inspector-open .inspector {
+    @apply static flex-1;
+    box-shadow: none;
+  }
+}
+.workspace {
+  --space: --spacing(2);
+  --chat-gutter: var(--space);
+  --chat-column: 768px;
+  --row: 52px;
+  --avatar: 32px;
+  --post-gap: --spacing(3);
+}
+.workspace[data-density="compact"] {
+  --row: 40px;
+  --avatar: 24px;
+  --post-gap: --spacing(1);
+}
+.room {
+  height: var(--row);
+  @apply gap-3 py-1 px-3;
+  border-radius: 8px;
+}
+.room-icon,
+.avatar {
+  width: var(--avatar);
+  height: var(--avatar);
+}
+.room-icon {
+  background: transparent;
+  color: var(--muted);
+}
+.room-icon.tg {
+  color: var(--tg-accent);
+}
+.room-icon.rc {
+  color: var(--rc-accent);
+}
+.room-icon .icon {
+  @apply w-5 h-5;
+}
+.workspace[data-density="compact"] .room-label small {
+  @apply hidden;
+}
+.message {
+  gap: var(--space);
+  padding: var(--post-gap) 0;
+}
+.sidebar .list-controls {
+  @apply py-2 px-3;
+}
+.sidebar nav {
+  @apply p-1;
+}
+.timeline {
+  padding: 16px var(--chat-gutter);
+}
+.composer {
+  width: min(var(--chat-column), calc(100% - 2 * var(--chat-gutter)));
+  @apply self-center mt-2 mb-4 mx-0 py-1 px-2 gap-1;
+}
+.body header,
+.account {
+  gap: var(--space);
+}
+.composer .icon,
+.top .icon {
+  width: 18px;
+  height: 18px;
+}
+.subview {
+  @apply flex items-center justify-between py-1 px-4;
+}
+.emoji-menu {
+  @apply absolute;
+  z-index: 4;
+  bottom: calc(100% + 8px);
+  right: 0;
+  width: min(292px, 100%);
+  @apply p-2;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px #0005;
+}
+.expression-tabs {
+  @apply flex items-center gap-1 mb-2;
+}
+.expression-tabs .tool {
+  @apply ml-auto;
+}
+.emoji-grid,
+.reaction-grid,
+.quick-reactions {
+  @apply grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  @apply gap-1;
+}
+.emoji-grid button,
+.reaction-grid button,
+.quick-reactions button {
+  @apply p-1 min-h-9;
+  font-size: 21px;
+  @apply text-center;
+}
+.emoji-grid:has(img) {
+  grid-template-columns: repeat(3, 1fr);
+}
+.emoji-grid img {
+  @apply w-full;
+  height: 60px;
+  @apply object-contain;
+}
+.sticker {
+  @apply w-28 h-28 object-contain;
+}
+.reaction-grid {
+  top: 36px;
+  bottom: auto;
+}
+.actions.menu {
+  width: min(256px, 100%);
+}
+.quick-reactions {
+  @apply gap-0;
+}
+.quick-reactions button {
+  @apply justify-center;
+  font-size: 18px;
+}
+.choices button[role="switch"] {
+  @apply flex items-center justify-between;
+}
+.switch-track {
+  @apply w-7 h-4;
+  border-radius: 10px;
+  background: var(--line);
+  @apply p-0.5;
+}
+.switch-track:after {
+  content: "";
+  @apply block w-3 h-3;
+  background: var(--text);
+  border-radius: 50%;
+}
+[aria-checked="true"] .switch-track {
+  background: var(--pref-control-edge);
+}
+[aria-checked="true"] .switch-track:after {
+  transform: translateX(12px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .emoji-menu,
+  .picker {
+    animation: surface-in 145ms cubic-bezier(0.2, 0.7, 0.2, 1);
+  }
+  .switch-track:after {
+    transition: transform 145ms;
+  }
+  .tool {
+    transition:
+      background-color 145ms,
+      color 145ms;
+  }
+  @keyframes surface-in {
+    from {
+      opacity: 0.55;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+@media (max-width: 640px) {
+  .workspace {
+    --chat-gutter: var(--space);
+  }
+  .timeline {
+    padding: 12px var(--chat-gutter);
+  }
+  .composer {
+    margin: var(--space) 0;
+  }
+  .sidebar .room {
+    @apply min-h-11;
+  }
+}
+.chat-title {
+  @apply flex items-center gap-2;
+}
+.chat-title > .icon {
+  color: var(--muted);
+  @apply w-4 h-4;
+}
+.reaction-grid button:focus-visible,
+.expression-tabs button:focus-visible,
+.emoji-grid button:focus-visible {
+  outline-offset: -2px;
+}
+.native-conversation {
+  @apply flex flex-col min-h-0;
+}
+.native-conversation iframe {
+  @apply w-full flex-1 min-h-0;
+  border: 0;
+}
+.workspace .native-hidden {
+  @apply hidden;
+}
+.unread-count {
+  @apply inline-block ml-2 min-w-4;
+  border-radius: 8px;
+  @apply px-1;
+  font-size: 11px;
+  @apply text-center;
+  color: var(--text);
+  background: var(--current);
+}
+.native-conversation {
+  @apply relative;
+}
+@media (max-width: 640px) {
+  .native-conversation > .mobile {
+    @apply absolute;
+    z-index: 1;
+    inset: 6px auto auto 8px;
+    @apply w-9 h-9;
+  }
+}
+.room-identity {
+  @apply grid place-items-center relative flex-none;
+  width: var(--avatar);
+  height: var(--avatar);
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+}
+.source-mark {
+  @apply absolute;
+  right: -2px;
+  bottom: -2px;
+  @apply grid place-items-center;
+  border-radius: 50%;
+  @apply w-4 h-4;
+  background: var(--bg);
+  color: var(--text);
+}
+.source-mark .icon {
+  @apply w-3 h-3;
+}
+.source-mark.telegram {
+  color: #58afe7;
+}
+.room.current .source-mark {
+  background: var(--current);
+}
+.source-mark.rocket,
+.room.current .source-mark.rocket {
+  color: #31151c;
+  background: #ec9aa6;
+  outline: 1px solid var(--bg);
+}
+.room.current .source-mark.rocket {
+  outline-color: var(--current);
+}
+.source-mark.rocket .icon {
+  width: 14px;
+  height: 14px;
+}
+.workspace[data-density="compact"] .source-mark {
+  @apply w-3 h-3;
+}
+.workspace[data-density="compact"] .source-mark .icon {
+  width: 10px;
+  height: 10px;
+}
+.workspace[data-density="compact"] .source-mark.rocket {
+  width: 14px;
+  height: 14px;
+}
+.workspace[data-density="compact"] .source-mark.rocket .icon {
+  @apply w-3 h-3;
+}
+.message.grouped {
+  @apply pt-0 pb-1;
+}
+.message.grouped > .avatar {
+  visibility: hidden;
+}
+.message.grouped .body > header > strong,
+.message.grouped .body > header > time {
+  @apply absolute;
+  width: 1px;
+  height: 1px;
+  @apply overflow-hidden;
+  clip-path: inset(50%);
+}
+.message.grouped .body > header {
+  @apply min-h-0;
+}
+dialog[aria-label="Image viewer"] {
+  @apply flex flex-col;
+  color: #eee;
+  @apply p-3;
+}
+dialog header {
+  @apply flex items-center gap-2 text-left min-h-9;
+}
+dialog header span:first-child {
+  @apply flex-1;
+}
+.viewer-frame {
+  @apply relative flex-1 min-h-0;
+}
+.viewer-frame img {
+  @apply h-full;
+}
+.viewer-frame button {
+  @apply absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  background: #202023;
+  color: #fff;
+}
+.viewer-frame [data-value="-1"] {
+  left: 4px;
+}
+.viewer-frame [data-value="1"] {
+  right: 4px;
+}
+.workspace[data-theme="light"] .source-mark.telegram {
+  color: #126a9f;
+}
+.workspace[data-theme="light"] .source-mark.rocket {
+  color: #fff;
+  background: #9c3349;
+}
+.poll .poll-option {
+  @apply relative;
+  isolation: isolate;
+  @apply overflow-hidden flex items-center justify-between text-left;
+}
+.poll-option::before {
+  content: "";
+  @apply absolute;
+  z-index: -1;
+  inset: 0 auto 0 0;
+  width: var(--vote);
+  background: color-mix(in srgb, var(--pref-text) 15%, transparent);
+}
+.poll-option[aria-pressed="true"] {
+  border-color: var(--pref-control-edge);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .poll-option::before {
+    transition: width 150ms ease-out;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar .room:hover:not(.current) {
+    background: var(--hover);
+  }
+}
+.sidebar .room:focus-visible,
+.inspector .details button:focus-visible {
+  outline-offset: -2px;
+}
+.room-label small {
+  line-height: 16px;
+  color: var(--muted);
+}
+.room.current .room-label strong {
+  font-weight: 600;
+}
+.workspace .top > .tool {
+  @apply size-8 min-w-8 min-h-8 p-0;
+}
+.top .tool,
+.account .tool {
+  border-radius: 6px;
+}
+.top .tool .icon,
+.account .tool .icon {
+  @apply w-4 h-4;
+}
+.inspector .details {
+  @apply p-3;
+}
+.inspector .details > h3:first-child {
+  @apply mt-0;
+}
+.inspector .details :is(input, select) {
+  @apply min-h-9;
+  border-radius: 8px;
+}
+.inspector .choices > button,
+.inspector .details > button {
+  background: transparent;
+}
+@media (hover: hover) and (pointer: fine) {
+  .inspector .choices > button:hover,
+  .inspector .details > button:hover {
+    background: var(--hover);
+  }
+}
+.inspector .choices form {
+  @apply gap-2;
+}
+.inspector .choices form > button {
+  justify-self: start;
+  @apply py-1 px-3;
+  border: 1px solid var(--line);
+}
+.inspector .choices label {
+  font-size: 13px;
+}
+
+.inbox-search {
+  @apply relative block;
+}
+.inbox-search > .icon {
+  @apply absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  @apply w-4 h-4;
+  color: var(--muted);
+  @apply pointer-events-none;
+}
+.list-controls .inbox-search input {
+  @apply ps-9;
+}
+.actions.menu > button {
+  @apply flex items-center gap-2 min-h-8;
+}
+.actions.menu > button .icon {
+  @apply w-4 h-4;
+  color: var(--muted);
+}
+.actions.menu .quick-reactions {
+  border-bottom: 1px solid var(--line);
+  @apply pb-1 mb-1;
+}
+.inbox-empty {
+  @apply my-4 mx-3;
+  color: var(--muted);
+  @apply text-center;
+}
+.sidebar nav:has(.room:not([hidden])) .inbox-empty {
+  @apply hidden;
+}
+
+.sidebar .list-controls {
+  @apply grid gap-2 p-2;
+}
+.sidebar nav {
+  @apply pt-0 pb-2 px-2;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace .inspector {
+    transition:
+      transform 180ms cubic-bezier(0.23, 1, 0.32, 1),
+      opacity 150ms ease-out;
+  }
+  .workspace .inspector.drawer-closing {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  @starting-style {
+    .workspace .inspector {
+      opacity: 0;
+      transform: translateX(12px);
+    }
+  }
+  .workspace .actions.menu,
+  .workspace .recipient-dialog {
+    animation: surface-in 130ms ease-out;
+  }
+}
+@media (min-width: 941px) and (prefers-reduced-motion: no-preference) {
+  .workspace {
+    @apply overflow-clip;
+  }
+  .workspace .inspector {
+    transition: margin-right 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .workspace .inspector.drawer-closing {
+    margin-right: calc(-1 * var(--inspector-width, clamp(250px, 26vw, 360px)));
+    opacity: 1;
+    transform: none;
+  }
+  @starting-style {
+    .workspace .inspector {
+      margin-right: calc(-1 * var(--inspector-width, clamp(250px, 26vw, 360px)));
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+@media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
+  .workspace.list-open .sidebar {
+    animation: inbox-enter 180ms ease-out;
+  }
+  .workspace:not(.list-open) .conversation:not(.native-hidden) {
+    animation: surface-in 160ms ease-out;
+  }
+  @keyframes inbox-enter {
+    from {
+      opacity: 0.5;
+      transform: translateX(-8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(0);
+    }
+  }
+}
+.message:not(.grouped) > .body > header {
+  min-height: var(--avatar);
+}
+
+.sidebar .inbox-search,
+.sidebar .list-controls,
+.sidebar .inbox-search input {
+  @apply min-w-0 max-w-full;
+}
+.sidebar .list-controls {
+  grid-template-columns: minmax(0, 1fr);
+}
+.folder-rail {
+  @apply flex gap-1 py-2 px-1 overflow-auto;
+  background: var(--panel);
+}
+.folder-rail button {
+  @apply flex items-center justify-center gap-1 min-h-9 p-1;
+  font-size: 11px;
+  color: var(--muted);
+}
+.source-accounts button.selected {
+  color: var(--text);
+  background: var(--hover);
+}
+@media (hover: hover) and (pointer: fine) {
+  .folder-rail [data-action="folder"]:hover {
+    color: var(--pref-text);
+    background: var(--pref-hover);
+  }
+}
+.folder-rail button span:not(.icon) {
+  @apply max-w-full overflow-hidden whitespace-nowrap text-ellipsis;
+}
+.source-accounts,
+.archive-row {
+  @apply flex items-center gap-1;
+}
+.account .source-accounts button {
+  @apply m-0;
+}
+.sidebar .account {
+  @apply p-2;
+}
+.live-app .sidebar footer.account {
+  @apply grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.live-app footer.account > .tool {
+  @apply m-0;
+  justify-self: end;
+}
+.live-app footer.account > .source-accounts {
+  @apply overflow-x-auto;
+  scrollbar-width: none;
+}
+.live-app footer.account .source-accounts > .tool {
+  @apply flex-none;
+}
+.archive-row {
+  @apply p-2 gap-2 w-full;
+}
+@media (min-width: 641px) {
+  .workspace:not(.searching) .sidebar {
+    @apply grid;
+    --folder-rail-width: 0px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .workspace:not(.searching) .sidebar:has(> .folder-rail) {
+    --folder-rail-width: 72px;
+    grid-template-columns: var(--folder-rail-width) minmax(0, 1fr);
+  }
+  .folder-rail {
+    grid-row: 1 / -1;
+    @apply flex-col gap-0 p-0;
+    border-right: 1px solid var(--line);
+  }
+
+  .folder-rail [data-action="folder"] {
+    @apply w-full;
+    min-height: 62px;
+    @apply flex-none grid;
+    grid-template-rows: 26px 16px;
+    place-content: center;
+    justify-items: center;
+    @apply gap-1;
+    border-radius: 0;
+    font-weight: 600;
+  }
+  .folder-rail [data-action="folder"] .icon {
+    @apply w-6 h-6;
+  }
+  .folder-rail [data-action="folder"].selected {
+    background: var(--pref-hover);
+    color: var(--pref-text);
+  }
+  .folder-rail [data-action="folder"]:focus-visible {
+    outline-offset: -3px;
+  }
+  .sidebar .account > .avatar {
+    @apply hidden;
+  }
+  .workspace .sidebar .account .tool {
+    @apply w-7 h-7;
+  }
+}
+@media (max-width: 640px) {
+  .folder-rail {
+    order: 1;
+    @apply gap-0 py-0 px-2 overflow-x-auto overflow-y-hidden;
+    scroll-padding-inline: 12px;
+    border-bottom: 1px solid var(--line);
+    background:
+      linear-gradient(to right, var(--bg) 60%, transparent) left center / 12px 100% local no-repeat,
+      linear-gradient(to left, var(--bg) 60%, transparent) right center / 12px 100% local no-repeat,
+      linear-gradient(to right, var(--line), transparent) left center / 8px 100% scroll no-repeat,
+      linear-gradient(to left, var(--line), transparent) right center / 8px 100% scroll no-repeat,
+      var(--bg);
+  }
+  .folder-rail button {
+    @apply px-2 shrink-0;
+  }
+  .folder-rail [data-action="folder"] {
+    @apply relative min-h-10;
+    border-radius: 0;
+  }
+  .folder-rail [data-action="folder"].selected {
+    color: var(--pref-text);
+    background: transparent;
+  }
+  .folder-rail [data-action="folder"].selected::after {
+    content: "";
+    @apply absolute;
+    inset: auto 8px 0;
+    @apply h-0.5;
+    border-radius: 2px;
+    background: currentColor;
+  }
+  .folder-rail [data-action="folder"]:focus-visible {
+    outline-offset: -3px;
+  }
+  .folder-rail .tool {
+    @apply ml-auto;
+  }
+  .sidebar > nav {
+    order: 2;
+  }
+  .sidebar > footer {
+    order: 3;
+  }
+}
+
+@media (min-width: 641px) {
+  .workspace {
+    --bottom-bar: 62px;
+  }
+  .workspace[data-density="compact"] {
+    --bottom-bar: 54px;
+  }
+  .workspace .sidebar .account {
+    height: var(--bottom-bar);
+    @apply py-0 px-2 items-center;
+    border-top: none;
+    background: var(--bg);
+  }
+  .workspace .conversation form.composer {
+    @apply my-2;
+  }
+}
+@media (min-width: 941px) {
+  .avatar-list .list-controls {
+    @apply hidden;
+  }
+  .workspace .avatar-list > nav {
+    padding: var(--space);
+  }
+  .workspace:not(.searching):not(.forum-open) .avatar-list {
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .avatar-list .list-controls .inbox-search,
+  .avatar-list .archive-label,
+  .avatar-list .room-label,
+  .avatar-list .account .source-accounts {
+    @apply hidden;
+  }
+  .avatar-list .archive-row,
+  .avatar-list .room {
+    @apply justify-center p-1 h-11;
+  }
+  .avatar-list .account {
+    @apply justify-center;
+  }
+  .live-app .avatar-list footer.account {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .live-app .avatar-list footer.account > .tool { justify-self: center; }
+  .avatar-list .account button {
+    @apply m-0;
+  }
+}
+.room-badges, .room-attention {
+  @apply inline-flex shrink-0 items-center gap-1;
+}
+.room-label strong .icon { @apply inline-block size-3 ms-1 align-middle text-muted; }
+.room-badges .unread-count.muted { @apply bg-surface-raised text-muted; }
+.room-badges .unread-count { @apply m-0; }
+.room-attention > span {
+  @apply inline-grid place-items-center rounded-full text-xs font-semibold;
+  width: 18px;
+  height: 18px;
+}
+.room-attention > .attention-mention {
+  background: var(--accent-soft, var(--raised));
+  color: var(--pref-focus, var(--text));
+  font-size: 11px;
+}
+.room-attention > .attention-reaction {
+  background: rgb(244 102 132 / 0.18);
+  color: #f46684;
+}
+.room-attention .icon {
+  width: 10px;
+  height: 10px;
+}
+@media (min-width: 941px) {
+  .avatar-list .room { @apply relative; }
+  .avatar-list .room-badges { @apply contents; }
+  .avatar-list .room-badges > :is(.unread-count, .unread-indicator) { @apply absolute right-0 top-0; }
+  .avatar-list .room-badges > .unread-count { @apply grid min-w-6 h-6 place-items-center rounded-full; }
+  .avatar-list .room:has(.room-attention) .source-mark { @apply top-0 left-0 right-auto bottom-auto -translate-x-1/4 -translate-y-1/4; }
+  .avatar-list .room-attention { @apply absolute left-0 bottom-0 gap-0; }
+}
+@media (min-width: 641px) and (max-width: 940px) {
+  .workspace .sidebar {
+    @apply w-72;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace .sidebar > nav {
+    padding-block-start: 8px;
+  }
+}
+
+/* Keyboard navigation remains immediate across the inbox, panels and menus. */
+[data-input-mode="keyboard"]
+  .workspace
+  :is(
+    .sidebar,
+    .conversation,
+    .workspace-search,
+    .forum-navigation,
+    .inspector,
+    .emoji-menu,
+    .picker,
+    .actions.menu,
+    .recipient-dialog
+  ) {
+  animation: none;
+  transition: none;
+}
+
+.avatar, .identity-avatar { position: relative; }
+.telegram-avatar-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; pointer-events: none; }
+.telegram-avatar-image[hidden] { display: none; }

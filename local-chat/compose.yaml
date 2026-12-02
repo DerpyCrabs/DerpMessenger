@@ -1,0 +1,33 @@
+name: derpmessenger-chat
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    volumes: ["database:/data/db"]
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'try { if (!rs.status().myState || rs.status().myState !== 1) quit(1) } catch(e) { rs.initiate({_id:\"rs0\",members:[{_id:0,host:\"mongo:27017\"}]}); quit(1) }'"]
+      interval: 5s
+      timeout: 8s
+      retries: 30
+  chat:
+    image: rocketchat/rocket.chat:8.9.0
+    restart: unless-stopped
+    depends_on:
+      mongo: { condition: service_healthy }
+    ports: ["127.0.0.1:4287:3000"]
+    environment:
+      HTTPS_PROXY: ${SANDBOX_HTTPS_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,mongo,chat
+      ROOT_URL: http://127.0.0.1:4287
+      MONGO_URL: mongodb://mongo:27017/rocketchat?replicaSet=rs0
+      PORT: 3000
+      ADMIN_USERNAME: sandbox-admin
+      ADMIN_PASS: ${ADMIN_PASS:?}
+      ADMIN_EMAIL: admin@example.test
+      OVERWRITE_SETTING_Show_Setup_Wizard: completed
+      OVERWRITE_SETTING_Statistics_reporting: "false"
+      OVERWRITE_SETTING_Accounts_TwoFactorAuthentication_By_Email_Enabled: "false"
+      OVERWRITE_SETTING_Accounts_TwoFactorAuthentication_Enabled: "false"
+volumes:
+  database:

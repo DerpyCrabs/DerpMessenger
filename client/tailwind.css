@@ -1,0 +1,22 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+@source "../index.html";
+@source "./**/*.ts";
+@source not "./tests";
+
+@theme inline {
+  --spacing-dialog: --spacing(4);
+  --spacing-dialog-row: --spacing(2);
+  --color-canvas: var(--pref-bg);
+  --color-panel: var(--pref-panel);
+  --color-surface-raised: var(--pref-raised);
+  --color-surface-hover: var(--pref-hover);
+  --color-line: var(--pref-line);
+  --color-ink: var(--pref-text);
+  --color-muted: var(--pref-muted);
+  --color-focus: var(--pref-focus);
+}
+
+@custom-variant theme-dark (&:where([data-theme="dark"], [data-theme="dark"] *));

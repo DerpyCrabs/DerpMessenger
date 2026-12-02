@@ -1,0 +1,662 @@
+import { UiSchema, type View } from "@effect/ui";
+import { Html } from "@effect/ui/html";
+import { Schema } from "effect";
+import { albumRows } from "../telegram-media/albums";
+import { keyboard, latestKeyboard } from "../bot";
+import { initials, messageRow, telegramAvatar } from "../messages";
+import { button, icon, tool, type ViewHelper } from "../ui/controls";
+import type { Chat, Message } from "../types";
+
+export const formatShortDate = (ms: number) =>
+  new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+// ---------------------------------------------------------------------------
+// ConversationHeader (@effect/ui component)
+// ---------------------------------------------------------------------------
+
+const HeaderMsg = UiSchema.TaggedEnum({
+  OpenList: {},
+  OpenTopics: {},
+  OpenThreads: {},
+  ToggleSearch: {},
+  OpenDetails: {},
+});
+
+export const HeaderEvents = UiSchema.TaggedEnum({
+  OpenList: {},
+  OpenTopics: {},
+  OpenThreads: {},
+  ToggleSearch: {},
+  OpenDetails: {},
+});
+
+export const ConversationHeader = Html.component({
+  name: "WorkspaceConversationHeader",
+  props: Schema.Struct({
+    hasChat: Schema.Boolean,
+    chatName: Schema.String,
+    chatAvatar: Schema.String,
+    source: Schema.Literals(["", "Telegram", "Rocket.Chat"]),
+    subtitle: Schema.String,
+    typingStatus: Schema.String,
+    isForum: Schema.Boolean,
+    topicsEnabled: Schema.Boolean,
+    topicTitle: Schema.String,
+    threadsOpen: Schema.optionalKey(Schema.Boolean),
+    unreadThreadsCount: Schema.optionalKey(Schema.Number),
+    searchOpen: Schema.Boolean,
+    detailsOpen: Schema.Boolean,
+  }),
+  model: Schema.Struct({}),
+  message: HeaderMsg,
+  events: HeaderEvents,
+}).make({
+  init: () => ({}),
+  update: ($, msg) =>
+    HeaderMsg.match(msg, {
+      OpenList: () => $.emit(HeaderEvents.OpenList()),
+      OpenTopics: () => $.emit(HeaderEvents.OpenTopics()),
+      OpenThreads: () => $.emit(HeaderEvents.OpenThreads()),
+      ToggleSearch: () => $.emit(HeaderEvents.ToggleSearch()),
+      OpenDetails: () => $.emit(HeaderEvents.OpenDetails()),
+    }),
+  view: (h) => {
+    const p = h.props;
+    const tone = Array.from(p.chatName).reduce((n, v) => n + v.charCodeAt(0), 0) % 4;
+    const heading = p.topicsEnabled
+      ? p.topicTitle || "All messages"
+      : p.chatName || "DerpMessenger";
+    return h.header.class("top").children(
+      h.button
+        .attr("type", "button")
+        .class("tool mobile")
+        .attr("data-action", "list")
+        .attr("data-eui-action", "1")
+        .attr("aria-label", "Chat list")
+        .attr("title", "Chat list")
+        .on("click", HeaderMsg.OpenList())
+        .children(icon(h, "panel-left-open")),
+      h.div.class("chat-title").children(
+        p.hasChat &&
+          h.span
+            .class("top-avatar tone" + tone)
+            .attr("aria-hidden", "true")
+            .children(initials(p.chatName), telegramAvatar(h, p.chatAvatar || undefined)),
+        h.div.class("chat-title-copy").children(
+          h.div.class("chat-title-line").children(
+            h.h2.children(heading),
+            p.hasChat &&
+              p.source &&
+              h.span
+                .class("source-tag " + (p.source === "Telegram" ? "telegram" : "rocket"))
+                .children(p.source),
+          ),
+          p.hasChat &&
+            (p.typingStatus
+              ? h.small.class("typing-indicator").attr("role", "status").children(p.typingStatus)
+              : h.small.class("chat-subtitle").children(p.subtitle)),
+        ),
+      ),
+      p.isForum &&
+        !p.topicsEnabled &&
+        h.button
+          .attr("type", "button")
+          .class("tool ")
+          .attr("data-action", "topics-open")
+          .attr("data-eui-action", "1")
+          .attr("aria-label", "Forum topics")
+          .attr("title", "Forum topics")
+          .on("click", HeaderMsg.OpenTopics())
+          .children(icon(h, "hash")),
+      p.hasChat &&
+        p.source === "Rocket.Chat" &&
+        h.button
+          .attr("type", "button")
+          .class("tool " + ((p.unreadThreadsCount ?? 0) > 0 ? "has-badge" : ""))
+          .attr("data-action", "panel")
+          .attr("data-value", "threads")
+          .attr("data-eui-action", "1")
+          .attr("aria-label", "Threads")
+          .attr("title", "Threads")
+          .attr("aria-expanded", String(Boolean(p.threadsOpen)))
+          .on("click", HeaderMsg.OpenThreads())
+          .children(
+            icon(h, "messages-square"),
+            (p.unreadThreadsCount ?? 0) > 0 &&
+              h.span.class("tool-badge").children(String(p.unreadThreadsCount)),
+          ),
+      p.hasChat &&
+        h.button
+          .attr("type", "button")
+          .class("tool ")
+          .attr("data-action", "search")
+          .attr("data-eui-action", "1")
+          .attr("aria-label", "Search messages")
+          .attr("title", "Search messages")
+          .attr("aria-expanded", String(p.searchOpen))
+          .attr("aria-controls", "sidebar-pane")
+          .on("click", HeaderMsg.ToggleSearch())
+          .children(icon(h, "search")),
+      p.hasChat &&
+        h.button
+          .attr("type", "button")
+          .class("tool ")
+          .attr("data-action", "panel")
+          .attr("data-value", "details")
+          .attr("data-eui-action", "1")
+          .attr("aria-label", "Chat details")
+          .attr("title", "Chat details")
+          .attr("aria-expanded", String(p.detailsOpen))
+          .on("click", HeaderMsg.OpenDetails())
+          .children(icon(h, "info")),
+    );
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Timeline renderer
+// ---------------------------------------------------------------------------
+
+export interface TimelineRenderParams {
+  readonly rows: Message[];
+  readonly scope: string;
+  readonly chat?: Chat;
+  readonly allChats: readonly Chat[];
+  readonly pinnedMessages?: readonly Message[];
+  readonly activeMenuId: string;
+  readonly telegramMedia?: unknown;
+  readonly renderKeyFor?: (id: string) => string;
+}
+
+export function renderTimeline<Msg>(
+  h: ViewHelper<Msg>,
+  params: TimelineRenderParams,
+): ReadonlyArray<View.Content<Msg, never>> {
+  let rows = params.rows;
+  const chat = params.chat;
+  if (chat?.source === "Telegram" && rows.some((m) => m.author === m.senderId)) {
+    const peers = new Map(
+      params.allChats.filter((c) => c.accountId === chat.accountId).map((c) => [c.id, c]),
+    );
+    const names = new Map(
+      rows.filter((m) => m.senderId && m.author !== m.senderId).map((m) => [m.senderId, m.author]),
+    );
+    rows = rows.map((m) => {
+      if (!m.senderId || m.author !== m.senderId) return m;
+      const peer = peers.get(chat.accountId + ":" + m.senderId);
+      return {
+        ...m,
+        author: names.get(m.senderId) || peer?.name || "Unknown sender",
+        avatar: m.avatar || peer?.avatar,
+      };
+    });
+  }
+  if (chat?.source === "Telegram" && params.pinnedMessages) {
+    const ids = new Set(params.pinnedMessages.map((pin) => pin.id));
+    rows = rows.map((message) =>
+      Boolean(message.pinned) === ids.has(message.id)
+        ? message
+        : { ...message, pinned: ids.has(message.id) },
+    );
+  }
+  const parents = new Map(rows.map((m) => [m.id, m]));
+  const groups = chat?.source === "Telegram" ? albumRows(rows) : rows.map((m) => [m]);
+  const albumById = new Map<string, Message[]>();
+  for (const parts of groups) {
+    if (parts.length > 1) {
+      for (const part of parts) albumById.set(part.id, parts);
+    }
+  }
+  return groups.flatMap((parts, i) => {
+    const m = parts[0]!;
+    const previous = groups[i - 1]?.at(-1);
+    const next = groups[i + 1]?.[0];
+    return [
+      (!previous || formatShortDate(m.timestamp) !== formatShortDate(previous.timestamp)) &&
+        h.div.class("date").children(h.span.children(formatShortDate(m.timestamp))),
+      messageRow(
+        h,
+        m,
+        previous,
+        params.activeMenuId,
+        params.scope,
+        chat?.source === "Telegram",
+        m.parent ? parents.get(m.parent) : undefined,
+        chat?.source === "Telegram" ? (params.telegramMedia as never) : undefined,
+        parts.length > 1 ? parts : undefined,
+        chat,
+        next,
+        params.renderKeyFor?.(m.id),
+        m.parent ? albumById.get(m.parent) : undefined,
+      ),
+    ];
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Composer renderer
+// ---------------------------------------------------------------------------
+
+export type StagedSendMode = "media" | "file";
+
+export function isMediaCapableFile(file: File): boolean {
+  return /^(image|video)\//i.test(file.type);
+}
+
+export function reorderStagedFiles<T>(
+  items: readonly T[],
+  fromIndex: number,
+  toIndex: number,
+  side: "before" | "after" = "before",
+): T[] {
+  if (
+    fromIndex < 0 ||
+    fromIndex >= items.length ||
+    toIndex < 0 ||
+    toIndex >= items.length ||
+    fromIndex === toIndex
+  ) {
+    return [...items];
+  }
+  const copy = [...items];
+  const [moved] = copy.splice(fromIndex, 1);
+  let target = toIndex;
+  if (fromIndex < toIndex) target--;
+  if (side === "after") target++;
+  target = Math.max(0, Math.min(copy.length, target));
+  copy.splice(target, 0, moved!);
+  return copy;
+}
+
+export interface ComposerRenderParams {
+  readonly draftKey: string;
+  readonly text: string;
+  readonly panel: string;
+  readonly historyMessages: readonly Message[];
+  readonly hiddenKeyboard: string;
+  readonly replying: string;
+  readonly replyPreview: string;
+  readonly editing: string;
+  readonly emojiOpen: boolean;
+  readonly emojiView: unknown;
+  readonly stagedFiles: readonly File[];
+  readonly stagedFileModes?: ReadonlyMap<File, StagedSendMode>;
+  readonly supportsMediaToggle?: boolean;
+  readonly uploadPercent?: number;
+  readonly uploadingFiles?: ReadonlySet<File>;
+  readonly recordMenu: boolean;
+  readonly recordingActive: boolean;
+  readonly mentionsView: unknown;
+  readonly mentionsListId?: string;
+  readonly mentionsSelectedId?: string;
+  readonly busy: boolean;
+  readonly canRecord: boolean;
+}
+
+const filePreviewUrls = new WeakMap<File, string>();
+function previewUrlFor(file: File): string | undefined {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
+  let url = filePreviewUrls.get(file);
+  if (!url) {
+    try {
+      url = URL.createObjectURL(file);
+      filePreviewUrls.set(file, url);
+    } catch {
+      return undefined;
+    }
+  }
+  return url;
+}
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function fileExtLabel(name: string) {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot >= name.length - 1) return "FILE";
+  const ext = name.slice(dot + 1).replace(/[^a-z0-9]/gi, "").toUpperCase();
+  return ext.slice(0, 5) || "FILE";
+}
+
+export function renderComposer<Msg>(
+  h: ViewHelper<Msg>,
+  p: ComposerRenderParams,
+): View.Content<Msg, never> {
+  const keys = p.panel === "thread" ? undefined : latestKeyboard([...p.historyMessages]);
+  const hasFiles = p.stagedFiles.length > 0;
+  const uploading = p.uploadPercent !== undefined;
+  const totalBytes = p.stagedFiles.reduce((sum, f) => sum + (f.size || 0), 0);
+  const mediaCapableFiles = p.stagedFiles.filter(isMediaCapableFile);
+  const effectiveMode = (file: File): StagedSendMode =>
+    p.stagedFileModes?.get(file) ?? (isMediaCapableFile(file) ? "media" : "file");
+  const allMediaAsMedia =
+    mediaCapableFiles.length > 0 && mediaCapableFiles.every((f) => effectiveMode(f) === "media");
+  const allMediaAsFile =
+    mediaCapableFiles.length > 0 && mediaCapableFiles.every((f) => effectiveMode(f) === "file");
+  const showModeToggle = Boolean(p.supportsMediaToggle && mediaCapableFiles.length > 0);
+  const showOrder = p.stagedFiles.length > 1;
+  const sendDisabled =
+    ((hasFiles || Boolean(p.editing)) && p.busy) || (!p.text.trim() && !hasFiles);
+  const countLabel =
+    p.stagedFiles.length === 1
+      ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"
+        ? p.stagedFiles[0]!.type.startsWith("video/")
+          ? "1 video"
+          : "1 photo"
+        : "1 file"
+      : `${p.stagedFiles.length} attachments`;
+  return h.form
+    .class("composer")
+    .attr("data-form", "message")
+    .children(
+      keys && keys.id !== p.hiddenKeyboard && keyboard(h, keys),
+      p.replying &&
+        !p.editing &&
+        p.panel !== "thread" &&
+        h.div
+          .class("reply")
+          .children(
+            icon(h, "reply"),
+            h.span.class("reply-text").children(p.replyPreview || "Reply"),
+            tool(h, "x", "Cancel reply", "cancel-reply"),
+          ),
+      p.editing &&
+        h.div
+          .class("reply")
+          .children(
+            icon(h, "pencil"),
+            h.span.class("reply-text").children("Edit message"),
+            tool(h, "x", "Cancel edit", "cancel-edit"),
+          ),
+      p.emojiOpen && (p.emojiView as View.Content<Msg, never>),
+      p.stagedFiles.length > 0 &&
+        h.div.class("composer-attach-dock").children(
+          h.div.class("composer-attach-bar").children(
+            h.div.class("composer-attach-summary").children(
+              h.span.class("attach-count").children(countLabel),
+              totalBytes > 0 && h.span.class("attach-size").children(formatBytes(totalBytes)),
+              showOrder && !uploading && h.span.class("attach-hint").children("Drag to reorder"),
+            ),
+            h.div.class("composer-attach-controls").children(
+              showModeToggle &&
+                !uploading &&
+                h.div
+                  .class("attach-mode-switch")
+                  .attr("role", "group")
+                  .attr("aria-label", "Attachment send mode")
+                  .children(
+                    h.button
+                      .attr("type", "button")
+                      .class("attach-mode-btn" + (allMediaAsMedia ? " active" : ""))
+                      .attr("data-action", "set-attach-mode")
+                      .attr("data-value", "media")
+                      .attr("aria-pressed", String(allMediaAsMedia))
+                      .attr("title", "Send images/videos compressed as photo or video")
+                      .children(icon(h, "images"), h.span.children("Media")),
+                    h.button
+                      .attr("type", "button")
+                      .class("attach-mode-btn" + (allMediaAsFile ? " active" : ""))
+                      .attr("data-action", "set-attach-mode")
+                      .attr("data-value", "file")
+                      .attr("aria-pressed", String(allMediaAsFile))
+                      .attr("title", "Send without compression as original files")
+                      .children(icon(h, "file-text"), h.span.children("File")),
+                  ),
+              !uploading &&
+                p.stagedFiles.length < 10 &&
+                h.button
+                  .attr("type", "button")
+                  .class("attach-bar-btn")
+                  .attr("data-action", "attach")
+                  .attr("title", "Add more files")
+                  .children(icon(h, "plus"), h.span.children("Add")),
+              !uploading &&
+                h.button
+                  .attr("type", "button")
+                  .class("attach-bar-btn danger")
+                  .attr("data-action", "clear-files")
+                  .attr("title", "Remove all attachments")
+                  .children(icon(h, "trash-2")),
+            ),
+          ),
+          h.div
+            .class("composer-attachments")
+            .attr("role", "list")
+            .attr("aria-label", "Staged attachments")
+            .children(
+              ...p.stagedFiles.map((file, index) => {
+                const isImg = file.type.startsWith("image/");
+                const isVid = file.type.startsWith("video/");
+                const sendMode = effectiveMode(file);
+                const sendAsFile = sendMode === "file";
+                const previewUrl = isImg || isVid ? previewUrlFor(file) : undefined;
+                const sizeText = formatBytes(file.size);
+                const activeFile = Boolean(
+                  uploading && (!p.uploadingFiles || p.uploadingFiles.has(file)),
+                );
+                const pct = activeFile ? Math.max(0, Math.min(100, Math.round(p.uploadPercent!))) : 0;
+                const thumbProgress = uploading
+                  ? h.div
+                      .class("composer-thumb-progress" + (activeFile ? " active" : " queued"))
+                      .attr("role", "progressbar")
+                      .attr(
+                        "aria-label",
+                        activeFile ? `Uploading ${file.name}` : `Waiting to upload ${file.name}`,
+                      )
+                      .attr("aria-valuemin", "0")
+                      .attr("aria-valuemax", "100")
+                      .attr("aria-valuenow", String(pct))
+                      .children(
+                        h.span
+                          .class("composer-progress-ring")
+                          .style({ "--progress": `${activeFile ? Math.max(pct, 6) : 0}%` })
+                          .children(
+                            tool(h, "x", "Cancel upload", "cancel-upload", "", "progress-cancel"),
+                          ),
+                      )
+                  : false;
+
+                if ((isImg || isVid) && previewUrl && !sendAsFile) {
+                  return h.div
+                    .key(`${index}:${file.name}:${file.size}:${file.lastModified}`)
+                    .class(
+                      "composer-attach-item composer-thumb" +
+                        (isVid ? " composer-thumb-video" : "") +
+                        (uploading ? " uploading" : ""),
+                    )
+                    .attr("role", "listitem")
+                    .attr("draggable", String(!uploading))
+                    .attr("data-attach-index", String(index))
+                    .attr(
+                      "title",
+                      file.name +
+                        (sizeText ? " · " + sizeText : "") +
+                        (isImg ? " (click to crop/edit, drag to reorder)" : " (drag to reorder)"),
+                    )
+                    .children(
+                      isImg
+                        ? h.button
+                            .attr("type", "button")
+                            .class("composer-thumb-open")
+                            .attr("data-action", "edit-image")
+                            .attr("data-value", String(index))
+                            .attr("aria-label", "Crop or edit " + file.name)
+                            .children(h.img.attr("src", previewUrl).attr("alt", file.name))
+                        : h.video
+                            .attr("src", previewUrl)
+                            .attr("muted", "")
+                            .attr("playsinline", "")
+                            .attr("preload", "metadata"),
+                      showOrder &&
+                        !uploading &&
+                        h.span.class("composer-order-badge").children(String(index + 1)),
+                      isVid &&
+                        !uploading &&
+                        h.span.class("composer-thumb-badge").children(icon(h, "play")),
+                      !isVid &&
+                        !uploading &&
+                        sizeText &&
+                        h.span.class("composer-thumb-size").children(sizeText),
+                      thumbProgress,
+                      !uploading &&
+                        h.div.class("composer-thumb-actions").children(
+                          isImg &&
+                            tool(h, "crop", "Crop & edit image", "edit-image", String(index), "thumb-btn"),
+                          p.supportsMediaToggle &&
+                            tool(
+                              h,
+                              "file-text",
+                              "Send as uncompressed file",
+                              "toggle-file-mode",
+                              String(index),
+                              "thumb-btn",
+                            ),
+                          tool(h, "x", "Remove " + file.name, "unstage", String(index), "thumb-btn"),
+                        ),
+                    );
+                }
+
+                return h.div
+                  .key(`${index}:${file.name}:${file.size}:${file.lastModified}`)
+                  .class(
+                    "composer-attach-item composer-file-chip" +
+                      (previewUrl ? " has-media-preview" : "") +
+                      (uploading ? " uploading" : ""),
+                  )
+                  .attr("role", "listitem")
+                  .attr("draggable", String(!uploading))
+                  .attr("data-attach-index", String(index))
+                  .attr("title", file.name + (sizeText ? " · " + sizeText : ""))
+                  .children(
+                    showOrder &&
+                      !uploading &&
+                      h.span.class("composer-order-badge chip-order").children(String(index + 1)),
+                    previewUrl
+                      ? h.span.class("composer-file-preview").children(
+                          isImg
+                            ? h.img.attr("src", previewUrl).attr("alt", file.name)
+                            : h.video
+                                .attr("src", previewUrl)
+                                .attr("muted", "")
+                                .attr("playsinline", "")
+                                .attr("preload", "metadata"),
+                        )
+                      : h.span.class("composer-file-icon").children(
+                          icon(h, "file-text"),
+                          h.span.class("composer-file-ext").children(fileExtLabel(file.name)),
+                        ),
+                    h.div.class("composer-file-meta").children(
+                      h.strong.children(file.name),
+                      h.div.class("composer-file-sub").children(
+                        uploading
+                          ? h.small.children(activeFile ? `${pct}%` : "Waiting…")
+                          : sizeText && h.small.children(sizeText),
+                        !uploading &&
+                          (isImg || isVid) &&
+                          p.supportsMediaToggle &&
+                          h.span.class("composer-file-tag").children("FILE"),
+                      ),
+                    ),
+                    !uploading
+                      ? h.div.class("composer-chip-actions").children(
+                          isImg &&
+                            tool(
+                              h,
+                              "crop",
+                              "Crop & edit image",
+                              "edit-image",
+                              String(index),
+                              "chip-btn",
+                            ),
+                          (isImg || isVid) &&
+                            p.supportsMediaToggle &&
+                            tool(
+                              h,
+                              "images",
+                              "Send as compressed photo/video",
+                              "toggle-file-mode",
+                              String(index),
+                              "chip-btn",
+                            ),
+                          tool(h, "x", "Remove " + file.name, "unstage", String(index), "chip-btn"),
+                        )
+                      : tool(h, "x", "Cancel upload", "cancel-upload", "", "chip-btn"),
+                    uploading &&
+                      h.span
+                        .class("composer-file-progress")
+                        .attr("role", "progressbar")
+                        .attr(
+                          "aria-label",
+                          activeFile ? `Uploading ${file.name}` : `Waiting to upload ${file.name}`,
+                        )
+                        .attr("aria-valuemin", "0")
+                        .attr("aria-valuemax", "100")
+                        .attr("aria-valuenow", String(pct))
+                        .children(
+                          h.span
+                            .class("composer-file-progress-fill")
+                            .style({ width: `${activeFile ? pct : 0}%` }),
+                        ),
+                  );
+              }),
+            ),
+        ),
+      p.recordMenu &&
+        h.div
+          .class("composer-actions")
+          .children(
+            button(h, "Voice message", "start-recording", "voice"),
+            button(h, "Video message", "start-recording", "round-video"),
+          ),
+      p.recordingActive &&
+        h.div
+          .class("reply")
+          .attr("role", "status")
+          .children(
+            h.span.class("reply-text").children("Recording"),
+            tool(h, "square", "Finish recording", "stop-recording"),
+            tool(h, "x", "Discard recording", "cancel-recording"),
+          ),
+      !p.editing && tool(h, "paperclip", "Attach file", "attach"),
+      h.input
+        .attr("name", "attachment")
+        .attr("type", "file")
+        .attr("multiple", "")
+        .attr("hidden", ""),
+      p.mentionsView as View.Content<Msg, never>,
+      h.textarea
+        .key(p.draftKey)
+        .attr("name", "message")
+        .attr("aria-label", "Message")
+        .attr("aria-autocomplete", "list")
+        .attr("aria-controls", p.mentionsListId)
+        .attr("aria-activedescendant", p.mentionsSelectedId)
+        .attr(
+          "placeholder",
+          p.editing ? "Edit message…" : p.panel === "thread" ? "Reply in thread…" : "Message…",
+        )
+        .attr("rows", "1")
+        .children(p.text),
+      keys &&
+        tool(
+          h,
+          "keyboard",
+          keys.id === p.hiddenKeyboard ? "Show bot keyboard" : "Hide bot keyboard",
+          "bot-toggle",
+          keys.id,
+        ),
+      tool(h, "smile", "Emoji", "emoji"),
+      !p.text.trim() && !p.editing && !hasFiles && p.canRecord
+        ? tool(h, "mic", "Record a message", "record-menu").attr(
+            "aria-expanded",
+            String(p.recordMenu),
+          )
+        : (sendDisabled ? h.button.attr("disabled", "") : h.button)
+            .attr("type", "submit")
+            .attr("aria-label", "Send")
+            .children(icon(h, "send")),
+    );
+}

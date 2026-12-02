@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <style>@media (prefers-color-scheme: light) { g.mark { stroke: #303238; } }</style>
+  <g class="mark" fill="none" stroke="#f1f2f5" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M5 4h38q2 0 2 3v25q0 3-3 3H18L3 47V7q0-3 2-3z"/>
+    <path d="M53 19h5q3 0 3 3v38L48 50H28q-3 0-3-3v-4"/>
+  </g>
+</svg>

@@ -1,0 +1,41 @@
+@reference "../tailwind.css";
+
+.sidebar,
+.forum-navigation,
+.conversation:has(> .timeline),
+.message-scroll-shell:has(> [data-testid="message-scroller"]) {
+  @apply relative;
+}
+@media (min-width: 941px) {
+  .inspector:has(> .thread-body) {
+    @apply relative;
+  }
+}
+@media (max-width: 640px) {
+  .workspace.inspector-open .inspector:has(> .thread-body) {
+    @apply relative;
+  }
+}
+[data-history-above]::before,
+[data-history-below]::after {
+  content: "";
+  @apply absolute pointer-events-none;
+  z-index: 2;
+  left: var(--history-left, 0px);
+  right: 0;
+}
+[data-history-above]::before {
+  top: var(--history-top);
+  height: 16px;
+  background: linear-gradient(to bottom, var(--chat, var(--canvas-chat, var(--derp-bg))), transparent);
+}
+[data-history-below]::after {
+  bottom: var(--history-bottom);
+  height: 32px;
+  background: linear-gradient(
+    to top,
+    var(--chat, var(--canvas-chat, var(--derp-bg))) 18%,
+    color-mix(in srgb, var(--chat, var(--canvas-chat, var(--derp-bg))) 68%, transparent) 55%,
+    transparent
+  );
+}

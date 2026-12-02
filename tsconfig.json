@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["vite/client", "node"],
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "allowJs": true,
+    "paths": {
+      "@derpycrabs/ui": ["../DerpUI/src/index.ts"],
+      "@derpycrabs/ui/input-method": ["../DerpUI/src/input-method.ts"],
+      "@derpycrabs/ui/overflow": ["../DerpUI/src/overflow.ts"],
+      "@derpycrabs/ui/overlay-motion": ["../DerpUI/src/overlay-motion.ts"],
+      "@derpycrabs/ui/overlay-position": ["../DerpUI/src/overlay-position.ts"],
+      "@derpycrabs/ui/*": ["../DerpUI/src/*"]
+    }
+  },
+  "include": ["src.ts", "client/**/*.ts", "vite.config.ts"]
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env*
+dist-server/
+test-results/
+playwright-report/
+__pycache__/
+
+.ruff_cache/

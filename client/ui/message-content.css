@@ -1,0 +1,100 @@
+@reference "../tailwind.css";
+
+.workspace dialog[aria-label="Image viewer"] {
+  @apply p-0;
+  background: var(--pref-bg);
+  color: var(--pref-text);
+}
+.live-gallery > header [role="status"] { @apply text-xs text-muted whitespace-nowrap; }
+.viewer-scroll {
+  @apply absolute;
+  inset: 0;
+  @apply overflow-auto grid;
+  align-items: safe center;
+  justify-items: safe center;
+}
+.viewer-frame .viewer-scroll img {
+  @apply w-full h-full object-contain;
+  max-width: none;
+}
+.viewer-frame > button {
+  z-index: 1;
+}
+.workspace .file {
+  @apply inline-flex items-center gap-2 min-h-9 py-1 px-2;
+  color: var(--pref-text);
+  border: 1px solid var(--pref-line);
+  border-radius: 7px;
+  background: var(--pref-raised);
+}
+.workspace .file > .icon {
+  @apply w-4 h-4;
+  color: var(--pref-muted);
+}
+.recipient-scrim {
+  @apply fixed;
+  inset: 0;
+  z-index: 10;
+  @apply grid place-items-center;
+  background: #0006;
+  @apply p-3;
+}
+.recipient-dialog {
+  width: min(520px, 100%);
+  @apply flex flex-col;
+  max-height: min(80dvh, 480px);
+  @apply overflow-hidden;
+  border: 1px solid var(--pref-line);
+  border-radius: 8px;
+  background: var(--pref-bg);
+  color: var(--pref-text);
+  box-shadow: 0 12px 32px #0004;
+}
+.recipient-dialog header,
+.recipient-dialog footer {
+  @apply flex items-center min-h-11 p-dialog;
+  background: var(--pref-panel);
+}
+.recipient-dialog header {
+  border-bottom: 1px solid var(--pref-line);
+}
+.recipient-dialog header h2 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.recipient-dialog footer {
+  @apply justify-end gap-3;
+  border-top: 1px solid var(--pref-line);
+}
+.recipient-dialog footer button,
+.recipient-search input {
+  border-radius: 6px;
+  border: 1px solid var(--pref-line);
+  background: var(--pref-raised);
+  @apply min-h-8;
+}
+.recipient-dialog [data-action="deliver"] {
+  background: var(--derp-accent);
+  border-color: transparent;
+  color: var(--derp-accent-ink);
+  font-weight: 600;
+}
+.recipient-search {
+  @apply pt-dialog pb-1 px-dialog;
+}
+.recipient-search input {
+  @apply w-full py-1 px-2;
+}
+.recipient-list {
+  @apply overflow-auto pt-1 pb-dialog px-dialog;
+}
+.recipient-list button {
+  @apply w-full flex items-center min-h-8 gap-2 text-left py-1 px-2;
+}
+.recipient-list button[aria-pressed="true"] {
+  background: var(--pref-raised);
+}
+.recipient-list .icon {
+  @apply w-4 h-4;
+  color: var(--pref-muted);
+}

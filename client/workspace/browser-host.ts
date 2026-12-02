@@ -1,0 +1,363 @@
+export interface ComposerSelectionSnapshot {
+  readonly field: HTMLTextAreaElement;
+  readonly key: string;
+  readonly start: number;
+  readonly end: number;
+  readonly direction: "forward" | "backward" | "none" | null;
+}
+
+export interface AfterRenderParams {
+  readonly composer: ComposerSelectionSnapshot | undefined;
+  readonly currentDraftKey: () => string;
+  readonly layout: () => void;
+  readonly markVisibleRead: () => void;
+  readonly popupOpen: boolean;
+  readonly menuAnchor: DOMRect | undefined;
+  readonly measureInbox: (nav: HTMLElement | null) => void;
+}
+
+export interface TimelinePinController {
+  sync(timeline: HTMLElement | null, opts: { chatId: string; anchored: boolean; nearEnd: boolean }): void;
+  pinNow(): void;
+  noteScroll(timeline: HTMLElement, opts: { anchored: boolean; nearEnd: boolean }): boolean;
+  disconnect(): void;
+}
+
+export function createTimelinePinController(
+  onNearEndChange: (nearEnd: boolean) => void,
+  onLayoutPinned?: () => void,
+): TimelinePinController {
+  let activeEl: HTMLElement | null = null;
+  let activeChatId = "";
+  let currentAnchored = false;
+  let currentNearEnd = true;
+  let prevScrollHeight = 0;
+  let prevClientHeight = 0;
+  let resizeObserver: ResizeObserver | undefined;
+
+  const pinElement = (el: HTMLElement) => {
+    el.scrollTop = el.scrollHeight;
+    prevScrollHeight = el.scrollHeight;
+    prevClientHeight = el.clientHeight;
+  };
+
+  const handleMediaLoad = (event: Event) => {
+    if (!activeEl || !activeEl.isConnected) return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return;
+    if (target.tagName !== "IMG" && target.tagName !== "VIDEO") return;
+    if (currentNearEnd && !currentAnchored) {
+      pinElement(activeEl);
+      onLayoutPinned?.();
+    } else {
+      prevScrollHeight = activeEl.scrollHeight;
+      prevClientHeight = activeEl.clientHeight;
+    }
+  };
+
+  const detach = () => {
+    resizeObserver?.disconnect();
+    resizeObserver = undefined;
+    activeEl?.removeEventListener("load", handleMediaLoad, true);
+    activeEl = null;
+  };
+
+  const attach = (el: HTMLElement) => {
+    detach();
+    activeEl = el;
+    prevScrollHeight = el.scrollHeight;
+    prevClientHeight = el.clientHeight;
+    el.addEventListener("load", handleMediaLoad, true);
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(() => {
+        if (!activeEl || !activeEl.isConnected) return;
+        if (currentNearEnd && !currentAnchored) {
+          pinElement(activeEl);
+          onLayoutPinned?.();
+        } else {
+          prevScrollHeight = activeEl.scrollHeight;
+          prevClientHeight = activeEl.clientHeight;
+        }
+      });
+      resizeObserver.observe(el);
+    }
+  };
+
+  return {
+    sync(timeline, { chatId, anchored, nearEnd }) {
+      const switchedChat = chatId !== activeChatId;
+      activeChatId = chatId;
+      currentAnchored = anchored;
+      currentNearEnd = nearEnd;
+      if (!timeline) {
+        detach();
+        return;
+      }
+      const mountedNew = timeline !== activeEl;
+      if (mountedNew) attach(timeline);
+      const geometryChanged =
+        timeline.scrollHeight !== prevScrollHeight || timeline.clientHeight !== prevClientHeight;
+      if ((switchedChat || mountedNew || geometryChanged) && currentNearEnd && !currentAnchored) {
+        pinElement(timeline);
+      } else {
+        prevScrollHeight = timeline.scrollHeight;
+        prevClientHeight = timeline.clientHeight;
+      }
+    },
+    pinNow() {
+      currentNearEnd = true;
+      if (activeEl?.isConnected && !currentAnchored) pinElement(activeEl);
+    },
+    noteScroll(timeline, { anchored, nearEnd }) {
+      currentAnchored = anchored;
+      currentNearEnd = nearEnd;
+      if (timeline !== activeEl) attach(timeline);
+      const geometryChanged =
+        timeline.scrollHeight !== prevScrollHeight || timeline.clientHeight !== prevClientHeight;
+      if (geometryChanged && currentNearEnd && !currentAnchored) {
+        pinElement(timeline);
+        return true;
+      }
+      prevScrollHeight = timeline.scrollHeight;
+      prevClientHeight = timeline.clientHeight;
+      const atBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 40;
+      if (atBottom !== currentNearEnd) {
+        currentNearEnd = atBottom;
+        onNearEndChange(atBottom);
+      }
+      return atBottom;
+    },
+    disconnect: detach,
+  };
+}
+
+export interface SavedViewState {
+  readonly chatId: string;
+  readonly account: string;
+  readonly folder: string;
+  readonly archive: boolean;
+  readonly unreadOnly: boolean;
+}
+
+export interface WorkspaceHostAdapter {
+  isNarrowViewport(): boolean;
+  readSavedChatId(): string | null;
+  saveChatId(id: string): void;
+  readSavedViewState(): SavedViewState;
+  saveViewState(state: SavedViewState): void;
+  captureComposerSelection(draftKey: string): ComposerSelectionSnapshot | undefined;
+  scheduleAfterRender(params: AfterRenderParams): void;
+  focusSelector(selector: string, caretToEnd?: boolean): void;
+  scrollTimelineToEnd(): void;
+  scrollToMessage(messageId: string, highlight?: boolean): Promise<boolean>;
+  resizeComposer(field: HTMLTextAreaElement): void;
+  syncComposerSize(field: HTMLTextAreaElement): void;
+  clearComposer(): void;
+  copyText(text: string): Promise<void>;
+}
+
+export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapter {
+  const measuredDrafts = new WeakMap<HTMLTextAreaElement, string>();
+
+  function resizeComposer(field: HTMLTextAreaElement) {
+    measuredDrafts.set(field, field.value);
+    const scroller = field.form?.parentElement?.querySelector<HTMLElement>(".timeline, .thread-body");
+    const atEnd = scroller && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+    field.style.height = "";
+    if (field.value) field.style.height = field.scrollHeight + "px";
+    if (atEnd) scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  return {
+    isNarrowViewport: () => matchMedia("(max-width:640px)").matches,
+    readSavedChatId: () =>
+      sessionStorage.getItem("derp-active-chat") ?? localStorage.getItem("derp-last-chat"),
+    saveChatId(id: string) {
+      sessionStorage.setItem("derp-active-chat", id);
+      localStorage.setItem("derp-last-chat", id);
+    },
+    readSavedViewState(): SavedViewState {
+      const params = new URLSearchParams(location.search);
+      const hasUrlState = ["chat", "account", "folder", "archive", "unread"].some((k) =>
+        params.has(k),
+      );
+      let stored: Partial<SavedViewState> = {};
+      try {
+        const raw =
+          sessionStorage.getItem("derp-view-state") ?? localStorage.getItem("derp-view-state");
+        if (raw) stored = JSON.parse(raw) as Partial<SavedViewState>;
+      } catch {
+        stored = {};
+      }
+      const fallbackChat =
+        sessionStorage.getItem("derp-active-chat") ?? localStorage.getItem("derp-last-chat") ?? "";
+      if (hasUrlState) {
+        return {
+          chatId: params.get("chat") ?? stored.chatId ?? fallbackChat,
+          account: params.get("account") ?? "",
+          folder: params.get("folder") ?? "",
+          archive: params.get("archive") === "1",
+          unreadOnly: params.get("unread") === "1",
+        };
+      }
+      return {
+        chatId: typeof stored.chatId === "string" ? stored.chatId : fallbackChat,
+        account: typeof stored.account === "string" ? stored.account : "",
+        folder: typeof stored.folder === "string" ? stored.folder : "",
+        archive: Boolean(stored.archive),
+        unreadOnly: Boolean(stored.unreadOnly),
+      };
+    },
+    saveViewState(state: SavedViewState) {
+      try {
+        const serialized = JSON.stringify(state);
+        sessionStorage.setItem("derp-view-state", serialized);
+        localStorage.setItem("derp-view-state", serialized);
+        if (state.chatId) {
+          sessionStorage.setItem("derp-active-chat", state.chatId);
+          localStorage.setItem("derp-last-chat", state.chatId);
+        }
+      } catch {
+        /* Ignore storage quota errors. */
+      }
+      try {
+        const url = new URL(location.href);
+        const setOrDelete = (key: string, val: string) => {
+          if (val) url.searchParams.set(key, val);
+          else url.searchParams.delete(key);
+        };
+        setOrDelete("account", state.account);
+        setOrDelete("folder", state.folder);
+        setOrDelete("archive", state.archive ? "1" : "");
+        setOrDelete("unread", state.unreadOnly ? "1" : "");
+        setOrDelete("chat", state.chatId);
+        const next = url.pathname + (url.searchParams.toString() ? "?" + url.searchParams.toString() : "") + url.hash;
+        if (next !== location.pathname + location.search + location.hash) {
+          window.history.replaceState(null, "", next);
+        }
+      } catch {
+        /* Ignore history API restrictions in non-standard environments. */
+      }
+    },
+    captureComposerSelection(key: string) {
+      const active = document.activeElement;
+      if (active instanceof HTMLTextAreaElement && active.name === "message" && root.contains(active)) {
+        return {
+          field: active,
+          key,
+          start: active.selectionStart,
+          end: active.selectionEnd,
+          direction: active.selectionDirection,
+        };
+      }
+      return undefined;
+    },
+    scheduleAfterRender(params) {
+      requestAnimationFrame(() => {
+        const { composer } = params;
+        if (
+          composer &&
+          !composer.field.isConnected &&
+          document.activeElement === document.body &&
+          composer.key === params.currentDraftKey()
+        ) {
+          const replacement = root.querySelector<HTMLTextAreaElement>('textarea[name="message"]');
+          replacement?.focus({ preventScroll: true });
+          replacement?.setSelectionRange(composer.start, composer.end, composer.direction ?? undefined);
+        }
+        params.layout();
+        params.markVisibleRead();
+        const popup = params.popupOpen && root.querySelector<HTMLElement>(".live-message-menu");
+        if (popup && params.menuAnchor) {
+          const box = popup.getBoundingClientRect();
+          const anchor = params.menuAnchor;
+          const x = Math.max(8, Math.min(innerWidth - box.width - 8, anchor.right - box.width));
+          const y =
+            anchor.bottom + 4 + box.height <= innerHeight - 8
+              ? anchor.bottom + 4
+              : Math.max(8, anchor.top - 4 - box.height);
+          root.style.setProperty("--menu-x", x + "px");
+          root.style.setProperty("--menu-y", y + "px");
+          popup.dataset.positioned = "true";
+        }
+        params.measureInbox(root.querySelector<HTMLElement>('nav[aria-label="Chat list"]'));
+        root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => d.showModal());
+      });
+    },
+    focusSelector(selector: string, caretToEnd = false) {
+      requestAnimationFrame(() => {
+        const el = root.querySelector<HTMLElement>(selector);
+        if (!el) return;
+        el.focus();
+        if (caretToEnd && (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)) {
+          const end = el.value.length;
+          el.setSelectionRange(end, end);
+          el.scrollTop = el.scrollHeight;
+        }
+      });
+    },
+    scrollTimelineToEnd() {
+      requestAnimationFrame(() => {
+        const el = root.querySelector(".timeline");
+        if (el) el.scrollTop = el.scrollHeight;
+      });
+    },
+    scrollToMessage(messageId: string, highlight = false) {
+      return new Promise<boolean>((resolve) =>
+        requestAnimationFrame(() => {
+          const target = findMessageElement(root, messageId, highlight);
+          resolve(highlightMessageElement(target, { highlight }));
+        }),
+      );
+    },
+    resizeComposer,
+    syncComposerSize(field: HTMLTextAreaElement) {
+      if (measuredDrafts.get(field) !== field.value) resizeComposer(field);
+    },
+    clearComposer() {
+      const field = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+      if (field) {
+        field.value = "";
+        resizeComposer(field);
+      }
+    },
+    async copyText(text: string) {
+      await navigator.clipboard.writeText(text);
+    },
+  };
+}
+
+export function findMessageElement(
+  root: ParentNode,
+  messageId: string,
+  timelineOnly = true,
+): HTMLElement | null {
+  const escaped = CSS.escape(messageId);
+  const prefix = timelineOnly ? ".timeline " : "";
+  return (
+    root.querySelector<HTMLElement>(`${prefix}[data-message="${escaped}"]`) ||
+    root.querySelector<HTMLElement>(`${prefix}[data-album-ids~="${escaped}"]`)
+  );
+}
+
+export function highlightMessageElement(
+  target: HTMLElement | null,
+  { highlight = true, smooth = false }: { highlight?: boolean; smooth?: boolean } = {},
+): boolean {
+  if (!target) return false;
+  target.scrollIntoView({ block: "center", behavior: smooth ? "smooth" : "auto" });
+  if (highlight) {
+    target.classList.remove("jump-highlight");
+    void target.offsetWidth;
+    target.classList.add("jump-highlight");
+    const prevTimer = Number(target.dataset.jumpTimer || "0");
+    if (prevTimer) window.clearTimeout(prevTimer);
+    target.dataset.jumpTimer = String(
+      window.setTimeout(() => {
+        target.classList.remove("jump-highlight");
+        delete target.dataset.jumpTimer;
+      }, 1800),
+    );
+  }
+  return true;
+}

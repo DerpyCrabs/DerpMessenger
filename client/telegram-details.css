@@ -1,0 +1,80 @@
+@reference "./tailwind.css";
+
+.tg-details {
+  @apply flex flex-col items-stretch gap-1 min-h-0 overflow-y-auto;
+}
+.tg-detail-tabs {
+  @apply flex flex-wrap gap-1 mb-2;
+}
+.tg-details button[aria-pressed="true"] {
+  @apply bg-surface-hover;
+  @apply text-ink;
+}
+.tg-details button:not(.tool) {
+  @apply text-start;
+}
+.tg-detail-tabs button,
+.tg-details > button:not(.inspector-row) {
+  @apply py-2 px-2;
+}
+.tg-detail-split,
+.tg-person {
+  @apply flex items-center gap-1;
+}
+.tg-detail-split > :first-child,
+.tg-person > .inspector-row {
+  @apply flex-1 min-w-0;
+}
+.tg-person small,
+.tg-profile p {
+  @apply text-muted;
+}
+.tg-details form,
+.tg-details label,
+.tg-profile {
+  @apply grid gap-2;
+}
+.tg-profile p {
+  @apply m-0;
+}
+.timeline[style*="--tg-chat-accent"] {
+  --accent: var(--tg-chat-accent);
+}
+.timeline[style*="--tg-chat-accent"] .actions button[aria-pressed="true"] {
+  color: var(--tg-chat-accent);
+}
+
+.tg-appearance-choice {
+  @apply flex items-center gap-2;
+}
+.tg-appearance-swatch {
+  @apply w-6 h-6 rounded-md;
+  @apply border border-solid border-line;
+}
+
+.live-app .conversation:has(.tg-notifications) {
+  @apply relative;
+}
+.tg-notifications {
+  @apply relative grid;
+  justify-items: end;
+  @apply gap-2;
+}
+.tg-notifications > button {
+  @apply flex items-center justify-center gap-2 min-h-10 min-w-10 px-3 rounded-full;
+  @apply border border-solid border-line;
+  @apply bg-surface-raised;
+}
+.tg-notification-menu {
+  @apply absolute;
+  right: calc(100% + 8px);
+  @apply top-0;
+  width: max-content;
+  @apply p-1;
+  @apply border border-solid border-line;
+  @apply rounded-lg;
+  @apply bg-panel;
+}
+.tg-notification-menu button {
+  @apply p-2;
+}
