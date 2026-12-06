@@ -633,6 +633,9 @@ const $MessageMediaPhoto = createTlFactory<Tl.MessageMediaPhoto, Tl.MessageMedia
 const $MessageMediaPoll = createTlFactory<Tl.MessageMediaPoll, Tl.MessageMediaPollFields>(
   'messageMediaPoll',
 );
+const $MessageMediaStory = createTlFactory<Tl.MessageMediaStory, Tl.MessageMediaStoryFields>(
+  'messageMediaStory',
+);
 const $MessageMediaWebPage = createTlFactory<Tl.MessageMediaWebPage, Tl.MessageMediaWebPageFields>(
   'messageMediaWebPage',
 );
@@ -979,6 +982,13 @@ const $SetClientDHParams = createTlFactory<Tl.SetClientDHParams, Tl.SetClientDHP
   'set_client_DH_params',
 );
 const $StickerSet = createTlFactory<Tl.StickerSet, Tl.StickerSetFields>('stickerSet');
+const $StoryItem = createTlFactory<Tl.StoryItem, Tl.StoryItemFields>('storyItem');
+const $StoryItemDeleted = createTlFactory<Tl.StoryItemDeleted, Tl.StoryItemDeletedFields>(
+  'storyItemDeleted',
+);
+const $StoryItemSkipped = createTlFactory<Tl.StoryItemSkipped, Tl.StoryItemSkippedFields>(
+  'storyItemSkipped',
+);
 const $TextAnchor = createTlFactory<Tl.TextAnchor, Tl.TextAnchorFields>('textAnchor');
 const $TextAutoEmail = createTlFactory<Tl.TextAutoEmail, Tl.TextAutoEmailFields>('textAutoEmail');
 const $TextAutoPhone = createTlFactory<Tl.TextAutoPhone, Tl.TextAutoPhoneFields>('textAutoPhone');
@@ -2014,6 +2024,13 @@ const $messages_UploadMedia = createTlFactory<
 const $messages_VotesList = createTlFactory<Tl.messages.VotesList, Tl.messages.VotesListFields>(
   'messages.votesList',
 );
+const $stories_GetStoriesByID = createTlFactory<
+  Tl.stories.GetStoriesByID,
+  Tl.stories.GetStoriesByIDFields
+>('stories.getStoriesByID');
+const $stories_Stories = createTlFactory<Tl.stories.Stories, Tl.stories.StoriesFields>(
+  'stories.stories',
+);
 const $updates_ChannelDifferenceEmpty = createTlFactory<
   Tl.updates.ChannelDifferenceEmpty,
   Tl.updates.ChannelDifferenceEmptyFields
@@ -2264,6 +2281,7 @@ export const Api = Object.freeze({
   MessageMediaDocument: $MessageMediaDocument,
   MessageMediaPhoto: $MessageMediaPhoto,
   MessageMediaPoll: $MessageMediaPoll,
+  MessageMediaStory: $MessageMediaStory,
   MessageMediaWebPage: $MessageMediaWebPage,
   MessageMediaWidget: $MessageMediaWidget,
   MessagePeerReaction: $MessagePeerReaction,
@@ -2387,6 +2405,9 @@ export const Api = Object.freeze({
   ServerDHParamsOk: $ServerDHParamsOk,
   SetClientDHParams: $SetClientDHParams,
   StickerSet: $StickerSet,
+  StoryItem: $StoryItem,
+  StoryItemDeleted: $StoryItemDeleted,
+  StoryItemSkipped: $StoryItemSkipped,
   TextAnchor: $TextAnchor,
   TextAutoEmail: $TextAutoEmail,
   TextAutoPhone: $TextAutoPhone,
@@ -2709,6 +2730,10 @@ export const Api = Object.freeze({
     UpdateSavedReactionTag: $messages_UpdateSavedReactionTag,
     UploadMedia: $messages_UploadMedia,
     VotesList: $messages_VotesList,
+  }),
+  stories: Object.freeze({
+    GetStoriesByID: $stories_GetStoriesByID,
+    Stories: $stories_Stories,
   }),
   updates: Object.freeze({
     ChannelDifferenceEmpty: $updates_ChannelDifferenceEmpty,

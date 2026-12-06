@@ -61,6 +61,7 @@ export interface EncryptedMessageState {
     this: void,
     salts: readonly { salt: bigint; validSince: number; validUntil: number }[],
   ): boolean;
+  saltValidUntil(this: void): number;
   getServerSalt(this: void): bigint;
   setTimeOffset(this: void, offsetSeconds: number): void;
   updateTimeOffset(this: void, serverMessageId: bigint): Effect.Effect<boolean, MtprotoError>;
@@ -90,10 +91,15 @@ export const createEncryptedMessageState = Effect.fn('mtproto.sender.encryptedSt
     serverSalt?: bigint;
     timeOffset?: number;
   }) {
-    const crypto = yield* Effect.context<SecureRandom.SecureRandom | Digest.Digest>();
+    const secureRandom = yield* SecureRandom.SecureRandom;
+    const digest = yield* Digest.Digest;
     const runCrypto = <A, E>(
       effect: Effect.Effect<A, E, SecureRandom.SecureRandom | Digest.Digest>,
-    ) => effect.pipe(Effect.provideContext(crypto));
+    ) =>
+      effect.pipe(
+        Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+        Effect.provideService(Digest.Digest, digest),
+      );
     const now = options.now ?? Date.now;
     let currentSessionId = bytesToBigInt(yield* runCrypto(randomBytes(8)), {
       littleEndian: true,
@@ -387,6 +393,8 @@ export const createEncryptedMessageState = Effect.fn('mtproto.sender.encryptedSt
       selectServerSalt();
       return true;
     };
+    const saltValidUntil = () =>
+      saltWindows.reduce((latest, candidate) => Math.max(latest, candidate.validUntil), 0);
     const getServerSalt = () => serverSalt;
     const setTimeOffset = (offsetSeconds: number) => {
       timeOffset = Math.trunc(offsetSeconds);
@@ -413,6 +421,7 @@ export const createEncryptedMessageState = Effect.fn('mtproto.sender.encryptedSt
       decrypt,
       setServerSalt,
       setFutureSalts,
+      saltValidUntil,
       getServerSalt,
       setTimeOffset,
       updateTimeOffset,

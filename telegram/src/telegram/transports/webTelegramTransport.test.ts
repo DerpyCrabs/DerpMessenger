@@ -3377,3 +3377,107 @@ it.each(['voice', 'round-video'] as const)(
     expect(invoke).toHaveBeenCalledOnce();
   },
 );
+
+it('hydrates forwarded messageMediaStory via stories.getStoriesByID and marks deleted stories as expired', async () => {
+  const storyAuthor = Api.User({
+    id: 777n,
+    accessHash: 99n,
+    firstName: 'Ivan',
+    lastName: 'Storyteller',
+  });
+  const invoke = vi.fn((request: unknown) => {
+    if (Api.messages.GetHistory.is(request)) {
+      return Effect.succeed(
+        Api.messages.Messages({
+          topics: [],
+          chats: [],
+          users: [storyAuthor],
+          messages: [
+            Api.Message({
+              id: 501,
+              peerId: Api.PeerUser({ userId: 777n }),
+              date: 1700000000,
+              message: '',
+              media: Api.MessageMediaStory({
+                peer: Api.PeerUser({ userId: 777n }),
+                id: 12,
+              }),
+            }),
+            Api.Message({
+              id: 502,
+              peerId: Api.PeerUser({ userId: 777n }),
+              date: 1700000010,
+              message: '',
+              media: Api.MessageMediaStory({
+                peer: Api.PeerUser({ userId: 777n }),
+                id: 13,
+              }),
+            }),
+          ],
+        }),
+      );
+    }
+    if (Api.stories.GetStoriesByID.is(request)) {
+      return Effect.succeed(
+        Api.stories.Stories({
+          count: 1,
+          chats: [],
+          users: [storyAuthor],
+          stories: [
+            Api.StoryItem({
+              id: 12,
+              date: 1700000000,
+              expireDate: 1700086400,
+              caption: 'Look at this sunset',
+              media: Api.MessageMediaPhoto({
+                photo: Api.Photo({
+                  id: 9001n,
+                  accessHash: 1n,
+                  fileReference: new Uint8Array([1]),
+                  date: 1700000000,
+                  sizes: [createTl('photoSize', { type: 'y', w: 1080, h: 1920, size: 12345 })],
+                  dcId: 2,
+                }),
+              }),
+            }),
+          ],
+        }),
+      );
+    }
+    return Effect.die(new Error(`Unexpected request: ${JSON.stringify(request)}`));
+  });
+
+  const page = await Effect.runPromise(
+    withTransport(
+      (target) =>
+        Effect.gen(function* () {
+          yield* target.connect({ apiId: 1, apiHash: 'test' });
+          return yield* target.getHistory({ id: 'u:777', kind: 'user', accessHash: '99' }, 10);
+        }),
+      () =>
+        Effect.succeed(
+          clientDouble({
+            invoke: invoke as unknown as MtprotoClient['invoke'],
+          }),
+        ),
+    ),
+  );
+
+  expect(page.messages).toHaveLength(2);
+  const [live, expired] = page.messages;
+  expect(live?.story).toMatchObject({
+    peerId: 'u:777',
+    id: 12,
+    authorName: 'Ivan Storyteller',
+    caption: 'Look at this sunset',
+    media: { kind: 'photo', width: 1080, height: 1920 },
+  });
+  expect(live?.contentDiagnostic?.outcome).toBe('mapped');
+  expect(expired?.story).toMatchObject({
+    peerId: 'u:777',
+    id: 13,
+    authorName: 'Ivan Storyteller',
+    expired: true,
+  });
+  expect(expired?.contentDiagnostic?.outcome).toBe('mapped');
+});

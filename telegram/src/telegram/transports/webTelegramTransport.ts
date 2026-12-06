@@ -124,11 +124,15 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
   store: TransportSessionStorage,
   dependencies: WebTelegramTransportDependencies = {},
 ) {
-  const crypto = yield* Effect.context<SecureRandom.SecureRandom | Digest.Digest | Kdf.Kdf>();
+  const secureRandom = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
+  const kdf = yield* Kdf.Kdf;
   const webSocket = yield* Socket.WebSocketConstructor;
   const provideRuntime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
-      Effect.provideContext(crypto),
+      Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.provideService(Kdf.Kdf, kdf),
       Effect.provideService(Socket.WebSocketConstructor, webSocket),
     );
   const optionalEnrichmentDeadlineMs =
@@ -153,6 +157,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     phoneCodeHash: '',
     messageMedia: new Map<string, Tl.TypeMessageMedia>(),
     richMessageMedia: new Map<string, Map<string, Tl.TypeMessageMedia>>(),
+    stories: new Map<string, Tl.TypeStoryItem>(),
     linkPreviewPhotos: new Map<string, Tl.Photo>(),
     stickerDocuments: new Map<string, Tl.Document>(),
     wallpaperDocuments: new Map<string, Tl.Document>(),
@@ -209,6 +214,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     createMtprotoError('session', 'Could not persist the Telegram authorization session.', {
       cause,
     });
+  let lastReconnectTooLongAt = 0;
   const handleClientEvent = (event: import('../mtproto/events').MtprotoClientEvent) => {
     const raw: unknown = updateEvent.is(event) ? event.update : event;
     if (isLoginTokenUpdate(raw)) return PubSub.publish(loginHub, undefined).pipe(Effect.asVoid);
@@ -218,6 +224,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
           const reconnected = yield* FiberMap.has(clientTasks, 'connection-loss');
           yield* FiberMap.remove(clientTasks, 'connection-loss');
           if (reconnected) {
+            lastReconnectTooLongAt = Date.now();
             yield* PubSub.publish(updateHub, { updates: [{ type: 'too-long' }] });
           }
         });
@@ -234,16 +241,40 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
         ),
       ).pipe(Effect.asVoid);
     }
+    if (sessionGapEvent.is(raw) && Date.now() - lastReconnectTooLongAt < 3_000) {
+      return Effect.void;
+    }
     const batch = mapUpdateEnvelope(raw);
-    if (
+    const unhydratedStories = extractUnhydratedStoryMessages(raw);
+    const publishBatch =
       batch.updates.length === 0 &&
       batch.date === undefined &&
       batch.seq === undefined &&
       batch.seqStart === undefined
-    ) {
-      return Effect.void;
-    }
-    return PubSub.publish(updateHub, batch).pipe(Effect.asVoid);
+        ? Effect.void
+        : PubSub.publish(updateHub, batch).pipe(Effect.asVoid);
+    if (unhydratedStories.length === 0) return publishBatch;
+    const taskKey = `stories:${unhydratedStories.map((m) => `${toPeerId(m.peerId) ?? ''}:${m.id}`).join(',')}`;
+    return Effect.gen(function* () {
+      yield* publishBatch;
+      yield* FiberMap.run(
+        clientTasks,
+        taskKey,
+        Effect.gen(function* () {
+          yield* ensureStories(unhydratedStories);
+          const refreshed: TransportUpdate[] = [];
+          for (const rawMsg of unhydratedStories) {
+            const hydrated = mapMessage(rawMsg);
+            if (hydrated) {
+              refreshed.push({ type: 'edit-message', pts: 0, ptsCount: 0, message: hydrated });
+            }
+          }
+          if (refreshed.length > 0) {
+            yield* PubSub.publish(updateHub, { updates: refreshed });
+          }
+        }).pipe(Effect.ignore),
+      ).pipe(Effect.asVoid);
+    });
   };
   const connect = (credentials: TelegramCredentials) =>
     Semaphore.withPermit(connectionLock)(
@@ -672,7 +703,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       title,
       initials: initials(title),
       color: peerColor(peer.id, entity),
-      username: Api.User.is(entity) || Api.Channel.is(entity) ? entity.username : undefined,
+      username: entityUsername(entity),
       bot: Api.User.is(entity) && Boolean(entity.bot),
       isContact: Api.User.is(entity) && Boolean(entity.contact),
       hasAvatar: Boolean(photo),
@@ -974,6 +1005,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       Api.messages.GetPeerDialogs({ peers: [Api.InputDialogPeer({ peer: toInputPeer(peer) })] }),
     );
     rememberEntities(result.users, result.chats);
+    yield* waitForStoryHydration(ensureStories(result.messages));
     const messages = new Map<string, TelegramMessage>();
     for (const message of result.messages) {
       const mapped = mapMessage(message);
@@ -1010,14 +1042,20 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     rememberEntities(result.users, result.chats);
     const rawMessages = result.messages;
     const displayedRawMessages = rawMessages.slice(0, limit);
-    yield* waitForOptionalEnrichment(
-      ensureChannelSenderRoles(
-        peer,
-        displayedRawMessages.flatMap((message) => {
-          const senderId = 'fromId' in message ? toPeerId(message.fromId) : undefined;
-          return senderId ? [senderId] : [];
-        }),
-      ),
+    yield* Effect.all(
+      [
+        waitForOptionalEnrichment(
+          ensureChannelSenderRoles(
+            peer,
+            displayedRawMessages.flatMap((message) => {
+              const senderId = 'fromId' in message ? toPeerId(message.fromId) : undefined;
+              return senderId ? [senderId] : [];
+            }),
+          ),
+        ),
+        waitForStoryHydration(ensureStories(displayedRawMessages)),
+      ],
+      { concurrency: 'unbounded' },
     );
     const messages = displayedRawMessages
       .map((message) => mapMessage(message))
@@ -1049,14 +1087,20 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     );
     if (Api.messages.MessagesNotModified.is(result)) return { messages: [] };
     rememberEntities(result.users, result.chats);
-    yield* waitForOptionalEnrichment(
-      ensureChannelSenderRoles(
-        peer,
-        result.messages.flatMap((message) => {
-          const senderId = 'fromId' in message ? toPeerId(message.fromId) : undefined;
-          return senderId ? [senderId] : [];
-        }),
-      ),
+    yield* Effect.all(
+      [
+        waitForOptionalEnrichment(
+          ensureChannelSenderRoles(
+            peer,
+            result.messages.flatMap((message) => {
+              const senderId = 'fromId' in message ? toPeerId(message.fromId) : undefined;
+              return senderId ? [senderId] : [];
+            }),
+          ),
+        ),
+        waitForStoryHydration(ensureStories(result.messages)),
+      ],
+      { concurrency: 'unbounded' },
     );
     return {
       messages: result.messages
@@ -1380,7 +1424,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       firstName: user?.firstName,
       lastName: user?.lastName,
       phone: user?.phone,
-      username: user?.username,
+      username: entityUsername(user),
       bio: Api.UserFull.is(result.fullUser) ? result.fullUser.about : undefined,
       birthday:
         Api.UserFull.is(result.fullUser) && Api.Birthday.is(result.fullUser.birthday)
@@ -1963,7 +2007,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
         ),
       );
     const bytes = yield* (yield* getClient).downloadMedia(media, {
-      workers: 1,
+      workers: options?.preview ? 1 : 4,
       ...(options?.preview ? { sizeType: 'm' } : {}),
       ...options?.range,
       progress: options?.progress
@@ -1978,6 +2022,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       type: options?.preview
         ? 'image/jpeg'
         : message.media?.mimeType ||
+          message.story?.media?.mimeType ||
           message.linkPreview?.media?.mimeType ||
           'application/octet-stream',
     });
@@ -3190,7 +3235,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     replacement?: EditMediaOptions,
   ) {
     const media = replacement
-      ? yield* uploadInputMedia(replacement.file, replacement.sendAs, false, undefined)
+      ? yield* uploadInputMedia(replacement.file, replacement.sendAs, false, replacement.onProgress)
       : undefined;
     const result = yield* (yield* getClient)
       .invoke(
@@ -3944,7 +3989,16 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     }
 
     if (message.media) {
-      rememberBounded(state.messageMedia, mediaKey, message.media, MAX_MESSAGE_MEDIA_ENTRIES);
+      if (Api.MessageMediaStory.is(message.media)) {
+        const storyItem = resolveStoryItem(message.media);
+        if (Api.StoryItem.is(storyItem) && storyItem.media) {
+          rememberBounded(state.messageMedia, mediaKey, storyItem.media, MAX_MESSAGE_MEDIA_ENTRIES);
+        } else {
+          rememberBounded(state.messageMedia, mediaKey, message.media, MAX_MESSAGE_MEDIA_ENTRIES);
+        }
+      } else {
+        rememberBounded(state.messageMedia, mediaKey, message.media, MAX_MESSAGE_MEDIA_ENTRIES);
+      }
     } else {
       state.messageMedia.delete(mediaKey);
     }
@@ -4047,6 +4101,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
           }
         : undefined,
       media: mapMedia(message.media),
+      story: mapStory(message.media),
       contact: mapContact(message.media),
       poll: Api.MessageMediaPoll.is(message.media)
         ? mapPoll(message.media.poll, message.media.results)
@@ -5389,6 +5444,164 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       ...(media.spoiler ? { spoiler: true } : {}),
     };
   }
+  function resolveStoryItem(media: Tl.MessageMediaStory): Tl.TypeStoryItem | undefined {
+    const peerId = toPeerId(media.peer);
+    const key = peerId ? `${peerId}:${media.id}` : '';
+    if (Api.StoryItem.is(media.story) || Api.StoryItemDeleted.is(media.story)) {
+      if (key) rememberBounded(state.stories, key, media.story, 500);
+      return media.story;
+    }
+    const cached = key ? state.stories.get(key) : undefined;
+    if (cached) return cached;
+    return media.story;
+  }
+  function mapStory(media: Tl.TypeMessageMedia | undefined): TelegramMessage['story'] {
+    if (!Api.MessageMediaStory.is(media)) return undefined;
+    const storyPeerId = toPeerId(media.peer) ?? '';
+    const resolved = resolveStoryItem(media);
+    const authorPeerId =
+      (Api.StoryItem.is(resolved) && resolved.fromId ? toPeerId(resolved.fromId) : undefined) ??
+      (storyPeerId || undefined);
+    const authorEntity = authorPeerId ? state.entities.get(authorPeerId) : undefined;
+    const authorPeer = authorPeerId ? peerFromId(authorPeerId, state.entities) : undefined;
+    const authorName = entityTitle(authorEntity) || authorPeerId || undefined;
+    const avatar = authorPeerId ? peerAvatar(authorPeerId, authorEntity) : undefined;
+    const base = {
+      peerId: storyPeerId,
+      id: media.id,
+      ...(media.viaMention ? { viaMention: true } : {}),
+      ...(authorName ? { authorName } : {}),
+      ...(authorPeerId ? { authorPeerId } : {}),
+      ...(authorPeer ? { authorPeer } : {}),
+      ...(avatar
+        ? {
+            authorHasAvatar: avatar.hasAvatar,
+            ...(avatar.avatarId ? { authorAvatarId: avatar.avatarId } : {}),
+            authorColor: avatar.color,
+          }
+        : {}),
+    };
+    if (Api.StoryItemDeleted.is(resolved)) {
+      return { ...base, expired: true };
+    }
+    if (!Api.StoryItem.is(resolved)) {
+      return {
+        ...base,
+        ...(Api.StoryItemSkipped.is(resolved)
+          ? {
+              date: resolved.date,
+              expireDate: resolved.expireDate,
+              ...(resolved.closeFriends ? { closeFriends: true } : {}),
+            }
+          : {}),
+        unavailable: true,
+      };
+    }
+    const storyMedia = mapMedia(resolved.media);
+    const fwd = resolved.fwdFrom;
+    const fwdPeerId = fwd?.from ? toPeerId(fwd.from) : undefined;
+    const fwdEntity = fwdPeerId ? state.entities.get(fwdPeerId) : undefined;
+    const fwdName =
+      fwd?.fromName || (fwdPeerId ? entityTitle(fwdEntity) : '') || fwdPeerId || undefined;
+    const fwdAvatar = fwdPeerId ? peerAvatar(fwdPeerId, fwdEntity) : undefined;
+    const forwardedFrom = fwdName
+      ? {
+          name: fwdName,
+          ...(fwdPeerId ? { peerId: fwdPeerId } : {}),
+          ...(fwd?.storyId !== undefined ? { messageId: fwd.storyId } : {}),
+          ...fwdAvatar,
+        }
+      : undefined;
+    const formats = resolved.entities ? mapFormats(resolved.entities) : undefined;
+    return {
+      ...base,
+      ...(forwardedFrom ? { forwardedFrom } : {}),
+      ...(resolved.caption ? { caption: resolved.caption } : {}),
+      ...(formats?.length ? { formats } : {}),
+      date: resolved.date,
+      expireDate: resolved.expireDate,
+      ...(resolved.noforwards ? { noforwards: true } : {}),
+      ...(resolved.closeFriends ? { closeFriends: true } : {}),
+      ...(storyMedia ? { media: storyMedia } : {}),
+      ...(!storyMedia && !resolved.caption ? { unavailable: true } : {}),
+    };
+  }
+  function extractUnhydratedStoryMessages(raw: unknown): Tl.Message[] {
+    const rawUpdates: Tl.TypeUpdate[] = Api.UpdatesCombined.is(raw) || Api.Updates.is(raw)
+      ? [...raw.updates]
+      : Api.UpdateShort.is(raw)
+        ? [raw.update]
+        : typeof raw === 'object' && raw !== null && '_' in raw
+          ? [raw as Tl.TypeUpdate]
+          : [];
+    const out: Tl.Message[] = [];
+    for (const u of rawUpdates) {
+      const msg =
+        Api.UpdateNewMessage.is(u) ||
+        Api.UpdateNewChannelMessage.is(u) ||
+        Api.UpdateEditMessage.is(u) ||
+        Api.UpdateEditChannelMessage.is(u)
+          ? u.message
+          : undefined;
+      if (!Api.Message.is(msg) || !Api.MessageMediaStory.is(msg.media)) continue;
+      if (Api.StoryItem.is(msg.media.story) || Api.StoryItemDeleted.is(msg.media.story)) continue;
+      const peerId = toPeerId(msg.media.peer);
+      if (peerId && state.stories.has(`${peerId}:${msg.media.id}`)) continue;
+      out.push(msg);
+    }
+    return out;
+  }
+  const ensureStories = Effect.fn('WebTelegramTransport.ensureStories')(function* (
+    rawMessages: readonly Tl.TypeMessage[],
+  ) {
+    const missingByPeer = new Map<string, Set<number>>();
+    for (const msg of rawMessages) {
+      if (!Api.Message.is(msg) || !Api.MessageMediaStory.is(msg.media)) continue;
+      const storyPeerId = toPeerId(msg.media.peer);
+      if (!storyPeerId) continue;
+      const key = `${storyPeerId}:${msg.media.id}`;
+      if (Api.StoryItem.is(msg.media.story) || Api.StoryItemDeleted.is(msg.media.story)) {
+        rememberBounded(state.stories, key, msg.media.story, 500);
+        continue;
+      }
+      if (state.stories.has(key)) continue;
+      const bucket = missingByPeer.get(storyPeerId) ?? new Set<number>();
+      bucket.add(msg.media.id);
+      missingByPeer.set(storyPeerId, bucket);
+    }
+    if (missingByPeer.size === 0) return;
+    const client = yield* getClient;
+    for (const [storyPeerId, idSet] of missingByPeer) {
+      const peer = peerFromId(storyPeerId, state.entities);
+      if (!peer) continue;
+      const ids = [...idSet];
+      const fetched = yield* client
+        .invoke(
+          Api.stories.GetStoriesByID({
+            peer: toInputPeer(peer),
+            id: ids,
+          }),
+        )
+        .pipe(Effect.catch(() => Effect.succeed(undefined)));
+      if (!fetched || !Api.stories.Stories.is(fetched)) continue;
+      rememberEntities(fetched.users, fetched.chats);
+      const returnedIds = new Set<number>();
+      for (const story of fetched.stories) {
+        returnedIds.add(story.id);
+        rememberBounded(state.stories, `${storyPeerId}:${story.id}`, story, 500);
+      }
+      for (const requestedId of ids) {
+        if (!returnedIds.has(requestedId)) {
+          rememberBounded(
+            state.stories,
+            `${storyPeerId}:${requestedId}`,
+            Api.StoryItemDeleted({ id: requestedId }),
+            500,
+          );
+        }
+      }
+    }
+  });
   function entityMap(users: readonly Tl.TypeUser[], chats: readonly Tl.TypeChat[]) {
     const entities = new Map<string, Tl.TypeUser | Tl.TypeChat>();
     for (const user of users) entities.set(`u:${user.id}`, user);
@@ -5418,7 +5631,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       title,
       initials: initials(title),
       color: peerColor(peer.id, entity),
-      username: Api.User.is(entity) || Api.Channel.is(entity) ? entity.username : undefined,
+      username: entityUsername(entity),
       bot: Api.User.is(entity) && Boolean(entity.bot),
       isContact: Api.User.is(entity) && Boolean(entity.contact),
       broadcast: Api.Channel.is(entity) && Boolean(entity.broadcast),
@@ -5640,9 +5853,25 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     if (!Api.InputPeerUser.is(input)) throw new Error('Expected a user peer.');
     return Api.InputUser({ userId: input.userId, accessHash: input.accessHash });
   }
+  function entityUsername(entity: Tl.TypeUser | Tl.TypeChat | undefined): string | undefined {
+    if (!Api.User.is(entity) && !Api.Channel.is(entity)) return undefined;
+    if (entity.username) return entity.username;
+    const list = entity.usernames;
+    if (!Array.isArray(list) || !list.length) return undefined;
+    const active = list.find(
+      (u): u is { active?: boolean; username: string } =>
+        Boolean(u && typeof u === 'object' && 'username' in u && typeof u.username === 'string' && u.username && 'active' in u && u.active),
+    );
+    if (active) return active.username;
+    const first = list.find(
+      (u): u is { username: string } =>
+        Boolean(u && typeof u === 'object' && 'username' in u && typeof u.username === 'string' && u.username),
+    );
+    return first?.username;
+  }
   function entityTitle(entity: Tl.TypeUser | Tl.TypeChat | undefined) {
     if (Api.User.is(entity)) {
-      return [entity.firstName, entity.lastName].filter(Boolean).join(' ') || entity.username || '';
+      return [entity.firstName, entity.lastName].filter(Boolean).join(' ') || entityUsername(entity) || '';
     }
     if (entity && 'title' in entity) return entity.title;
     return '';
@@ -5711,14 +5940,16 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     randomId: string,
     failureMessage: string,
   ) {
-    let message = Api.UpdateShortSentMessage.is(result)
-      ? undefined
-      : messagesFromUpdates(result)
-          .map((candidate) => mapMessage(candidate))
-          .find(
-            (candidate): candidate is TelegramMessage =>
-              candidate?.peerId === peer.id && candidate.outgoing,
-          );
+    const rawFromUpdates = Api.UpdateShortSentMessage.is(result) ? [] : messagesFromUpdates(result);
+    if (rawFromUpdates.length > 0) {
+      yield* waitForStoryHydration(ensureStories(rawFromUpdates));
+    }
+    let message = rawFromUpdates
+      .map((candidate) => mapMessage(candidate))
+      .find(
+        (candidate): candidate is TelegramMessage =>
+          candidate?.peerId === peer.id && candidate.outgoing,
+      );
     const returnedMessageId = Api.UpdateShortSentMessage.is(result)
       ? result.id
       : Api.Updates.is(result) || Api.UpdatesCombined.is(result)
@@ -5752,6 +5983,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
         : yield* (yield* getClient).invoke(Api.messages.GetMessages({ id }));
     if (Api.messages.MessagesNotModified.is(result)) return undefined;
     rememberEntities(result.users, result.chats);
+    yield* waitForStoryHydration(ensureStories(result.messages));
     return result.messages
       .map((candidate) => mapMessage(candidate))
       .find(
@@ -5908,6 +6140,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
   function clearRuntimeCaches() {
     state.messageMedia.clear();
     state.richMessageMedia.clear();
+    state.stories.clear();
     state.linkPreviewPhotos.clear();
     state.stickerDocuments.clear();
     state.wallpaperDocuments.clear();
@@ -5924,6 +6157,9 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     return optionalEnrichmentDeadlineMs === 0
       ? operation.pipe(Effect.ignore)
       : operation.pipe(Effect.timeout(optionalEnrichmentDeadlineMs), Effect.ignore);
+  }
+  function waitForStoryHydration(operation: Effect.Effect<unknown, unknown>) {
+    return operation.pipe(Effect.timeout(8_000), Effect.ignore);
   }
   const ensureNotifyDefaults = Effect.fn('WebTelegramTransport.ensureNotifyDefaults')(function* () {
     if (state.notifyDefaultsLoaded) return;
@@ -6001,7 +6237,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       title,
       initials: initials(title),
       color: peerColor(peer.id, user),
-      username: user.username,
+      username: entityUsername(user),
       firstName: user.firstName,
       isSelf: Boolean(user.self),
       ...role,

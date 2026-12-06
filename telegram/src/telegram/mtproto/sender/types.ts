@@ -32,6 +32,7 @@ export interface MtprotoSender {
   readonly connected: Effect.Effect<boolean>;
   readonly invoke: <Result = unknown>(request: TlObject) => Effect.Effect<Result, MtprotoError>;
   readonly events: Stream.Stream<MtprotoClientEvent>;
+  readonly close?: Effect.Effect<void> | undefined;
 }
 
 export interface MtprotoSenderOptions {
@@ -56,6 +57,9 @@ export interface MtprotoSenderOptions {
   readonly now?: (() => number) | undefined;
   readonly requestTimeoutMs?: number | undefined;
   readonly receiveQueueCapacity?: number | undefined;
+  readonly ping?:
+    | { readonly intervalMs?: number | undefined; readonly timeoutMs?: number | undefined }
+    | undefined;
   readonly reconnect?:
     | { readonly retries?: number | undefined; readonly delayMs?: number | undefined }
     | undefined;

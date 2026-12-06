@@ -96,6 +96,14 @@ export const downloadMedia = Effect.fn('mtproto.files.downloadMedia')(function* 
     if (!tagged(nested)) return undefined;
     media = nested;
   }
+  if (
+    media._ === 'messageMediaStory' &&
+    tagged(media.story) &&
+    media.story._ === 'storyItem' &&
+    tagged(media.story.media)
+  ) {
+    media = media.story.media;
+  }
   let photo = media;
   if (media._ === 'messageMediaPhoto' && tagged(media.photo)) photo = media.photo;
   if (photo._ === 'photo') {

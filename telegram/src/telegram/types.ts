@@ -220,8 +220,31 @@ export interface TelegramWidget {
   publicData?: string | undefined;
 }
 
+export interface TelegramStory {
+  peerId: string;
+  id: number;
+  viaMention?: boolean | undefined;
+  authorName?: string | undefined;
+  authorPeerId?: string | undefined;
+  authorPeer?: TelegramPeer | undefined;
+  authorHasAvatar?: boolean | undefined;
+  authorAvatarId?: string | undefined;
+  authorColor?: string | undefined;
+  forwardedFrom?: TelegramForwardedFrom | undefined;
+  caption?: string | undefined;
+  formats?: readonly TelegramTextFormat[] | undefined;
+  date?: number | undefined;
+  expireDate?: number | undefined;
+  expired?: boolean | undefined;
+  unavailable?: boolean | undefined;
+  noforwards?: boolean | undefined;
+  closeFriends?: boolean | undefined;
+  media?: TelegramMedia | undefined;
+}
+
 export interface TelegramMessage {
   widget?: TelegramWidget | undefined;
+  story?: TelegramStory | undefined;
   id: number;
   peerId: string;
   peer?: TelegramPeer | undefined;
@@ -1342,7 +1365,9 @@ export interface SendAlbumOptions {
   onProgress?: TelegramTransportProgress | undefined;
 }
 
-export type EditMediaOptions = OutgoingAttachment;
+export interface EditMediaOptions extends OutgoingAttachment {
+  onProgress?: TelegramTransportProgress | undefined;
+}
 
 export interface LocalMediaMetadata {
   width?: number | undefined;

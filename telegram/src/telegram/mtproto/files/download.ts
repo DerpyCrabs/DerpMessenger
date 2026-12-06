@@ -12,8 +12,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 
 function downloadPartSize(fileSize: number | undefined): Effect.Effect<number, MtprotoError> {
   if (fileSize === undefined || fileSize <= 64 * KIB) return Effect.succeed(64 * KIB);
-  if (fileSize <= 100 * ONE_MIB) return Effect.succeed(128 * KIB);
-  if (fileSize <= 750 * ONE_MIB) return Effect.succeed(256 * KIB);
+  if (fileSize <= 128 * KIB) return Effect.succeed(128 * KIB);
+  if (fileSize <= 256 * KIB) return Effect.succeed(256 * KIB);
   if (fileSize <= 2_000 * ONE_MIB) return Effect.succeed(512 * KIB);
   if (fileSize <= 4_000 * ONE_MIB) return Effect.succeed(ONE_MIB);
   return Effect.fail(
@@ -136,17 +136,33 @@ export const downloadFile = Effect.fn('mtproto.files.download')(function* (
       ),
     );
   }
-  const chunks: Array<{ offset: number; requestLimit: number; outputLength: number }> = [];
-  for (let offset = start; offset <= finalByte!;) {
-    const remaining = finalByte! - offset + 1;
-    const requestLimit = Math.min(preferred, ONE_MIB - (offset % ONE_MIB));
-    const outputLength = Math.min(requestLimit, remaining);
-    chunks.push({ offset, requestLimit, outputLength });
-    offset += outputLength;
+  const chunks: Array<{
+    offset: number;
+    requestLimit: number;
+    sliceStart: number;
+    sliceEnd: number;
+    destOffset: number;
+    precise: boolean;
+  }> = [];
+  const powerOfTwoAligned = ONE_MIB % preferred === 0;
+  const alignUnit = powerOfTwoAligned ? preferred : MIN_PART_BYTES;
+  for (let offset = Math.floor(start / alignUnit) * alignUnit; offset <= finalByte!;) {
+    const untilMib = ONE_MIB - (offset % ONE_MIB);
+    const requestLimit = powerOfTwoAligned
+      ? preferred
+      : Math.max(MIN_PART_BYTES, Math.floor(Math.min(preferred, untilMib) / MIN_PART_BYTES) * MIN_PART_BYTES);
+    const chunkStart = Math.max(start, offset);
+    const chunkEnd = Math.min(finalByte!, offset + requestLimit - 1);
+    const sliceStart = chunkStart - offset;
+    const sliceEnd = chunkEnd - offset + 1;
+    const destOffset = chunkStart - start;
+    const precise = !powerOfTwoAligned || offset % requestLimit !== 0;
+    chunks.push({ offset, requestLimit, sliceStart, sliceEnd, destOffset, precise });
+    offset += requestLimit;
   }
   const output = new Uint8Array(rangeSize);
   const completed = yield* Ref.make(0);
-  const workers = Math.max(1, Math.min(Math.trunc(options.workers ?? 1), 3, chunks.length || 1));
+  const workers = Math.max(1, Math.min(Math.trunc(options.workers ?? 1), 4, chunks.length || 1));
   yield* Effect.forEach(
     chunks,
     (chunk) =>
@@ -158,23 +174,22 @@ export const downloadFile = Effect.fn('mtproto.files.download')(function* (
           location,
           offset: BigInt(chunk.offset),
           limit: chunk.requestLimit,
-          ...(chunk.offset % MIN_PART_BYTES !== 0 || chunk.requestLimit % MIN_PART_BYTES !== 0
-            ? { precise: true }
-            : {}),
+          ...(chunk.precise ? { precise: true } : {}),
         },
         requestTimeoutMs,
       ).pipe(
         Effect.flatMap(resultBytes),
         Effect.flatMap((bytes) => {
-          if (bytes.length < chunk.outputLength) {
+          if (bytes.length < chunk.sliceEnd) {
             return Effect.fail(
               createMtprotoError('protocol', 'Telegram returned a truncated file part.'),
             );
           }
+          const written = chunk.sliceEnd - chunk.sliceStart;
           return Effect.sync(() =>
-            output.set(bytes.subarray(0, chunk.outputLength), chunk.offset - start),
+            output.set(bytes.subarray(chunk.sliceStart, chunk.sliceEnd), chunk.destOffset),
           ).pipe(
-            Effect.andThen(Ref.updateAndGet(completed, (value) => value + chunk.outputLength)),
+            Effect.andThen(Ref.updateAndGet(completed, (value) => value + written)),
             Effect.flatMap((value) =>
               options.progress ? options.progress(Math.min(1, value / rangeSize)) : Effect.void,
             ),

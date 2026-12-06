@@ -42,10 +42,16 @@ const material = (messageKey: Uint8Array, x: number) =>
     };
   });
 
-const incomingPacket = (sessionId: bigint, messageId: bigint, seq: number, body: Uint8Array) =>
+const incomingPacket = (
+  sessionId: bigint,
+  messageId: bigint,
+  seq: number,
+  body: Uint8Array,
+  serverSalt = 5n,
+) =>
   Effect.gen(function* () {
     const header = concatBytes(
-      bigIntToBytes(5n, 8, { littleEndian: true }),
+      bigIntToBytes(serverSalt, 8, { littleEndian: true, signed: true }),
       bigIntToBytes(sessionId, 8, { littleEndian: true, signed: true }),
       bigIntToBytes(messageId, 8, { littleEndian: true }),
       writeInt32Le(seq),
@@ -64,100 +70,138 @@ const incomingPacket = (sessionId: bigint, messageId: bigint, seq: number, body:
     );
   });
 
-function outgoingMessages(body: Uint8Array): TlObject[] {
-  if (readUint32Le(body) === 0xc4f9186b) return [{ _: 'help.getConfig' }];
-  if (readUint32Le(body) === 0xf3427b8c) return [{ _: 'ping_delay_disconnect' }];
-  if (readUint32Le(body) !== containerId) return [decodeTl(body) as TlObject];
-  const messages: TlObject[] = [];
+interface SentWireMessage {
+  messageId: bigint;
+  body: TlObject;
+}
+
+function outgoingMessagesWithIds(body: Uint8Array, messageId: bigint): SentWireMessage[] {
+  const id = readUint32Le(body);
+  if (id === 0xc4f9186b) return [{ messageId, body: { _: 'help.getConfig' } }];
+  if (id === 0xf3427b8c) {
+    return [
+      {
+        messageId,
+        body: {
+          _: 'ping_delay_disconnect',
+          pingId: bytesToBigInt(body.slice(4, 12), { littleEndian: true, signed: true }),
+        },
+      },
+    ];
+  }
+  if (id === 0xb921bd04) {
+    return [
+      {
+        messageId,
+        body: {
+          _: 'get_future_salts',
+          num: readInt32Le(body, 4),
+        },
+      },
+    ];
+  }
+  if (id !== containerId) return [{ messageId, body: decodeTl(body) as TlObject }];
+  const messages: SentWireMessage[] = [];
   let offset = 8;
   for (let index = 0; index < readInt32Le(body, 4); index += 1) {
+    const childId = bytesToBigInt(body.slice(offset, offset + 8), { littleEndian: true });
     const length = readInt32Le(body, offset + 12);
-    messages.push(...outgoingMessages(body.slice(offset + 16, offset + 16 + length)));
+    messages.push(...outgoingMessagesWithIds(body.slice(offset + 16, offset + 16 + length), childId));
     offset += 16 + length;
   }
   return messages;
 }
 
-const waitUntil = (predicate: () => boolean) =>
-  Effect.promise(() => vi.waitFor(() => expect(predicate()).toBe(true), { interval: 1 }));
+function outgoingMessages(body: Uint8Array): TlObject[] {
+  return outgoingMessagesWithIds(body, 0n).map(({ body: message }) => message);
+}
 
-const makeServer = Effect.gen(function* () {
-  const attempts: {
-    incoming: Queue.Queue<Uint8Array, MtprotoError>;
-    sent: { sessionId: bigint; messages: TlObject[] }[];
-    closed: boolean;
-  }[] = [];
-  const connection: PacketConnection<
-    | import('effect/crypto').SecureRandom.SecureRandom
-    | import('effect/crypto').Digest.Digest
-    | import('effect/crypto').Kdf.Kdf
-  > = {
-    packets: (outgoing) =>
-      Stream.unwrap(
-        Effect.gen(function* () {
-          const attempt: (typeof attempts)[number] = {
-            incoming: yield* Queue.unbounded<Uint8Array, MtprotoError>(),
-            sent: [],
-            closed: false,
-          };
-          attempts.push(attempt);
-          return Stream.merge(
-            Stream.fromQueue(attempt.incoming),
-            outgoing.pipe(
-              Stream.mapEffect((packet) =>
-                Effect.gen(function* () {
-                  const aes = yield* material(packet.slice(8, 24), 0);
-                  const data = aesIgeDecrypt(aes.key, aes.iv, packet.slice(24));
-                  attempt.sent.push({
-                    sessionId: bytesToBigInt(data.slice(8, 16), {
-                      littleEndian: true,
-                      signed: true,
-                    }),
-                    messages: outgoingMessages(data.slice(32, 32 + readInt32Le(data, 28))),
-                  });
+const waitUntil = (predicate: () => boolean, label = 'predicate') =>
+  Effect.promise(() => vi.waitFor(() => expect(predicate(), label).toBe(true), { interval: 1 }));
+
+const makeServerWithClock = (getNow: () => number) =>
+  Effect.gen(function* () {
+    const attempts: {
+      incoming: Queue.Queue<Uint8Array, MtprotoError>;
+      sent: { sessionId: bigint; messages: TlObject[]; wire: SentWireMessage[] }[];
+      closed: boolean;
+    }[] = [];
+    const connection: PacketConnection<
+      | import('effect/crypto').SecureRandom.SecureRandom
+      | import('effect/crypto').Digest.Digest
+      | import('effect/crypto').Kdf.Kdf
+    > = {
+      packets: (outgoing) =>
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const attempt: (typeof attempts)[number] = {
+              incoming: yield* Queue.unbounded<Uint8Array, MtprotoError>(),
+              sent: [],
+              closed: false,
+            };
+            attempts.push(attempt);
+            return Stream.merge(
+              Stream.fromQueue(attempt.incoming),
+              outgoing.pipe(
+                Stream.mapEffect((packet) =>
+                  Effect.gen(function* () {
+                    const aes = yield* material(packet.slice(8, 24), 0);
+                    const data = aesIgeDecrypt(aes.key, aes.iv, packet.slice(24));
+                    const messageId = bytesToBigInt(data.slice(16, 24), { littleEndian: true });
+                    const body = data.slice(32, 32 + readInt32Le(data, 28));
+                    attempt.sent.push({
+                      sessionId: bytesToBigInt(data.slice(8, 16), {
+                        littleEndian: true,
+                        signed: true,
+                      }),
+                      messages: outgoingMessages(body),
+                      wire: outgoingMessagesWithIds(body, messageId),
+                    });
+                  }),
+                ),
+                Stream.drain,
+              ),
+            ).pipe(
+              Stream.ensuring(
+                Effect.sync(() => {
+                  attempt.closed = true;
                 }),
               ),
-              Stream.drain,
-            ),
-          ).pipe(
-            Stream.ensuring(
-              Effect.sync(() => {
-                attempt.closed = true;
-              }),
-            ),
-          );
+            );
+          }),
+        ),
+    };
+    const sender = yield* createMtprotoSender({
+      dcId: 2,
+      connection,
+      authKey: key,
+      serverSalt: 5n,
+      now: getNow,
+      authorize: () => Effect.fail(createMtprotoError('protocol', 'Unexpected handshake')),
+      onAuthKey: () => Effect.void,
+      reconnect: { retries: 1, delayMs: 10 },
+      codec: {
+        encode: encodeTl,
+        decode: (bytes, expected) =>
+          decodeTl(bytes, expected ? { expected: expected as TlTypeRef } : {}),
+        resultTypeFor,
+      },
+    });
+    const updates: unknown[] = [];
+    yield* sender.events.pipe(
+      Stream.runForEach((event) =>
+        Effect.sync(() => {
+          if (updateEvent.is(event)) updates.push(event.update);
         }),
       ),
-  };
-  const sender = yield* createMtprotoSender({
-    dcId: 2,
-    connection,
-    authKey: key,
-    serverSalt: 5n,
-    now: () => now,
-    authorize: () => Effect.fail(createMtprotoError('protocol', 'Unexpected handshake')),
-    onAuthKey: () => Effect.void,
-    reconnect: { retries: 1, delayMs: 10 },
-    codec: {
-      encode: encodeTl,
-      decode: (bytes, expected) =>
-        decodeTl(bytes, expected ? { expected: expected as TlTypeRef } : {}),
-      resultTypeFor,
-    },
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* sender.invoke({ _: 'help.getConfig' }).pipe(Effect.forkScoped);
+    yield* waitUntil(() => (attempts[0]?.sent.length ?? 0) > 0);
+    return { sender, attempts, updates };
   });
-  const updates: unknown[] = [];
-  yield* sender.events.pipe(
-    Stream.runForEach((event) =>
-      Effect.sync(() => {
-        if (updateEvent.is(event)) updates.push(event.update);
-      }),
-    ),
-    Effect.forkScoped({ startImmediately: true }),
-  );
-  yield* sender.invoke({ _: 'help.getConfig' }).pipe(Effect.forkScoped);
-  yield* waitUntil(() => (attempts[0]?.sent.length ?? 0) > 0);
-  return { sender, attempts, updates };
-});
+
+const makeServer = makeServerWithClock(() => now);
 
 const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.runPromise(
@@ -240,13 +284,13 @@ describe('MTProto connection recovery', () => {
     run(
       Effect.gen(function* () {
         const { sender, attempts } = yield* makeServer;
-        yield* TestClock.adjust('3 seconds');
+        yield* TestClock.adjust('15 seconds');
         yield* waitUntil(() =>
           attempts[0]!.sent.some(({ messages }) =>
             messages.some((message) => message._ === 'ping_delay_disconnect'),
           ),
         );
-        yield* TestClock.adjust('5 seconds');
+        yield* TestClock.adjust('15 seconds');
         expect(attempts[0]!.closed).toBe(true);
         expect(yield* sender.connected).toBe(false);
         yield* TestClock.adjust('10 millis');
@@ -305,6 +349,100 @@ describe('MTProto connection recovery', () => {
           _tag: 'Failure',
           failure: { kind: 'transport' },
         });
+      }),
+    ));
+
+  it('fetches future salts after ping and survives 30-minute salt rotation without reconnecting', () =>
+    run(
+      Effect.gen(function* () {
+        let currentNow = now;
+        const { sender, attempts, updates } = yield* makeServerWithClock(() => currentNow);
+        const first = attempts[0]!;
+        const sessionId = first.sent[0]!.sessionId;
+
+        yield* TestClock.adjust('15 seconds');
+        const findWire = (name: string) =>
+          first.sent.flatMap(({ wire }) => wire).find(({ body }) => body._ === name);
+        yield* waitUntil(() => findWire('ping_delay_disconnect') !== undefined, 'ping sent');
+        const pingMsg = findWire('ping_delay_disconnect')!;
+        yield* Queue.offer(
+          first.incoming,
+          yield* incomingPacket(
+            sessionId,
+            serverId(0),
+            0,
+            encodeTl({ _: 'pong', msgId: pingMsg.messageId, pingId: pingMsg.body.pingId }),
+          ),
+        );
+
+        yield* waitUntil(() => findWire('get_future_salts') !== undefined, 'get_future_salts sent');
+        const saltsReq = findWire('get_future_salts')!;
+        expect(saltsReq.body.num).toBe(64);
+        const baseSec = Math.floor(now / 1_000);
+        const rotatedSalt = 42n;
+        yield* Queue.offer(
+          first.incoming,
+          yield* incomingPacket(
+            sessionId,
+            serverId(1),
+            1,
+            encodeTl({
+              _: 'future_salts',
+              reqMsgId: saltsReq.messageId,
+              now: baseSec,
+              salts: [
+                { _: 'future_salt', validSince: baseSec, validUntil: baseSec + 1_800, salt: 5n },
+                {
+                  _: 'future_salt',
+                  validSince: baseSec + 1_800,
+                  validUntil: baseSec + 5_400,
+                  salt: rotatedSalt,
+                },
+              ],
+            }),
+          ),
+        );
+        yield* waitUntil(
+          () =>
+            first.sent
+              .flatMap(({ messages }) => messages)
+              .some(
+                (message) =>
+                  message._ === 'msgs_ack' &&
+                  Array.isArray(message.msgIds) &&
+                  message.msgIds.includes(serverId(1)),
+              ),
+          'future_salts acked',
+        );
+
+        // Advance past the 30-minute salt boundary and send a push update using the rotated salt.
+        currentNow = now + 2_000_000;
+        const rotatedMsgId = (BigInt(Math.floor(currentNow / 1_000)) << 32n) | 1n;
+        yield* Queue.offer(
+          first.incoming,
+          yield* incomingPacket(
+            sessionId,
+            rotatedMsgId,
+            3,
+            encodeTl({ _: 'updatesTooLong' }),
+            rotatedSalt,
+          ),
+        );
+        yield* waitUntil(() => updates.length === 1, 'rotated update delivered');
+        expect(attempts.length).toBe(1);
+        expect(first.closed).toBe(false);
+        expect(yield* sender.connected).toBe(true);
+      }),
+    ));
+
+  it('closes the active connection before sender.close returns', () =>
+    run(
+      Effect.gen(function* () {
+        const { sender, attempts } = yield* makeServer;
+        expect(attempts[0]!.closed).toBe(false);
+        yield* sender.close!;
+        expect(attempts[0]!.closed).toBe(true);
+        expect(yield* sender.connected).toBe(false);
       }),
     ));
 });

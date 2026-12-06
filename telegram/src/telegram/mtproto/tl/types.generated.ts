@@ -171,6 +171,7 @@ export declare namespace Tl {
     | Tl.messages.UpdatePinnedMessage
     | Tl.messages.UpdateSavedReactionTag
     | Tl.messages.UploadMedia
+    | Tl.stories.GetStoriesByID
     | Tl.updates.GetChannelDifference
     | Tl.updates.GetDifference
     | Tl.updates.GetState
@@ -10703,6 +10704,24 @@ export declare namespace Tl {
       | Tl.storage.FilePng
       | Tl.storage.FileUnknown
       | Tl.storage.FileWebp;
+  }
+  export namespace stories {
+    export type GetStoriesByID = TlObject<'stories.getStoriesByID'> &
+      GetStoriesByIDFields &
+      TlRequest<Tl.stories.TypeStories>;
+    export type GetStoriesByIDFields = Readonly<{
+      peer: Tl.TypeInputPeer;
+      id: readonly number[];
+    }>;
+    export type Stories = TlObject<'stories.stories'> & StoriesFields;
+    export type StoriesFields = Readonly<{
+      count: number;
+      stories: readonly Tl.TypeStoryItem[];
+      pinnedToTop?: readonly number[];
+      chats: readonly Tl.TypeChat[];
+      users: readonly Tl.TypeUser[];
+    }>;
+    export type TypeStories = Tl.stories.Stories;
   }
   export namespace updates {
     export type ChannelDifference = TlObject<'updates.channelDifference'> & ChannelDifferenceFields;

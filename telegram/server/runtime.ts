@@ -3,7 +3,7 @@ import { preparePhoto, readVideoMetadata, prepareRecording } from './node-media'
 import { richControls } from '../../server/telegram/rich';
 import { Effect, Exit, Layer, Scope, Stream } from 'effect';
 import * as BrowserCrypto from '@effect/platform-browser/BrowserCrypto';
-import * as BrowserSocket from '@effect/platform-browser/BrowserSocket';
+import { layerNodeWebSocketConstructor } from './nodeWebSocket';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type {
   BotAction,
@@ -32,7 +32,7 @@ import { messageMutations } from './message-mutations';
 import { nativeTools } from './native-tools';
 import { accountCache } from './cache';
 
-const platform = Layer.merge(BrowserCrypto.layer, BrowserSocket.layerWebSocketConstructor);
+const platform = Layer.merge(BrowserCrypto.layer, layerNodeWebSocketConstructor);
 export async function openTelegramAccount(
   options: { directory: string; apiId: number; apiHash: string },
   factory: (
@@ -80,11 +80,17 @@ export async function openTelegramAccount(
   let transport: TelegramTransport;
   let engine: Effect.Success<ReturnType<typeof makeMessagingEngine>>;
   let active: Promise<void> | undefined;
+  function authRequiredError(message = 'Telegram login required') {
+    const error = new Error(message) as Error & { status?: number };
+    error.status = 401;
+    return error;
+  }
   function startSync() {
     if (!active) {
       active = Effect.runPromise(engine.start({ apiId, apiHash }))
         .then(() => {
           const snapshot = engine.snapshot();
+          if (snapshot.phase === 'unauthorized') throw authRequiredError();
           if (snapshot.phase !== 'ready')
             throw new Error(snapshot.error ?? 'Telegram sync could not start');
         })
@@ -203,6 +209,11 @@ export async function openTelegramAccount(
     if (closed) return;
     closed = true;
     apps.clear();
+    refreshedRichMessages.clear();
+    verifiedMediaCache.clear();
+    thumbBlobCache.clear();
+    thumbBlobBytes = 0;
+    inFlightThumbs.clear();
     qrController?.abort();
     await qrTask;
     try {
@@ -226,7 +237,7 @@ export async function openTelegramAccount(
   }
   function requireAccount() {
     if (closed || !active || engine.snapshot().phase !== 'ready')
-      throw new Error('Telegram login required');
+      throw authRequiredError();
   }
   const peerById = db.prepare('SELECT data FROM peers WHERE id=?');
   const savePeer = db.prepare('INSERT OR REPLACE INTO peers VALUES (?,?)');
@@ -256,7 +267,7 @@ export async function openTelegramAccount(
     const useLiveSnapshot =
       active &&
       snap.dialogs.length > 0 &&
-      (!snap.online || snap.sync === 'current') &&
+      (!snap.online || snap.sync === 'current' || snap.sync === 'recovering') &&
       limit <= Math.max(100, snap.dialogs.length);
     const result = useLiveSnapshot
       ? { dialogs: snap.dialogs }
@@ -274,8 +285,157 @@ export async function openTelegramAccount(
     if (!row) throw new Error('Telegram chat not found');
     return JSON.parse(String(row.data)) as TelegramPeer;
   }
-  const refreshedRichMessages = new Set<string>();
+  const MAX_CONCURRENT_THUMB_DOWNLOADS = 3;
+  const THUMB_DOWNLOAD_TIMEOUT_MS = 8_000;
+  const MAX_THUMB_CACHE_ENTRIES = 400;
+  const MAX_THUMB_CACHE_BYTES = 16 * 1024 * 1024;
+  let activeThumbDownloads = 0;
+  const thumbWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+  const thumbBlobCache = new Map<string, Blob>();
+  let thumbBlobBytes = 0;
+  const inFlightThumbs = new Map<string, Promise<Blob>>();
+  function rememberThumbBlob(key: string, blob: Blob) {
+    if (blob.size <= 0 || blob.size > 2 * 1024 * 1024) return;
+    const existing = thumbBlobCache.get(key);
+    if (existing) {
+      thumbBlobBytes -= existing.size;
+      thumbBlobCache.delete(key);
+    }
+    thumbBlobCache.set(key, blob);
+    thumbBlobBytes += blob.size;
+    while (
+      thumbBlobCache.size > MAX_THUMB_CACHE_ENTRIES ||
+      thumbBlobBytes > MAX_THUMB_CACHE_BYTES
+    ) {
+      const oldestKey = thumbBlobCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = thumbBlobCache.get(oldestKey);
+      if (oldest) thumbBlobBytes -= oldest.size;
+      thumbBlobCache.delete(oldestKey);
+    }
+  }
+  function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), ms);
+      }),
+    ]);
+  }
+  async function withThumbSlot<T>(fn: () => Promise<T>, deadlineAt: number): Promise<T> {
+    if (activeThumbDownloads >= MAX_CONCURRENT_THUMB_DOWNLOADS) {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) throw new Error('Telegram thumbnail download timed out');
+      await new Promise<void>((resolve, reject) => {
+        const waiter = {
+          resolve: () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          reject: (err: Error) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        };
+        const timer = setTimeout(() => {
+          const idx = thumbWaiters.indexOf(waiter);
+          if (idx >= 0) thumbWaiters.splice(idx, 1);
+          reject(new Error('Telegram thumbnail download timed out'));
+        }, remaining);
+        thumbWaiters.push(waiter);
+      });
+    }
+    activeThumbDownloads++;
+    try {
+      return await fn();
+    } finally {
+      activeThumbDownloads--;
+      const next = thumbWaiters.shift();
+      if (next) next.resolve();
+    }
+  }
+  async function downloadPreviewByKey(
+    cacheKey: string,
+    loadMessage: () => Promise<TelegramMessage>,
+  ): Promise<Blob> {
+    const cached = thumbBlobCache.get(cacheKey);
+    if (cached) {
+      thumbBlobCache.delete(cacheKey);
+      thumbBlobCache.set(cacheKey, cached);
+      return cached;
+    }
+    const existing = inFlightThumbs.get(cacheKey);
+    if (existing) {
+      return withDeadline(existing, THUMB_DOWNLOAD_TIMEOUT_MS, 'Telegram thumbnail download timed out');
+    }
+    const deadlineAt = Date.now() + THUMB_DOWNLOAD_TIMEOUT_MS;
+    const task = withThumbSlot(async () => {
+      const remaining = Math.max(1_000, deadlineAt - Date.now());
+      const message = await withDeadline(
+        loadMessage(),
+        remaining,
+        'Telegram thumbnail download timed out',
+      );
+      const dlRemaining = Math.max(1_000, deadlineAt - Date.now());
+      const blob = await withDeadline(
+        Effect.runPromise(
+          engine.downloadMedia(message, { preview: true }).pipe(
+            Effect.timeoutOrElse({
+              duration: dlRemaining,
+              orElse: () => Effect.fail(new Error('Telegram thumbnail download timed out')),
+            }),
+          ),
+        ),
+        dlRemaining + 250,
+        'Telegram thumbnail download timed out',
+      );
+      rememberThumbBlob(cacheKey, blob);
+      return blob;
+    }, deadlineAt).finally(() => {
+      if (inFlightThumbs.get(cacheKey) === task) inFlightThumbs.delete(cacheKey);
+    });
+    inFlightThumbs.set(cacheKey, task);
+    return task;
+  }
+  const MAX_REFRESHED_RICH_MESSAGES = 500;
+  const RICH_REFRESH_RETRY_MS = 60_000;
+  const MAX_RICH_REFRESH_PER_CALL = 5;
+  const RICH_REFRESH_CONCURRENCY = 3;
+  const refreshedRichMessages = new Map<
+    string,
+    { retryAfterMs: number; message?: TelegramMessage }
+  >();
+  function recordRichRefresh(key: string, retryAfterMs: number, message?: TelegramMessage) {
+    refreshedRichMessages.delete(key);
+    refreshedRichMessages.set(key, message ? { retryAfterMs, message } : { retryAfterMs });
+    while (refreshedRichMessages.size > MAX_REFRESHED_RICH_MESSAGES) {
+      refreshedRichMessages.delete(refreshedRichMessages.keys().next().value!);
+    }
+  }
+  function persistStoryAuthorPeers(messages: readonly TelegramMessage[]) {
+    for (const m of messages) {
+      const p = m.story?.authorPeer;
+      if (p?.id) {
+        savePeer.run(p.id, JSON.stringify(p));
+      }
+    }
+  }
   function hasUnmappedRichMedia(message: TelegramMessage): boolean {
+    if (
+      (message.contentDiagnostic?.outcome === 'unmapped-media' &&
+        message.contentDiagnostic.mediaConstructor === 0x68cb6283) ||
+      Boolean(message.story?.unavailable) ||
+      Boolean(
+        message.story?.authorHasAvatar &&
+          message.story.authorPeerId &&
+          !peerById.get(message.story.authorPeerId),
+      )
+    ) {
+      return true;
+    }
     if (!message.richMessage?.blocks?.length) return false;
     const visit = (blocks: readonly unknown[]): boolean => {
       for (const b of blocks) {
@@ -301,30 +461,117 @@ export async function openTelegramAccount(
     return visit(message.richMessage.blocks);
   }
   async function refreshStaleRichMessages(id: string, messages: TelegramMessage[]) {
-    const stale = messages.filter(
-      (m) => hasUnmappedRichMedia(m) && !refreshedRichMessages.has(`${id}:${m.id}`),
-    );
-    if (!stale.length) return messages;
-    const target = await peer(id);
-    const epoch = cacheStore.currentEpoch();
+    const now = Date.now();
     const updatedById = new Map<number, TelegramMessage>();
-    for (const m of stale) {
-      refreshedRichMessages.add(`${id}:${m.id}`);
-      try {
-        const page = await Effect.runPromise(transport.getHistory(target, 1, m.id + 1));
-        const fresh = page.messages.find((item) => item.peerId === id && item.id === m.id);
-        if (fresh) updatedById.set(m.id, fresh);
-      } catch {}
+    const stale: TelegramMessage[] = [];
+    for (const m of messages) {
+      if (!hasUnmappedRichMedia(m)) continue;
+      const entry = refreshedRichMessages.get(`${id}:${m.id}`);
+      if (entry?.message) {
+        updatedById.set(m.id, entry.message);
+        continue;
+      }
+      if (entry === undefined || entry.retryAfterMs <= now) {
+        stale.push(m);
+      }
     }
-    if (!updatedById.size) return messages;
-    if (!closed && cacheStore.currentEpoch() === epoch) {
-      await Effect.runPromise(
-        cacheStore.putMessages(
-          [...updatedById.values()].map((m) => ({ ...m, cacheEpoch: epoch })),
-        ),
+    const toFetch = stale.slice(-MAX_RICH_REFRESH_PER_CALL);
+    if (toFetch.length) {
+      const target = await peer(id);
+      const epoch = cacheStore.currentEpoch();
+      const fetchedById = new Map<number, TelegramMessage>();
+      let cursor = 0;
+      const workerCount = Math.min(RICH_REFRESH_CONCURRENCY, toFetch.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < toFetch.length && !closed) {
+            const m = toFetch[cursor++];
+            if (!m) continue;
+            const key = `${id}:${m.id}`;
+            try {
+              const page = await Effect.runPromise(transport.getHistory(target, 1, m.id + 1));
+              const fresh = page.messages.find((item) => item.peerId === id && item.id === m.id);
+              if (fresh) {
+                fetchedById.set(m.id, fresh);
+                updatedById.set(m.id, fresh);
+              }
+              recordRichRefresh(key, Number.POSITIVE_INFINITY, fresh);
+            } catch {
+              recordRichRefresh(key, Date.now() + RICH_REFRESH_RETRY_MS);
+            }
+          }
+        }),
       );
+      if (fetchedById.size && !closed && cacheStore.currentEpoch() === epoch) {
+        await Effect.runPromise(
+          cacheStore.putMessages(
+            [...fetchedById.values()].map((m) => ({ ...m, cacheEpoch: epoch })),
+          ),
+        );
+      }
     }
-    return messages.map((m) => updatedById.get(m.id) ?? m);
+    persistStoryAuthorPeers(messages);
+    if (!updatedById.size) return messages;
+    const out = messages.map((m) => updatedById.get(m.id) ?? m);
+    persistStoryAuthorPeers(out);
+    return out;
+  }
+  const MAX_VERIFIED_MEDIA_CACHE = 2500;
+  const VERIFIED_MEDIA_TTL_MS = 15 * 60_000;
+  const verifiedMediaCache = new Map<string, { message: TelegramMessage; expiresAt: number }>();
+  const latestPeerMessageId = new Map<string, number>();
+  function noteLatestPeerMessage(peerId: string, mid: number) {
+    if (!peerId || !Number.isSafeInteger(mid) || mid <= 0) return;
+    const prev = latestPeerMessageId.get(peerId) ?? 0;
+    if (mid > prev) {
+      latestPeerMessageId.delete(peerId);
+      latestPeerMessageId.set(peerId, mid);
+      if (latestPeerMessageId.size > MAX_VERIFIED_MEDIA_CACHE) {
+        latestPeerMessageId.delete(latestPeerMessageId.keys().next().value!);
+      }
+    }
+  }
+  function invalidateMessageMediaCaches(peerId: string, mid: number) {
+    const base = `${peerId}:${mid}`;
+    verifiedMediaCache.delete(base);
+    for (const fileId of ['poster', 'thumb', 'story-thumb']) {
+      const key = `${base}:${fileId}`;
+      thumbBlobCache.delete(key);
+      inFlightThumbs.delete(key);
+    }
+  }
+  function rememberVerifiedMedia(messages: readonly TelegramMessage[]) {
+    const now = Date.now();
+    for (const message of messages) {
+      if (!message.peerId || !message.id) continue;
+      const key = `${message.peerId}:${message.id}`;
+      const hasDownloadable = Boolean(
+        message.media ||
+          message.story?.media ||
+          message.linkPreview?.media ||
+          message.linkPreview?.hasPhoto ||
+          message.richMessage,
+      );
+      if (!hasDownloadable) {
+        verifiedMediaCache.delete(key);
+        continue;
+      }
+      verifiedMediaCache.delete(key);
+      verifiedMediaCache.set(key, { message, expiresAt: now + VERIFIED_MEDIA_TTL_MS });
+      if (verifiedMediaCache.size > MAX_VERIFIED_MEDIA_CACHE) {
+        verifiedMediaCache.delete(verifiedMediaCache.keys().next().value!);
+      }
+    }
+  }
+  async function verifiedMediaMessage(id: string, mid: number) {
+    const key = `${id}:${mid}`;
+    const now = Date.now();
+    const cached = verifiedMediaCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.message;
+    const { message } = await verifiedMessage(id, mid);
+    persistStoryAuthorPeers([message]);
+    rememberVerifiedMedia([message]);
+    return message;
   }
   async function verifiedMessage(id: string, mid: number) {
     const target = await peer(id);
@@ -340,7 +587,7 @@ export async function openTelegramAccount(
       : (await dialogs()).dialogs.find((item) => item.peer.id === id);
     if (!dialog) throw new Error("Telegram chat not found");
     const caps = messageCapabilities(dialog, message);
-    return { target, caps };
+    return { target, message, caps };
   }
   async function replyDestination(id: string, mid?: number) {
     const target = await peer(id);
@@ -445,6 +692,7 @@ export async function openTelegramAccount(
         savePeer.run(p.id, JSON.stringify(p));
       },
       requireAccount,
+      rememberVerifiedMedia,
     ),
     avatar: async (id: string, version?: string) =>
       Effect.runPromise(engine.downloadAvatar(await peer(id), version)),
@@ -504,10 +752,12 @@ export async function openTelegramAccount(
             : cacheStore.loadMessages(id, limit + 1),
         );
         const messages = rows.slice(-limit);
+        rememberVerifiedMedia(messages);
         return { messages, hasOlder: rows.length > limit, nextBeforeMessageId: messages[0]?.id };
       }
       const epoch = cacheStore.currentEpoch();
       const page = await Effect.runPromise(transport.getHistory(target, limit, before));
+      rememberVerifiedMedia(page.messages);
       if (!closed && cacheStore.currentEpoch() === epoch)
         await Effect.runPromise(
           cacheStore.putMessages(page.messages.map((m) => ({ ...m, cacheEpoch: epoch }))),
@@ -528,7 +778,9 @@ export async function openTelegramAccount(
     },
     async around(id: string, mid: number, limit: number) {
       if (!transport.getHistoryAround) throw new Error('History around message unavailable');
-      return Effect.runPromise(transport.getHistoryAround(await peer(id), mid, limit));
+      const page = await Effect.runPromise(transport.getHistoryAround(await peer(id), mid, limit));
+      rememberVerifiedMedia(page.messages);
+      return page;
     },
     async search(query: string, options: GlobalSearch, cursor?: SearchOffset, id?: string) {
       requireAccount();
@@ -549,6 +801,7 @@ export async function openTelegramAccount(
       );
       for (const msg of result.messages)
         if (msg.peer) savePeer.run(msg.peer.id, JSON.stringify(msg.peer));
+      rememberVerifiedMedia(result.messages);
       const next = result.nextOffset;
       if (next?.peer) savePeer.run(next.peer.id, JSON.stringify(next.peer));
       return {
@@ -565,13 +818,14 @@ export async function openTelegramAccount(
       const page = await Effect.runPromise(
         transport.getReplies(target, reply!.messageId, count, before),
       );
+      rememberVerifiedMedia(page.messages);
       return { ...page, peerId: target.id, rootId: String(reply!.messageId) };
     },
     typing: async (id: string, active: boolean, topicId?: number) =>
       Effect.runPromise(
         transport.setTyping(await peer(id), active ? 'typing' : undefined, topicId),
       ),
-    markRead: async (id: string) => {
+    markRead: async (id: string, opts?: { maxMessageId?: number }) => {
       const target = await peer(id);
       const snapDialog = engine.snapshot().dialogs.find((d) => d.peer.id === id);
       const dialog =
@@ -580,10 +834,22 @@ export async function openTelegramAccount(
           ? await Effect.runPromise(transport.getDialog(target))
           : (await dialogs()).dialogs.find((d) => d.peer.id === id));
       if (dialog?.unreadMark) await Effect.runPromise(engine.setUnreadMark(target, false));
+      const requestedMax =
+        typeof opts?.maxMessageId === 'number' &&
+        Number.isSafeInteger(opts.maxMessageId) &&
+        opts.maxMessageId > 0
+          ? opts.maxMessageId
+          : 0;
+      const knownMax = Math.max(dialog?.topMessageId ?? 0, latestPeerMessageId.get(id) ?? 0, requestedMax);
       if (snapDialog) {
-        await Effect.runPromise(engine.retryMarkRead(id));
-      } else if (dialog?.topMessageId) {
-        await Effect.runPromise(transport.readHistory(target, dialog.topMessageId));
+        if (knownMax > snapDialog.topMessageId) {
+          await Effect.runPromise(transport.readHistory(target, knownMax));
+        }
+        if (snapDialog.unreadCount > 0 || knownMax <= snapDialog.topMessageId) {
+          await Effect.runPromise(engine.retryMarkRead(id));
+        }
+      } else if (knownMax > 0) {
+        await Effect.runPromise(transport.readHistory(target, knownMax));
       }
       if (dialog?.unreadReactionsCount && transport.readAllNotifications) {
         await Effect.runPromise(transport.readAllNotifications(target, 'reaction')).catch(() => {});
@@ -599,10 +865,41 @@ export async function openTelegramAccount(
       mid: number,
       text: string,
       mentions?: Parameters<typeof mentionFormats>[1],
+      replacement?: {
+        file: File;
+        mediaKind?: 'file' | 'media';
+        onProgress?: (progress: number) => void;
+      },
     ) {
-      const { target, caps } = await messageRights(id, mid);
+      const { target, message, caps } = await messageRights(id, mid);
       if (!caps.canEdit) throw new Error("Editing is unavailable for this message");
-      return Effect.runPromise(transport.editMessage(target, mid, text, await mentionFormats(text, mentions)));
+      if (replacement && !message.media) {
+        throw new Error("Media can only be replaced on messages that already contain media");
+      }
+      if (!replacement && !message.media && !text.trim()) {
+        throw new Error("Enter a message");
+      }
+      const replacementOpts = replacement
+        ? {
+            file: replacement.file,
+            sendAs: (
+              replacement.mediaKind === 'file'
+                ? 'file'
+                : replacement.mediaKind === 'media' || /^(image|video)\//.test(replacement.file.type)
+                  ? 'media'
+                  : 'file'
+            ) as 'file' | 'media',
+            ...(replacement.onProgress
+              ? { onProgress: (progress: number) => Effect.sync(() => replacement.onProgress!(progress)) }
+              : {}),
+          }
+        : undefined;
+      const edited = await Effect.runPromise(
+        transport.editMessage(target, mid, text, await mentionFormats(text, mentions), replacementOpts),
+      );
+      invalidateMessageMediaCaches(edited.message.peerId, edited.message.id);
+      rememberVerifiedMedia([edited.message]);
+      return edited;
     },
     async remove(id: string, mid: number, revoke = true) {
       const {target, caps} = await messageRights(id, mid);
@@ -821,6 +1118,7 @@ export async function openTelegramAccount(
       replyId?: number,
       kind?: 'file' | 'media' | 'voice' | 'round-video',
       mentions?: Parameters<typeof mentionFormats>[1],
+      onProgress?: (progress: number) => void,
     ) {
       const { target, reply } = await replyDestination(id, replyId);
       const formats = await mentionFormats(caption, mentions);
@@ -840,6 +1138,7 @@ export async function openTelegramAccount(
                 : 'file',
           recording: prepared?.recording,
           reply,
+          ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
         }),
       );
     },
@@ -850,6 +1149,7 @@ export async function openTelegramAccount(
       replyId?: number,
       mentions?: Parameters<typeof mentionFormats>[1],
       kind?: 'file' | 'media',
+      onProgress?: (progress: number) => void,
     ) {
       if (files.length < 2 || files.length > 10)
         throw new RangeError('An album contains 2–10 items');
@@ -867,7 +1167,12 @@ export async function openTelegramAccount(
                   ? 'media'
                   : 'file',
           })),
-          { caption, reply, formats: await mentionFormats(caption, mentions) },
+          {
+            caption,
+            reply,
+            formats: await mentionFormats(caption, mentions),
+            ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
+          },
         ),
       );
     },
@@ -934,10 +1239,14 @@ export async function openTelegramAccount(
     },
     async saved(id: string, limit: number, before?: number) {
       if (!transport.getSavedHistory) throw new Error('Saved history unavailable');
-      return Effect.runPromise(transport.getSavedHistory(await peer(id), limit, before));
+      const page = await Effect.runPromise(transport.getSavedHistory(await peer(id), limit, before));
+      rememberVerifiedMedia(page.messages);
+      return page;
     },
     async pinned(id: string) {
-      return Effect.runPromise(transport.getPinnedMessages(await peer(id)));
+      const messages = await Effect.runPromise(transport.getPinnedMessages(await peer(id)));
+      rememberVerifiedMedia(messages);
+      return messages;
     },
     async pin(id: string, mid: number, selected: boolean) {
       const { target, caps } = await messageRights(id, mid);
@@ -953,24 +1262,36 @@ export async function openTelegramAccount(
       await Effect.runPromise(transport.updatePoll(target, mid, message.poll, action, options));
     },
     async mediaResource(id: string, mid: number, fileId?: string) {
-      const { message } = await verifiedMessage(id, mid);
-      if (fileId === 'poster' && message.linkPreview?.hasPhoto) {
-        const blob = await Effect.runPromise(engine.downloadMedia(message, { preview: true }));
+      if (fileId === 'poster' || fileId === 'thumb' || fileId === 'story-thumb') {
+        const cacheKey = `${id}:${mid}:${fileId}`;
+        const blob = await downloadPreviewByKey(cacheKey, async () => {
+          const message = await verifiedMediaMessage(id, mid);
+          if (fileId === 'poster') {
+            if (!message.linkPreview?.hasPhoto) throw new Error('Telegram attachment not found');
+            return message;
+          }
+          const targetMedia = fileId === 'story-thumb' ? message.story?.media : message.media;
+          if (!targetMedia) throw new Error('Telegram attachment not found');
+          return { ...message, media: targetMedia };
+        });
         return {
-          mimeType: blob.type,
+          mimeType: blob.type || 'image/jpeg',
           size: blob.size,
           read: async (range?: { start: number; end: number }) =>
             range ? blob.slice(range.start, range.end + 1, blob.type) : blob,
         };
       }
+      const message = await verifiedMediaMessage(id, mid);
       const media =
         fileId === 'preview'
           ? message.linkPreview?.media
-          : fileId && /^rich-\d+$/.test(fileId)
-            ? richControls(message).assets[Number(fileId.slice(5))]
-            : !fileId
-              ? message.media
-              : undefined;
+          : fileId === 'story'
+            ? message.story?.media
+            : fileId && /^rich-\d+$/.test(fileId)
+              ? richControls(message).assets[Number(fileId.slice(5))]
+              : !fileId
+                ? (message.media ?? message.story?.media)
+                : undefined;
       if (!media) throw new Error('Telegram attachment not found');
       return {
         mimeType: media.mimeType,
@@ -1003,7 +1324,24 @@ export async function openTelegramAccount(
       Effect.runPromise(transport.getChannelDifference(await peer(id), pts, limit)),
     updates: (onUpdate: (batch: unknown) => void, signal: AbortSignal) =>
       Effect.runPromise(
-        transport.updates.pipe(Stream.runForEach((batch) => Effect.sync(() => onUpdate(batch)))),
+        transport.updates.pipe(
+          Stream.runForEach((batch) =>
+            Effect.sync(() => {
+              const updates = (batch as { updates?: readonly { type?: string; message?: TelegramMessage }[] })?.updates;
+              if (Array.isArray(updates)) {
+                for (const update of updates) {
+                  if (update?.type === 'new-message' && update.message?.peerId && update.message.id) {
+                    noteLatestPeerMessage(update.message.peerId, update.message.id);
+                  } else if (update?.type === 'edit-message' && update.message?.peerId && update.message.id) {
+                    invalidateMessageMediaCaches(update.message.peerId, update.message.id);
+                    rememberVerifiedMedia([update.message]);
+                  }
+                }
+              }
+              onUpdate(batch);
+            }),
+          ),
+        ),
         { signal },
       ),
     async logout() {

@@ -75443,6 +75443,40 @@ export const RAW_TL_DESCRIPTORS: readonly TlDescriptor[] = [
     ],
   },
   {
+    id: 1467271796,
+    name: 'stories.getStoriesByID',
+    typeName: 'stories.GetStoriesByID',
+    kind: 'method',
+    result: {
+      kind: 'object',
+      name: 'stories.Stories',
+      bare: false,
+    },
+    fields: [
+      {
+        name: 'peer',
+        wireName: 'peer',
+        type: {
+          kind: 'object',
+          name: 'InputPeer',
+          bare: false,
+        },
+      },
+      {
+        name: 'id',
+        wireName: 'id',
+        type: {
+          kind: 'vector',
+          item: {
+            kind: 'primitive',
+            name: 'int',
+          },
+          bare: false,
+        },
+      },
+    ],
+  },
+  {
     id: 3404105576,
     name: 'stories.peerStories',
     typeName: 'stories.PeerStories',

@@ -1,6 +1,7 @@
 import { Effect } from 'effect';
 import { randomBytes } from 'node:crypto';
 import type {
+  TelegramMessage,
   TelegramTransport,
   TelegramPeer,
   TelegramSticker,
@@ -15,6 +16,7 @@ export function nativeTools(
   peer: (id: string) => Promise<TelegramPeer>,
   remember: (p: TelegramPeer) => void,
   requireAccount: () => void,
+  rememberMessages?: (messages: readonly TelegramMessage[]) => void,
 ) {
   const stickers = new Map<string, TelegramSticker>();
   function item(s: TelegramSticker) {
@@ -317,6 +319,7 @@ export function nativeTools(
                   }),
                 );
           if (r.nextOffset?.peer) remember(r.nextOffset.peer);
+          rememberMessages?.(r.messages);
           return {
             messages: r.messages,
             hasMore: r.hasMore,

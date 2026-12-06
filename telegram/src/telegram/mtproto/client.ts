@@ -1,5 +1,16 @@
 import { SecureRandom, Digest, Kdf } from 'effect/crypto';
-import { Context, Effect, Layer, PubSub, RcMap, Ref, Schedule, Schema, Stream } from 'effect';
+import {
+  Context,
+  Effect,
+  Layer,
+  PubSub,
+  RcMap,
+  Ref,
+  Schedule,
+  Schema,
+  Semaphore,
+  Stream,
+} from 'effect';
 
 import * as Socket from 'effect/socket/Socket';
 
@@ -323,11 +334,15 @@ const keyParts = (key: SenderKey) => {
 export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
   options: CreateMtprotoClientOptions,
 ) {
-  const crypto = yield* Effect.context<SecureRandom.SecureRandom | Digest.Digest | Kdf.Kdf>();
+  const secureRandom = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
+  const kdf = yield* Kdf.Kdf;
   const webSocket = yield* Socket.WebSocketConstructor;
   const provideDependencies = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
-      Effect.provideContext(crypto),
+      Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.provideService(Kdf.Kdf, kdf),
       Effect.provideService(Socket.WebSocketConstructor, webSocket),
     );
   const configuration = {
@@ -382,6 +397,37 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
     );
 
   let senders!: RcMap.RcMap<SenderKey, MtprotoSender, MtprotoError>;
+  const activeSenders = new Map<SenderKey, MtprotoSender>();
+  const senderLocks = new Map<SenderKey, Semaphore.Semaphore>();
+  const lockFor = (key: SenderKey) => {
+    let lock = senderLocks.get(key);
+    if (!lock) {
+      lock = Semaphore.makeUnsafe(1);
+      senderLocks.set(key, lock);
+    }
+    return lock;
+  };
+  const acquireSender = (key: SenderKey) =>
+    lockFor(key).withPermits(1)(
+      RcMap.get(senders, key).pipe(Effect.tapError(() => RcMap.invalidate(senders, key))),
+    );
+  const replaceSender = (key: SenderKey, failedSender?: MtprotoSender) =>
+    lockFor(key).withPermits(1)(
+      Effect.gen(function* () {
+        const current = activeSenders.get(key);
+        if (failedSender !== undefined && current !== failedSender) {
+          return;
+        }
+        if (current !== undefined) {
+          activeSenders.delete(key);
+          if (current.close) {
+            yield* current.close;
+          }
+        }
+        yield* RcMap.invalidate(senders, key);
+      }),
+    );
+
   const makeSender = Effect.fn('mtproto.client.sender')(function* (key: SenderKey) {
     const { purpose, dcId } = keyParts(key);
     const snapshot = yield* session.snapshot;
@@ -403,12 +449,26 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
         unresolvedConnection
           .packets(outgoing)
           .pipe(
-            Stream.provideContext(crypto),
+            Stream.provideService(SecureRandom.SecureRandom, secureRandom),
+            Stream.provideService(Digest.Digest, digest),
+            Stream.provideService(Kdf.Kdf, kdf),
             Stream.provideService(Socket.WebSocketConstructor, webSocket),
           ),
     };
-    const invalidateKey = () =>
-      storedKey ? session.invalidateAuthKey(dcId, storedKey) : Effect.void;
+    const invalidateKey = (reason: string) =>
+      storedKey
+        ? session.snapshot.pipe(
+            Effect.flatMap((current) => {
+              if (purpose === 'api' || dcId !== current.mainDcId) {
+                console.warn(
+                  `[mtproto] invalidating auth key for ${purpose}:${dcId} (mainDcId=${current.mainDcId}, reason=${reason})`,
+                );
+                return session.invalidateAuthKey(dcId, storedKey!);
+              }
+              return Effect.void;
+            }),
+          )
+        : Effect.void;
     const rawSender = yield* provideDependencies(
       createMtprotoSender({
         purpose,
@@ -427,7 +487,7 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
           storedKey = authorization.authKey.bytes;
           return session.setAuthKey(dcId, storedKey);
         },
-        onAuthKeyInvalidated: invalidateKey,
+        onAuthKeyInvalidated: () => invalidateKey('transport_-404'),
         ...(options.now ? { now: options.now } : {}),
         reconnect: { retries: configuration.connectionRetries },
       }),
@@ -439,10 +499,22 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
           .invoke<Result>(request)
           .pipe(
             Effect.tapError((error) =>
-              rpcErrorMessage(error) === 'AUTH_KEY_DUPLICATED' ? invalidateKey() : Effect.void,
+              rpcErrorMessage(error) === 'AUTH_KEY_DUPLICATED'
+                ? invalidateKey('AUTH_KEY_DUPLICATED')
+                : Effect.void,
             ),
           ),
     };
+    yield* Effect.addFinalizer(() =>
+      Effect.gen(function* () {
+        if (activeSenders.get(key) === sender) {
+          activeSenders.delete(key);
+        }
+        if (rawSender.close) {
+          yield* rawSender.close;
+        }
+      }),
+    );
     yield* sender.events.pipe(
       Stream.runForEach((event) =>
         session.snapshot.pipe(
@@ -459,9 +531,12 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
       Effect.forkScoped({ startImmediately: true }),
     );
     if (purpose === 'media' && dcId !== snapshot.mainDcId) {
-      const source = yield* RcMap.get(senders, keyFor('api', snapshot.mainDcId));
-      const exported = (yield* source.invoke(
-        createTl('auth.exportAuthorization', { dcId }),
+      const exported = (yield* Effect.scoped(
+        acquireSender(keyFor('api', snapshot.mainDcId)).pipe(
+          Effect.flatMap((source) =>
+            source.invoke(createTl('auth.exportAuthorization', { dcId })),
+          ),
+        ),
       )) as TlObject;
       yield* initialize(
         sender,
@@ -473,6 +548,7 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
     } else {
       yield* initialize(sender, createTl('help.getConfig'));
     }
+    activeSenders.set(key, sender);
     return sender;
   });
   senders = yield* RcMap.make({
@@ -483,20 +559,23 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
     idleTimeToLive: Infinity,
   });
 
-  const sender = (key: SenderKey) => RcMap.get(senders, key);
+  const sender = (key: SenderKey) => acquireSender(key);
   const withSenderRetry = <Result>(
     initialKey: SenderKey,
     operation: (target: MtprotoSender) => Effect.Effect<Result, MtprotoError>,
   ): Effect.Effect<Result, MtprotoError> =>
     Effect.gen(function* () {
       const currentKey = yield* Ref.make(initialKey);
-      const execute = Effect.suspend(() =>
-        Effect.gen(function* () {
+      const execute = Effect.suspend(() => {
+        let usedSender: MtprotoSender | undefined;
+        return Effect.gen(function* () {
           const key = yield* Ref.get(currentKey);
           return yield* Effect.scoped(
             sender(key).pipe(
-              Effect.tapError(() => RcMap.invalidate(senders, key)),
-              Effect.flatMap(operation),
+              Effect.flatMap((target) => {
+                usedSender = target;
+                return operation(target);
+              }),
             ),
           );
         }).pipe(
@@ -504,13 +583,27 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
             Effect.gen(function* () {
               const key = yield* Ref.get(currentKey);
               const { purpose, dcId } = keyParts(key);
+              if (
+                error.kind === 'cancelled' &&
+                usedSender !== undefined &&
+                activeSenders.get(key) !== usedSender
+              ) {
+                return yield* Effect.fail(retryRequest(error, 0));
+              }
               const moved = migration(error);
               if (moved) {
+                const snapshot = yield* session.snapshot;
                 if (moved.kind === 'FILE') {
-                  yield* Ref.set(currentKey, keyFor('media', moved.dcId));
+                  yield* Ref.set(
+                    currentKey,
+                    keyFor(moved.dcId === snapshot.mainDcId ? 'api' : 'media', moved.dcId),
+                  );
                 } else {
-                  const snapshot = yield* session.snapshot;
+                  const previousMainDcId = snapshot.mainDcId;
                   yield* session.setMainDc(moved.dcId, snapshot.isTest === true);
+                  if (previousMainDcId !== moved.dcId) {
+                    yield* replaceSender(keyFor('api', previousMainDcId));
+                  }
                   yield* Ref.set(currentKey, keyFor('api', moved.dcId));
                 }
                 return yield* Effect.fail(retryRequest(error, 0));
@@ -531,14 +624,18 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
                   rpcMessage === 'SESSION_EXPIRED' ||
                   rpcMessage === 'AUTH_KEY_UNREGISTERED');
               if (rpcMessage === 'AUTH_KEY_DUPLICATED') {
-                yield* RcMap.invalidate(senders, key);
+                if (usedSender !== undefined) {
+                  yield* replaceSender(key, usedSender);
+                }
                 return yield* Effect.fail(retryRequest(error, 0));
               }
               if (forgottenAuthKey || expiredMediaSession) {
                 if (dcId !== (yield* session.snapshot).mainDcId) {
                   yield* session.setAuthKey(dcId, undefined);
                 }
-                yield* RcMap.invalidate(senders, key);
+                if (usedSender !== undefined) {
+                  yield* replaceSender(key, usedSender);
+                }
                 return yield* Effect.fail(retryRequest(error, 0));
               }
               const waitSeconds = floodWait(error);
@@ -554,8 +651,8 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
               return yield* Effect.fail(error);
             }),
           ),
-        ),
-      );
+        );
+      });
       return yield* execute.pipe(
         Effect.retry({
           schedule: Schedule.recurs(configuration.requestRetries).pipe(
@@ -578,13 +675,24 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
       if (request._ === 'auth.logOut') yield* session.delete;
       return result;
     });
+  const fileSenderKey = (dcId: number) =>
+    session.snapshot.pipe(
+      Effect.map((snapshot) => keyFor(dcId === snapshot.mainDcId ? 'api' : 'media', dcId)),
+    );
   const invokeOnDc: FileRpc['invokeOnDc'] = <Result>(dcId: number, request: TlObject) =>
-    invokeWithRetry<Result>(keyFor('media', dcId), request);
+    fileSenderKey(dcId).pipe(Effect.flatMap((key) => invokeWithRetry<Result>(key, request)));
   const fileRpc: FileRpc = {
     currentDcId: session.snapshot.pipe(Effect.map((snapshot) => snapshot.mainDcId)),
     randomBytes: (length) => provideDependencies(randomBytes(length)),
     invokeOnDc,
-    recoverDc: (dcId) => RcMap.invalidate(senders, keyFor('media', dcId)),
+    // Never tear down the main API sender on a file transfer timeout; only
+    // dedicated auxiliary media senders should be recycled on file errors.
+    recoverDc: (dcId) =>
+      fileSenderKey(dcId).pipe(
+        Effect.flatMap((key) =>
+          keyParts(key).purpose === 'media' ? replaceSender(key) : Effect.void,
+        ),
+      ),
   };
 
   const client: MtprotoClient = {
@@ -601,7 +709,11 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
       Effect.gen(function* () {
         yield* endpoint(dcId);
         const snapshot = yield* session.snapshot;
+        const previousMainDcId = snapshot.mainDcId;
         yield* session.setMainDc(dcId, snapshot.isTest === true);
+        if (previousMainDcId !== dcId) {
+          yield* replaceSender(keyFor('api', previousMainDcId));
+        }
         yield* Effect.scoped(sender(keyFor('api', dcId)));
       }).pipe(Effect.asVoid),
     getMe: invoke(Api.users.GetUsers({ id: [Api.InputUserSelf({})] })).pipe(

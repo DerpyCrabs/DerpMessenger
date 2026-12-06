@@ -14,6 +14,7 @@ export function describeMessageContent(
   const mappedRichBlocks = mapped.richMessage?.blocks.length ?? 0;
   const hasContent = Boolean(
     mapped.widget ||
+    mapped.story ||
     mapped.text ||
     mapped.media ||
     mapped.contact ||
@@ -43,6 +44,7 @@ export function describeMessageContent(
         : source.media &&
             source.media._ !== 'messageMediaEmpty' &&
             !mapped.widget &&
+            !mapped.story &&
             !mapped.media &&
             !mapped.contact &&
             !mapped.poll &&

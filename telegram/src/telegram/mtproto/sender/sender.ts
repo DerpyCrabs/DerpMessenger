@@ -24,6 +24,7 @@ const RPC_ERROR_ID = 0x2144ca19;
 const MSG_COPY_ID = 0xe06046b2;
 const MSGS_ACK_ID = 0x62d6b459;
 const NEW_SESSION_CREATED_ID = 0x9ec20908;
+const GET_FUTURE_SALTS_ID = 0xb921bd04;
 const MAX_CONTAINER_MESSAGES = 1_024;
 const DEFAULT_RECEIVE_QUEUE_CAPACITY = 256;
 const MAX_OUTGOING_CONTAINER_MESSAGES = 100;
@@ -33,9 +34,12 @@ const MAX_GZIP_NESTING = 16;
 const MAX_MESSAGE_COPY_NESTING = 16;
 const MAX_ACK_IDS = 8_192;
 const MAX_INCOMING_MESSAGE_HISTORY = 1_000;
-const PING_INTERVAL_MS = 3_000;
-const PING_TIMEOUT_MS = 5_000;
-const PING_DISCONNECT_SECONDS = 60;
+const DEFAULT_PING_INTERVAL_MS = 15_000;
+const DEFAULT_PING_TIMEOUT_MS = 15_000;
+const PING_DISCONNECT_SECONDS = 75;
+const DEFAULT_RECONNECT_DELAY_MS = 1_000;
+const FUTURE_SALTS_COUNT = 64;
+const FUTURE_SALTS_REFRESH_MARGIN_SECONDS = 45 * 60;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const SEQUENTIAL_REQUESTS = new Set([
   'messages.sendMessage',
@@ -171,14 +175,28 @@ function senderError(error: unknown): MtprotoError {
 export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
   options: MtprotoSenderOptions,
 ) {
-  const crypto = yield* Effect.context<SecureRandom.SecureRandom | Digest.Digest | Kdf.Kdf>();
+  const secureRandom = yield* SecureRandom.SecureRandom;
+  const digest = yield* Digest.Digest;
+  const kdf = yield* Kdf.Kdf;
   const runCrypto = <A, E>(
     effect: Effect.Effect<A, E, SecureRandom.SecureRandom | Digest.Digest | Kdf.Kdf>,
-  ) => effect.pipe(Effect.provideContext(crypto));
+  ) =>
+    effect.pipe(
+      Effect.provideService(SecureRandom.SecureRandom, secureRandom),
+      Effect.provideService(Digest.Digest, digest),
+      Effect.provideService(Kdf.Kdf, kdf),
+    );
   const requestTimeoutMs = Math.trunc(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
   if (requestTimeoutMs <= 0) {
     return yield* Effect.fail(
       createMtprotoError('configuration', 'Telegram request timeout must be positive.'),
+    );
+  }
+  const pingIntervalMs = Math.trunc(options.ping?.intervalMs ?? DEFAULT_PING_INTERVAL_MS);
+  const pingTimeoutMs = Math.trunc(options.ping?.timeoutMs ?? DEFAULT_PING_TIMEOUT_MS);
+  if (pingIntervalMs <= 0 || pingTimeoutMs <= 0) {
+    return yield* Effect.fail(
+      createMtprotoError('configuration', 'Telegram ping intervals must be positive.'),
     );
   }
   const receiveQueueCapacity = Math.trunc(
@@ -306,6 +324,14 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
     });
   });
 
+  const encodeRequest = (value: TlObject) =>
+    value._ === 'get_future_salts'
+      ? concatBytes(
+          writeUint32Le(GET_FUTURE_SALTS_ID),
+          writeInt32Le(field<number>(value, 'num', 'num') ?? FUTURE_SALTS_COUNT),
+        )
+      : options.codec.encode(value);
+
   const drain = Effect.fn('mtproto.sender.drain')(function* () {
     if (!connected || !encryptedState) return;
     yield* flushAcks();
@@ -320,7 +346,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
           continue;
         }
         const encoded = yield* Effect.try({
-          try: () => options.codec.encode(candidate.request),
+          try: () => encodeRequest(candidate.request),
           catch: senderError,
         }).pipe(Effect.result);
         if (Result.isFailure(encoded)) {
@@ -361,7 +387,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
                 request.dependencyMessageId = previousSequentialMessageId;
               }
             }
-            const body = gzipBody(options.codec.encode(value));
+            const body = gzipBody(encodeRequest(value));
             const message = activeState.prepare(body, request.expectResponse);
             request.messageId = message.messageId;
             request.sequenceNumber = message.sequenceNumber;
@@ -1289,11 +1315,48 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         connected = true;
         yield* publishConnectionState(true);
         scheduleFlush();
+        let futureSaltsInFlight = false;
+        const refreshFutureSaltsIfNeeded = () => {
+          if (futureSaltsInFlight || !connected || !encryptedState) return Effect.void;
+          const serverTime = Math.floor((options.now ?? Date.now)() / 1_000) + timeOffset;
+          if (encryptedState.saltValidUntil() - serverTime >= FUTURE_SALTS_REFRESH_MARGIN_SECONDS) {
+            return Effect.void;
+          }
+          futureSaltsInFlight = true;
+          return invoke({ _: 'get_future_salts', num: FUTURE_SALTS_COUNT }).pipe(
+            Effect.ignore,
+            Effect.ensuring(
+              Effect.sync(() => {
+                futureSaltsInFlight = false;
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+            Effect.asVoid,
+          );
+        };
+        const runPing = Effect.gen(function* () {
+          if (!connected) return;
+          const pingId = bytesToBigInt(yield* runCrypto(randomBytes(8)), {
+            littleEndian: true,
+            signed: true,
+          });
+          yield* invoke({
+            _: 'ping_delay_disconnect',
+            pingId,
+            disconnectDelay: PING_DISCONNECT_SECONDS,
+          }).pipe(
+            Effect.timeoutOrElse({
+              duration: pingTimeoutMs,
+              orElse: () => Effect.fail(createMtprotoError('transport', 'Telegram ping timed out.')),
+            }),
+          );
+          yield* refreshFutureSaltsIfNeeded();
+        }).pipe(Effect.delay(pingIntervalMs), Effect.forever);
         // A WebSocket can stay open after its route has stopped delivering
         // packets. A missed pong must close this attempt and restart it.
         return yield* options.purpose === 'media'
           ? receiverCompletion
-          : Effect.raceFirst(receiverCompletion, ping);
+          : Effect.raceFirst(receiverCompletion, runPing);
       }),
     );
 
@@ -1307,7 +1370,10 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
       if (terminalError !== undefined || reconnectFailures >= (options.reconnect?.retries ?? 5)) {
         return yield* Effect.fail(result.failure);
       }
-      const delay = Math.min(10_000, (options.reconnect?.delayMs ?? 250) * 2 ** reconnectFailures);
+      const delay = Math.min(
+        10_000,
+        (options.reconnect?.delayMs ?? DEFAULT_RECONNECT_DELAY_MS) * 2 ** reconnectFailures,
+      );
       reconnectFailures += 1;
       yield* Effect.sleep(delay);
     }
@@ -1347,29 +1413,23 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
       ) as Effect.Effect<Result, MtprotoError>;
     });
 
-  const ping = Effect.gen(function* () {
-    if (!connected) return;
-    const pingId = bytesToBigInt(yield* runCrypto(randomBytes(8)), {
-      littleEndian: true,
-      signed: true,
-    });
-    yield* invoke({
-      _: 'ping_delay_disconnect',
-      pingId,
-      disconnectDelay: PING_DISCONNECT_SECONDS,
-    }).pipe(
-      Effect.timeoutOrElse({
-        duration: PING_TIMEOUT_MS,
-        orElse: () => Effect.fail(createMtprotoError('transport', 'Telegram ping timed out.')),
-      }),
-    );
-  }).pipe(Effect.delay(PING_INTERVAL_MS), Effect.forever);
-
-  yield* supervisor.pipe(Effect.forkScoped({ startImmediately: true }));
+  const supervisorFiber = yield* supervisor.pipe(Effect.forkScoped({ startImmediately: true }));
   yield* Stream.fromQueue(flushSignals).pipe(
     Stream.runForEach(() => drain()),
     Effect.forkScoped({ startImmediately: true }),
   );
+
+  const close = Effect.gen(function* () {
+    const error = createMtprotoError('cancelled', 'Telegram sender was closed.');
+    if (terminalError === undefined) terminalError = error;
+    for (const request of new Set([...pendingByMessageId.values(), ...waiting])) {
+      yield* settle(request, { error });
+    }
+    waiting.length = 0;
+    pendingByMessageId.clear();
+    requestsByContainerId.clear();
+    yield* Fiber.interrupt(supervisorFiber);
+  });
 
   yield* SubscriptionRef.changes(connectedState).pipe(
     Stream.filter(Boolean),
@@ -1384,5 +1444,6 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
     connected: SubscriptionRef.get(connectedState),
     invoke,
     events: eventHub.events,
+    close,
   } satisfies MtprotoSender;
 });

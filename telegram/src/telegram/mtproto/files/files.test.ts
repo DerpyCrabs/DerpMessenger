@@ -129,6 +129,36 @@ describe('Telegram file transfers', () => {
       }),
     ));
 
+  it('aligns unaligned range requests down to valid MTProto boundaries and slices exact bytes', () =>
+    run(
+      Effect.gen(function* () {
+        const requests: Array<{ offset: bigint; limit: number }> = [];
+        const fileLength = 300 * 1_024;
+        const backing = new Uint8Array(fileLength);
+        for (let i = 0; i < fileLength; i++) backing[i] = i % 251;
+        const rpc = rpcDouble((_dcId, request) =>
+          Effect.sync(() => {
+            const offset = Number(request.offset);
+            const limit = Number(request.limit);
+            requests.push({ offset: request.offset as bigint, limit });
+            return { _: 'upload.file', bytes: backing.subarray(offset, offset + limit) };
+          }),
+        );
+        const start = 133_514; // unaligned!
+        const end = 299_999;   // spans across 128 KiB / 256 KiB boundaries
+        const result = yield* downloadFile(
+          rpc,
+          { _: 'inputDocumentFileLocation' },
+          { dcId: 2, fileSize: fileLength, start, end, workers: 4 },
+        );
+        expect(result).toEqual(backing.subarray(start, end + 1));
+        for (const req of requests) {
+          expect(Number(req.offset) % req.limit).toBe(0);
+          expect((1_048_576 % req.limit)).toBe(0);
+        }
+      }),
+    ));
+
   it('interrupts in-flight transfers through the Effect scope', () =>
     run(
       Effect.gen(function* () {
