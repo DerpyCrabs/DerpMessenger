@@ -20,6 +20,7 @@ const providePlatform = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.provideService(SecureRandom.SecureRandom, testCrypto),
     Effect.provide(Digest.layerWebCrypto),
+    Effect.provide(Kdf.layerWebCrypto),
     Effect.provideService(Socket.WebSocketConstructor, unusedSocket),
   ) as Effect.Effect<
     A,
@@ -3480,4 +3481,100 @@ it('hydrates forwarded messageMediaStory via stories.getStoriesByID and marks de
     expired: true,
   });
   expect(expired?.contentDiagnostic?.outcome).toBe('mapped');
+});
+
+it('hydrates unresolved forwardedFrom peer IDs from UpdateShortMessage via messages.getMessages', async () => {
+  const eventsHub = await Effect.runPromise(PubSub.unbounded<MtprotoClientEvent>());
+  const invoke = vi.fn((request: { _: string; id?: Array<{ id?: number }> }) => {
+    if (request._ === 'messages.getMessages') {
+      return Effect.succeed(
+        createTl('messages.messages', {
+          messages: [
+            createTl('message', {
+              id: 1330855,
+              peerId: createTl('peerUser', { userId: 6070615n }),
+              fromId: createTl('peerUser', { userId: 6070615n }),
+              date: 1_700_000_000,
+              message: 'forwarded text',
+              fwdFrom: createTl('messageFwdHeader', {
+                fromId: createTl('peerUser', { userId: 420410409n }),
+                date: 1_699_999_000,
+              }),
+            }),
+          ],
+          chats: [],
+          users: [
+            createTl('user', { id: 6070615n, firstName: 'Konstantin', accessHash: 1n }),
+            createTl('user', {
+              id: 420410409n,
+              firstName: 'Alexey',
+              lastName: 'Petrov',
+              accessHash: 2n,
+            }),
+          ],
+        }),
+      );
+    }
+    return Effect.die(new Error(`Unexpected request: ${JSON.stringify(request)}`));
+  });
+
+  const received = await Effect.runPromise(
+    withTransport(
+      (target) =>
+        Effect.gen(function* () {
+          const batches: Array<import('../types').TransportUpdateBatch> = [];
+          const fiber = yield* target.updates.pipe(
+            Stream.runForEach((batch) =>
+              Effect.sync(() => {
+                batches.push(batch);
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          yield* target.connect({ apiId: 1, apiHash: 'test' });
+          yield* PubSub.publish(
+            eventsHub,
+            updateEvent(
+              createTl('updateShortMessage', {
+                id: 1330855,
+                userId: 6070615n,
+                message: 'forwarded text',
+                pts: 10,
+                ptsCount: 1,
+                date: 1_700_000_000,
+                fwdFrom: createTl('messageFwdHeader', {
+                  fromId: createTl('peerUser', { userId: 420410409n }),
+                  date: 1_699_999_000,
+                }),
+              }),
+            ),
+          );
+          yield* Effect.promise(() =>
+            vi.waitFor(() => {
+              expect(batches.length).toBeGreaterThanOrEqual(2);
+            }),
+          );
+          yield* Fiber.interrupt(fiber);
+          return batches;
+        }),
+      () =>
+        Effect.succeed(
+          clientDouble({
+            invoke: invoke as unknown as MtprotoClient['invoke'],
+            events: Stream.fromPubSub(eventsHub),
+          }),
+        ),
+    ),
+  );
+
+  const hydrated = received
+    .flatMap((b) => b.updates)
+    .find((u) => u.type === 'edit-message' && u.message.id === 1330855);
+  expect(hydrated?.type).toBe('edit-message');
+  if (hydrated?.type === 'edit-message') {
+    expect(hydrated.message.forwardedFrom).toMatchObject({
+      name: 'Alexey Petrov',
+      peerId: 'u:420410409',
+    });
+  }
 });

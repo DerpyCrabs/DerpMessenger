@@ -246,6 +246,19 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     }
     const batch = mapUpdateEnvelope(raw);
     const unhydratedStories = extractUnhydratedStoryMessages(raw);
+    const unresolvedForwardMessages = batch.updates.flatMap((update) => {
+      if (update.type !== 'new-message' && update.type !== 'edit-message') return [];
+      const fwd = update.message.forwardedFrom;
+      if (
+        !fwd ||
+        !fwd.peerId ||
+        (fwd.name !== fwd.peerId && !/^[ugc]:\d+$/u.test(fwd.name)) ||
+        update.message.peerId.startsWith('c:')
+      ) {
+        return [];
+      }
+      return [{ id: update.message.id, peerId: update.message.peerId }];
+    });
     const publishBatch =
       batch.updates.length === 0 &&
       batch.date === undefined &&
@@ -253,27 +266,63 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       batch.seqStart === undefined
         ? Effect.void
         : PubSub.publish(updateHub, batch).pipe(Effect.asVoid);
-    if (unhydratedStories.length === 0) return publishBatch;
-    const taskKey = `stories:${unhydratedStories.map((m) => `${toPeerId(m.peerId) ?? ''}:${m.id}`).join(',')}`;
+    if (unhydratedStories.length === 0 && unresolvedForwardMessages.length === 0) return publishBatch;
     return Effect.gen(function* () {
       yield* publishBatch;
-      yield* FiberMap.run(
-        clientTasks,
-        taskKey,
-        Effect.gen(function* () {
-          yield* ensureStories(unhydratedStories);
-          const refreshed: TransportUpdate[] = [];
-          for (const rawMsg of unhydratedStories) {
-            const hydrated = mapMessage(rawMsg);
-            if (hydrated) {
-              refreshed.push({ type: 'edit-message', pts: 0, ptsCount: 0, message: hydrated });
+      if (unhydratedStories.length > 0) {
+        const taskKey = `stories:${unhydratedStories.map((m) => `${toPeerId(m.peerId) ?? ''}:${m.id}`).join(',')}`;
+        yield* FiberMap.run(
+          clientTasks,
+          taskKey,
+          Effect.gen(function* () {
+            yield* ensureStories(unhydratedStories);
+            const refreshed: TransportUpdate[] = [];
+            for (const rawMsg of unhydratedStories) {
+              const hydrated = mapMessage(rawMsg);
+              if (hydrated) {
+                refreshed.push({ type: 'edit-message', pts: 0, ptsCount: 0, message: hydrated });
+              }
             }
-          }
-          if (refreshed.length > 0) {
-            yield* PubSub.publish(updateHub, { updates: refreshed });
-          }
-        }).pipe(Effect.ignore),
-      ).pipe(Effect.asVoid);
+            if (refreshed.length > 0) {
+              yield* PubSub.publish(updateHub, { updates: refreshed });
+            }
+          }).pipe(Effect.ignore),
+        ).pipe(Effect.asVoid);
+      }
+      if (unresolvedForwardMessages.length > 0) {
+        const taskKey = `fwd:${unresolvedForwardMessages.map((m) => `${m.peerId}:${m.id}`).join(',')}`;
+        yield* FiberMap.run(
+          clientTasks,
+          taskKey,
+          Effect.gen(function* () {
+            const client = yield* getClient;
+            const result = yield* client.invoke(
+              Api.messages.GetMessages({
+                id: unresolvedForwardMessages.map(({ id }) => Api.InputMessageID({ id })),
+              }),
+            );
+            if (Api.messages.MessagesNotModified.is(result)) return;
+            rememberEntities(result.users, result.chats);
+            const refreshed: TransportUpdate[] = [];
+            for (const rawMsg of result.messages) {
+              const hydrated = mapMessage(rawMsg);
+              if (
+                hydrated &&
+                unresolvedForwardMessages.some(
+                  (target) => target.id === hydrated.id && target.peerId === hydrated.peerId,
+                ) &&
+                hydrated.forwardedFrom &&
+                hydrated.forwardedFrom.name !== hydrated.forwardedFrom.peerId
+              ) {
+                refreshed.push({ type: 'edit-message', pts: 0, ptsCount: 0, message: hydrated });
+              }
+            }
+            if (refreshed.length > 0) {
+              yield* PubSub.publish(updateHub, { updates: refreshed });
+            }
+          }).pipe(Effect.ignore),
+        ).pipe(Effect.asVoid);
+      }
     });
   };
   const connect = (credentials: TelegramCredentials) =>
@@ -5871,7 +5920,11 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
   }
   function entityTitle(entity: Tl.TypeUser | Tl.TypeChat | undefined) {
     if (Api.User.is(entity)) {
-      return [entity.firstName, entity.lastName].filter(Boolean).join(' ') || entityUsername(entity) || '';
+      return (
+        [entity.firstName, entity.lastName].filter(Boolean).join(' ') ||
+        entityUsername(entity) ||
+        (entity.deleted ? 'Deleted Account' : '')
+      );
     }
     if (entity && 'title' in entity) return entity.title;
     return '';

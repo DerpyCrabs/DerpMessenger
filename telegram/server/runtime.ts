@@ -423,6 +423,9 @@ export async function openTelegramAccount(
       }
     }
   }
+  function hasUnresolvedPeerName(name: string | undefined, peerId: string | undefined): boolean {
+    return Boolean(name && (name === peerId || /^[ugc]:\d+$/u.test(name)));
+  }
   function hasUnmappedRichMedia(message: TelegramMessage): boolean {
     if (
       (message.contentDiagnostic?.outcome === 'unmapped-media' &&
@@ -432,7 +435,9 @@ export async function openTelegramAccount(
         message.story?.authorHasAvatar &&
           message.story.authorPeerId &&
           !peerById.get(message.story.authorPeerId),
-      )
+      ) ||
+      hasUnresolvedPeerName(message.forwardedFrom?.name, message.forwardedFrom?.peerId) ||
+      hasUnresolvedPeerName(message.story?.forwardedFrom?.name, message.story?.forwardedFrom?.peerId)
     ) {
       return true;
     }
