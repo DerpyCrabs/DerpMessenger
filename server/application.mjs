@@ -7,6 +7,7 @@ import { apiHandler } from "./http.mjs";
 import { telegramAccounts } from "./telegram-accounts.mjs";
 import { serverConfig } from "./config.mjs";
 import { createLogger } from "./logger.mjs";
+import { createVideoTranscoder } from "./video-transcode.mjs";
 
 export async function createApplication(config = serverConfig(), dependencies = {}) {
   const ownsLogger = !dependencies.logger;
@@ -25,7 +26,10 @@ export async function createApplication(config = serverConfig(), dependencies = 
     dependencies.telegram ??
     telegramAccounts(store, config.directory, (...args) => workspace.publish(...args),dependencies.openTelegram,{invalidate:id=>workspace.invalidateAccount(id)});
   const workspace = createWorkspace(store, { ...config, telegram, logger, ...dependencies });
-  const options = { ...config, telegram, logger };
+  const videoTranscoder =
+    dependencies.videoTranscoder ??
+    createVideoTranscoder({ directory: config.directory, logger });
+  const options = { ...config, telegram, logger, videoTranscoder };
   const api = apiHandler(workspace, options);
   const local = apiHandler(workspace, { ...options, localSocket: true });
   const socket = createServer(
@@ -90,6 +94,7 @@ export async function createApplication(config = serverConfig(), dependencies = 
         lifecycleLog.info("application.close");
         socket.closeAllConnections();
         await new Promise((resolve) => socket.close(resolve));
+        await videoTranscoder.close?.();
         await telegram.close?.();
         await workspace.close();
         store.close();

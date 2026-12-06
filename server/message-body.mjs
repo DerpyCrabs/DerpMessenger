@@ -27,8 +27,10 @@ export const validateMentionRanges = Schema.makeFilter(body => {
 });
 
 const content = { text: messageText, mentions };
+const editContent = { text: Schema.String.check(Schema.isMaxLength(65536)), mentions };
 const id = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_-]{1,128}$/));
 const threadId = Schema.optionalKey(Schema.NonEmptyString);
+const quoteMessageId = Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(256)));
 function decodeMessage(fields) {
   const decode = Schema.decodeUnknownSync(Schema.Struct(fields).check(validateMentionRanges), { onExcessProperty: "error" });
   return input => {
@@ -36,6 +38,6 @@ function decodeMessage(fields) {
     return body.mentions?.length ? body : { ...body, text: body.text.trim() };
   };
 }
-export const editBody = decodeMessage(content);
-export const sendBody = decodeMessage({ ...content, id: Schema.optionalKey(id), threadId });
-export const queueBody = decodeMessage({ ...content, id, threadId });
+export const editBody = decodeMessage(editContent);
+export const sendBody = decodeMessage({ ...content, id: Schema.optionalKey(id), threadId, quoteMessageId });
+export const queueBody = decodeMessage({ ...content, id, threadId, quoteMessageId });

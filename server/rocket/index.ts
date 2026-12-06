@@ -140,6 +140,38 @@ export interface RocketLogger {
   warn?(event: string, fields?: Record<string, unknown>): void;
   error?(event: string, fields?: Record<string, unknown>): void;
 }
+function errorCause(err: unknown): Record<string, unknown> | undefined {
+  if (!err || typeof err !== "object" || !("cause" in err)) return undefined;
+  const cause = (err as { cause?: unknown }).cause;
+  if (!cause || typeof cause !== "object") return cause ? { message: String(cause) } : undefined;
+  const record = cause as { name?: unknown; code?: unknown; message?: unknown; errno?: unknown };
+  return {
+    ...(record.name ? { name: String(record.name) } : {}),
+    ...(record.code ? { code: String(record.code) } : {}),
+    ...(record.errno ? { errno: record.errno } : {}),
+    ...(record.message ? { message: String(record.message) } : {}),
+  };
+}
+async function fetchAssetWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  redirect: RequestRedirect,
+  timeoutMs = 3_500,
+): Promise<Response> {
+  try {
+    return await fetch(url, {
+      headers,
+      redirect,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    return await fetch(url, {
+      headers: { ...headers, Connection: "close" },
+      redirect,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  }
+}
 async function request<T>(
   base: string,
   endpoint: string,
@@ -156,6 +188,7 @@ async function request<T>(
     if (value !== undefined) url.searchParams.set(key, String(value));
   }
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (transientAttempt > 0) headers.Connection = "close";
   if (body && !(body instanceof FormData)) headers["Content-Type"] = "application/json";
   if (session?.oauth) headers.Authorization = "Bearer " + session.authToken;
   else if (session) {
@@ -163,6 +196,9 @@ async function request<T>(
     headers["X-Auth-Token"] = session.authToken;
   }
   const canRetryGet = !body && transientAttempt < 1;
+  // Keep worst-case GET (5s + 0.2s + 6s = 11.2s) and POST (12s) strictly under
+  // the web client's 15s AbortSignal so retries finish before the browser aborts.
+  const timeoutMs = body ? 12_000 : transientAttempt === 0 ? 5_000 : 6_000;
   let response: Response;
   let result;
   try {
@@ -170,7 +206,7 @@ async function request<T>(
       method: body ? "POST" : "GET",
       headers,
       redirect: "manual",
-      signal: AbortSignal.timeout(body ? 15_000 : 8_000),
+      signal: AbortSignal.timeout(timeoutMs),
       body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     });
     const payload = await response.text();
@@ -182,14 +218,16 @@ async function request<T>(
       result = null;
     }
   } catch (err) {
+    const cause = errorCause(err);
     if (canRetryGet) {
-      const delayMs = transientAttempt === 0 ? 350 : 900;
+      const delayMs = 200;
       logger?.warn?.("api.retry_network", {
         endpoint,
         attempt: transientAttempt + 1,
         delayMs,
         ms: Date.now() - startedAt,
         error: err,
+        ...(cause ? { cause } : {}),
       });
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       return request<T>(base, endpoint, session, body, query, retryRateLimit, transientAttempt + 1, logger);
@@ -199,11 +237,12 @@ async function request<T>(
       method: body ? "POST" : "GET",
       ms: Date.now() - startedAt,
       error: err,
+      ...(cause ? { cause } : {}),
     });
     throw new RocketError(503, "unavailable", "Rocket.Chat is unavailable");
   }
   if (canRetryGet && (response.status === 502 || response.status === 503 || response.status === 504)) {
-    const delayMs = transientAttempt === 0 ? 350 : 900;
+    const delayMs = 200;
     logger?.warn?.("api.retry_status", {
       endpoint,
       status: response.status,
@@ -424,11 +463,7 @@ export class RocketClient {
         };
     let upstream: Response;
     try {
-      upstream = await fetch(url, {
-        headers,
-        redirect: "follow",
-        signal: AbortSignal.timeout(15_000),
-      });
+      upstream = await fetchAssetWithRetry(url, headers, "follow", 3_500);
     } catch {
       throw new RocketError(503, "avatar-unavailable", "Rocket.Chat avatar unavailable");
     }
@@ -450,6 +485,50 @@ export class RocketClient {
       headers: {
         "Content-Type": contentType,
         "Cache-Control": "private, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+        "Cross-Origin-Resource-Policy": "same-origin",
+      },
+    });
+  }
+  async customEmoji(name: string, extension: string): Promise<Response> {
+    const cleanExt = extension.replace(/^\.+/, "").trim();
+    if (!name.trim() || !cleanExt) {
+      throw new RocketError(400, "invalid-emoji", "Invalid custom emoji");
+    }
+    const url = this.baseUrl + "/emoji-custom/" + segment(name) + "." + segment(cleanExt);
+    const headers: Record<string, string> = this.session.oauth
+      ? { Authorization: "Bearer " + this.session.authToken }
+      : {
+          Cookie:
+            "rc_uid=" +
+            encodeURIComponent(this.session.userId) +
+            "; rc_token=" +
+            encodeURIComponent(this.session.authToken),
+        };
+    let upstream: Response;
+    try {
+      upstream = await fetchAssetWithRetry(url, headers, "follow", 3_500);
+    } catch {
+      throw new RocketError(503, "emoji-unavailable", "Rocket.Chat custom emoji unavailable");
+    }
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      throw new RocketError(
+        upstream.status >= 400 ? upstream.status : 404,
+        "emoji-not-found",
+        "Custom emoji not found",
+      );
+    }
+    const contentType = upstream.headers.get("Content-Type") || "";
+    if (!contentType.toLowerCase().startsWith("image/")) {
+      await upstream.body?.cancel();
+      throw new RocketError(404, "emoji-not-image", "Custom emoji is not an image");
+    }
+    return new Response(upstream.body, {
+      status: 200,
+      headers: {
+        "Content-Type": contentType,
+        "Cache-Control": "private, max-age=86400",
         "X-Content-Type-Options": "nosniff",
         "Cross-Origin-Resource-Policy": "same-origin",
       },
@@ -510,7 +589,33 @@ export class RocketClient {
       firstUnreadMessageId ? { firstUnreadMessage: { _id: firstUnreadMessageId } } : { roomId },
     );
   }
-  emojis(options: Page = {}) {
+  async emojis(options: Page = {}) {
+    if (options.count === undefined && options.offset === undefined) {
+      try {
+        const listed = await this.get<{
+          emojis?:
+            | {
+                update?: { _id: string; name: string; aliases?: string[]; extension: string }[];
+              }
+            | { _id: string; name: string; aliases?: string[]; extension: string }[];
+        }>("emoji-custom.list");
+        const items = Array.isArray(listed.emojis)
+          ? listed.emojis
+          : Array.isArray(listed.emojis?.update)
+            ? listed.emojis.update
+            : null;
+        if (items) {
+          return {
+            emojis: items,
+            total: items.length,
+            count: items.length,
+            offset: 0,
+          };
+        }
+      } catch {
+        /* Fall back to paginated emoji-custom.all below. */
+      }
+    }
     return this.get<{
       emojis: { _id: string; name: string; aliases?: string[]; extension: string }[];
       total: number;

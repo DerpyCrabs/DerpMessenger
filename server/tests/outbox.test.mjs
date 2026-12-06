@@ -59,7 +59,11 @@ test("permanent delivery failure remains visible and can be cancelled", async (t
   assert.equal(ws.outbox.list("a:1")[0].delivery, "failed");
   await ws.outbox.change("a:1", "one", false);
   assert.deepEqual(ws.outbox.list("a:1"), []);
-  assert.deepEqual(changes, Array.from({ length: 3 }, () => ({ kind: "outbox", chatId: "a:1" })));
+  assert.deepEqual(changes, [
+    { kind: "outbox", chatId: "a:1", requestId: "one", action: "enqueued", pendingCount: 1 },
+    { kind: "outbox", chatId: "a:1", requestId: "one", action: "failed", pendingCount: 1 },
+    { kind: "outbox", chatId: "a:1", requestId: "one", action: "cancel", pendingCount: 0 },
+  ]);
   stop();
   await ws.close();
   store.close();
@@ -227,4 +231,136 @@ test("outbox classifies Telegram permanent errors, respects 429 retryAt, and cap
   await ws.outbox.resume();
   assert.equal(unknownCalls, 3);
   assert.equal(ws.outbox.list("a:unknown")[0].delivery, "failed");
+});
+
+test("outbox parses FLOOD_WAIT delays, preserves rateLimitedUntil on enqueue, and emits outbox SSE metadata", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-flood-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createStore(dir);
+  store.saveAccount({ id: "a", source: "Telegram", name: "local", session: {} });
+  let now = 100_000;
+  t.mock.method(Date, "now", () => now);
+  let floodCalls = 0;
+  let bareFloodCalls = 0;
+  const delivered = [];
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      send: async (peer, text, { id }) => {
+        if (peer === "flood") {
+          floodCalls++;
+          if (floodCalls === 1) throw new Error("RPCError: FLOOD_WAIT_30");
+          delivered.push(text);
+          return { id, text };
+        }
+        if (peer === "bare") {
+          bareFloodCalls++;
+          if (bareFloodCalls === 1) throw new Error("RPCError: FLOOD_WAIT");
+          delivered.push(text);
+          return { id, text };
+        }
+        return { id, text };
+      },
+    }),
+  });
+  const outboxEvents = [];
+  const unsub = ws.subscribe((ev) => {
+    if (ev.kind === "outbox") outboxEvents.push(ev);
+  });
+  t.after(async () => {
+    unsub();
+    await ws.close();
+    store.close();
+  });
+
+  ws.queue("a:flood", { text: "first", id: "f1" });
+  await ws.outbox.resume();
+  assert.equal(floodCalls, 1);
+
+  // Queueing a second message while rate-limited must NOT clear rateLimitedUntil or hammer upstream.
+  now = 110_000;
+  ws.queue("a:flood", { text: "second", id: "f2" });
+  await ws.outbox.resume();
+  assert.equal(floodCalls, 1);
+
+  // Still rate-limited just before 30s expires.
+  now = 129_999;
+  await ws.outbox.resume();
+  assert.equal(floodCalls, 1);
+
+  // After 30s passes, both queued messages deliver in order.
+  now = 130_001;
+  await ws.outbox.resume();
+  assert.equal(floodCalls, 3);
+  assert.deepEqual(delivered, ["first", "second"]);
+  assert.deepEqual(ws.outbox.list("a:flood"), []);
+
+  // FLOOD_WAIT without a number defaults to a 5000ms cooldown.
+  ws.queue("a:bare", { text: "bare-msg", id: "b1" });
+  await ws.outbox.resume();
+  assert.equal(bareFloodCalls, 1);
+  now = 134_999;
+  await ws.outbox.resume();
+  assert.equal(bareFloodCalls, 1);
+  now = 135_001;
+  await ws.outbox.resume();
+  assert.equal(bareFloodCalls, 2);
+  assert.deepEqual(ws.outbox.list("a:bare"), []);
+
+  // Verify additive SSE metadata on outbox events (enqueued & delivered with requestId, action, pendingCount).
+  assert.deepEqual(
+    outboxEvents.filter((e) => e.chatId === "a:flood"),
+    [
+      { kind: "outbox", chatId: "a:flood", requestId: "f1", action: "enqueued", pendingCount: 1 },
+      { kind: "outbox", chatId: "a:flood", requestId: "f2", action: "enqueued", pendingCount: 2 },
+      { kind: "outbox", chatId: "a:flood", requestId: "f1", action: "delivered", pendingCount: 1 },
+      { kind: "outbox", chatId: "a:flood", requestId: "f2", action: "delivered", pendingCount: 0 },
+    ],
+  );
+});
+
+test("outbox.waitFor resolves confirmed message on fast delivery and resolves null promptly on transient failure or timeout", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-outbox-wait-"));
+  const store = createStore(dir);
+  store.saveAccount({ id: "a", source: "Telegram", name: "User", session: {} });
+  let mode = "fast";
+  let nextId = 500;
+  const ws = createWorkspace(store, {
+    directory: dir,
+    connect: () => ({
+      async send(_room, text) {
+        if (mode === "transient") throw Object.assign(new Error("Temporary outage"), { status: 503 });
+        if (mode === "slow") await new Promise((r) => setTimeout(r, 150));
+        return { id: String(++nextId), author: "User", text, timestamp: Date.now(), mine: true, kind: "text" };
+      },
+      async rooms() { return []; },
+      async history() { return { messages: [], cursor: null }; },
+    }),
+  });
+  t.after(async () => {
+    await ws.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Fast delivery resolves directly with the confirmed Message.
+  const q1 = ws.queue("a:1", { text: "fast", id: "w1" });
+  const d1 = await ws.outbox.waitFor("a:1", q1.requestId, 500);
+  assert.equal(d1?.id, "501");
+  assert.equal(d1?.text, "fast");
+
+  // 2. Transient error resolves null immediately without waiting out timeout.
+  mode = "transient";
+  const q2 = ws.queue("a:1", { text: "retry", id: "w2" });
+  const started = Date.now();
+  const d2 = await ws.outbox.waitFor("a:1", q2.requestId, 2000);
+  assert.equal(d2, null);
+  assert.ok(Date.now() - started < 500, "transient failure must resolve waitFor immediately");
+
+  // 3. Slow delivery beyond timeoutMs resolves null and delivers in background.
+  mode = "slow";
+  const q3 = ws.queue("a:2", { text: "slow", id: "w3" });
+  const d3 = await ws.outbox.waitFor("a:2", q3.requestId, 20);
+  assert.equal(d3, null);
+  await ws.outbox.resume();
+  assert.deepEqual(ws.outbox.list("a:2"), []);
 });

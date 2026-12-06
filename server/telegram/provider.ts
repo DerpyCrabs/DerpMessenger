@@ -1,4 +1,5 @@
 import { isEditableContent, messageCapabilities, permissionsForDialog } from "../../telegram/src/telegram/core/chatPermissions.ts";
+import { formatMessagePreview } from "../../shared/message-preview.mjs";
 import { Schema } from "effect";
 import { richControls } from "./rich.ts";
 import { accountTools, chatTools } from "./tools.ts";
@@ -91,6 +92,24 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
       encodeURIComponent(message.id) +
       "/attachment"
     : undefined;
+  const mediaFingerprint =
+    message.media?.cacheKey ||
+    message.media?.name ||
+    message.story?.media?.cacheKey ||
+    message.linkPreview?.media?.cacheKey ||
+    "";
+  const mediaVersion = message.editedAt
+    ? mediaFingerprint
+      ? `${message.editedAt}-${mediaFingerprint}`
+      : String(message.editedAt)
+    : undefined;
+  const assetUrl = (fileId?: string) => {
+    if (!asset) return undefined;
+    const params: string[] = [];
+    if (fileId) params.push("fileId=" + encodeURIComponent(fileId));
+    if (mediaVersion) params.push("v=" + encodeURIComponent(mediaVersion));
+    return params.length ? asset + "?" + params.join("&") : asset;
+  };
   const rich = richControls(message);
   return {
     id: String(message.id),
@@ -131,41 +150,45 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
       : {}),
     kind:
       message.media?.kind ??
-      (message.service
-        ? "system"
-        : message.poll
-          ? message.poll.quiz
-            ? "quiz"
-            : "poll"
-          : message.contact
-            ? "contact"
-            : message.widget
-              ? "widget"
-              : message.richMessage
-                ? "rich"
-                : message.linkPreview
-                  ? "preview"
-                  : "text"),
+      (message.story
+        ? "story"
+        : message.service
+          ? "system"
+          : message.poll
+            ? message.poll.quiz
+              ? "quiz"
+              : "poll"
+            : message.contact
+              ? "contact"
+              : message.widget
+                ? "widget"
+                : message.richMessage
+                  ? "rich"
+                  : message.linkPreview
+                    ? "preview"
+                    : "text"),
     attachment: message.media
-      ? asset
-      : message.linkPreview?.media && asset
-        ? asset + "?fileId=preview"
-        : undefined,
-    fileName: message.media?.name,
+      ? assetUrl()
+      : message.story?.media && asset
+        ? assetUrl("story")
+        : message.linkPreview?.media && asset
+          ? assetUrl("preview")
+          : undefined,
+    fileName: message.media?.name ?? message.story?.media?.name,
     pinned: !!message.pinned,
     parent: message.replyToId ? String(message.replyToId) : null,
     richMessage: publicContent(message.richMessage, (o) => {
       const address = rich.buttonAddress.get(o);
       if (address) return address;
       const id = rich.assetId.get(o);
-      return id && asset ? { url: asset + "?fileId=" + id } : undefined;
+      return id && asset ? { url: assetUrl(id) } : undefined;
     }),
     widget: message.widget,
     links: publicContent(message.links),
     linkPreview: message.linkPreview
       ? {
           ...(publicContent(message.linkPreview) as object),
-          ...(message.linkPreview.hasPhoto && asset ? { poster: asset + "?fileId=poster" } : {}),
+          ...(message.linkPreview.hasPhoto && asset ? { poster: assetUrl("poster") } : {}),
         }
       : undefined,
     mediaUnread: message.mediaUnread,
@@ -182,6 +205,47 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
     ...(message.editedAt ? { editedAt: message.editedAt * 1000 } : {}),
     ...(message.replyToId ? { replyTo: String(message.replyToId) } : {}),
     ...(message.topicId ? { topicId: String(message.topicId) } : {}),
+    ...(message.story
+      ? {
+          story: {
+            peerId: message.story.peerId,
+            id: message.story.id,
+            ...(message.story.viaMention ? { viaMention: true } : {}),
+            ...(message.story.authorName ? { authorName: message.story.authorName } : {}),
+            ...(message.story.authorHasAvatar && message.story.authorPeerId
+              ? {
+                  authorAvatar: mediaPath(
+                    accountId,
+                    "avatar:" + message.story.authorPeerId + "@" + (message.story.authorAvatarId ?? ""),
+                  ),
+                }
+              : {}),
+            ...(message.story.forwardedFrom ? { forwardedFrom: { name: message.story.forwardedFrom.name } } : {}),
+            ...(message.story.caption ? { caption: message.story.caption } : {}),
+            ...(message.story.formats?.length ? { formats: publicContent(message.story.formats) } : {}),
+            ...(message.story.date ? { date: message.story.date * 1000 } : {}),
+            ...(message.story.expireDate ? { expireDate: message.story.expireDate * 1000 } : {}),
+            ...(message.story.expired ? { expired: true } : {}),
+            ...(message.story.unavailable ? { unavailable: true } : {}),
+            ...(message.story.noforwards ? { noforwards: true } : {}),
+            ...(message.story.closeFriends ? { closeFriends: true } : {}),
+            ...(message.story.media
+              ? {
+                  media: {
+                    kind: message.story.media.kind,
+                    name: message.story.media.name,
+                    mimeType: message.story.media.mimeType,
+                    size: message.story.media.size,
+                    width: message.story.media.width,
+                    height: message.story.media.height,
+                    duration: message.story.media.duration,
+                    spoiler: message.story.media.spoiler,
+                  },
+                }
+              : {}),
+          },
+        }
+      : {}),
     ...(message.media
       ? {
           media: {
@@ -204,6 +268,7 @@ function roomDto(dialog: TelegramDialog, accountId?: string) {
     const caps = messageCapabilities(dialog, { outgoing, text: "" });
     return { self: caps.canDelete && caps.canDeleteForMe, everyone: caps.canDelete && caps.canDeleteForEveryone };
   }
+  const lastMessage = dialog.topMessage ? mapMessage(dialog.topMessage, accountId) : undefined;
   return {
     deletion: { own: deletion(true), incoming: deletion(false) },
     id: dialog.peer.id,
@@ -233,11 +298,11 @@ function roomDto(dialog: TelegramDialog, accountId?: string) {
     unread: dialog.unreadCount,
     readInboxMaxId: dialog.readInboxMaxId,
     readOutboxMaxId: dialog.readOutboxMaxId,
-    summary: dialog.topMessage?.text || dialog.topMessage?.media?.name || "",
+    summary: formatMessagePreview(lastMessage),
     muted: dialog.muted,
     archived: !!dialog.archived,
     timestamp: dialog.topMessage?.date ? dialog.topMessage.date * 1000 : undefined,
-    ...(dialog.topMessage ? { lastMessage: mapMessage(dialog.topMessage, accountId) } : {}),
+    ...(lastMessage ? { lastMessage } : {}),
   };
 }
 
@@ -360,14 +425,40 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
       id: string,
       mid: string,
       text: string,
-      opts: { mentions?: { peerId: string; offset: number; length: number }[] } = {},
+      opts: {
+        mentions?: { peerId: string; offset: number; length: number }[];
+        file?: File;
+        mediaKind?: "file" | "media";
+        onProgress?: (progress: number) => void;
+      } = {},
     ) {
-      return messageDto((await runtime.edit(id, messageId(mid), text, opts.mentions)).message);
+      const replacement = opts.file
+        ? {
+            file: opts.file,
+            ...(opts.mediaKind !== undefined ? { mediaKind: opts.mediaKind } : {}),
+            ...(opts.onProgress !== undefined ? { onProgress: opts.onProgress } : {}),
+          }
+        : undefined;
+      return messageDto((await runtime.edit(id, messageId(mid), text, opts.mentions, replacement)).message);
     },
     async remove(id: string, mid: string, revoke = true) {
       await runtime.remove(id, messageId(mid), revoke);
     },
-    read: runtime.markRead,
+    read: (id: string, opts?: { maxMessageId?: string | number }) => {
+      const raw = opts?.maxMessageId;
+      const maxMessageId =
+        typeof raw === "number"
+          ? raw
+          : typeof raw === "string" && /^[1-9]\d*$/.test(raw)
+            ? Number(raw)
+            : undefined;
+      return runtime.markRead(
+        id,
+        maxMessageId && Number.isSafeInteger(maxMessageId) && maxMessageId > 0
+          ? { maxMessageId }
+          : undefined,
+      );
+    },
     typing: (id: string, active: boolean, threadId?: string) =>
       runtime.typing(id, active, threadId ? messageId(threadId) : undefined),
     async react(id: string, mid: string, emoji: string, react = true) {
@@ -416,6 +507,8 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
       threadId?: string,
       kind?: "file" | "media" | "voice" | "round-video",
       mentions?: { peerId: string; offset: number; length: number }[],
+      _quoteMessageId?: string,
+      onProgress?: (progress: number, stage?: string) => void,
     ) {
       return messageDto(
         (
@@ -426,6 +519,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
             threadId ? messageId(threadId) : undefined,
             kind,
             mentions,
+            onProgress ? (p: number) => onProgress(p, p >= 1 ? "sending" : "uploading") : undefined,
           )
         ).message,
       );
@@ -437,6 +531,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
       threadId?: string,
       mentions?: { peerId: string; offset: number; length: number }[],
       kind?: "file" | "media",
+      onProgress?: (progress: number, stage?: string) => void,
     ) {
       return {
         messages: (
@@ -447,6 +542,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
             threadId ? messageId(threadId) : undefined,
             mentions,
             kind,
+            onProgress ? (p: number) => onProgress(p, p >= 1 ? "sending" : "uploading") : undefined,
           )
         ).messages.map(messageDto),
       };

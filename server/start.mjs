@@ -1,3 +1,4 @@
+import "./proxy-env.mjs";
 import {widgetHeaders} from "./isolation.mjs";
 import { Effect } from "effect";
 import { createServer } from "node:http";
@@ -17,6 +18,8 @@ const types = {
   ".css": "text/css",
   ".svg": "image/svg+xml",
   ".json": "application/json",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".apk": "application/vnd.android.package-archive",
   ".woff2": "font/woff2",
   ".png": "image/png",
   ".webp": "image/webp",
@@ -41,7 +44,11 @@ async function staticFile(req, res) {
       "Content-Type": types[extname(path)] ?? "application/octet-stream",
       "Content-Length": stat.size,
       "Cache-Control":
-        pathname === "/" || pathname === "/index.html"
+        pathname === "/" ||
+        pathname === "/index.html" ||
+        pathname === "/sw.js" ||
+        pathname === "/manifest.webmanifest" ||
+        pathname === "/derpmessenger.apk"
           ? "no-cache"
           : "public, max-age=31536000, immutable",
       "X-Content-Type-Options": "nosniff",
@@ -88,7 +95,7 @@ const program = Effect.scoped(
         () =>
           new Promise((ok, fail) => {
             server.once("error", fail);
-            server.listen(app.config.port, "127.0.0.1", () => {
+            server.listen(app.config.port, app.config.host || "127.0.0.1", () => {
               server.off("error", fail);
               ok(server);
             });
@@ -105,11 +112,15 @@ const program = Effect.scoped(
     );
     lifecycleLog.info("server.start", {
       origin: app.config.origin,
+      host: app.config.host,
+      allowedOrigins: app.config.allowedOrigins,
       port: app.config.port,
       sandbox: app.config.sandbox,
       directory: app.config.directory,
       socketPath: app.config.socketPath,
       logFile: logger.filePath,
+      envProxy: process.env.NODE_USE_ENV_PROXY === "1",
+      noProxy: process.env.no_proxy || process.env.NO_PROXY || "",
       logLevel: logger.level,
       maxFileBytes: logger.maxFileBytes,
       maxFiles: logger.maxFiles,

@@ -10,8 +10,10 @@ import { ApiError } from "./store.mjs";
 const decodeOptions = Schema.decodeUnknownSync(Schema.Struct({
   text: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(65536))),
   threadId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(1024))),
+  quoteMessageId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(256))),
   mediaKind: Schema.optionalKey(Schema.Literals(["voice", "round-video", "file", "media"])),
   mentions: encodedMentions,
+  uploadId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(128))),
 }).check(validateMentionRanges), { onExcessProperty: "error" });
 
 export async function withUpload(req, send, maxBytes = 64 * 1024 * 1024) {
@@ -29,10 +31,10 @@ export async function withUpload(req, send, maxBytes = 64 * 1024 * 1024) {
   const parserOptions = {
     headers: req.headers,
     maxTotalSize: maxBytes,
-    maxParts: 14,
+    maxParts: 16,
     maxFieldSize: 262144,
     onField(info, bytes) {
-      if (++fieldCount > 4) throw new ApiError(413, "Too many attachment parts");
+      if (++fieldCount > 6) throw new ApiError(413, "Too many attachment parts");
       if (info.name in values) throw new ApiError(400, "Invalid attachment fields");
       values[info.name] = MultipartParser.decodeField(info, bytes);
     },

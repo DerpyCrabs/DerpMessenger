@@ -3,11 +3,13 @@ import {interact,optionsFor,viewInteraction} from "./rocket/interactions.ts";
 import { globalSearch } from "./rocket/search.mjs";
 import { filterRocket, rocketSearchText } from "./search.mjs";
 import { ApiError, publicChatId } from "./store.mjs";
+import { formatMessagePreview } from "../shared/message-preview.mjs";
 
 export function rocketMessage(message, userId, accountId) {
-  const file = message.file ?? message.files?.[0];
-  const attach = message.attachments?.[0];
-  const files = [...(message.files ?? []), ...(message.file ? [message.file] : [])];
+  const isRemoved = message.t === "rm";
+  const file = isRemoved ? undefined : (message.file ?? message.files?.[0]);
+  const attach = isRemoved ? undefined : message.attachments?.[0];
+  const files = isRemoved ? [] : [...(message.files ?? []), ...(message.file ? [message.file] : [])];
   const fileUrl = (entry) => entry && accountId ?
     "/api/chats/" + encodeURIComponent(publicChatId(accountId, message.rid)) +
     "/messages/" + encodeURIComponent(message._id) + "/attachment?fileId=" + encodeURIComponent(entry._id) : undefined;
@@ -24,10 +26,10 @@ export function rocketMessage(message, userId, accountId) {
     } catch {}
   }
   const type = file?.type?.split("/")[0];
-  const kind = file
-    ? ({ image: "photo", video: "video", audio: "voice" }[type] ?? "file")
-    : message.t === "rm"
-      ? "removed"
+  const kind = isRemoved
+    ? "removed"
+    : file
+      ? ({ image: "photo", video: "video", audio: "voice" }[type] ?? "file")
       : message.t
         ? "system"
         : message.blocks?.length
@@ -48,12 +50,27 @@ export function rocketMessage(message, userId, accountId) {
   const dims = attach?.image_dimensions;
   const mediaWidth = Number(dims?.width);
   const mediaHeight = Number(dims?.height);
+  const mapAttachment = (a, depth = 0) => ({
+    title: a.title,
+    text: a.text,
+    description: a.description,
+    author_name: a.author_name,
+    ...(typeof a.author_icon === "string" ? { author_icon: a.author_icon } : {}),
+    ...(typeof a.message_link === "string" ? { message_link: a.message_link } : {}),
+    ...(a.ts !== undefined ? { ts: a.ts } : {}),
+    title_link: attachmentUrl(a.title_link, a.title),
+    author_link: attachmentUrl(a.author_link),
+    fields: a.fields,
+    ...(depth < 3 && Array.isArray(a.attachments) && a.attachments.length
+      ? { attachments: a.attachments.map((child) => mapAttachment(child, depth + 1)) }
+      : {}),
+  });
   return {
     id: message._id,
     senderId: message.u?._id,
     author: message.u?.name || message.u?.username || (message.u?._id === userId ? "You" : "Unknown sender"),
     ...(avatar ? { avatar } : {}),
-    text: message.msg ?? "",
+    text: isRemoved ? "" : (message.msg ?? ""),
     timestamp: new Date(message.ts ?? message._updatedAt).getTime(),
     kind,
     mine: message.u?._id === userId,
@@ -81,17 +98,9 @@ export function rocketMessage(message, userId, accountId) {
       replies: message.replies,
       mentions: message.mentions,
       pinned: message.pinned,
-      blocks: message.blocks,
+      blocks: isRemoved ? undefined : message.blocks,
       reactions: message.reactions,
-      attachments: message.attachments?.map((a) => ({
-        title: a.title,
-        text: a.text,
-        description: a.description,
-        author_name: a.author_name,
-        title_link: attachmentUrl(a.title_link, a.title),
-        author_link: attachmentUrl(a.author_link),
-        fields: a.fields,
-      })),
+      attachments: isRemoved ? undefined : message.attachments?.map((a) => mapAttachment(a, 0)),
     },
   };
 }
@@ -102,10 +111,12 @@ export async function connectRocket(account, { logger, store } = {}) {
     logger: logger?.child?.("rocket", { accountId: account.id }),
   });
   const roomTypes = new Map();
+  const roomSlugs = new Map();
   const roomUnreadThreads = new Map();
   const messageRooms = new Map();
   const videoConfCache = new Map();
   const userInfoCache = new Map();
+  const customEmojiIndex = new Map();
   const avatarInFlight = new Map();
   const MAX_CONCURRENT_AVATARS = 3;
   let activeAvatarFetches = 0;
@@ -131,7 +142,7 @@ export async function connectRocket(account, { logger, store } = {}) {
       status: 200,
       headers: {
         "Content-Type": contentType,
-        "Cache-Control": "private, max-age=86400",
+        "Cache-Control": "private, max-age=604800",
         "X-Content-Type-Options": "nosniff",
         "Cross-Origin-Resource-Policy": "same-origin",
       },
@@ -252,60 +263,166 @@ export async function connectRocket(account, { logger, store } = {}) {
     createRoom: (type, name, members) => client.createRoom(type, name, members),
     join: (id, code) => client.join(id, code),
     async emojis(opts = {}) {
-      const key = JSON.stringify([opts.count ?? 50, opts.offset ?? 0]);
+      const hasPaging = opts.count !== undefined || opts.offset !== undefined;
+      const key = hasPaging ? JSON.stringify([opts.count ?? 50, opts.offset ?? 0]) : "all";
+      const indexResult = (result) => {
+        if (!Array.isArray(result?.emojis)) return;
+        for (const item of result.emojis) {
+          if (!item?.name || !item?.extension) continue;
+          const entry = { name: item.name, extension: item.extension };
+          customEmojiIndex.set(item.name.toLowerCase(), entry);
+          if (Array.isArray(item.aliases)) {
+            for (const alias of item.aliases) {
+              if (typeof alias === "string" && alias.trim()) {
+                customEmojiIndex.set(alias.trim().toLowerCase(), entry);
+              }
+            }
+          }
+        }
+      };
       const cached = store?.cachedValue?.(account.id, "emojis", key);
-      if (cached) return cached;
+      if (cached) {
+        indexResult(cached);
+        return cached;
+      }
       const result = await client.emojis(opts);
+      indexResult(result);
       store?.cacheValue?.(account.id, "emojis", key, result, 6 * 3600_000);
       return result;
     },
-    async avatar(kind, key) {
-      const cacheKey = `avatar:${kind}:${key}`;
-      const cached = store?.cachedAsset?.(account.id, cacheKey);
+    async customEmoji(rawName) {
+      const lookupKey = String(rawName || "")
+        .trim()
+        .replace(/^:+|:+$/g, "")
+        .toLowerCase();
+      if (!lookupKey) throw new ApiError(400, "Missing custom emoji name");
+      let entry = customEmojiIndex.get(lookupKey);
+      if (!entry) {
+        await this.emojis({});
+        entry = customEmojiIndex.get(lookupKey);
+      }
+      if (!entry) throw new ApiError(404, "Custom emoji not found");
+      const cacheKey = `emoji:${entry.name}.${entry.extension}`;
+      const fetchAndCache = () => {
+        let pending = avatarInFlight.get(cacheKey);
+        if (!pending) {
+          pending = runAvatarSlot(async () => {
+            try {
+              const res = await client.customEmoji(entry.name, entry.extension);
+              const contentType = res.headers.get("Content-Type") || "image/png";
+              const bytes = Buffer.from(await res.arrayBuffer());
+              if (bytes.length > 0 && bytes.length <= 1024 * 1024) {
+                try {
+                  store?.cacheAsset?.(account.id, cacheKey, {
+                    status: 200,
+                    contentType,
+                    data: bytes,
+                    ttlMs: 7 * 24 * 3600_000,
+                  });
+                } catch {}
+              }
+              return { ok: true, contentType, bytes };
+            } catch (error) {
+              if (error?.status === 404) {
+                try {
+                  store?.cacheAsset?.(account.id, cacheKey, {
+                    status: 404,
+                    contentType: "",
+                    data: null,
+                    ttlMs: 30 * 60_000,
+                  });
+                } catch {}
+              }
+              throw error;
+            }
+          }).finally(() => {
+            if (avatarInFlight.get(cacheKey) === pending) avatarInFlight.delete(cacheKey);
+          });
+          avatarInFlight.set(cacheKey, pending);
+        }
+        return pending;
+      };
+      const cached = store?.cachedAsset?.(account.id, cacheKey, Date.now(), { allowStale: true });
       if (cached) {
         if (cached.status === 200 && cached.data) {
+          if (cached.stale) void fetchAndCache().catch(() => {});
+          return buildAvatarResponse(cached.contentType || "image/png", cached.data);
+        }
+        throw new ApiError(404, "Custom emoji not found");
+      }
+      const fetched = await fetchAndCache();
+      return buildAvatarResponse(fetched.contentType, fetched.bytes);
+    },
+    async avatar(kind, key) {
+      const cacheKey = `avatar:${kind}:${key}`;
+      const fetchAndCache = () => {
+        let pending = avatarInFlight.get(cacheKey);
+        if (!pending) {
+          pending = runAvatarSlot(async () => {
+            try {
+              const res = await client.avatar(kind, key);
+              const contentType = res.headers.get("Content-Type") || "image/png";
+              const bytes = Buffer.from(await res.arrayBuffer());
+              if (bytes.length > 0 && bytes.length <= 512 * 1024) {
+                try {
+                  store?.cacheAsset?.(account.id, cacheKey, {
+                    status: 200,
+                    contentType,
+                    data: bytes,
+                    ttlMs: 7 * 24 * 3600_000,
+                  });
+                } catch {}
+              }
+              return { ok: true, contentType, bytes };
+            } catch (error) {
+              if (error?.status === 404) {
+                try {
+                  store?.cacheAsset?.(account.id, cacheKey, {
+                    status: 404,
+                    contentType: "",
+                    data: null,
+                    ttlMs: 30 * 60_000,
+                  });
+                } catch {}
+              }
+              throw error;
+            }
+          }).finally(() => {
+            if (avatarInFlight.get(cacheKey) === pending) avatarInFlight.delete(cacheKey);
+          });
+          avatarInFlight.set(cacheKey, pending);
+        }
+        return pending;
+      };
+      const cached = store?.cachedAsset?.(account.id, cacheKey, Date.now(), { allowStale: true });
+      if (cached) {
+        if (cached.status === 200 && cached.data) {
+          if (cached.stale) void fetchAndCache().catch(() => {});
           return buildAvatarResponse(cached.contentType || "image/png", cached.data);
         }
         throw new ApiError(404, "Avatar not found");
       }
-      let pending = avatarInFlight.get(cacheKey);
-      if (!pending) {
-        pending = runAvatarSlot(async () => {
-          try {
-            const res = await client.avatar(kind, key);
-            const contentType = res.headers.get("Content-Type") || "image/png";
-            const bytes = Buffer.from(await res.arrayBuffer());
-            if (bytes.length > 0 && bytes.length <= 512 * 1024) {
-              try {
-                store?.cacheAsset?.(account.id, cacheKey, {
-                  status: 200,
-                  contentType,
-                  data: bytes,
-                  ttlMs: 24 * 3600_000,
-                });
-              } catch {}
-            }
-            return { ok: true, contentType, bytes };
-          } catch (error) {
-            if (error?.status === 404) {
-              try {
-                store?.cacheAsset?.(account.id, cacheKey, {
-                  status: 404,
-                  contentType: "",
-                  data: null,
-                  ttlMs: 10 * 60_000,
-                });
-              } catch {}
-            }
-            throw error;
-          }
-        }).finally(() => {
-          if (avatarInFlight.get(cacheKey) === pending) avatarInFlight.delete(cacheKey);
+      // Never hold a browser HTTP/1.1 socket for >1.2s waiting on a cold Rocket.Chat avatar:
+      // keep warming the SQLite cache in background and free the socket for chat/message requests.
+      const pending = fetchAndCache();
+      const SLOW = Symbol("avatar-slow");
+      let timer;
+      const raced = await Promise.race([
+        pending,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(SLOW), 1200);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (raced === SLOW) {
+        void pending.catch(() => {});
+        return new Response(null, {
+          status: 503,
+          headers: { "Cache-Control": "no-store" },
         });
-        avatarInFlight.set(cacheKey, pending);
       }
-      const entry = await pending;
-      return buildAvatarResponse(entry.contentType, entry.bytes);
+      return buildAvatarResponse(raced.contentType, raced.bytes);
     },
     async members(id, opts) {
       return client.members(await roomType(id), id, opts);
@@ -330,9 +447,11 @@ export async function connectRocket(account, { logger, store } = {}) {
     async rooms() {
       const list = await client.rooms();
       roomTypes.clear();
+      roomSlugs.clear();
       roomUnreadThreads.clear();
       for (const r of list) {
         roomTypes.set(r.id, r.type);
+        roomSlugs.set(r.id, r.raw?.name || r.subscription?.name || r.id);
         const tunread = Array.isArray(r.subscription?.tunread) ? r.subscription.tunread : [];
         if (tunread.length) roomUnreadThreads.set(r.id, new Set(tunread));
       }
@@ -349,10 +468,14 @@ export async function connectRocket(account, { logger, store } = {}) {
             encodeURIComponent(account.id) +
             "/rocket-avatar?u=" +
             encodeURIComponent(dmPeer)
-          : "/api/accounts/" +
-            encodeURIComponent(account.id) +
-            "/rocket-avatar?room=" +
-            encodeURIComponent(r.id);
+          : typeof r.raw?.avatarETag === "string" && r.raw.avatarETag
+            ? "/api/accounts/" +
+              encodeURIComponent(account.id) +
+              "/rocket-avatar?room=" +
+              encodeURIComponent(r.id) +
+              "&v=" +
+              encodeURIComponent(r.raw.avatarETag)
+            : undefined;
         const tunread = Array.isArray(r.subscription?.tunread) ? r.subscription.tunread : [];
         const userMentions = Number(r.subscription?.userMentions) || 0;
         const groupMentions = Number(r.subscription?.groupMentions) || 0;
@@ -368,12 +491,16 @@ export async function connectRocket(account, { logger, store } = {}) {
               : Number.isFinite(lmTs) && lmTs > 0
                 ? lmTs
                 : 0;
+        const rawLastMsg = r.raw?.lastMessage;
+        const mappedLastMsg = rawLastMsg
+          ? rocketMessage(rawLastMsg, account.session.userId, account.id)
+          : undefined;
         return {
           id: r.id,
           name: r.name,
           avatar,
           type: { c: "Channel", d: "Direct message", p: "Private room" }[r.type] ?? "Room",
-          summary: r.raw?.lastMessage?.msg ?? "",
+          summary: formatMessagePreview(mappedLastMsg),
           unread: r.unread ?? 0,
           unreadMark: Boolean(r.subscription?.alert),
           ...(unreadMentions > 0 ? { unreadMentions } : {}),
@@ -489,7 +616,11 @@ export async function connectRocket(account, { logger, store } = {}) {
     },
     async send(id, text, options) {
       if (options?.threadId) await verifyRoom(id, options.threadId);
-      const sent = message(await client.send(id, text, options));
+      let finalText = text;
+      if (options?.quoteMessageId) {
+        finalText = (await quotePrefix(id, options.quoteMessageId)) + finalText;
+      }
+      const sent = message(await client.send(id, finalText, options));
       if (options?.threadId) {
         const unreadSet = roomUnreadThreads.get(id);
         if (unreadSet) {
@@ -500,10 +631,16 @@ export async function connectRocket(account, { logger, store } = {}) {
       }
       return sent;
     },
-    async upload(id, file, text, threadId) {
+    async upload(id, file, text, threadId, _mediaKind, _mentions, quoteMessageId, onProgress) {
       if (threadId) await verifyRoom(id, threadId);
+      let finalText = text;
+      if (quoteMessageId) {
+        finalText = (await quotePrefix(id, quoteMessageId)) + (finalText || "");
+      }
+      onProgress?.(-1, "uploading");
       const staged = await client.stageUpload(id, file, file.name);
-      const sent = message(await client.confirmUpload(id, staged.id, { text, threadId }));
+      onProgress?.(0.95, "sending");
+      const sent = message(await client.confirmUpload(id, staged.id, { text: finalText, threadId }));
       if (threadId) {
         const unreadSet = roomUnreadThreads.get(id);
         if (unreadSet) {
@@ -524,7 +661,13 @@ export async function connectRocket(account, { logger, store } = {}) {
       await verifyRoom(id, mid);
       await client.star(mid, selected);
     },
-    async edit(id, mid, text) {
+    async edit(id, mid, text, opts) {
+      if (opts?.file) {
+        throw new ApiError(422, "Rocket.Chat does not support replacing media when editing a message");
+      }
+      if (!String(text ?? "").trim()) {
+        throw new ApiError(400, "Enter a message");
+      }
       return message(await client.edit(id, mid, text));
     },
     remove: (id, mid, revoke = true) => {
@@ -675,18 +818,36 @@ export async function connectRocket(account, { logger, store } = {}) {
           ),
     logout: () => client.logout(),
   };
-  async function roomType(id) {
+  async function roomMeta(id) {
     let type = roomTypes.get(id);
+    let slug = roomSlugs.get(id);
     if (!type) {
       const list = await client.rooms();
       roomTypes.clear();
-      for (const r of list) roomTypes.set(r.id, r.type);
+      roomSlugs.clear();
+      for (const r of list) {
+        roomTypes.set(r.id, r.type);
+        roomSlugs.set(r.id, r.raw?.name || r.subscription?.name || r.id);
+      }
       type = roomTypes.get(id);
+      slug = roomSlugs.get(id);
     }
     if (!type) throw new ApiError(404, "Chat not found");
+    return { type, slug: slug || id };
+  }
+  async function roomType(id) {
+    const { type } = await roomMeta(id);
     if (type !== "c" && type !== "p")
       throw new ApiError(422, "Channel or private room required");
     return type;
+  }
+  async function quotePrefix(roomId, quoteMessageId) {
+    await verifyRoom(roomId, quoteMessageId);
+    const { type, slug } = await roomMeta(roomId);
+    const base = String(account.url || "").replace(/\/+$/, "");
+    const kind = type === "d" ? "direct" : type === "c" ? "channel" : "group";
+    const target = type === "d" ? roomId : slug;
+    return `[ ](${base}/${kind}/${encodeURIComponent(target)}?msg=${encodeURIComponent(quoteMessageId)}) `;
   }
   async function verifyRoom(roomId, messageId) {
     const cachedRoom = messageRooms.get(messageId);

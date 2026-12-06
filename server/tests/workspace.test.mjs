@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { createStore, publicChatId, splitChatId } from "../store.mjs";
+import { rocketMessage } from "../rocket-provider.mjs";
 import { telegramAccounts } from "../telegram-accounts.mjs";
+import { patchFragmentedMp4Duration } from "../video-transcode.mjs";
 import { createWorkspace } from "../workspace.mjs";
 
 async function fixture(t) {
@@ -94,6 +96,23 @@ test("Telegram updates invalidate only the affected rooms unless a gap needs rec
   ] });
   emit({ updates: [{ type: "delete-messages", messageIds: [7] }] });
   assert.deepEqual(events, [{ type: "rooms" }, { type: "message", roomId: "u:2" }, { type: "resync" }]);
+});
+test("Telegram updates ignore offline connection-state and coalesce rapid resync bursts", async () => {
+  let emit;
+  const manager = telegramAccounts({}, "", () => {}, async () => ({
+    updates: listener => { emit = listener; },
+  }));
+  const client = await manager.connect({ id: "a" });
+  const events = [];
+  const ac = new AbortController();
+  client.updates([], event => events.push(event), { signal: ac.signal });
+  emit({ updates: [{ type: "connection-state", connected: false }] });
+  assert.deepEqual(events, []);
+  emit({ updates: [{ type: "too-long" }] });
+  emit({ updates: [{ type: "too-long" }] });
+  emit({ updates: [{ type: "too-long" }] });
+  assert.deepEqual(events, [{ type: "resync" }]);
+  ac.abort();
 });
 test("marking a room read or unread updates the inbox without invalidating its history", async (t) => {
   const store = createStore(await fixture(t));
@@ -647,4 +666,763 @@ test("live message patches cached rooms and prevents stale rooms() fetch from re
     ["rc-order:r-old", "rc-order:r-top"],
   );
   assert.equal(liveSnap.chats[0].summary, "Ping!");
+});
+
+test("Telegram open-ended Range video requests stream lazily to EOF without 4 MiB cutoff and stop on probe cancel", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  const totalSize = 10 * 1024 * 1024; // 10 MiB video
+  const reads = [];
+  const tg = telegramAccounts(store, dir, () => {}, async () => ({
+    mediaResource: async () => ({
+      mimeType: "video/mp4",
+      size: totalSize,
+      fileName: "clip.mp4",
+      read: async (range) => {
+        reads.push(range);
+        const len = range ? range.end - range.start + 1 : totalSize;
+        return new Blob([new Uint8Array(len)], { type: "video/mp4" });
+      },
+    }),
+  }));
+  const client = await tg.connect({ id: "tg-vid", source: "Telegram", name: "TG", session: {} });
+
+  // Initial <video> probe: Range: bytes=0- advertises full 0..size-1 so Firefox/Safari never hit
+  // premature EOF, while lazily reading only block 0 (512 KiB) when the probe cancels early.
+  const probe = await client.download("u:1", "10", undefined, "bytes=0-");
+  assert.equal(probe.status, 206);
+  assert.equal(probe.headers.get("content-range"), `bytes 0-${totalSize - 1}/${totalSize}`);
+  assert.equal(probe.headers.get("content-length"), String(totalSize));
+  const probeReader = probe.body.getReader();
+  const firstChunk = await probeReader.read();
+  assert.equal(firstChunk.value.byteLength, 512 * 1024);
+  await probeReader.cancel();
+  assert.equal(reads.length, 1, "aborted initial probe must fetch only block 0 without prefetching");
+  assert.deepEqual(reads[0], { start: 0, end: 512 * 1024 - 1 });
+
+  // Subsequent open-ended playback range: bytes=524288- streams continuously past 4 MiB all the way to EOF!
+  const next = await client.download("u:1", "10", undefined, `bytes=${512 * 1024}-`);
+  assert.equal(next.status, 206);
+  assert.equal(
+    next.headers.get("content-range"),
+    `bytes ${512 * 1024}-${totalSize - 1}/${totalSize}`,
+  );
+  const nextBytes = new Uint8Array(await next.arrayBuffer());
+  assert.equal(nextBytes.byteLength, totalSize - 512 * 1024);
+  assert.deepEqual(reads[1], { start: 512 * 1024, end: 1024 * 1024 - 1 });
+});
+
+test("rooms() does not launch overlapping upstream calls when live patches arrive mid-flight", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "rc-flight", source: "Rocket.Chat", name: "RC", session: {} });
+  store.cache("rc-flight", "rooms", "", [{ id: "r1", name: "General", timestamp: 1000, summary: "old" }]);
+
+  let emitUpdate;
+  let roomsCalls = 0;
+  const gate = Promise.withResolvers();
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => {
+        roomsCalls++;
+        await gate.promise;
+        return [{ id: "r1", name: "General", timestamp: 1000, summary: "old" }];
+      },
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const unsub = ws.subscribe(() => {});
+  t.after(async () => {
+    gate.resolve();
+    unsub();
+    await ws.close();
+  });
+
+  // Wait for watch() to attach from cached rooms.
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof emitUpdate, "function");
+
+  const acc = store.account("rc-flight");
+  const p1 = ws.rooms(acc);
+  // Live message arrives mid-flight and records a patch.
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m2", author: "Alice", mine: false, text: "mid-flight", kind: "text", timestamp: 5000 }],
+  });
+  // Second rooms() call while first is still in flight must share the existing promise.
+  const p2 = ws.rooms(acc);
+  gate.resolve();
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(roomsCalls, 1);
+  assert.equal(r1[0].summary, "mid-flight");
+  assert.equal(r1[0].timestamp, 5000);
+  assert.equal(r2[0].summary, "mid-flight");
+  assert.equal(r2[0].timestamp, 5000);
+});
+
+test("Rocket.Chat live messages throttle workspace publish for known rooms and publish immediately for unknown rooms", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "rc-throttle", source: "Rocket.Chat", name: "RC", session: {} });
+  store.cache("rc-throttle", "rooms", "", [{ id: "known", name: "Known", timestamp: 1000 }]);
+
+  let emitUpdate;
+  const ws = createWorkspace(store, {
+    rocketLiveWorkspaceDelayMs: 60,
+    connect: () => ({
+      rooms: async () => [{ id: "known", name: "Known", timestamp: 1000 }],
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const events = [];
+  const unsub = ws.subscribe((ev) => events.push(ev));
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof emitUpdate, "function");
+
+  // Burst of 3 live messages in a known room should NOT publish workspace immediately.
+  for (let i = 1; i <= 3; i++) {
+    emitUpdate({
+      type: "message",
+      roomId: "known",
+      liveMessages: [{ id: `m${i}`, author: "Bob", mine: false, text: `msg ${i}`, kind: "text", timestamp: 1000 + i }],
+    });
+  }
+  assert.equal(events.filter((e) => e.kind === "message-live").length, 3);
+  assert.equal(events.filter((e) => e.kind === "workspace").length, 0);
+
+  // After throttle window, exactly one workspace reconciliation event fires.
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(events.filter((e) => e.kind === "workspace" && e.accountId === "rc-throttle").length, 1);
+
+  // Live message in an UNKNOWN room publishes workspace immediately.
+  events.length = 0;
+  emitUpdate({
+    type: "message",
+    roomId: "brand-new-dm",
+    liveMessages: [{ id: "m-new", author: "Carol", mine: false, text: "hi", kind: "text", timestamp: 2000 }],
+  });
+  assert.equal(events.filter((e) => e.kind === "workspace" && e.accountId === "rc-throttle").length, 1);
+});
+
+test("stale in-flight reads do not overwrite newer cache invalidations or live history updates, and threads participate in batch", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "rc-gen", source: "Rocket.Chat", name: "RC", session: { userId: "u-me" } });
+  store.cache("rc-gen", "rooms", "", [{ id: "r1", name: "Room" }]);
+  store.cache("rc-gen", "history:r1", JSON.stringify([50, null]), {
+    messages: [{ id: "m0", text: "initial", timestamp: 100 }],
+    cursor: null,
+  });
+
+  let emitUpdate;
+  let pinnedCalls = 0;
+  const pinnedStarted = Promise.withResolvers();
+  const pinnedGate = Promise.withResolvers();
+  const historyStarted = Promise.withResolvers();
+  const historyGate = Promise.withResolvers();
+  let historyCalls = 0;
+
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => [{ id: "r1", name: "Room" }],
+      pinned: async () => {
+        pinnedCalls++;
+        if (pinnedCalls === 1) {
+          pinnedStarted.resolve();
+          await pinnedGate.promise;
+          return { messages: [{ id: "stale-pin" }] };
+        }
+        return { messages: [{ id: "fresh-pin" }] };
+      },
+      pin: async () => {},
+      history: async () => {
+        historyCalls++;
+        if (historyCalls === 1) {
+          historyStarted.resolve();
+          await historyGate.promise;
+          return {
+            messages: [
+              { id: "m0", text: "initial", timestamp: 100 },
+              { id: "t-reply-1", parent: "t1", mine: true, text: "r1", timestamp: 110 },
+              { id: "t-reply-2", parent: "t2", raw: { replies: ["u-me"] }, text: "r2", timestamp: 120 },
+            ],
+            cursor: null,
+          };
+        }
+        return { messages: [{ id: "m0", text: "initial", timestamp: 100 }], cursor: null };
+      },
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const unsub = ws.subscribe(() => {});
+  t.after(async () => {
+    pinnedGate.resolve();
+    historyGate.resolve();
+    unsub();
+    await ws.close();
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 1. Start slow pinned() read, invalidate via pin() while in flight, then resolve slow pinned().
+  const slowPinned = ws.chat("rc-gen:r1", "pinned", {});
+  await pinnedStarted.promise;
+  await ws.chat("rc-gen:r1", "pin", "m2", true);
+  pinnedGate.resolve();
+  const staleRes = await slowPinned;
+  assert.equal(staleRes.messages[0].id, "stale-pin");
+  assert.equal(store.cachedValue("rc-gen", "pinned:r1", "{}"), undefined);
+  const freshRes = await ws.chat("rc-gen:r1", "pinned", {});
+  assert.equal(freshRes.messages[0].id, "fresh-pin");
+  assert.equal(pinnedCalls, 2);
+
+  // 2. Seed cached history, start slow history() read, upsert a live message while in flight, then resolve slow history().
+  store.cache("rc-gen", "history:r1", JSON.stringify([50, null]), {
+    messages: [{ id: "m0", text: "initial", timestamp: 100 }],
+    cursor: null,
+  });
+  const slowHistory = ws.chat("rc-gen:r1", "history", { count: 50 });
+  await historyStarted.promise;
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m-live", author: "Bob", text: "live", timestamp: 500 }],
+  });
+  historyGate.resolve();
+  await slowHistory;
+  const cached = store.cached("rc-gen", "history:r1", JSON.stringify([50, null]));
+  assert.ok(cached.messages.some((m) => m.id === "m-live"), "stale history() must not overwrite live upsert");
+
+  // 3. Participating threads from history() were recorded in batch.
+  assert.equal(store.isThreadParticipated("rc-gen:r1", "t1"), true);
+  assert.equal(store.isThreadParticipated("rc-gen:r1", "t2"), true);
+});
+
+test("Telegram streamByteRange errors instead of silently truncating on short upstream chunks", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  const totalSize = 2 * 1024 * 1024; // > 1 MiB triggers streamByteRange on full download
+  const tg = telegramAccounts(store, dir, () => {}, async () => ({
+    mediaResource: async () => ({
+      mimeType: "application/octet-stream",
+      size: totalSize,
+      fileName: "big.bin",
+      read: async () => new Blob([new Uint8Array(1024)]), // short chunk!
+    }),
+  }));
+  const client = await tg.connect({ id: "tg-short", source: "Telegram", name: "TG", session: {} });
+  const res = await client.download("u:1", "42");
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-length"), String(totalSize));
+  await assert.rejects(res.arrayBuffer(), (err) => err?.status === 502 && /incomplete file stream/i.test(err.message));
+});
+
+test("Telegram auth loss maps to Sign in again without watch retry loops and fails outbox immediately", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "tg-auth", source: "Telegram", name: "Telegram", session: { directoryId: "00000000-0000-4000-8000-000000000001" } });
+  let connectCalls = 0;
+  let sendCalls = 0;
+  const ws = createWorkspace(store, {
+    directory: dir,
+    streamRetryMs: 25,
+    connect: async () => {
+      connectCalls += 1;
+      return {
+        rooms: async () => {
+          throw new Error("Telegram login required");
+        },
+        send: async () => {
+          sendCalls += 1;
+          const err = new Error("AUTH_KEY_UNREGISTERED (messages.sendMessage)");
+          err.code = "401";
+          throw err;
+        },
+        watch: async () => {},
+        close: async () => {},
+      };
+    },
+  });
+  t.after(() => ws.close());
+
+  const snap = await ws.snapshot();
+  assert.equal(snap.accounts.length, 1);
+  assert.equal(snap.accounts[0].error, "Sign in again");
+  assert.equal(snap.chats.length, 0);
+
+  const snap2 = await ws.snapshot();
+  assert.equal(snap2.accounts[0].error, "Sign in again");
+  assert.equal(connectCalls, 1, "subsequent snapshots must not hammer provider connect after 401");
+
+  ws.queue("tg-auth:u:42", { id: "auth-req-1", text: "hello" });
+  await new Promise((r) => setTimeout(r, 80));
+  const pending = store.outbox("tg-auth:u:42");
+  assert.equal(sendCalls, 1, "auth error must fail outbox immediately without retries");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].error, "Sign in again");
+});
+
+test("Telegram fullStream open-ended range streams past 4 MiB with 512 KiB aligned chunks and reuses cached head", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  const totalSize = 6 * 1024 * 1024; // 6 MiB (> 4 MiB browser cap)
+  const reads = [];
+  const tg = telegramAccounts(store, dir, () => {}, async () => ({
+    mediaResource: async () => ({
+      mimeType: "video/mp4",
+      size: totalSize,
+      fileName: "clip.mp4",
+      read: async (range) => {
+        reads.push(range);
+        const len = range ? range.end - range.start + 1 : totalSize;
+        const buf = new Uint8Array(len);
+        buf.fill((range?.start ?? 0) & 0xff);
+        return new Blob([buf], { type: "video/mp4" });
+      },
+    }),
+  }));
+  const client = await tg.connect({ id: "tg-full", source: "Telegram", name: "TG", session: {} });
+
+  // First: browser probe caches 0..524287
+  const probe = await client.download("u:1", "20", undefined, "bytes=0-");
+  assert.equal(probe.status, 206);
+  const probeReader = probe.body.getReader();
+  await probeReader.read();
+  await probeReader.cancel();
+  assert.equal(reads.length, 1);
+  assert.deepEqual(reads[0], { start: 0, end: 512 * 1024 - 1 });
+
+  // Second: ffmpeg fullStream starts at unaligned byte 44 -> reuses cached block 0 (0..524287),
+  // then streams aligned 512 KiB blocks all the way to EOF without a 4 MiB cap.
+  const fullRes = await client.download("u:1", "20", undefined, "bytes=44-", { fullStream: true });
+  assert.equal(fullRes.status, 206);
+  assert.equal(fullRes.headers.get("content-range"), `bytes 44-${totalSize - 1}/${totalSize}`);
+  assert.equal(fullRes.headers.get("content-length"), String(totalSize - 44));
+  const bytes = new Uint8Array(await fullRes.arrayBuffer());
+  assert.equal(bytes.byteLength, totalSize - 44);
+  // Every 512 KiB block is fetched exactly once and stays aligned to 512 KiB
+  assert.equal(reads.length, totalSize / (512 * 1024));
+  assert.deepEqual(reads[1], { start: 512 * 1024, end: 1024 * 1024 - 1 });
+
+  // Third: repeated unaligned seeks back and forth between block 3 and block 0 hit RAM cache (0 new reads!)
+  const seekA = await client.download("u:1", "20", undefined, "bytes=1678165-1700000");
+  assert.equal(seekA.status, 206);
+  assert.equal((await seekA.arrayBuffer()).byteLength, 1700000 - 1678165 + 1);
+  const seekB = await client.download("u:1", "20", undefined, "bytes=25554-26000");
+  assert.equal(seekB.status, 206);
+  assert.equal((await seekB.arrayBuffer()).byteLength, 26000 - 25554 + 1);
+  assert.equal(reads.length, totalSize / (512 * 1024), "cached blocks must not re-hit Telegram");
+});
+
+test("patchFragmentedMp4Duration patches mvhd, tkhd, mdhd and inserts mehd inside mvex", () => {
+  const box = (type, payload) => {
+    const out = Buffer.alloc(8 + payload.length);
+    out.writeUInt32BE(out.length, 0);
+    out.write(type, 4, "ascii");
+    payload.copy(out, 8);
+    return out;
+  };
+  const mvhdPayload = Buffer.alloc(100);
+  mvhdPayload.writeUInt32BE(1000, 12); // timescale = 1000
+  const tkhdPayload = Buffer.alloc(84);
+  const mdhdPayload = Buffer.alloc(24);
+  mdhdPayload.writeUInt32BE(48000, 12); // audio timescale = 48000
+  const trexPayload = Buffer.alloc(24);
+
+  const ftyp = box("ftyp", Buffer.alloc(20));
+  const moov = box(
+    "moov",
+    Buffer.concat([
+      box("mvhd", mvhdPayload),
+      box("trak", Buffer.concat([box("tkhd", tkhdPayload), box("mdia", box("mdhd", mdhdPayload))])),
+      box("mvex", box("trex", trexPayload)),
+    ]),
+  );
+  const moof = box("moof", Buffer.alloc(16));
+  const input = Buffer.concat([ftyp, moov, moof]);
+
+  const patched = patchFragmentedMp4Duration(input, 95.2);
+  assert.equal(patched.length, input.length + 16, "inserts 16-byte mehd box");
+
+  // Verify moov size increased by 16 and moof remains intact at the end
+  const moovOff = ftyp.length;
+  const newMoovSize = patched.readUInt32BE(moovOff);
+  assert.equal(newMoovSize, moov.length + 16);
+  assert.equal(patched.toString("ascii", moovOff + newMoovSize + 4, moovOff + newMoovSize + 8), "moof");
+
+  // Verify mvhd duration = 95200
+  const mvhdOff = moovOff + 8;
+  assert.equal(patched.toString("ascii", mvhdOff + 4, mvhdOff + 8), "mvhd");
+  assert.equal(patched.readUInt32BE(mvhdOff + 24), 95200);
+
+  // Verify tkhd = 95200 and mdhd = Math.round(95.2 * 48000)
+  const trakOff = mvhdOff + patched.readUInt32BE(mvhdOff);
+  const tkhdOff = trakOff + 8;
+  assert.equal(patched.readUInt32BE(tkhdOff + 28), 95200);
+  const mdiaOff = tkhdOff + patched.readUInt32BE(tkhdOff);
+  const mdhdOff = mdiaOff + 8;
+  assert.equal(patched.readUInt32BE(mdhdOff + 24), Math.round(95.2 * 48000));
+
+  // Verify mvex has mehd with fragment_duration = 95200
+  const mvexOff = trakOff + patched.readUInt32BE(trakOff);
+  assert.equal(patched.toString("ascii", mvexOff + 4, mvexOff + 8), "mvex");
+  const mehdOff = mvexOff + 8;
+  assert.equal(patched.toString("ascii", mehdOff + 4, mehdOff + 8), "mehd");
+  assert.equal(patched.readUInt32BE(mehdOff), 16);
+  assert.equal(patched.readUInt32BE(mehdOff + 12), 95200);
+
+  // When moov contains a trailing udta box (like ffmpeg output), mehd reclaims bytes from udta
+  // so total moov size and subsequent moof offsets stay 100% unchanged (preserving tfra offsets).
+  const moovWithUdta = box(
+    "moov",
+    Buffer.concat([
+      box("mvhd", mvhdPayload),
+      box("trak", Buffer.concat([box("tkhd", tkhdPayload), box("mdia", box("mdhd", mdhdPayload))])),
+      box("mvex", box("trex", trexPayload)),
+      box("udta", Buffer.alloc(90)),
+    ]),
+  );
+  const inputWithUdta = Buffer.concat([ftyp, moovWithUdta, moof]);
+  const zeroShift = patchFragmentedMp4Duration(inputWithUdta, 95.2);
+  assert.equal(zeroShift.length, inputWithUdta.length, "zero-shift patch must not shift moof offsets");
+  assert.equal(zeroShift.readUInt32BE(ftyp.length), moovWithUdta.length);
+  assert.equal(
+    zeroShift.toString("ascii", ftyp.length + moovWithUdta.length + 4, ftyp.length + moovWithUdta.length + 8),
+    "moof",
+  );
+});
+
+test("forwarding a message updates destination chat cache and publishes messages event for target chat", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "tg-fwd", source: "Telegram", name: "TG", session: {} });
+  store.cache("tg-fwd", "rooms", "", [
+    { id: "u:1", name: "Source", timestamp: 1000, summary: "old" },
+    { id: "u:2", name: "Dest", timestamp: 500, summary: "older" },
+  ]);
+  store.cache("tg-fwd", "history:u:2", JSON.stringify([50, null]), {
+    messages: [{ id: "10", author: "Dest", mine: false, text: "older", kind: "text", timestamp: 500 }],
+    cursor: null,
+  });
+
+  const published = [];
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      forward: async (_from, _mid, { toPeerId }) => ({
+        id: "99",
+        peerId: toPeerId,
+        author: "You",
+        mine: true,
+        text: "",
+        kind: "story",
+        timestamp: 2000,
+        story: { peerId: "c:10", id: 1, authorName: "Channel", caption: "Forwarded story" },
+      }),
+      updates: () => {},
+    }),
+  });
+  const unsub = ws.subscribe((ev) => published.push(ev));
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+
+  const forwarded = await ws.chat("tg-fwd:u:1", "forward", "50", { toPeerId: "u:2" });
+  assert.equal(forwarded.chatId, "tg-fwd:u:2");
+
+  // Destination chat's cached history now includes the forwarded story immediately.
+  const destCached = store.cached("tg-fwd", "history:u:2", JSON.stringify([50, null]));
+  assert.ok(destCached.messages.some((m) => m.id === "99" && m.kind === "story"));
+
+  // SSE "messages" event was published for the destination chat, NOT the source chat.
+  const msgEvents = published.filter((e) => e.kind === "messages");
+  assert.deepEqual(
+    msgEvents.map((e) => e.chatId),
+    ["tg-fwd:u:2"],
+  );
+});
+
+test("rocketMessage maps removed file messages (t=rm) as kind=removed without broken attachment URLs", () => {
+  const mapped = rocketMessage(
+    {
+      _id: "m-rm-1",
+      rid: "room-1",
+      t: "rm",
+      msg: "",
+      ts: "2026-12-04T10:40:41.958Z",
+      u: { _id: "u1", username: "alice", name: "Alice" },
+      file: { _id: "file-1", name: "Clipboard.png", type: "image/png" },
+      attachments: [],
+    },
+    "me",
+    "rc-1",
+  );
+  assert.equal(mapped.kind, "removed");
+  assert.equal(mapped.attachment, undefined);
+  assert.equal(mapped.fileName, undefined);
+});
+
+test("upload and uploadAlbum stream real upstream upload-progress SSE events keyed by uploadId", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-upload-progress-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createStore(dir);
+  store.saveAccount({ id: "tg-up", source: "Telegram", name: "Me", session: { userId: "1" } });
+  const events = [];
+  const fakeProvider = {
+    async rooms() { return []; },
+    async upload(peerId, file, _text, _threadId, _kind, _mentions, _quote, onProgress) {
+      assert.equal(typeof onProgress, "function");
+      onProgress(0.25, "uploading");
+      await new Promise((r) => setTimeout(r, 90));
+      onProgress(0.75, "uploading");
+      onProgress(1, "sending");
+      return { id: "901", chatId: "tg-up:" + peerId, author: "Me", text: "", kind: "file", fileName: file.name, timestamp: Date.now(), mine: true };
+    },
+    async uploadAlbum(peerId, files, _text, _threadId, _mentions, _kind, onProgress) {
+      assert.equal(typeof onProgress, "function");
+      onProgress(0.5, "uploading");
+      onProgress(1, "sending");
+      return {
+        messages: files.map((f, i) => ({
+          id: String(910 + i),
+          chatId: "tg-up:" + peerId,
+          author: "Me",
+          text: "",
+          kind: "photo",
+          fileName: f.name,
+          timestamp: Date.now() + i,
+          mine: true,
+        })),
+      };
+    },
+    async updates() {},
+  };
+  const ws = createWorkspace(store, {
+    connect: async () => fakeProvider,
+  });
+  const unsub = ws.subscribe((ev) => events.push(ev));
+  t.after(() => { unsub(); ws.close(); store.close(); });
+
+  await ws.chat("tg-up:u:1", "upload", new File(["hi"], "export.zip"), "", undefined, "file", undefined, undefined, "up-single-1");
+  const singleProgress = events.filter((e) => e.kind === "upload-progress" && e.uploadId === "up-single-1");
+  assert.ok(singleProgress.length >= 3, `expected >=3 progress events, got ${singleProgress.length}`);
+  assert.equal(singleProgress[0].progress, 0);
+  assert.ok(singleProgress.some((e) => e.progress === 0.25 && e.stage === "uploading"));
+  assert.ok(singleProgress.some((e) => e.progress === 0.75 && e.stage === "uploading"));
+  assert.ok(singleProgress.some((e) => e.progress === 1 && e.stage === "sending"));
+
+  await ws.chat("tg-up:u:1", "uploadAlbum", [new File(["a"], "a.jpg"), new File(["b"], "b.jpg")], "", undefined, undefined, "media", "up-album-1");
+  const albumProgress = events.filter((e) => e.kind === "upload-progress" && e.uploadId === "up-album-1");
+  assert.ok(albumProgress.some((e) => e.progress === 0.5 && e.stage === "uploading"));
+  assert.ok(albumProgress.some((e) => e.progress === 1 && e.stage === "sending"));
+});
+
+test("editing the latest message updates dialog summary in cache and prevents stale rooms() regression, while editing older messages leaves summary intact", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-edit-summary-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = createStore(dir);
+  store.saveAccount({ id: "tg-ed", source: "Telegram", name: "Me", session: { userId: "1" } });
+  const baseTs = 1796390000000;
+  let upstreamSummary = "хео";
+  const fakeProvider = {
+    async rooms() {
+      return [
+        {
+          id: "u:10",
+          name: "Dmitry",
+          type: "Direct message",
+          summary: upstreamSummary,
+          unread: 0,
+          muted: false,
+          archived: false,
+          timestamp: baseTs,
+          lastMessage: { id: "500", mine: true, timestamp: baseTs },
+        },
+      ];
+    },
+    async edit(peerId, mid, text) {
+      return {
+        id: String(mid),
+        chatId: "tg-ed:" + peerId,
+        author: "Me",
+        text,
+        kind: "text",
+        timestamp: mid === "500" ? baseTs : baseTs - 60_000,
+        mine: true,
+      };
+    },
+    async updates() {},
+  };
+  const ws = createWorkspace(store, { connect: async () => fakeProvider });
+  t.after(() => { ws.close(); store.close(); });
+
+  const initial = await ws.snapshot();
+  assert.equal(initial.chats[0].summary, "хео");
+
+  // Editing an older message must NOT change the dialog's latest summary.
+  await ws.chat("tg-ed:u:10", "edit", "499", "old edit");
+  const afterOld = await ws.snapshot({ cachedOnly: true });
+  assert.equal(afterOld.chats[0].summary, "хео");
+
+  // Editing the latest message updates cached summary immediately AND survives a stale rooms() response.
+  await ws.chat("tg-ed:u:10", "edit", "500", "хех");
+  const afterCached = await ws.snapshot({ cachedOnly: true });
+  assert.equal(afterCached.chats[0].summary, "хех");
+  const afterStaleRefresh = await ws.snapshot();
+  assert.equal(afterStaleRefresh.chats[0].summary, "хех");
+});
+
+test("workspace snapshot normalizes cached synthetic media filenames and live media messages to consistent preview labels", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  store.saveAccount({ id: "tg-prev", source: "Telegram", name: "TG", session: {} });
+  const baseTs = 1_765_000_000_000;
+  // Seed SQLite cache with legacy synthetic filename summary (`photo-523577...jpg`) alongside full lastMessage.
+  store.cache("tg-prev", "rooms", "", [
+    {
+      id: "c:3895509677",
+      name: "Memes veterans",
+      type: "Group",
+      summary: "photo-5235771382908526479.jpg",
+      unread: 0,
+      muted: true,
+      archived: false,
+      timestamp: baseTs,
+      lastMessage: {
+        id: "3347",
+        author: "Gray",
+        text: "",
+        kind: "photo",
+        fileName: "photo-5235771382908526479.jpg",
+        media: { kind: "photo", name: "photo-5235771382908526479.jpg", mimeType: "image/jpeg" },
+        timestamp: baseTs,
+        mine: false,
+      },
+    },
+  ]);
+
+  let pushUpdate;
+  const ws = createWorkspace(store, {
+    connect: async () => ({
+      async rooms() {
+        return store.cached("tg-prev", "rooms") ?? [];
+      },
+      async updates(_ids, cb) {
+        pushUpdate = cb;
+      },
+    }),
+  });
+  t.after(async () => {
+    await ws.close();
+    store.close();
+  });
+
+  // Even from cachedOnly snapshot, legacy synthetic filename summary must normalize to "Photo".
+  const cachedSnap = await ws.snapshot({ cachedOnly: true });
+  assert.equal(cachedSnap.chats[0].summary, "Photo");
+
+  // Live incoming video without caption must produce "Video · 1:05" (matching client messagePreview).
+  const unsub = ws.subscribe(() => {});
+  t.after(unsub);
+  await ws.snapshot();
+  assert.ok(pushUpdate, "updates callback registered");
+  pushUpdate({
+    type: "message",
+    roomId: "c:3895509677",
+    liveMessages: [
+      {
+        id: "3348",
+        author: "Gray",
+        text: "",
+        kind: "video",
+        fileName: "-1392131971045039866.mp4",
+        media: { kind: "video", name: "-1392131971045039866.mp4", duration: 65 },
+        timestamp: baseTs + 5000,
+        mine: false,
+      },
+    ],
+  });
+  const afterLive = await ws.snapshot({ cachedOnly: true });
+  assert.equal(afterLive.chats[0].summary, "Video · 1:05");
+});
+
+test("telegramAccounts evicts cached media blocks when edit-message update arrives", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-tg-edit-cache-"));
+  const store = createStore(join(dir, "state.db"));
+  t.after(async () => {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  let mediaVersion = 1;
+  let reads = 0;
+  let onBatch;
+  const tg = telegramAccounts(store, dir, () => {}, async () => ({
+    mediaResource: async () => ({
+      mimeType: "image/jpeg",
+      size: 16,
+      fileName: "photo.jpg",
+      read: async (range) => {
+        reads++;
+        const len = range ? range.end - range.start + 1 : 16;
+        const buf = new Uint8Array(len);
+        buf.fill(mediaVersion === 1 ? 0x11 : 0x22);
+        return new Blob([buf], { type: "image/jpeg" });
+      },
+    }),
+    updates: (cb) => {
+      onBatch = cb;
+      return new Promise(() => {});
+    },
+    normalizeMessage: (m) => ({
+      id: String(m.id),
+      text: m.text,
+      attachment: `/api/chats/tg-e%3Au%3A1/messages/${m.id}/attachment?v=${m.editedAt}`,
+    }),
+  }));
+  const client = await tg.connect({ id: "tg-e", source: "Telegram", name: "TG", session: {} });
+  const received = [];
+  client.updates([], (ev) => received.push(ev), { signal: new AbortController().signal });
+
+  // Initial range read caches block 0 with 0x11 bytes
+  const r1 = await client.download("u:1", "42", undefined, "bytes=0-15");
+  const b1 = new Uint8Array(await r1.arrayBuffer());
+  assert.equal(b1[0], 0x11);
+  assert.equal(reads, 1);
+
+  // Incoming edit-message update evicts block cache for u:1 / 42
+  mediaVersion = 2;
+  onBatch({
+    updates: [
+      {
+        type: "edit-message",
+        message: { id: 42, peerId: "u:1", text: "updated", editedAt: 1700000100 },
+      },
+    ],
+  });
+  assert.equal(received.some((e) => e.type === "message" && e.roomId === "u:1"), true);
+
+  // Next range read must fetch fresh 0x22 bytes instead of stale 0x11 block cache
+  const r2 = await client.download("u:1", "42", undefined, "bytes=0-15");
+  const b2 = new Uint8Array(await r2.arrayBuffer());
+  assert.equal(b2[0], 0x22);
+  assert.equal(reads, 2);
 });

@@ -69,11 +69,14 @@ export async function streamUpdates(
   roomIds: readonly string[],
   notify: (event: RocketEvent) => void,
   signal: AbortSignal,
-  activity?:EventTarget,
+  activity?: EventTarget,
+  options?: { heartbeatMs?: number; pongTimeoutMs?: number },
 ) {
   const rooms = new Set(roomIds);
   const endpoint = new URL(base + "/websocket");
   endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
+  const heartbeatMs = options?.heartbeatMs ?? 25_000;
+  const pongTimeoutMs = options?.pongTimeoutMs ?? 10_000;
   let backoff = 500;
   let everReady = false;
 
@@ -82,10 +85,13 @@ export async function streamUpdates(
       const socket = new WebSocket(endpoint);
       const pending = new Map<string, { name: string; roomId?: string }>();
       let settled = false;
+      let ready = false;
+      let pongTimer: ReturnType<typeof setTimeout> | undefined;
       const end = (error?: Error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (pongTimer !== undefined) clearTimeout(pongTimer);
         signal.removeEventListener("abort", abort);
         activity?.removeEventListener("typing",typing);
         socket.onclose = socket.onmessage = socket.onopen = socket.onerror = null;
@@ -95,10 +101,26 @@ export async function streamUpdates(
         else resolve();
       };
       const abort = () => end();
-      let timer = setTimeout(abort, 15_000);
+      let timer: ReturnType<typeof setTimeout> = setTimeout(abort, 15_000);
       const send = (frame: object) => {
         if (socket.readyState !== WebSocket.OPEN) return;
         socket.send(JSON.stringify(frame));
+      };
+      const armHeartbeat = () => {
+        if (settled) return;
+        clearTimeout(timer);
+        if (pongTimer !== undefined) {
+          clearTimeout(pongTimer);
+          pongTimer = undefined;
+        }
+        timer = setTimeout(() => {
+          if (settled || socket.readyState !== WebSocket.OPEN) {
+            abort();
+            return;
+          }
+          send({ msg: "ping", id: randomUUID() });
+          pongTimer = setTimeout(abort, pongTimeoutMs);
+        }, heartbeatMs);
       };
       const typing=(event:Event)=>{
         const {id,name,active,threadId}=(event as CustomEvent).detail;
@@ -112,12 +134,12 @@ export async function streamUpdates(
       };
       const finishHandshakeIfReady = () => {
         if (pending.size) return;
+        ready = true;
         activity?.addEventListener("typing", typing);
         backoff = 500;
         notify({ type: everReady ? "resync" : "ready" });
         everReady = true;
-        clearTimeout(timer);
-        timer = setTimeout(abort, 90_000);
+        armHeartbeat();
       };
       signal.addEventListener("abort", abort, { once: true });
       socket.onclose = abort;
@@ -135,9 +157,14 @@ export async function streamUpdates(
             }
             return value;
           });
-          if (!settled) timer.refresh();
+          if (!settled) {
+            if (ready) armHeartbeat();
+            else timer.refresh();
+          }
           if (frame.msg === "ping") {
             send({ msg: "pong", id: frame.id });
+          } else if (frame.msg === "pong") {
+            // Heartbeat acknowledged; armHeartbeat() above already reset timers.
           } else if (frame.msg === "connected") {
             send({
               msg: "method",

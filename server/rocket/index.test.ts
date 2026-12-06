@@ -6,6 +6,7 @@ import { RocketClient, RocketError } from "./index.ts";
 import { decodeEvent, streamUpdates, type RocketEvent } from "./updates.ts";
 import { connectRocket } from "../rocket-provider.mjs";
 import { PROVIDER_CAPABILITIES } from "../provider-contract.ts";
+import { normalizeProxyEnv } from "../proxy-env.mjs";
 
 test("credentials and server redirects are confined to the configured origin", async () => {
   assert.throws(
@@ -148,6 +149,7 @@ test("DDP room-level nosub drops only the rejected room without tearing down the
 test("Rocket.Chat provider caches room types & message room IDs and returns 422 for self-only delete", async (t) => {
   const paths: string[] = [];
   const readBodies: Record<string, unknown>[] = [];
+  const sentMessages: Record<string, unknown>[] = [];
   const server = createServer((req, res) => {
     const url = req.url!;
     paths.push(url);
@@ -172,6 +174,26 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
       );
     } else if (url.startsWith("/api/v1/chat.react")) {
       res.end(JSON.stringify({ success: true }));
+    } else if (url.startsWith("/api/v1/chat.sendMessage")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        sentMessages.push(body.message);
+        res.end(
+          JSON.stringify({
+            success: true,
+            message: {
+              _id: body.message._id || "sent-1",
+              rid: body.message.rid,
+              msg: body.message.msg,
+              tmid: body.message.tmid,
+              ts: "2024-01-01T00:05:00.000Z",
+              u: { _id: "u1", username: "me" },
+            },
+          }),
+        );
+      });
     } else if (url.startsWith("/api/v1/subscriptions.read")) {
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c));
@@ -347,8 +369,130 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
   const dm = await provider.openDirectMessage("osipovdv");
   assert.equal(dm.chatId, "rc-1:dm-osipov");
 
+  // Quoted reply prepends Rocket.Chat permalink prefix for inline chat and thread sends.
+  await provider.send("r1", "Got it!", { quoteMessageId: "m1" });
+  assert.equal(
+    sentMessages[0]?.msg,
+    `[ ](http://127.0.0.1:${addr.port}/channel/general?msg=m1) Got it!`,
+  );
+  assert.equal(sentMessages[0]?.tmid, undefined);
+  await provider.send("r1", "Thread reply", { threadId: "t-cold", quoteMessageId: "m1" });
+  assert.equal(
+    sentMessages[1]?.msg,
+    `[ ](http://127.0.0.1:${addr.port}/channel/general?msg=m1) Thread reply`,
+  );
+  assert.equal(sentMessages[1]?.tmid, "t-cold");
+
   // Self-only delete throws ApiError(422), not plain Error.
   assert.throws(() => provider.remove("r1", "m1", false), { status: 422 });
   assert.equal(PROVIDER_CAPABILITIES["Rocket.Chat"].deleteForSelf, false);
   assert.equal(PROVIDER_CAPABILITIES.Telegram.deleteForSelf, true);
+});
+
+test("normalizeProxyEnv merges NO_PROXY and lowercase no_proxy so session no_proxy cannot shadow service bypasses", () => {
+  const env: Record<string, string | undefined> = {
+    NO_PROXY: "localhost,127.0.0.1,rc.bcs.ru,.bcs.ru",
+    no_proxy: ",,192.168.8.238,localhost",
+  };
+  const merged = normalizeProxyEnv(env);
+  assert.equal(merged, "localhost,127.0.0.1,rc.bcs.ru,.bcs.ru,192.168.8.238");
+  assert.equal(env.NO_PROXY, merged);
+  assert.equal(env.no_proxy, merged);
+});
+
+test("RocketClient retries transient GET failures with Connection: close", async () => {
+  const seenConnections: Array<string | undefined> = [];
+  let attempt = 0;
+  const server = createServer((req, res) => {
+    attempt++;
+    seenConnections.push(req.headers.connection);
+    if (attempt === 1) {
+      res.writeHead(503, { "Content-Type": "application/json" }).end(JSON.stringify({ success: false }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" }).end(
+      JSON.stringify({
+        success: true,
+        message: { _id: "m1", rid: "r1", msg: "ok", ts: "2026-01-01T00:00:00Z", u: { _id: "u1", username: "u" } },
+      }),
+    );
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const client = new RocketClient("http://127.0.0.1:" + addr.port, { userId: "u1", authToken: "tok" });
+    const msg = await client.message("m1");
+    assert.equal(msg._id, "m1");
+    assert.equal(attempt, 2);
+    assert.equal(seenConnections[1], "close");
+  } finally {
+    server.close();
+  }
+});
+
+test("DDP streamUpdates sends active ping heartbeat and reconnects when pong is missing", async () => {
+  let sockets = 0;
+  let pingsSeen = 0;
+  const events: RocketEvent[] = [];
+  const abort = new AbortController();
+  const originalWebSocket = globalThis.WebSocket;
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    readyState = FakeWebSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor() {
+      sockets++;
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw: string) {
+      const frame = JSON.parse(raw);
+      if (frame.msg === "connect") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "connected" }) }));
+      } else if (frame.msg === "method" && frame.method === "login") {
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ msg: "result", id: "auth", result: { id: "u1" } }) }),
+        );
+      } else if (frame.msg === "sub") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "ready", subs: [frame.id] }) }));
+      } else if (frame.msg === "ping") {
+        pingsSeen++;
+        // Intentionally drop pong on first socket to simulate a half-open TCP connection.
+      }
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+  (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+  try {
+    const running = streamUpdates(
+      "https://rc.example.test",
+      { userId: "u1", authToken: "tok" },
+      ["r1"],
+      (ev) => {
+        events.push(ev);
+        if (ev.type === "resync") abort.abort();
+      },
+      abort.signal,
+      undefined,
+      { heartbeatMs: 25, pongTimeoutMs: 25 },
+    );
+    await running;
+    assert.ok(pingsSeen >= 1, "expected active client DDP ping");
+    assert.ok(sockets >= 2, "expected reconnect after missing pong");
+    assert.deepEqual(
+      events.map((e) => e.type),
+      ["ready", "resync"],
+    );
+  } finally {
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWebSocket;
+  }
 });

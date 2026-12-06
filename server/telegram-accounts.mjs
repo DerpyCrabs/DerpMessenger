@@ -45,10 +45,75 @@ export function telegramAccounts(
     configured,
     async connect(account) {
       const p = await open(account);
+      const blockCache = new Map();
+      const inFlightBlocks = new Map();
+      let blockCacheBytes = 0;
+      const MAX_BLOCK_CACHE_BYTES = 32 * 1024 * 1024;
+      const BLOCK_CACHE_TTL_MS = 60_000;
+      const BLOCK_SIZE = 512 * 1024;
+      const pruneBlockCache = (now) => {
+        for (const [k, entry] of blockCache) {
+          if (entry.expiresAt <= now) {
+            blockCache.delete(k);
+            blockCacheBytes -= entry.bytes.byteLength;
+          }
+        }
+      };
+      const putCachedBlock = (key, bytes) => {
+        if (!bytes.byteLength || bytes.byteLength > BLOCK_SIZE) return;
+        const now = Date.now();
+        pruneBlockCache(now);
+        const prev = blockCache.get(key);
+        if (prev) {
+          blockCache.delete(key);
+          blockCacheBytes -= prev.bytes.byteLength;
+        }
+        while (blockCache.size > 0 && blockCacheBytes + bytes.byteLength > MAX_BLOCK_CACHE_BYTES) {
+          const oldestKey = blockCache.keys().next().value;
+          const oldest = blockCache.get(oldestKey);
+          blockCache.delete(oldestKey);
+          blockCacheBytes -= oldest.bytes.byteLength;
+        }
+        if (blockCacheBytes + bytes.byteLength <= MAX_BLOCK_CACHE_BYTES) {
+          blockCache.set(key, { bytes, expiresAt: now + BLOCK_CACHE_TTL_MS });
+          blockCacheBytes += bytes.byteLength;
+        }
+      };
+      const getCachedBlock = (key) => {
+        const entry = blockCache.get(key);
+        if (!entry) return null;
+        if (entry.expiresAt <= Date.now()) {
+          blockCache.delete(key);
+          blockCacheBytes -= entry.bytes.byteLength;
+          return null;
+        }
+        blockCache.delete(key);
+        blockCache.set(key, entry);
+        return entry.bytes;
+      };
+      const evictMessageBlocks = (id, mid) => {
+        const prefix = `${id}\0${mid}\0`;
+        for (const [key, entry] of blockCache) {
+          if (key.startsWith(prefix)) {
+            blockCache.delete(key);
+            blockCacheBytes -= entry.bytes.byteLength;
+          }
+        }
+        for (const key of inFlightBlocks.keys()) {
+          if (key.startsWith(prefix)) inFlightBlocks.delete(key);
+        }
+      };
       return {
         ...p,
-        async download(id, mid, fileId, range) {
+        async edit(id, mid, text, opts) {
+          const edited = await p.edit(id, mid, text, opts);
+          evictMessageBlocks(id, String(mid));
+          return edited;
+        },
+        async download(id, mid, fileId, range, opts) {
+          const fullStream = Boolean(opts?.fullStream);
           const resource = await p.mediaResource(id, mid, fileId);
+          const cachePrefix = `${id}\0${mid}\0${fileId ?? ""}\0${resource.fileName ?? ""}\0${resource.size ?? ""}`;
           const streamThreshold = 1024 * 1024;
           const canStreamFull =
             !range && Number.isSafeInteger(resource.size) && resource.size > streamThreshold;
@@ -72,47 +137,127 @@ export function telegramAccounts(
           const headers = new Headers({
             "Content-Type": resource.mimeType || "application/octet-stream",
             "Accept-Ranges": "bytes",
+            "Cache-Control": "private, max-age=3600",
             "X-Content-Type-Options": "nosniff",
             "Content-Disposition": (isInlineMedia ? "inline" : "attachment") + encodedName,
           });
+          const maxBlockIndex = size > 0 ? Math.floor((size - 1) / BLOCK_SIZE) : -1;
+          const readBlock = (blockIndex) => {
+            const key = `${cachePrefix}:b:${blockIndex}`;
+            const cached = getCachedBlock(key);
+            if (cached) return Promise.resolve(cached);
+            const existing = inFlightBlocks.get(key);
+            if (existing) return existing;
+            const blockStart = blockIndex * BLOCK_SIZE;
+            const blockEnd = Math.min(size - 1, blockStart + BLOCK_SIZE - 1);
+            const expectedLen = blockEnd - blockStart + 1;
+            const promise = Promise.resolve()
+              .then(() => resource.read({ start: blockStart, end: blockEnd }))
+              .then(async (part) => {
+                const bytes = new Uint8Array(await part.arrayBuffer());
+                if (bytes.byteLength !== expectedLen) {
+                  throw new ApiError(502, "Telegram returned an incomplete file stream");
+                }
+                putCachedBlock(key, bytes);
+                return bytes;
+              })
+              .finally(() => {
+                if (inFlightBlocks.get(key) === promise) inFlightBlocks.delete(key);
+              });
+            inFlightBlocks.set(key, promise);
+            return promise;
+          };
+          const prefetchBlocks = (startBlock, count, limitBlock = maxBlockIndex) => {
+            const cap = Math.min(maxBlockIndex, limitBlock);
+            for (let i = 0; i < count; i++) {
+              const idx = startBlock + i;
+              if (idx > cap) break;
+              const key = `${cachePrefix}:b:${idx}`;
+              if (!getCachedBlock(key) && !inFlightBlocks.has(key)) {
+                readBlock(idx).catch(() => {});
+              }
+            }
+          };
+          const readRangeFromBlocks = async (startPos, endPos) => {
+            const firstBlock = Math.floor(startPos / BLOCK_SIZE);
+            const lastBlock = Math.floor(endPos / BLOCK_SIZE);
+            const totalLen = endPos - startPos + 1;
+            if (firstBlock === lastBlock) {
+              const block = await readBlock(firstBlock);
+              const sliceStart = startPos - firstBlock * BLOCK_SIZE;
+              return block.subarray(sliceStart, sliceStart + totalLen);
+            }
+            const indices = [];
+            for (let b = firstBlock; b <= lastBlock; b++) indices.push(b);
+            const blocks = await Promise.all(indices.map((b) => readBlock(b)));
+            const out = new Uint8Array(totalLen);
+            let writeOff = 0;
+            for (let i = 0; i < blocks.length; i++) {
+              const blockIndex = firstBlock + i;
+              const blockStart = blockIndex * BLOCK_SIZE;
+              const sliceStart = Math.max(0, startPos - blockStart);
+              const sliceEnd = Math.min(blocks[i].byteLength, endPos - blockStart + 1);
+              const piece = blocks[i].subarray(sliceStart, sliceEnd);
+              out.set(piece, writeOff);
+              writeOff += piece.byteLength;
+            }
+            return out;
+          };
+          const streamByteRange = (from, to) => {
+            let offset = from;
+            let cancelled = false;
+            return new ReadableStream({
+              async pull(controller) {
+                if (cancelled || offset > to) {
+                  controller.close();
+                  return;
+                }
+                const blockIndex = Math.floor(offset / BLOCK_SIZE);
+                const blockEnd = Math.min(to, (blockIndex + 1) * BLOCK_SIZE - 1);
+                const currentPromise = readRangeFromBlocks(offset, blockEnd);
+                // Keep 3 blocks (1.5 MiB) prefetched in-flight ahead of fullStream readers
+                // (e.g. ffmpeg ping-ponging between video and audio tracks in MP4), and 2 blocks
+                // ahead of sequential downloads after the initial 0-offset probe.
+                const nextBlock = blockIndex + 1;
+                const prefetchCount = fullStream
+                  ? from === 0 && offset === 0
+                    ? 0
+                    : 3
+                  : from === 0 && offset === 0
+                    ? 0
+                    : 2;
+                const limitBlock = Math.floor(to / BLOCK_SIZE);
+                if (prefetchCount > 0 && nextBlock <= limitBlock) {
+                  prefetchBlocks(nextBlock, prefetchCount, limitBlock);
+                }
+                const bytes = await currentPromise;
+                if (cancelled) return;
+                if (!bytes.byteLength) {
+                  controller.error(new ApiError(502, "Telegram returned an incomplete file stream"));
+                  return;
+                }
+                offset += bytes.byteLength;
+                controller.enqueue(bytes);
+                if (offset > to) {
+                  controller.close();
+                }
+              },
+              cancel() {
+                cancelled = true;
+              },
+            });
+          };
           if (!range) {
             headers.set("Content-Length", String(size));
             if (canStreamFull) {
-              const chunkSize = 1024 * 1024;
-              let offset = 0;
-              let cancelled = false;
-              const stream = new ReadableStream({
-                async pull(controller) {
-                  if (cancelled || offset >= size) {
-                    controller.close();
-                    return;
-                  }
-                  const end = Math.min(size - 1, offset + chunkSize - 1);
-                  const expected = end - offset + 1;
-                  const part = await resource.read({ start: offset, end });
-                  if (cancelled) return;
-                  const bytes = new Uint8Array(await part.arrayBuffer());
-                  if (!bytes.byteLength) {
-                    controller.error(new ApiError(502, "Telegram returned an incomplete file stream"));
-                    return;
-                  }
-                  offset += bytes.byteLength;
-                  controller.enqueue(bytes);
-                  if (bytes.byteLength < expected || offset >= size) {
-                    controller.close();
-                  }
-                },
-                cancel() {
-                  cancelled = true;
-                },
-              });
-              return new Response(stream, { headers });
+              return new Response(streamByteRange(0, size - 1), { headers });
             }
             return new Response(full, { headers });
           }
           const m = /^bytes=(\d*)-(\d*)$/.exec(range);
           const start = m?.[1] ? Number(m[1]) : Math.max(0, size - Number(m?.[2]));
-          const end = m?.[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+          const hasExplicitEnd = Boolean(m?.[1] && m[2]);
+          let end = hasExplicitEnd ? Math.min(Number(m[2]), size - 1) : size - 1;
           if (
             !m ||
             !(m[1] || m[2]) ||
@@ -124,12 +269,28 @@ export function telegramAccounts(
             headers.set("Content-Range", "bytes */" + size);
             return new Response(null, { status: 416, headers });
           }
+          // Open-ended Range requests (e.g. <video> sending `Range: bytes=0-` or `bytes=524288-`)
+          // stream lazily in 512 KiB blocks all the way to EOF (`size - 1`). Never artificially cap
+          // open-ended 206 ranges (e.g. to 4 MiB), because browsers such as Firefox/Gecko treat a
+          // truncated open-ended 206 completion as EOF (~20s playback cutoff on MP4 videos).
+          // Block 0 still skips prefetching (`prefetchCount = 0`), so header probes that abort
+          // immediately after reading `ftyp`/`moov` only fetch a single 512 KiB block.
+          const rangeLen = end - start + 1;
           headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
-          headers.set("Content-Length", String(end - start + 1));
-          const body = full ? full.slice(start, end + 1) : await resource.read({ start, end });
-          if (body.size !== end - start + 1)
+          headers.set("Content-Length", String(rangeLen));
+          if (full) {
+            const body = full.slice(start, end + 1);
+            if (body.size !== rangeLen)
+              throw new ApiError(502, "Telegram returned an incomplete media range");
+            return new Response(body, { headers, status: 206 });
+          }
+          if (rangeLen > BLOCK_SIZE) {
+            return new Response(streamByteRange(start, end), { headers, status: 206 });
+          }
+          const bytes = await readRangeFromBlocks(start, end);
+          if (bytes.byteLength !== rangeLen)
             throw new ApiError(502, "Telegram returned an incomplete media range");
-          return new Response(body, { headers, status: 206 });
+          return new Response(bytes, { headers, status: 206 });
         },
         async history(id, opts) {
           const page = await p.history(id, opts);
@@ -147,8 +308,38 @@ export function telegramAccounts(
               : undefined,
           });
         },
-        updates: (_ids, cb, { signal }) =>
-          p.updates((batch) => {
+        updates: (_ids, cb, { signal }) => {
+          const RESYNC_COOLDOWN_MS = 2_000;
+          let lastResyncAt = 0;
+          let pendingResyncTimer;
+          const clearResyncTimer = () => {
+            if (pendingResyncTimer !== undefined) {
+              clearTimeout(pendingResyncTimer);
+              pendingResyncTimer = undefined;
+            }
+          };
+          signal?.addEventListener?.("abort", clearResyncTimer, { once: true });
+          const emitResync = () => {
+            if (signal?.aborted) return;
+            const now = Date.now();
+            const elapsed = now - lastResyncAt;
+            if (elapsed >= RESYNC_COOLDOWN_MS) {
+              clearResyncTimer();
+              lastResyncAt = now;
+              cb({ type: "resync" });
+              return;
+            }
+            if (pendingResyncTimer === undefined) {
+              pendingResyncTimer = setTimeout(() => {
+                pendingResyncTimer = undefined;
+                if (signal?.aborted) return;
+                lastResyncAt = Date.now();
+                cb({ type: "resync" });
+              }, RESYNC_COOLDOWN_MS - elapsed);
+              pendingResyncTimer.unref?.();
+            }
+          };
+          return p.updates((batch) => {
             let resync = false;
             let roomsChanged = false;
             const changedPeers = new Set();
@@ -158,6 +349,7 @@ export function telegramAccounts(
             const hasNewByPeer = new Set();
             for (const update of batch.updates) {
               if (update.type === "presence-changed") continue;
+              if (update.type === "connection-state" && !update.connected) continue;
               if (
                 update.type === "read-history" ||
                 update.type === "dialog-unread-mark" ||
@@ -175,6 +367,9 @@ export function telegramAccounts(
                 (update.type === "new-message" || update.type === "edit-message") &&
                 update.message
               ) {
+                if (update.type === "edit-message" && update.message.id !== undefined) {
+                  evictMessageBlocks(peerId, String(update.message.id));
+                }
                 if (update.type === "new-message") hasNewByPeer.add(peerId);
                 const dto = p.normalizeMessage?.(update.message);
                 if (dto) {
@@ -239,9 +434,10 @@ export function telegramAccounts(
                 ...(isUpdate ? { isUpdate: true } : {}),
               });
             }
-            if (resync) cb({ type: "resync" });
+            if (resync) emitResync();
             else if (roomsChanged && !changedPeers.size) cb({ type: "rooms" });
-          }, signal),
+          }, signal);
+        },
       };
     },
     async auth(flowId, input) {

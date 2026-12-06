@@ -1,3 +1,4 @@
+import "./proxy-env.mjs";
 import { folderAction, topicAction } from "./telegram/actions.ts";
 import { messageText, mentions } from "./message-body.mjs";
 import { request } from "node:http";

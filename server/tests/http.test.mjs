@@ -66,6 +66,68 @@ test("workspace origin, cross-site request and host validation precede dispatch"
   assert.deepEqual(calls, []);
   assert.equal((await fetchApi(path, "POST", {})).status, 200);
 });
+test("multi-origin LAN allowlist accepts matching LAN Host/Origin and blocks mismatched or foreign hosts", async (t) => {
+  const ws = { snapshot: async () => ({ accounts: [], chats: [], folders: [], settings: {} }), chat: async () => ({ ok: true }) };
+  let handle;
+  const server = createServer((req, res) =>
+    handle(req, res, () => {
+      res.writeHead(404);
+      res.end();
+    }),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((done) => server.close(done));
+  });
+  const port = server.address().port;
+  const localOrigin = `http://127.0.0.1:${port}`;
+  const lanOrigin = `http://192.168.8.150:${port}`;
+  handle = apiHandler(ws, {
+    origin: localOrigin,
+    allowedOrigins: [localOrigin, lanOrigin],
+    port,
+    telegram: { configured: false },
+  });
+  const rawReq = (path, method, headers) =>
+    new Promise((resolve, reject) =>
+      request(
+        `${localOrigin}/api/${path}`,
+        { method, headers },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      )
+        .on("error", reject)
+        .end(method === "POST" ? "{}" : undefined),
+    );
+  // Matching LAN Host + Origin passes
+  assert.equal(
+    await rawReq("workspace", "GET", { Host: `192.168.8.150:${port}`, Origin: lanOrigin }),
+    200,
+  );
+  assert.equal(
+    await rawReq("chats/a:1/read", "POST", {
+      Host: `192.168.8.150:${port}`,
+      Origin: lanOrigin,
+      "Content-Type": "application/json",
+    }),
+    200,
+  );
+  // Mismatched Origin (127.0.0.1 origin against LAN host) is rejected
+  assert.equal(
+    await rawReq("chats/a:1/read", "POST", {
+      Host: `192.168.8.150:${port}`,
+      Origin: localOrigin,
+      "Content-Type": "application/json",
+    }),
+    403,
+  );
+  // Foreign host is rejected
+  assert.equal(await rawReq("workspace", "GET", { Host: "evil.example" }), 403);
+});
 test("encoded peer IDs, validated pagination and account scoped forwarding", async (t) => {
   const { fetchApi, calls } = await harness(t);
   assert.equal((await fetchApi("chats/a%3Aroom%2Fone/messages?count=7&cursor=c%2B")).status, 200);
@@ -178,4 +240,57 @@ test("rejects same-site API requests and enforces CORP + safe headers on file do
   assert.equal(fileRes.headers.get("set-cookie"), null);
   assert.equal(fileRes.headers.get("x-upstream-secret"), null);
   assert.equal(await fileRes.text(), "abc");
+});
+
+test("PATCH /messages/:mid supports multipart media replacement and empty media caption", async (t) => {
+  const { calls, root, fetchApi } = await harness(t);
+
+  // Single-file multipart PATCH forwards file, trimmed caption (including empty), mediaKind, uploadId
+  const form = new FormData();
+  form.append("file", new File([new Uint8Array([1, 2, 3, 4])], "new-photo.png", { type: "image/png" }));
+  form.set("text", "");
+  form.set("mediaKind", "media");
+  form.set("uploadId", "edit-up-1");
+  const res = await fetch(root + "/api/chats/tg-1%3Au%3A42/messages/100", {
+    method: "PATCH",
+    headers: { Origin: root },
+    body: form,
+  });
+  assert.equal(res.status, 200);
+  const editCall = calls.at(-1);
+  assert.equal(editCall[0], "tg-1:u:42");
+  assert.equal(editCall[1], "edit");
+  assert.equal(editCall[2], "100");
+  assert.equal(editCall[3], "");
+  assert.equal(editCall[4].mediaKind, "media");
+  assert.equal(editCall[4].uploadId, "edit-up-1");
+  assert.equal(editCall[4].file.name, "new-photo.png");
+  assert.equal(editCall[4].file.size, 4);
+
+  // Multi-file multipart PATCH is rejected with 400
+  const multi = new FormData();
+  multi.append("file", new File([new Uint8Array([1])], "a.png", { type: "image/png" }));
+  multi.append("file", new File([new Uint8Array([2])], "b.png", { type: "image/png" }));
+  const multiRes = await fetch(root + "/api/chats/tg-1%3Au%3A42/messages/100", {
+    method: "PATCH",
+    headers: { Origin: root },
+    body: multi,
+  });
+  assert.equal(multiRes.status, 400);
+
+  // JSON PATCH accepts empty caption string (for clearing caption on media messages)
+  const emptyJson = await fetchApi("chats/tg-1%3Au%3A42/messages/100", "PATCH", { text: "" });
+  assert.equal(emptyJson.status, 200);
+  assert.deepEqual(calls.at(-1), ["tg-1:u:42", "edit", "100", ""]);
+});
+
+test("POST /chats/:id/read forwards maxMessageId to prevent Telegram readHistory race", async (t) => {
+  const { calls, fetchApi } = await harness(t);
+  const res = await fetchApi("chats/tg-1%3Au%3A42/read", "POST", { maxMessageId: "1330504" });
+  assert.equal(res.status, 200);
+  assert.deepEqual(calls.at(-1), ["tg-1:u:42", "read", { maxMessageId: "1330504" }]);
+
+  const bad = await fetchApi("chats/tg-1%3Au%3A42/read", "POST", { maxMessageId: "outbox:abc" });
+  assert.equal(bad.status, 200);
+  assert.deepEqual(calls.at(-1), ["tg-1:u:42", "read"]);
 });

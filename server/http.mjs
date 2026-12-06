@@ -11,8 +11,9 @@ import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { Effect, Schema, SchemaIssue } from "effect";
 
-import { ApiError, splitChatId } from "./store.mjs";
+import { ApiError, isAuthError, splitChatId } from "./store.mjs";
 import { noopLogger } from "./logger.mjs";
+import { localLanOrigins } from "./config.mjs";
 
 function readBuildId() {
   try {
@@ -78,9 +79,45 @@ function summarizeQuery(searchParams) {
 }
 
 export function apiHandler(ws, options) {
-  const { origin, rocketUrl, telegram, localSocket = false } = options;
+  const {
+    origin,
+    allowedOrigins,
+    allowLanOrigins = false,
+    port: configuredPort,
+    rocketUrl,
+    telegram,
+    localSocket = false,
+  } = options;
   const log = (options.logger ?? noopLogger()).child("http");
   const legacy = rocketAuth(ws, options, json);
+  const staticAllowedByHost = new Map();
+  for (const candidate of allowedOrigins?.length ? allowedOrigins : [origin]) {
+    try {
+      const parsed = new URL(candidate);
+      staticAllowedByHost.set(parsed.host.toLowerCase(), parsed.origin);
+    } catch {}
+  }
+  const effectivePort = configuredPort ?? Number(new URL(origin).port || 80);
+  let dynamicLanCache = { at: 0, byHost: new Map() };
+  const resolveAllowedOrigin = (hostHeader) => {
+    if (typeof hostHeader !== "string" || !hostHeader) return undefined;
+    const key = hostHeader.toLowerCase();
+    const hit = staticAllowedByHost.get(key);
+    if (hit) return hit;
+    if (!allowLanOrigins) return undefined;
+    const now = Date.now();
+    if (now - dynamicLanCache.at > 30_000) {
+      const next = new Map();
+      for (const candidate of localLanOrigins(effectivePort)) {
+        try {
+          const parsed = new URL(candidate);
+          next.set(parsed.host.toLowerCase(), parsed.origin);
+        } catch {}
+      }
+      dynamicLanCache = { at: now, byHost: next };
+    }
+    return dynamicLanCache.byHost.get(key);
+  };
   let sseClients = 0;
   return async function (req, res, next) {
     if (!req.url?.startsWith("/api/")) return next?.();
@@ -140,11 +177,12 @@ export function apiHandler(ws, options) {
       if (!localSocket) {
         const fetchSite = req.headers["sec-fetch-site"];
         const isCallback = method === "GET" && req.url.split("?")[0] === "/api/callback";
+        const expectedOrigin = resolveAllowedOrigin(req.headers.host);
         if (
-          req.headers.host !== new URL(origin).host ||
+          !expectedOrigin ||
           ((fetchSite === "cross-site" || fetchSite === "same-site") && !isCallback) ||
-          (req.headers.origin && req.headers.origin !== origin) ||
-          (method !== "GET" && req.headers.origin !== origin)
+          (req.headers.origin && req.headers.origin !== expectedOrigin) ||
+          (method !== "GET" && method !== "HEAD" && req.headers.origin !== expectedOrigin)
         )
           throw new ApiError(403, "Request origin rejected");
       }
@@ -239,7 +277,7 @@ export function apiHandler(ws, options) {
           res.write("event: change\ndata: " + JSON.stringify(event) + "\n\n");
         });
         const heartbeat = setInterval(() => {
-          if (!res.destroyed && !res.writableEnded) res.write(": keepalive\n\n");
+          if (!res.destroyed && !res.writableEnded) res.write("event: ping\ndata: {}\n\n");
         }, 20000);
         heartbeat.unref();
         res.once("close", () => {
@@ -296,6 +334,12 @@ export function apiHandler(ws, options) {
           if (!user) throw new ApiError(400, "Missing username");
           return reply(await ws.accountAction(id, "userInfo", user));
         }
+        if (section === "rocket-emoji" && get) {
+          const name = url.searchParams.get("name")?.trim();
+          if (!name) throw new ApiError(400, "Missing emoji name");
+          const asset = await ws.accountAction(id, "customEmoji", name);
+          return await streamFile(asset, res);
+        }
         if (section === "rocket-dm" && post) {
           const { username } = decodeBody({ username: field })(await json(req));
           return reply(await ws.accountAction(id, "openDirectMessage", username));
@@ -305,7 +349,10 @@ export function apiHandler(ws, options) {
         if (section === "folders" && get) return reply(await ws.accountAction(id, "folders"));
         if (section === "folders" && post)
           return reply(await ws.accountAction(id, "folderAction", await json(req)));
-        if (section === "emojis" && get) return reply(await ws.accountAction(id, "emojis", page()));
+        if (section === "emojis" && get) {
+          const hasPaging = url.searchParams.has("count") || url.searchParams.has("offset");
+          return reply(await ws.accountAction(id, "emojis", hasPaging ? page() : {}));
+        }
         if (section === "rooms" && post) {
           const { type, name, members } = decodeBody({
               type: Schema.Literals(["c", "p"]),
@@ -344,6 +391,7 @@ export function apiHandler(ws, options) {
       if (resource === "outbox" && !id && get) return reply(ws.outbox.list());
       if (resource === "active-chat" && !id && post) {
         const body = decodeBody({ chatId: Schema.NullOr(Schema.String) })(await json(req));
+        context.details = { chatId: body.chatId };
         ws.setActiveChat?.(body.chatId);
         return reply({ ok: true });
       }
@@ -444,7 +492,17 @@ export function apiHandler(ws, options) {
         if (section === "telegram" && !mid && post)
           return reply(await ws.chat(id, "chatTools", await json(req)));
         if (section === "outbox" && !mid && get) return reply(ws.outbox.list(id));
-        if (section === "outbox" && !mid && post) return reply(ws.queue(id, await json(req)), 202);
+        if (section === "outbox" && !mid && post) {
+          const queued = ws.queue(id, await json(req));
+          if (queued?.id && !String(queued.id).startsWith("outbox:")) {
+            return reply(queued, 200);
+          }
+          const delivered =
+            queued?.requestId && typeof ws.outbox.waitFor === "function"
+              ? await ws.outbox.waitFor(id, queued.requestId, 800)
+              : null;
+          return reply(delivered ?? queued, delivered ? 200 : 202);
+        }
         if (section === "outbox" && mid && !operation && (del || post)) {
           await ws.outbox.change(id, mid, post);
           return reply({});
@@ -509,6 +567,12 @@ export function apiHandler(ws, options) {
           if (typeof body.threadId === "string" && body.threadId.trim()) {
             opts.threadId = body.threadId.trim();
           }
+          if (
+            (typeof body.maxMessageId === "number" && Number.isSafeInteger(body.maxMessageId) && body.maxMessageId > 0) ||
+            (typeof body.maxMessageId === "string" && /^[1-9]\d*$/.test(body.maxMessageId))
+          ) {
+            opts.maxMessageId = String(body.maxMessageId);
+          }
           context.details = opts;
           const args = Object.keys(opts).length ? [opts] : [];
           return reply(await ws.chat(id, "read", ...args));
@@ -523,9 +587,9 @@ export function apiHandler(ws, options) {
         }
         if (section === "unread" && !mid && post) return reply(await ws.chat(id, "unread"));
         if (section === "attachments" && !mid && post) {
-          const result=await withUpload(req,async(files,{text,threadId,mediaKind,mentions})=>
-            files.length===1 ? ws.chat(id,"upload",files[0],text,threadId,mediaKind,...(mentions?.length?[mentions]:[]))
-              : ws.chat(id,"uploadAlbum",files,text,threadId,mentions?.length?mentions:undefined,mediaKind),options.maxUploadBytes);
+          const result=await withUpload(req,async(files,{text,threadId,quoteMessageId,mediaKind,mentions,uploadId})=>
+            files.length===1 ? ws.chat(id,"upload",files[0],text,threadId,mediaKind,mentions?.length?mentions:undefined,quoteMessageId,uploadId)
+              : ws.chat(id,"uploadAlbum",files,text,threadId,mentions?.length?mentions:undefined,mediaKind,uploadId),options.maxUploadBytes);
           return reply(result,201);
         }
         if (section === "messages") {
@@ -538,13 +602,50 @@ export function apiHandler(ws, options) {
               throw new ApiError(422, "Forwarding requires chats on the same account");
             return reply(await ws.chat(id, "forward", mid, { toPeerId: peer }));
           }
-          if (mid && operation === "attachment" && get) {
+          if (mid && operation === "attachment" && (get || method === "HEAD")) {
+            const fileId = url.searchParams.get("fileId") ?? undefined;
+            if (url.searchParams.get("compat") === "h264" && options.videoTranscoder) {
+              const mediaVer = url.searchParams.get("v") ?? "";
+              const transcodeKey = `${id}\0${mid}\0${fileId ?? ""}\0${mediaVer}\0h264-v3`;
+              if (method === "HEAD") {
+                await options.videoTranscoder.head({ key: transcodeKey, res });
+                return;
+              }
+              const localPort = req.socket?.localPort || effectivePort;
+              const srcParams = new URLSearchParams();
+              if (fileId) srcParams.set("fileId", fileId);
+              srcParams.set("stream", "full");
+              const sourceUrl = `http://127.0.0.1:${localPort}/api/chats/${encodeURIComponent(id)}/messages/${encodeURIComponent(mid)}/attachment?${srcParams.toString()}`;
+              const durParam = Number(url.searchParams.get("dur"));
+              const durationSeconds =
+                Number.isFinite(durParam) && durParam > 0 && durParam < 86400 ? durParam : 0;
+              const startParam = Number(url.searchParams.get("start"));
+              const startSeconds =
+                Number.isFinite(startParam) && startParam > 0 && startParam < 86400 ? startParam : 0;
+              await options.videoTranscoder.serve({
+                key: transcodeKey,
+                sourceUrl,
+                durationSeconds,
+                startSeconds,
+                range: req.headers.range,
+                req,
+                res,
+              });
+              return;
+            }
+            if (method === "HEAD") {
+              res.writeHead(405);
+              res.end();
+              return;
+            }
+            const fullStream = url.searchParams.get("stream") === "full";
             const file = await ws.chat(
               id,
               "download",
               mid,
-              url.searchParams.get("fileId") ?? undefined,
+              fileId,
               req.headers.range,
+              fullStream ? { fullStream: true } : undefined,
             );
             return await streamFile(file, res, url.searchParams.get("download") === "1");
           }
@@ -580,6 +681,27 @@ export function apiHandler(ws, options) {
           }
           if (!mid && post) return reply(await ws.chat(id, "send", await json(req)), 201);
           if (mid && !operation && patch) {
+            if (req.headers["content-type"]?.startsWith("multipart/form-data;")) {
+              return reply(
+                await withUpload(
+                  req,
+                  async (files, { text, mediaKind, mentions, uploadId }) => {
+                    if (files.length !== 1)
+                      throw new ApiError(400, "Replacing media supports one file at a time");
+                    if (mediaKind && mediaKind !== "file" && mediaKind !== "media")
+                      throw new ApiError(400, "Invalid media kind for edit");
+                    const caption = mentions?.length ? (text ?? "") : (text ?? "").trim();
+                    return ws.chat(id, "edit", mid, caption, {
+                      file: files[0],
+                      ...(mediaKind ? { mediaKind } : {}),
+                      ...(mentions?.length ? { mentions } : {}),
+                      ...(uploadId ? { uploadId } : {}),
+                    });
+                  },
+                  options.maxUploadBytes,
+                ),
+              );
+            }
             const {text, mentions} = editBody(await json(req));
             return reply(await ws.chat(id, "edit", mid, text, ...(mentions?.length ? [{ mentions }] : [])));
           }
@@ -617,7 +739,9 @@ export function apiHandler(ws, options) {
           ? 400
           : Number.isInteger(error?.status) && error.status >= 400 && error.status <= 599
             ? error.status
-            : 502;
+            : isAuthError(error)
+              ? 401
+              : 502;
       errorInfo = {
         status,
         name: error?.name,

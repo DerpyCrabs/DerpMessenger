@@ -112,6 +112,17 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
+const AUTH_ERROR_RE =
+  /\b(AUTH_KEY_UNREGISTERED|SESSION_REVOKED|SESSION_EXPIRED|USER_DEACTIVATED|USER_DEACTIVATED_BAN|AUTH_KEY_INVALID)\b|Telegram login required/i;
+export function isAuthError(error) {
+  if (!error) return false;
+  const msg = String(error.message || "");
+  const detailsMsg = typeof error.details?.errorMessage === "string" ? error.details.errorMessage : "";
+  if (msg.includes("SESSION_PASSWORD_NEEDED") || detailsMsg.includes("SESSION_PASSWORD_NEEDED"))
+    return false;
+  if (error.status === 401 || error.code === 401 || error.code === "401") return true;
+  return AUTH_ERROR_RE.test(msg) || AUTH_ERROR_RE.test(detailsMsg);
+}
 export function accountKey(provider, instance, userId) {
   return (
     provider +
@@ -371,17 +382,20 @@ export function createStore(directory) {
         db.prepare("DELETE FROM provider_cache WHERE account=?").run(account);
       else db.prepare("DELETE FROM provider_cache WHERE account=? AND scope=?").run(account, scope);
     },
-    cachedAsset(account, key, now = Date.now()) {
+    cachedAsset(account, key, now = Date.now(), { allowStale = false } = {}) {
       const row = db
         .prepare(
           "SELECT status, content_type, data, expires_at FROM asset_cache WHERE account=? AND key=?",
         )
         .get(account, key);
-      if (!row || row.expires_at <= now) return undefined;
+      if (!row) return undefined;
+      const stale = row.expires_at <= now;
+      if (stale && !(allowStale && row.status === 200 && row.data)) return undefined;
       return {
         status: row.status,
         contentType: row.content_type,
         data: row.data ? Buffer.from(row.data) : null,
+        stale,
       };
     },
     cacheAsset(
@@ -395,7 +409,7 @@ export function createStore(directory) {
           "INSERT OR REPLACE INTO asset_cache(account,key,status,content_type,data,expires_at,updated) VALUES(?,?,?,?,?,?,?)",
         ).run(account, key, status, contentType, data, now + ttlMs, now);
         db.prepare(
-          "DELETE FROM asset_cache WHERE rowid IN (SELECT rowid FROM asset_cache WHERE account=? ORDER BY updated DESC LIMIT -1 OFFSET 500)",
+          "DELETE FROM asset_cache WHERE rowid IN (SELECT rowid FROM asset_cache WHERE account=? ORDER BY updated DESC LIMIT -1 OFFSET 2000)",
         ).run(account);
       });
     },
@@ -567,10 +581,28 @@ export function createStore(directory) {
     },
     markThreadParticipated(account, chat, thread) {
       if (!account || !chat || !thread) return;
+      this.markThreadsParticipated(account, chat, [thread]);
+    },
+    markThreadsParticipated(account, chat, threadIds) {
+      if (!account || !chat || !threadIds) return;
+      const unique = [];
+      const seen = new Set();
+      for (const thread of threadIds) {
+        if (thread === undefined || thread === null || thread === "") continue;
+        const normalized = String(thread);
+        if (!normalized || seen.has(normalized)) continue;
+        seen.add(normalized);
+        unique.push(normalized);
+      }
+      if (!unique.length) return;
       transaction(() => {
-        db.prepare(
+        const now = Date.now();
+        const insert = db.prepare(
           "INSERT INTO participated_threads(account,chat,thread,updated) VALUES(?,?,?,?) ON CONFLICT(chat,thread) DO UPDATE SET updated=excluded.updated",
-        ).run(account, chat, String(thread), Date.now());
+        );
+        for (const thread of unique) {
+          insert.run(account, chat, thread, now);
+        }
         db.prepare(
           "DELETE FROM participated_threads WHERE rowid IN (SELECT rowid FROM participated_threads WHERE account=? ORDER BY updated DESC LIMIT -1 OFFSET 5000)",
         ).run(account);
