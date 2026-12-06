@@ -38,9 +38,11 @@ export class Drafts {
     );
     return pending;
   }
-  hydrate(chat: string, rows: Draft[]) {
-    const revision = this.revision;
-    this.applyRows(chat, rows, revision);
+  captureRevision() {
+    return this.revision;
+  }
+  hydrate(chat: string, rows: Draft[], expectedRevision = this.revision) {
+    this.applyRows(chat, rows, expectedRevision);
     this.reads.read(chat, () => Promise.resolve());
   }
   private applyRows(chat: string, rows: Draft[], revision: number) {
@@ -88,7 +90,7 @@ export class Drafts {
     Object.assign(write, { value, revision });
     this.writes.set(key, write);
     clearTimeout(write.timer);
-    write.timer = setTimeout(() => void this.flush(key), 300);
+    write.timer = setTimeout(() => void this.flush(key), 750);
   }
   discard(chat: string) {
     this.reads.invalidate(chat);

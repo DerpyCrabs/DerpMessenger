@@ -93,6 +93,7 @@ export type Chat = {
   archived: boolean;
   contact?: boolean;
   avatar?: string;
+  username?: string;
   pinned?: boolean;
   pinnedOrder?: number;
   isContact?: boolean;
@@ -143,6 +144,7 @@ export type Message = {
   text: string;
   kind: string;
   timestamp: number;
+  editedAt?: number;
   mine: boolean;
   editableContent?: boolean;
   parent?: string;
@@ -182,6 +184,32 @@ export type Message = {
     };
   };
   contact?: { phoneNumber: string; firstName: string; lastName: string };
+  story?: {
+    peerId: string;
+    id: number;
+    viaMention?: boolean;
+    authorName?: string;
+    authorAvatar?: string;
+    forwardedFrom?: { name: string };
+    caption?: string;
+    formats?: import("../telegram/src/telegram/types").TelegramTextFormat[];
+    date?: number;
+    expireDate?: number;
+    expired?: boolean;
+    unavailable?: boolean;
+    noforwards?: boolean;
+    closeFriends?: boolean;
+    media?: {
+      kind: string;
+      name?: string;
+      mimeType?: string;
+      size?: number;
+      width?: number;
+      height?: number;
+      duration?: number;
+      spoiler?: boolean;
+    };
+  };
   forwardedFrom?: { name: string };
   linkPreview?: import("../telegram/src/telegram/types").TelegramLinkPreview & {poster?:string};
   media?: { kind: string; name?: string; mimeType?: string; size?: number; width?:number; height?:number; duration?:number; waveform?:readonly number[] };

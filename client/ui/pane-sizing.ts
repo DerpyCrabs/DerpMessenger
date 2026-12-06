@@ -54,7 +54,17 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     return Math.min(maximum[side], root.clientWidth - 360 - reserve);
   };
   function layout(priority: Side = "sidebar") {
-    if (root.clientWidth <= 940) return;
+    if (root.clientWidth <= 940) {
+      for (const side of sides) {
+        const handle = root.querySelector<HTMLElement>('[data-resize="' + side + '"]');
+        const pane = handle?.parentElement;
+        if (pane) {
+          pane.style.removeProperty("--" + side + "-width");
+          if (side === "sidebar") pane.classList.remove("avatar-list");
+        }
+      }
+      return;
+    }
     let room = root.clientWidth - 360;
     const order: Side[] = [priority, priority === "sidebar" ? "inspector" : "sidebar"];
     for (const side of order) {

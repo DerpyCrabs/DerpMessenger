@@ -23,31 +23,28 @@ const names: Record<string, string> = {
   excludeArchived: "Archived",
 };
 const keys = Object.fromEntries(Object.entries(names).map(([k, v]) => [v, k]));
+const CACHE_TTL_MS = 5 * 60_000;
+type CachedFolders = { rows: Native[]; list: Folder[]; fetchedAt: number };
 export class NativeFolders {
   account = "";
   list: Folder[] = [];
   private rows: Native[] = [];
   private revision = 0;
-  private path() {
-    return "accounts/" + encodeURIComponent(this.account) + "/folders";
+  private cache = new Map<string, CachedFolders>();
+  private inFlight = new Map<string, Promise<void>>();
+  private readonly request: typeof api;
+  constructor(request: typeof api = api) {
+    this.request = request;
   }
-  close() {
-    this.revision++;
-    this.account = "";
-    this.list = [];
-    this.rows = [];
+  private path(account = this.account) {
+    return "accounts/" + encodeURIComponent(account) + "/folders";
   }
-  async load(account: string) {
-    const version = ++this.revision;
-    this.account = account;
-    const rows = await api<Native[]>(this.path());
-    if (this.account !== account || this.revision !== version) return;
-    this.rows = rows;
+  private toFolders(account: string, rows: Native[]): Folder[] {
     const rules = (types: string[], chats: string[]) => ({
       types: types.map((v) => names[v]).filter(Boolean),
       chats: chats.map((id) => account + ":" + id),
     });
-    this.list = rows
+    return rows
       .filter((f) => f.id > 0)
       .map((f) => ({
         id: String(f.id),
@@ -55,6 +52,73 @@ export class NativeFolders {
         include: rules(f.categories || [], f.included || []),
         exclude: rules(f.exclusions || [], f.excluded || []),
       }));
+  }
+  invalidate(account?: string) {
+    if (account === undefined) {
+      this.cache.clear();
+      this.inFlight.clear();
+    } else {
+      this.cache.delete(account);
+      this.inFlight.delete(account);
+    }
+  }
+  close() {
+    this.revision++;
+    this.account = "";
+    this.list = [];
+    this.rows = [];
+  }
+  async load(account: string, options?: { force?: boolean }) {
+    const version = ++this.revision;
+    this.account = account;
+    const force = Boolean(options?.force);
+    if (!force) {
+      const cached = this.cache.get(account);
+      if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+        this.rows = cached.rows;
+        this.list = cached.list;
+        return;
+      }
+      const existing = this.inFlight.get(account);
+      if (existing) {
+        await existing;
+        if (this.account === account) {
+          const fresh = this.cache.get(account);
+          if (fresh) {
+            this.rows = fresh.rows;
+            this.list = fresh.list;
+          }
+        }
+        return;
+      }
+    }
+    let pending!: Promise<void>;
+    pending = (async () => {
+      const rows = await this.request<Native[]>(this.path(account));
+      const entry: CachedFolders = {
+        rows,
+        list: this.toFolders(account, rows),
+        fetchedAt: Date.now(),
+      };
+      if (this.inFlight.get(account) !== pending) return;
+      this.cache.set(account, entry);
+      if (this.account === account) {
+        this.rows = entry.rows;
+        this.list = entry.list;
+      }
+    })();
+    this.inFlight.set(account, pending);
+    try {
+      await pending;
+    } finally {
+      if (this.inFlight.get(account) === pending) this.inFlight.delete(account);
+    }
+    if (this.account !== account || this.revision !== version) return;
+    const fresh = this.cache.get(account);
+    if (fresh) {
+      this.rows = fresh.rows;
+      this.list = fresh.list;
+    }
   }
   rail() {
     return this.list.map((f) => {
@@ -73,7 +137,7 @@ export class NativeFolders {
     const id = folder.id ? Number(folder.id) : Math.max(1, ...this.rows.map((r) => r.id)) + 1;
     const old = this.rows.find((r) => r.id === id);
     const peers = (values: string[]) => values.map((v) => v.slice(this.account.length + 1));
-    await api(
+    await this.request(
       this.path(),
       "POST",
       remove
@@ -94,6 +158,7 @@ export class NativeFolders {
             },
           },
     );
-    await this.load(this.account);
+    this.invalidate(this.account);
+    await this.load(this.account, { force: true });
   }
 }

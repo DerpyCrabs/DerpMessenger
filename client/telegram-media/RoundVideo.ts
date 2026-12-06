@@ -1,4 +1,5 @@
 import { icon } from "../ui/controls";
+import { resolveVideoUrl } from "../ui/safe-link";
 import { Command, Component, Mount, UiSchema } from "@effect/ui";
 import { Html } from "@effect/ui/html";
 import { Effect, Queue, Schema, Stream } from "effect";
@@ -176,7 +177,17 @@ export function createRoundVideo(markPlayed: ReturnType<typeof createPlayedRecei
         .children(
           h.video
             .attr("data-round-video", h.props.playerKey)
-            .attr("src", h.props.url)
+            .attr("src", resolveVideoUrl(h.props.url))
+            .attr(
+              "poster",
+              h.props.url && !/[?&]fileId=/.test(h.props.url)
+                ? h.props.url + (h.props.url.includes("?") ? "&" : "?") + "fileId=thumb"
+                : undefined,
+            )
+            .attr(
+              "data-duration",
+              h.props.duration > 0 ? String(h.props.duration) : undefined,
+            )
             .attr("playsinline", "")
             .attr("preload", "metadata")
             .attr(

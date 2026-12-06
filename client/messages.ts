@@ -1,5 +1,6 @@
-import {safeLink} from "./ui/safe-link";
-export {safeLink} from "./ui/safe-link";
+import { resolveVideoUrl, safeLink } from "./ui/safe-link";
+export { buildCompatVideoUrl, markCompatVideoUrl, resolveVideoUrl, safeLink } from "./ui/safe-link";
+import { formatMessagePreview } from "../shared/message-preview.mjs";
 import {albumGrid} from "./telegram-media/albums";
 import type { TelegramMedia } from "./telegram-media";
 import "./rocket-blocks.css";
@@ -10,7 +11,12 @@ import { keyboard } from "./bot";
 import type { Chat, Message } from "./types";
 import { icon, button, tool, type ViewHelper } from "./ui/controls";
 import { displayReaction, replaceEmojiShortcodes, rocketReaction } from "./emoji-shortcodes";
-import { renderInlineMarkdown, renderMarkdown, type MentionRenderer } from "./markdown";
+import {
+  renderInlineMarkdown,
+  renderMarkdown,
+  type EmojiRenderer,
+  type MentionRenderer,
+} from "./markdown";
 export { displayReaction, rocketReaction };
 export const initials = (s: string) =>
   s
@@ -31,6 +37,8 @@ export function telegramAvatar<Msg>(h: ViewHelper<Msg>, url?: string) {
     .class("telegram-avatar-image")
     .attr("alt", "")
     .attr("loading", "lazy")
+    .attr("decoding", "async")
+    .attr("fetchpriority", "low")
     .attr("src", url);
 }
 export const brand = (source: string) => (source === "Telegram" ? "telegram" : "rocketchat");
@@ -43,11 +51,22 @@ const fullDateTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
-function linked(h: any, text: string, renderMention?: MentionRenderer<any>) {
-  return renderInlineMarkdown(h, text, 0, renderMention);
+function linked(
+  h: any,
+  text: string,
+  renderMention?: MentionRenderer<any>,
+  renderEmoji?: EmojiRenderer<any>,
+) {
+  return renderInlineMarkdown(h, text, 0, renderMention, renderEmoji);
 }
-function richText(h: any, text: string, trailing?: any, renderMention?: MentionRenderer<any>) {
-  return renderMarkdown(h, text, trailing, renderMention);
+function richText(
+  h: any,
+  text: string,
+  trailing?: any,
+  renderMention?: MentionRenderer<any>,
+  renderEmoji?: EmojiRenderer<any>,
+) {
+  return renderMarkdown(h, text, trailing, renderMention, renderEmoji);
 }
 function isRedundantMediaAttachment(a: any, m: Message) {
   if (!a || typeof a !== "object" || !m.attachment) return false;
@@ -87,6 +106,54 @@ export type RocketUserProfile = {
 const rocketNamesByUser = new Map<string, string>();
 const cachedReactionPeople = new Map<string, { people: ReactionPerson[]; fetchedAt: number }>();
 const cachedRocketUsers = new Map<string, { profile: RocketUserProfile; fetchedAt: number }>();
+const cachedRocketCustomEmojis = new Map<
+  string,
+  { byName: Map<string, string>; fetchedAt: number }
+>();
+
+export type RocketCustomEmoji = {
+  name: string;
+  aliases?: string[];
+  extension?: string;
+};
+
+export function rememberRocketCustomEmojis(accountId: string, emojis: readonly RocketCustomEmoji[]) {
+  if (!accountId) return;
+  const byName = new Map<string, string>();
+  for (const item of emojis) {
+    const clean = item?.name?.trim();
+    if (!clean) continue;
+    byName.set(clean.toLowerCase(), clean);
+    if (Array.isArray(item.aliases)) {
+      for (const alias of item.aliases) {
+        const cleanAlias = typeof alias === "string" ? alias.trim() : "";
+        if (cleanAlias) byName.set(cleanAlias.toLowerCase(), clean);
+      }
+    }
+  }
+  cachedRocketCustomEmojis.set(accountId, { byName, fetchedAt: Date.now() });
+}
+
+export function hasFreshRocketCustomEmojis(accountId: string, maxAgeMs = 6 * 3600_000): boolean {
+  const entry = cachedRocketCustomEmojis.get(accountId);
+  return Boolean(entry && Date.now() - entry.fetchedAt < maxAgeMs);
+}
+
+export function rocketCustomEmojiUrl(accountId: string | undefined, shortcode: string): string | undefined {
+  if (!accountId || !shortcode) return undefined;
+  const match = /^:([^:\s]+):$/.exec(shortcode.trim());
+  if (!match) return undefined;
+  const entry = cachedRocketCustomEmojis.get(accountId);
+  if (!entry) return undefined;
+  const canonical = entry.byName.get(match[1]!.toLowerCase());
+  if (!canonical) return undefined;
+  return (
+    "/api/accounts/" +
+    encodeURIComponent(accountId) +
+    "/rocket-emoji?name=" +
+    encodeURIComponent(canonical)
+  );
+}
 
 export function rememberRocketName(username: string, displayName: string) {
   const key = username.trim().toLowerCase();
@@ -285,42 +352,177 @@ function reactionPeopleFor(
   return { people: [], loading: true };
 }
 
-function providerDocument(h: any, m: Message, videoConfMeta?: any, renderMention?: MentionRenderer<any>) {
+function rocketEmojiRenderer(h: any, chat?: Chat): EmojiRenderer<any> | undefined {
+  if (!chat || chat.source !== "Rocket.Chat") return undefined;
+  return (shortcode: string) => {
+    const src = rocketCustomEmojiUrl(chat.accountId, shortcode);
+    if (!src) return undefined;
+    return h.img
+      .class("md-custom-emoji")
+      .attr("src", src)
+      .attr("alt", shortcode)
+      .attr("title", shortcode)
+      .attr("loading", "lazy")
+      .attr("decoding", "async");
+  };
+}
+
+function rocketQuoteAvatarUrl(accountId: string | undefined, authorIcon: unknown): string | undefined {
+  if (!accountId || typeof authorIcon !== "string") return undefined;
+  const trimmed = authorIcon.trim();
+  if (!trimmed) return undefined;
+  const match = /(?:^|\/)avatar\/([^/?#]+)/i.exec(trimmed);
+  if (match?.[1]) {
+    try {
+      const user = decodeURIComponent(match[1]);
+      if (user) {
+        return "/api/accounts/" + encodeURIComponent(accountId) + "/rocket-avatar?u=" + encodeURIComponent(user);
+      }
+    } catch {}
+  }
+  return safeLink(trimmed);
+}
+
+function formatQuoteTime(rawTs: unknown): string {
+  if (!rawTs) return "";
+  const ms =
+    typeof rawTs === "number"
+      ? rawTs
+      : typeof rawTs === "string"
+        ? Date.parse(rawTs)
+        : typeof rawTs === "object" && rawTs !== null && "$date" in rawTs
+          ? Number((rawTs as { $date?: unknown }).$date)
+          : NaN;
+  if (!Number.isFinite(ms)) return "";
+  return time.format(ms);
+}
+
+function stripRocketQuotePrefix(text: string, hasQuoteAttachment: boolean): string {
+  if (!text) return text;
+  // Rocket.Chat injects invisible `[ ](https://host/.../room?msg=ID) ` links into msg text for quotes/forwards.
+  const stripped = text.replace(/^\[\s*\]\(https?:\/\/[^\s)]+[?&]msg=[^\s)]+\)\s*/i, "");
+  if (stripped !== text) return stripped;
+  if (hasQuoteAttachment) {
+    return text.replace(/^\[\s*\]\(https?:\/\/[^\s)]+\)\s*/i, "");
+  }
+  return text;
+}
+
+function providerDocument(
+  h: any,
+  m: Message,
+  videoConfMeta?: any,
+  renderMention?: MentionRenderer<any>,
+  renderEmoji?: EmojiRenderer<any>,
+  chat?: Chat,
+) {
   const raw = m.raw || {};
   const attachments = Array.isArray(raw.attachments) ? raw.attachments : [];
   const blocks = Array.isArray(raw.blocks) ? raw.blocks : [];
+  const accountId = chat?.source === "Rocket.Chat" ? chat.accountId : undefined;
+  const renderAttachment = (a: any, depth = 0): any => {
+    if (!a || typeof a !== "object" || depth > 2) return false;
+    if (isRedundantMediaAttachment(a, m)) {
+      return a.description && a.description !== m.text
+        ? h.div
+            .class("bubble-caption")
+            .children(richText(h, a.description, undefined, renderMention, renderEmoji))
+        : false;
+    }
+    const nested = Array.isArray(a.attachments) ? a.attachments : [];
+    const hasContent = Boolean(a.text || a.title || a.description || a.fields?.length || nested.length);
+    if (!hasContent) return false;
+    const url = safeLink(a.title_link || a.author_link);
+    const quoteAuthor =
+      typeof a.author_name === "string" && a.author_name.trim()
+        ? rocketNamesByUser.get(a.author_name.trim().toLowerCase()) || a.author_name.trim()
+        : "";
+    const quoteAvatar = rocketQuoteAvatarUrl(accountId, a.author_icon);
+    const quoteTime = formatQuoteTime(a.ts);
+    const quoteTone = (quoteAuthor.charCodeAt(0) || 0) % 4;
+    const isMessageQuote = Boolean(a.message_link || quoteAuthor || a.author_icon);
+    const cleanAttachmentText =
+      typeof a.text === "string"
+        ? stripRocketQuotePrefix(a.text, nested.some((n: any) => Boolean(n?.message_link)))
+        : "";
+    return h.blockquote.class(isMessageQuote ? "rc-quote-card" : "rc-attachment-card").children(
+      (quoteAuthor || quoteAvatar || quoteTime) &&
+        h.div.class("rc-quote-head").children(
+          (quoteAvatar || quoteAuthor) &&
+            h.span
+              .class("avatar rc-quote-avatar tone" + quoteTone)
+              .children(
+                h.span.children(initials(quoteAuthor || "?")),
+                quoteAvatar &&
+                  h.img
+                    .attr("src", quoteAvatar)
+                    .attr("alt", "")
+                    .attr("loading", "lazy")
+                    .attr("decoding", "async")
+                    .attr("fetchpriority", "low"),
+              ),
+          quoteAuthor && h.strong.class("rc-quote-author").children(quoteAuthor),
+          quoteTime && h.time.class("rc-quote-time").children(quoteTime),
+        ),
+      a.title &&
+        (url
+          ? h.a
+              .attr("href", url)
+              .attr("target", "_blank")
+              .attr("rel", "noopener noreferrer")
+              .children(a.title)
+          : h.strong.children(a.title)),
+      cleanAttachmentText &&
+        h.div
+          .class("rc-quote-body")
+          .children(...richText(h, cleanAttachmentText, undefined, renderMention, renderEmoji)),
+      a.description && h.p.children(...linked(h, a.description, renderMention, renderEmoji)),
+      ...(Array.isArray(a.fields) ? a.fields : []).map((f: any) =>
+        h.p.children(
+          h.strong.children(f.title),
+          " ",
+          ...linked(h, String(f.value ?? ""), renderMention, renderEmoji),
+        ),
+      ),
+      ...nested.map((child: any) => renderAttachment(child, depth + 1)),
+    );
+  };
   return [
-    ...attachments.map((a: any) => {
-      if (isRedundantMediaAttachment(a, m)) {
-        return a.description && a.description !== m.text
-          ? h.div.class("bubble-caption").children(richText(h, a.description, undefined, renderMention))
-          : false;
-      }
-      const url = safeLink(a.title_link || a.author_link);
-      return (
-        (a.text || a.title || a.description || a.fields?.length) &&
-        h.blockquote.children(
-          a.author_name && h.small.children(a.author_name),
-          a.title &&
-            (url
-              ? h.a
-                  .attr("href", url)
-                  .attr("target", "_blank")
-                  .attr("rel", "noopener noreferrer")
-                  .children(a.title)
-              : h.strong.children(a.title)),
-          a.text && h.p.children(...linked(h, a.text, renderMention)),
-          a.description && h.p.children(a.description),
-          ...(Array.isArray(a.fields) ? a.fields : []).map((f: any) =>
-            h.p.children(h.strong.children(f.title), " ", f.value),
-          ),
-        )
-      );
-    }),
+    ...attachments.map((a: any) => renderAttachment(a, 0)),
     ...rocketBlocks(h, blocks, m.id, undefined, icon, videoConfMeta),
   ];
 }
-function isOutgoingRead(m: Message, chat?: Chat) {
+export function isSyntheticMessageId(id: string | undefined): boolean {
+  return !id || id.startsWith("outbox:") || id.startsWith("upload:");
+}
+
+export function isNewerMessageRef(
+  candidate: { id?: string; timestamp?: number; delivery?: string } | undefined,
+  current: { id?: string; timestamp?: number; delivery?: string } | undefined,
+): boolean {
+  if (!candidate) return false;
+  if (!current) return true;
+  const candSynthetic = Boolean(candidate.delivery) || isSyntheticMessageId(candidate.id);
+  const currSynthetic = Boolean(current.delivery) || isSyntheticMessageId(current.id);
+  if (!candSynthetic && currSynthetic) return true;
+  if (candSynthetic && !currSynthetic) return false;
+  const candNum = Number(candidate.id);
+  const currNum = Number(current.id);
+  if (Number.isSafeInteger(candNum) && candNum > 0 && Number.isSafeInteger(currNum) && currNum > 0) {
+    return candNum > currNum;
+  }
+  return (Number(candidate.timestamp) || 0) > (Number(current.timestamp) || 0);
+}
+
+/**
+ * Single source of truth for outgoing read receipts across both the timeline
+ * and the chat-list sidebar.
+ */
+export function isOutgoingMessageRead(
+  m: Pick<Message, "id" | "delivery" | "raw">,
+  chat?: Pick<Chat, "source" | "readOutboxMaxId">,
+): boolean {
+  if (m.delivery || isSyntheticMessageId(m.id)) return false;
   if (chat?.readOutboxMaxId !== undefined) {
     const id = Number(m.id);
     return Number.isFinite(id) && id > 0 && id <= chat.readOutboxMaxId;
@@ -328,20 +530,61 @@ function isOutgoingRead(m: Message, chat?: Chat) {
   if (typeof m.raw?.unread === "boolean") {
     return !m.raw.unread;
   }
+  // Rocket.Chat removes (`$unset`) the `unread` field once a message has been read.
+  if (chat?.source === "Rocket.Chat") {
+    return true;
+  }
   return false;
 }
+
+export function reconcileChatWithTimelineHead(
+  chat: Chat,
+  head: Message | undefined,
+): Chat {
+  if (!head || head.delivery || isSyntheticMessageId(head.id)) return chat;
+  if (chat.source === "Rocket.Chat" && head.parent) return chat;
+  const current = chat.lastMessage;
+  const sameId = Boolean(current?.id && String(current.id) === String(head.id));
+  const headIsNewer = !current || isNewerMessageRef(head, current);
+  if (!headIsNewer && !sameId) return chat;
+  const nextRaw =
+    typeof head.raw?.unread === "boolean" ? { unread: head.raw.unread } : undefined;
+  const nextSummary =
+    messagePreview(head) || head.text || head.fileName || head.kind || chat.summary;
+  if (
+    sameId &&
+    current?.mine === head.mine &&
+    current?.raw?.unread === nextRaw?.unread &&
+    chat.summary === nextSummary
+  ) {
+    return chat;
+  }
+  return {
+    ...chat,
+    summary: nextSummary,
+    timestamp: Math.max(Number(chat.timestamp) || 0, Number(head.timestamp) || 0) || chat.timestamp,
+    lastMessage: {
+      id: head.id,
+      mine: head.mine,
+      timestamp: head.timestamp,
+      ...(nextRaw ? { raw: nextRaw } : {}),
+    },
+  };
+}
+
 function hasBubbleMeta(m: Message) {
   return Boolean(m.mine || m.pinned || m.raw?.pinned);
 }
 function metaBadge(h: any, m: Message, chat?: Chat, cls = "bubble-meta") {
   if (!hasBubbleMeta(m)) return false;
   const pending = m.delivery === "queued" || m.delivery === "sending";
-  const read = m.mine && !m.delivery && isOutgoingRead(m, chat);
+  const read = m.mine && !m.delivery && isOutgoingMessageRead(m, chat);
   return h.span.class(cls).children(
     (m.pinned || m.raw?.pinned) && icon(h, "pin").attr("title", "Pinned"),
     m.mine &&
       (pending
         ? h.span
+            .key("ticks")
             .class("read-ticks pending")
             .attr("role", "status")
             .attr("aria-label", m.delivery === "sending" ? "Sending" : "Queued")
@@ -349,6 +592,7 @@ function metaBadge(h: any, m: Message, chat?: Chat, cls = "bubble-meta") {
             .children(icon(h, "loader-circle").class("icon delivery-spinner"))
         : !m.delivery &&
           h.span
+            .key("ticks")
             .class(read ? "read-ticks read" : "read-ticks sent")
             .attr("aria-label", read ? "Read" : "Sent")
             .attr("title", read ? "Read" : "Sent")
@@ -392,91 +636,8 @@ function isVisualVideo(m: Message) {
   const kind = m.kind.toLowerCase();
   return kind === "video" || kind === "animation";
 }
-function formatShortDuration(seconds?: number): string {
-  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
-  const total = Math.round(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  return h > 0
-    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-    : `${m}:${String(s).padStart(2, "0")}`;
-}
-function extractRichText(node: any): string {
-  if (!node || typeof node !== "object") return "";
-  if (typeof node.text === "string") return node.text;
-  if (node.kind === "customEmoji" && typeof node.alt === "string") return node.alt;
-  if (node.kind === "math" && typeof node.source === "string") return node.source;
-  if (Array.isArray(node.children)) return node.children.map(extractRichText).join("");
-  if (node.child) return extractRichText(node.child);
-  return "";
-}
-function richMessageSnippet(doc?: Message["richMessage"]): string {
-  if (!doc?.blocks?.length) return "";
-  for (const b of doc.blocks as any[]) {
-    if (!b || typeof b !== "object") continue;
-    const text =
-      (b.text ? extractRichText(b.text) : "") ||
-      (b.title ? extractRichText(b.title) : "") ||
-      (b.caption?.text ? extractRichText(b.caption.text) : "") ||
-      (b.caption ? extractRichText(b.caption) : "");
-    const clean = text.replace(/\s+/g, " ").trim();
-    if (clean) return clean;
-  }
-  return "";
-}
 export function messagePreview(m?: Message, album?: readonly Message[]): string {
-  if (!m) return "";
-  const text = m.text?.replace(/\s+/g, " ").trim();
-  if (text) return text;
-  const albumCaption = album?.find((p) => p.text?.trim())?.text.replace(/\s+/g, " ").trim();
-  if (albumCaption) return albumCaption;
-  if (m.service?.text?.trim()) return m.service.text.trim();
-  if (m.poll?.question) return `${m.poll.quiz ? "Quiz" : "Poll"}: ${m.poll.question}`;
-  if (m.contact) {
-    const who = [m.contact.firstName, m.contact.lastName].filter(Boolean).join(" ").trim();
-    return who ? `Contact: ${who}` : "Contact";
-  }
-  if (album && album.length > 1) {
-    const kinds = new Set(album.map((p) => (p.media?.kind || p.kind || "").toLowerCase()));
-    if (kinds.size === 1) {
-      const only = Array.from(kinds)[0];
-      if (only === "photo" || only === "image") return `${album.length} photos`;
-      if (only === "video") return `${album.length} videos`;
-      if (only === "file") return `${album.length} files`;
-    }
-    return `Album (${album.length})`;
-  }
-  const mediaKind = (m.media?.kind || m.kind || "").toLowerCase();
-  const dur = formatShortDuration(m.media?.duration);
-  switch (mediaKind) {
-    case "photo":
-    case "image":
-      return "Photo";
-    case "video":
-      return ["Video", dur].filter(Boolean).join(" · ");
-    case "round-video":
-    case "round":
-      return ["Video message", dur].filter(Boolean).join(" · ");
-    case "voice":
-      return ["Voice message", dur].filter(Boolean).join(" · ");
-    case "audio":
-      return [m.media?.name || m.fileName || "Audio", dur].filter(Boolean).join(" · ");
-    case "animation":
-      return "GIF";
-    case "sticker":
-      return "Sticker";
-    case "file":
-    case "document":
-      return m.media?.name || m.fileName || "File";
-  }
-  if (m.linkPreview) {
-    return m.linkPreview.title || m.linkPreview.siteName || m.linkPreview.url || "Link";
-  }
-  const richSnippet = richMessageSnippet(m.richMessage);
-  if (richSnippet) return richSnippet;
-  if (m.attachment) return m.fileName || "Attachment";
-  return "";
+  return formatMessagePreview(m, album);
 }
 function replyQuoteThumb(parent?: Message, parentAlbum?: readonly Message[]): string | undefined {
   const candidates = parentAlbum && parentAlbum.length > 0 ? parentAlbum : parent ? [parent] : [];
@@ -515,18 +676,36 @@ export function messageBody(
   const kind = m.kind.toLowerCase();
   const photo = kind === "sticker" || isVisualPhoto(m);
   let media = album ? albumGrid(h, album) : telegramMedia?.body(h, m, scope);
-  if (url && !media) {
+  if (url && !media && !m.story) {
     if (kind === "sticker" && (m.media?.mimeType?.includes("tgsticker") || /\.tgs$/i.test(name)))
       media = TgsPlayer(h, { key: m.id, props: { source: url, label: name } });
-    else if (kind === "sticker" && m.media?.mimeType?.startsWith("video/"))
-      media = h.video
+    else if (kind === "sticker" && (m.media?.mimeType?.startsWith("video/") || /\.webm$/i.test(name))) {
+      const dims =
+        m.media?.width && m.media?.height
+          ? { width: m.media.width, height: m.media.height }
+          : observedMediaDims.get(url);
+      const box = dims ? fitMediaBox(dims.width, dims.height, 176, 176, 96) : { width: 160, height: 160 };
+      let vid = h.video
         .class("video-sticker")
-        .attr("src", url)
+        .attr("src", resolveVideoUrl(url))
+        .attr("autoplay", "")
         .attr("muted", "")
         .attr("loop", "")
         .attr("playsinline", "")
-        .attr("controls", "");
-    else if (photo) {
+        .attr("preload", "auto")
+        .attr("data-auto-muted", "1")
+        .attr("aria-label", name);
+      if (typeof m.media?.duration === "number" && m.media.duration > 0) {
+        vid = vid.attr("data-duration", String(m.media.duration));
+      }
+      if (box) {
+        vid = vid.attr(
+          "style",
+          `width:${box.width}px;aspect-ratio:${dims ? `${dims.width}/${dims.height}` : `${box.width}/${box.height}`}`,
+        );
+      }
+      media = vid;
+    } else if (photo) {
       const dims =
         m.media?.width && m.media?.height
           ? { width: m.media.width, height: m.media.height }
@@ -560,17 +739,54 @@ export function messageBody(
       media = btn.children(img);
     } else if (["audio", "voice"].includes(kind))
       media = h.audio.attr("controls", "").attr("preload", "none").attr("src", url);
-    else if (["video", "round", "animation"].includes(kind)) {
+    else if (kind === "animation") {
+      const dims =
+        m.media?.width && m.media?.height
+          ? { width: m.media.width, height: m.media.height }
+          : observedMediaDims.get(url);
+      const box = dims ? fitMediaBox(dims.width, dims.height, 360, 340, 180) : { width: 280, height: 210 };
+      let vid = h.video
+        .key(url)
+        .class("animation-video")
+        .attr("autoplay", "")
+        .attr("muted", "")
+        .attr("loop", "")
+        .attr("playsinline", "")
+        .attr("preload", "auto")
+        .attr("data-auto-muted", "1")
+        .attr("src", resolveVideoUrl(url));
+      if (chat?.source === "Telegram" && !/[?&]fileId=/.test(url)) {
+        vid = vid.attr("poster", url + (url.includes("?") ? "&" : "?") + "fileId=thumb");
+      }
+      if (typeof m.media?.duration === "number" && m.media.duration > 0) {
+        vid = vid.attr("data-duration", String(m.media.duration));
+      }
+      let btn = button(h, "", "image", m.id, "picture gif-picture").attr("aria-label", "Open GIF " + name);
+      if (box) {
+        btn = btn.attr(
+          "style",
+          `width:${box.width}px;aspect-ratio:${dims ? `${dims.width}/${dims.height}` : `${box.width}/${box.height}`}`,
+        );
+      }
+      media = btn.children(vid, h.span.class("gif-badge").attr("aria-hidden", "true").children("GIF"));
+    } else if (["video", "round"].includes(kind)) {
       const dims =
         m.media?.width && m.media?.height
           ? { width: m.media.width, height: m.media.height }
           : observedMediaDims.get(url);
       const box = dims ? fitMediaBox(dims.width, dims.height, 400, 360, 240) : { width: 360, height: 202 };
       let vid = h.video
+        .key(url)
         .attr("controls", "")
         .attr("preload", "metadata")
         .attr("playsinline", "")
-        .attr("src", url);
+        .attr("src", resolveVideoUrl(url));
+      if (chat?.source === "Telegram" && !/[?&]fileId=/.test(url)) {
+        vid = vid.attr("poster", url + (url.includes("?") ? "&" : "?") + "fileId=thumb");
+      }
+      if (typeof m.media?.duration === "number" && m.media.duration > 0) {
+        vid = vid.attr("data-duration", String(m.media.duration));
+      }
       if (box) vid = vid.attr("style", `width:${box.width}px;aspect-ratio:${box.width}/${box.height}`);
       media = vid;
     }
@@ -630,6 +846,7 @@ export function messageBody(
     m.richMessage ||
       m.widget?.html ||
       m.contact ||
+      m.story ||
       (!telegramMedia && m.linkPreview) ||
       m.poll ||
       (!mediaBeforeCaption && media) ||
@@ -665,6 +882,123 @@ export function messageBody(
     m.contact && inlineMeta && !inlineMeta.placed && !media
       ? ((inlineMeta.placed = true), metaBadge(h, m, chat))
       : false;
+  const storyMeta =
+    m.story && inlineMeta && !inlineMeta.placed && !media
+      ? ((inlineMeta.placed = true), metaBadge(h, m, chat))
+      : false;
+  const renderStoryCard = () => {
+    const story = m.story;
+    if (!story) return false;
+    const author = story.authorName || "Story";
+    const subtitle = story.viaMention
+      ? "Mentioned in story"
+      : story.forwardedFrom?.name
+        ? `Forwarded from ${story.forwardedFrom.name}`
+        : story.expired
+          ? "Expired story"
+          : "Story";
+    const sMedia = story.media;
+    const storyUrl = url;
+    const isStoryVideo = Boolean(
+      sMedia &&
+        (sMedia.kind === "video" ||
+          sMedia.kind === "animation" ||
+          sMedia.mimeType?.startsWith("video/")),
+    );
+    const isStoryPhoto = Boolean(
+      sMedia &&
+        !isStoryVideo &&
+        (sMedia.kind === "photo" || sMedia.mimeType?.startsWith("image/")),
+    );
+    let mediaEl: any = false;
+    if (storyUrl && isStoryPhoto) {
+      const dims =
+        sMedia?.width && sMedia?.height
+          ? { width: sMedia.width, height: sMedia.height }
+          : observedMediaDims.get(storyUrl);
+      const box =
+        (dims ? fitMediaBox(dims.width, dims.height, 260, 380, 180) : undefined) ?? {
+          width: 220,
+          height: 320,
+        };
+      let img = h.img
+        .attr("src", storyUrl)
+        .attr("loading", "lazy")
+        .attr("decoding", "async")
+        .attr("alt", story.caption || `Story by ${author}`);
+      if (dims) img = img.attr("width", String(dims.width)).attr("height", String(dims.height));
+      mediaEl = button(h, "", "image", m.id, "story-media story-photo")
+        .attr("aria-label", `Open story by ${author}`)
+        .attr("style", `width:${box.width}px;aspect-ratio:${box.width}/${box.height}`)
+        .children(img);
+    } else if (storyUrl && isStoryVideo) {
+      const dims =
+        sMedia?.width && sMedia?.height
+          ? { width: sMedia.width, height: sMedia.height }
+          : observedMediaDims.get(storyUrl);
+      const box =
+        (dims ? fitMediaBox(dims.width, dims.height, 260, 380, 180) : undefined) ?? {
+          width: 220,
+          height: 320,
+        };
+      let vid = h.video
+        .class("story-video")
+        .attr("controls", "")
+        .attr("preload", "metadata")
+        .attr("playsinline", "")
+        .attr("poster", storyUrl.replace(/[?&]fileId=story\b/, (m) => m[0] + "fileId=story-thumb"))
+        .attr("src", resolveVideoUrl(storyUrl))
+        .attr("style", `width:${box.width}px;aspect-ratio:${box.width}/${box.height}`);
+      if (typeof sMedia?.duration === "number" && sMedia.duration > 0) {
+        vid = vid.attr("data-duration", String(sMedia.duration));
+      }
+      mediaEl = h.div.class("story-media").children(vid);
+    }
+    const avatarUrl = safeLink(story.authorAvatar);
+    const ringCls =
+      "story-ring" +
+      (story.expired || story.unavailable ? " expired" : story.closeFriends ? " close-friends" : "");
+    return h.div.class("story-card" + (story.expired || story.unavailable ? " is-expired" : "")).children(
+      h.div.class("story-head").children(
+        h.span
+          .class(ringCls)
+          .children(
+            h.span
+              .class("avatar tone" + ((author.charCodeAt(0) || 0) % 4))
+              .children(
+                h.span.children(initials(author)),
+                avatarUrl &&
+                  h.img
+                    .class("telegram-avatar-image")
+                    .attr("src", avatarUrl)
+                    .attr("alt", "")
+                    .attr("loading", "lazy"),
+              ),
+          ),
+        h.div.class("story-meta").children(
+          h.strong.children(author),
+          h.small.children(subtitle),
+        ),
+        !mediaEl && !story.caption && storyMeta,
+      ),
+      mediaEl,
+      !mediaEl &&
+        (story.expired || story.unavailable) &&
+        h.div.class("story-empty").children(
+          icon(h, story.expired ? "history" : "info"),
+          h.span.children(story.expired ? "This story has expired" : "Story is unavailable"),
+        ),
+      story.caption &&
+        h.div
+          .class("story-caption")
+          .children(
+            story.formats?.length
+              ? formatted(h, story.caption, story.formats, storyMeta || undefined)
+              : richText(h, story.caption, storyMeta || undefined),
+          ),
+      mediaEl && !story.caption && storyMeta && h.div.class("story-foot").children(storyMeta),
+    );
+  };
   const pollTotal = m.poll?.results.totalVoters || 0;
   const pollMeta =
     m.poll && inlineMeta && !inlineMeta.placed && !media
@@ -680,13 +1014,22 @@ export function messageBody(
       ? ((inlineMeta.placed = true), metaBadge(h, m, chat))
       : false;
   const mentionRenderer = rocketMentionRenderer(h, m, chat);
-  const displayText =
+  const emojiRenderer = rocketEmojiRenderer(h, chat);
+  const hasRocketQuoteAttachment =
+    chat?.source === "Rocket.Chat" &&
+    Array.isArray(m.raw?.attachments) &&
+    m.raw.attachments.some((a: any) => Boolean(a?.message_link || a?.author_name || a?.author_icon));
+  const rawDisplayText =
     hasVideoConfBlock && /^conference call$/i.test((m.text || "").trim()) ? "" : m.text;
+  const displayText =
+    chat?.source === "Rocket.Chat"
+      ? stripRocketQuotePrefix(rawDisplayText || "", hasRocketQuoteAttachment)
+      : rawDisplayText;
   const captionNode =
     displayText &&
     (m.formats?.length
       ? formatted(h, displayText, m.formats, trailingTextMeta)
-      : richText(h, displayText, trailingTextMeta, mentionRenderer));
+      : richText(h, displayText, trailingTextMeta, mentionRenderer, emojiRenderer));
   return h.div.class("real-message-content").children(
     m.service?.text && m.service.text !== m.text && h.p.children(m.service.text),
     m.forwardedFrom && h.small.class("forwarded-label").children("Forwarded from " + m.forwardedFrom.name),
@@ -713,6 +1056,7 @@ export function messageBody(
             h.p.children(m.contact.phoneNumber),
           ),
         ),
+    m.story && renderStoryCard(),
     !telegramMedia &&
       m.linkPreview &&
       safeLink(m.linkPreview.url) &&
@@ -775,7 +1119,7 @@ export function messageBody(
             part.formats?.length ? formatted(h, part.text, part.formats) : richText(h, part.text),
           ),
       ) || []),
-    ...providerDocument(h, m, videoConfMeta, mentionRenderer),
+    ...providerDocument(h, m, videoConfMeta, mentionRenderer, emojiRenderer, chat),
     !m.text &&
       !media &&
       !m.service?.text &&
@@ -783,10 +1127,17 @@ export function messageBody(
       !m.richMessage &&
       !m.poll &&
       !m.contact &&
+      !m.story &&
       !m.linkPreview &&
       !m.raw?.attachments?.length &&
       !m.raw?.blocks?.length &&
-      h.small.children(system ? String(m.raw?.t).replaceAll("_", " ") : m.fileName || kind),
+      h.small.children(
+        kind === "removed" || m.raw?.t === "rm"
+          ? "Message removed"
+          : system
+            ? String(m.raw?.t).replaceAll("_", " ")
+            : m.fileName || (kind === "text" ? "Unsupported message" : kind),
+      ),
   );
 }
 export const quickEmoji = ["👍", "❤️", "😂", "🎉", "🔥", "👀"];
@@ -794,7 +1145,7 @@ export function canEditMessage(message: Message, chat?: Chat) {
   if (message.delivery) return false;
   if (chat?.source !== "Telegram") return message.mine;
   const editable = message.editableContent ?? (!message.service && !message.forwardedFrom &&
-    !message.poll && !message.contact && !["voice", "round-video", "sticker"].includes(message.kind));
+    !message.poll && !message.contact && !message.story && !["voice", "round-video", "sticker", "story"].includes(message.kind));
   return editable && (message.mine || !!chat.permissions?.canEditMessages);
 }
 function sameGroup(a: Message | undefined, b: Message | undefined) {
@@ -913,18 +1264,34 @@ export function messageRow(
               ...reactions.map(([emoji, count]) => {
                 const mine = Boolean(m.myEmoji?.includes(emoji));
                 const resolved = reactionPeopleFor(m, emoji, count, mine, telegram, chat);
-                const pill = button(
+                const customEmojiSrc =
+                  !telegram ? rocketCustomEmojiUrl(chat?.accountId, emoji) : undefined;
+                const reactionLabel = displayReaction(emoji);
+                const customImg = customEmojiSrc
+                  ? h.img
+                      .class("reaction-custom-emoji")
+                      .attr("src", customEmojiSrc)
+                      .attr("alt", emoji)
+                      .attr("title", emoji)
+                      .attr("loading", "lazy")
+                      .attr("decoding", "async")
+                  : null;
+                const pillBase = button(
                   h,
-                  displayReaction(emoji) + " " + count,
+                  customImg ? "" : reactionLabel + " " + count,
                   "reaction",
                   JSON.stringify([m.id, emoji]),
                   "reaction-pill",
                 )
                   .attr("aria-pressed", String(mine))
+                  .attr("aria-label", `${reactionLabel} ${count}`)
                   .attr(
                     "data-reactors-key",
                     telegram ? JSON.stringify([chat?.id || m.chatId, m.id, emoji]) : undefined,
                   );
+                const pill = customImg
+                  ? pillBase.children(customImg, h.span.children(String(count)))
+                  : pillBase;
                 const showPopover = resolved.people.length > 0 || resolved.loading;
                 if (!showPopover) return pill;
                 return h.span
@@ -938,7 +1305,15 @@ export function messageRow(
                       .children(
                         h.div
                           .class("hover-people-head")
-                          .children(`${displayReaction(emoji)} ${count}`),
+                          .children(
+                            customEmojiSrc
+                              ? h.img
+                                  .class("reaction-custom-emoji")
+                                  .attr("src", customEmojiSrc)
+                                  .attr("alt", emoji)
+                              : reactionLabel,
+                            ` ${count}`,
+                          ),
                         resolved.people.length > 0
                           ? h.div.class("hover-people-list").children(
                               ...resolved.people.slice(0, 12).map((person, idx) => {
@@ -975,34 +1350,59 @@ export function messageRow(
             ),
           menuItem && messageMenu(h, menuItem, telegram, scope, chat),
         ),
-      !m.delivery
-        ? h.span.class("message-hover-actions").children(
+      (() => {
+        const isPlaceholder = Boolean(m.delivery);
+        const inert = (node: any) =>
+          isPlaceholder ? node.attr("tabindex", "-1").attr("disabled", "") : node;
+        return h.span
+          .key("hover-actions")
+          .class(
+            isPlaceholder
+              ? "message-hover-actions message-more-placeholder"
+              : "message-hover-actions",
+          )
+          .attr("aria-hidden", isPlaceholder ? "true" : undefined)
+          .children(
             !m.service &&
               chat?.permissions?.canSendMessages !== false &&
-              (telegram || scope === "chat") &&
-              tool(
-                h,
-                "reply",
-                telegram ? "Reply" : "Reply in thread",
-                telegram ? "reply" : "thread",
-                m.id,
-                "message-more message-reply-btn",
+              inert(
+                tool(
+                  h,
+                  "reply",
+                  "Reply",
+                  "reply",
+                  m.id,
+                  "message-more message-reply-btn",
+                ),
               ),
-            tool(h, "ellipsis", "Message actions", "message-menu", m.id, "message-more"),
+            !telegram &&
+              !m.service &&
+              scope === "chat" &&
+              chat?.permissions?.canSendMessages !== false &&
+              inert(
+                tool(
+                  h,
+                  "messages-square",
+                  "Reply in thread",
+                  "thread",
+                  m.id,
+                  "message-more message-thread-btn",
+                ),
+              ),
+            inert(tool(h, "ellipsis", "Message actions", "message-menu", m.id, "message-more")),
             h.time
               .class("message-hover-time")
               .attr("datetime", new Date(m.timestamp).toISOString())
               .attr("title", fullDateTime.format(m.timestamp))
               .children(time.format(m.timestamp)),
-          )
-        : h.span
-            .class("message-hover-actions message-more-placeholder")
-            .attr("aria-hidden", "true"),
+          );
+      })(),
     );
 }
 
 function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
   const options = chat?.deletion?.[m.mine ? "own" : "incoming"];
+  const canSend = chat?.permissions?.canSendMessages !== false;
   return h.div
               .class("actions menu live-message-menu")
               .children(
@@ -1018,9 +1418,11 @@ function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
                   ),
                 button(h, "", "open-reactions", m.id).children(icon(h, "smile"), "More reactions"),
                 (m.text || m.richMessage) && button(h, "", "copy-message", m.id).children(icon(h, "copy"), "Copy text"),
-                telegram && button(h, "", "reply", m.id).children(icon(h, "reply"), "Reply"),
+                !m.service && canSend && button(h, "", "reply", m.id).children(icon(h, "reply"), "Reply"),
                 scope === "chat" &&
-                  button(h, "", "thread", m.id).children(icon(h, "reply"), "Reply in thread"),
+                  !m.service &&
+                  canSend &&
+                  button(h, "", "thread", m.id).children(icon(h, "messages-square"), "Reply in thread"),
                 (!telegram || (!m.service && chat?.permissions?.canPinMessages)) && button(h, "", "pin", m.id).children(
                   icon(h, "pin"),
                   m.pinned || m.raw?.pinned ? "Unpin" : "Pin",

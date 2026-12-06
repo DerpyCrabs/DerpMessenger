@@ -1,5 +1,6 @@
 import { api } from "./api";
-import { button, tool, panelRow } from "./ui/controls";
+import { initials } from "./messages";
+import { button, icon, tool, panelRow } from "./ui/controls";
 import type {
   TelegramActiveSessions,
   TelegramUserDetails,
@@ -119,7 +120,7 @@ export class AccountTools {
       "saved-music",
     ];
     return h.dialog
-      .class("pref-dialog action-dialog")
+      .class("pref-dialog action-dialog account-tools-dialog")
       .attr("aria-label", label)
       .children(
         h.form
@@ -134,21 +135,33 @@ export class AccountTools {
             this.error && h.p.attr("role", "alert").children(this.error),
             page === "profile" &&
               p &&
-              h.div.children(
-                h.strong.children([p.firstName, p.lastName].filter(Boolean).join(" ")),
-                p.username && h.p.children("@" + p.username),
-                p.phone && h.p.children(p.phone),
-                p.bio && h.p.children(p.bio),
+              (() => {
+                const fullName = [p.firstName, p.lastName].filter(Boolean).join(" ") || "Telegram";
+                const meta = [p.username && "@" + p.username, p.phone].filter(Boolean).join(" · ");
+                return h.div.class("account-profile-card").children(
+                  h.div.class("account-profile-head").children(
+                    h.span.class("account-profile-avatar").attr("aria-hidden", "true").children(initials(fullName) || "?"),
+                    h.div.class("account-profile-meta").children(
+                      h.strong.children(fullName),
+                      meta && h.small.children(meta),
+                    ),
+                  ),
+                  p.bio && h.p.class("account-profile-bio").children(p.bio),
+                );
+              })(),
+            page === "profile" &&
+              !this.busy &&
+              h.div.class("inspector-card account-tools-nav").children(
+                panelRow(h, "user-round", "Devices", "account-page", "devices").children(
+                  icon(h, "chevron-right").class("icon row-chevron"),
+                ),
+                panelRow(h, "sliders-horizontal", "Privacy", "account-page", "privacy").children(
+                  icon(h, "chevron-right").class("icon row-chevron"),
+                ),
+                panelRow(h, "folders", "Telegram folders", "folder-native", this.account).children(
+                  icon(h, "chevron-right").class("icon row-chevron"),
+                ),
               ),
-            page === "profile" &&
-              !this.busy &&
-              panelRow(h, "user-round", "Devices", "account-page", "devices"),
-            page === "profile" &&
-              !this.busy &&
-              panelRow(h, "sliders-horizontal", "Privacy", "account-page", "privacy"),
-            page === "profile" &&
-              !this.busy &&
-              panelRow(h, "folders", "Telegram folders", "folder-native", this.account),
             page === "privacy" &&
               h.label.children(
                 "Setting",
@@ -178,14 +191,18 @@ export class AccountTools {
                 .class("device-list")
                 .children(
                   ...sessions.sessions.map((s) =>
-                    h.div.children(
-                      h.strong.children(s.device),
-                      h.small.children(
-                        [s.appName, s.platform, s.current ? "This device" : s.region]
-                          .filter(Boolean)
-                          .join(" · "),
+                    h.div.class("device-card").children(
+                      h.div.class("device-meta").children(
+                        h.strong.children(s.device),
+                        h.small.children(
+                          [s.appName, s.platform, s.current ? "This device" : s.region]
+                            .filter(Boolean)
+                            .join(" · "),
+                        ),
                       ),
-                      !s.current && button(h, "Disconnect", "account-terminate", s.id),
+                      s.current
+                        ? h.span.class("device-current-badge").children("Current")
+                        : button(h, "Disconnect", "account-terminate", s.id, "device-disconnect"),
                     ),
                   ),
                 ),

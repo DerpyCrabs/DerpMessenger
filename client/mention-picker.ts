@@ -1,6 +1,7 @@
 import { api, chatPath } from "./api";
 import { findMention, shiftFormats } from "../telegram/src/ui/composer/mentions";
 import type { Drafts } from "./drafts";
+import { initials } from "./messages";
 import type { Chat } from "./types";
 import "./mention-picker.css";
 
@@ -10,17 +11,50 @@ type Member = {
   name?: string;
   firstName?: string;
   username?: string;
+  initials?: string;
+  color?: string;
+  hasAvatar?: boolean;
+  avatarId?: string;
+  avatar?: string;
   isSelf?: boolean;
 };
 type MemberPage = { members: Member[]; total?: number; count?: number };
 
 const normalize = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLocaleLowerCase();
 
+function memberAvatarUrl(
+  member: Member,
+  accountId: string,
+  source: Chat["source"],
+): string | undefined {
+  if (source === "Telegram") {
+    if (!member.hasAvatar || !member.id) return undefined;
+    return (
+      "/api/accounts/" +
+      encodeURIComponent(accountId) +
+      "/telegram-media/" +
+      encodeURIComponent("avatar:" + member.id + "@" + (member.avatarId ?? ""))
+    );
+  }
+  if (member.avatar) return member.avatar;
+  if (member.username) {
+    return (
+      "/api/accounts/" +
+      encodeURIComponent(accountId) +
+      "/rocket-avatar?u=" +
+      encodeURIComponent(member.username)
+    );
+  }
+  return undefined;
+}
+
 export class MentionPicker {
   private cache = new Map<string, Promise<Member[]>>();
 
   private active?: {
     key: string;
+    accountId: string;
+    source: Chat["source"];
     range: NonNullable<ReturnType<typeof findMention>>;
     matches: Member[];
     index: number;
@@ -57,7 +91,14 @@ export class MentionPicker {
       this.active.range.query === range.query
     )
       return;
-    const state = (this.active = { key, range, index: 0, matches: [] as Member[] });
+    const state = (this.active = {
+      key,
+      accountId: room.accountId,
+      source: room.source,
+      range,
+      index: 0,
+      matches: [] as Member[],
+    });
     this.draw();
     let pending = this.cache.get(room.id);
     if (!pending) {
@@ -139,8 +180,11 @@ export class MentionPicker {
       .attr("role", "listbox")
       .attr("aria-label", "Mention a member")
       .children(
-        ...s.matches.map((m, i) =>
-          h.button
+        ...s.matches.map((m, i) => {
+          const label = m.name || m.username || "User";
+          const avatarUrl = memberAvatarUrl(m, s.accountId, s.source);
+          const avatarStyle = m.color ? `background:${m.color}` : undefined;
+          return h.button
             .key(m.id || m._id)
             .attr("type", "button")
             .attr("role", "option")
@@ -150,10 +194,24 @@ export class MentionPicker {
             .attr("data-action", "mention-member")
             .attr("data-value", String(i))
             .children(
-              h.span.children(m.name || m.username),
-              m.username && h.small.children("@" + m.username),
-            ),
-        ),
+              h.span
+                .class("mention-avatar tone" + ((label.charCodeAt(0) || 0) % 4))
+                .attr("style", avatarStyle)
+                .attr("aria-hidden", "true")
+                .children(
+                  h.span.children(m.initials || initials(label)),
+                  avatarUrl &&
+                    h.img
+                      .class("telegram-avatar-image")
+                      .attr("src", avatarUrl)
+                      .attr("alt", "")
+                      .attr("loading", "lazy")
+                      .attr("decoding", "async"),
+                ),
+              h.span.class("mention-name").children(m.name || m.username),
+              m.username && h.small.class("mention-handle").children("@" + m.username),
+            );
+        }),
       );
   }
 }

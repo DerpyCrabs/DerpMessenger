@@ -12,12 +12,57 @@
   @apply rounded-lg;
 }
 .mention-options [role="option"] {
-  @apply flex items-center w-full gap-2 text-start p-2 rounded-sm;
+  @apply flex items-center w-full gap-2.5 text-start px-2 py-1.5 rounded-md;
 }
 .mention-options [aria-selected="true"],
 .mention-options [role="option"]:hover {
   @apply bg-surface-hover;
 }
+.mention-options .mention-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--pref-focus);
+}
+.mention-options .mention-avatar.tone0 {
+  background: #4e8df5;
+}
+.mention-options .mention-avatar.tone1 {
+  background: #46ba43;
+}
+.mention-options .mention-avatar.tone2 {
+  background: #d95574;
+}
+.mention-options .mention-avatar.tone3 {
+  background: #6c61df;
+}
+.mention-options .mention-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.mention-options .mention-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .mention-options small {
   @apply text-muted;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -3,6 +3,7 @@
 /* Elevated T3 Code / Telegram Composer with Diego Haz concentric radii (16px outer - 6px pad = 10px controls). */
 .workspace form.composer {
   --composer-control-size: 34px;
+  --composer-line-height: 22px;
   @apply items-end gap-1.5;
   position: relative;
   z-index: 3;
@@ -17,14 +18,65 @@
 }
 .workspace[data-density="compact"] form.composer {
   --composer-control-size: 28px;
+  --composer-line-height: 20px;
   padding: 5px;
   border-radius: 14px;
 }
 @media (pointer: coarse) {
   .workspace form.composer,
   .workspace[data-density="compact"] form.composer {
-    --composer-control-size: 44px;
+    --composer-control-size: 42px;
+    --composer-line-height: 24px;
   }
+  .workspace form.composer textarea,
+  .workspace[data-density="compact"] form.composer textarea {
+    font-size: 16px;
+  }
+}
+@media (max-width: 640px) {
+  .workspace form.composer,
+  .workspace[data-density="compact"] form.composer {
+    --composer-control-size: 38px;
+    --composer-line-height: 24px;
+    gap: 4px;
+    padding: 5px;
+    border-radius: 15px;
+  }
+  .workspace form.composer textarea,
+  .workspace[data-density="compact"] form.composer textarea {
+    font-size: 16px;
+  }
+}
+@media (pointer: coarse) and (max-width: 640px) {
+  .workspace form.composer,
+  .workspace[data-density="compact"] form.composer {
+    --composer-control-size: 40px;
+    --composer-line-height: 24px;
+  }
+}
+.workspace .composer.composer-readonly {
+  @apply flex items-center justify-center gap-2;
+  min-height: 46px;
+  padding: 10px 14px;
+  border-radius: 16px;
+  background: var(--pref-panel);
+  border: 1px solid var(--hairline, var(--pref-line));
+  color: var(--pref-muted);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: center;
+  box-shadow: var(--shadow-composer);
+}
+.workspace[data-density="compact"] .composer.composer-readonly {
+  min-height: 38px;
+  padding: 8px 12px;
+  border-radius: 14px;
+}
+.workspace .composer.composer-readonly > .icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--pref-muted);
 }
 .workspace form.composer:has(textarea:focus) {
   border-color: color-mix(in srgb, var(--pref-focus) 48%, var(--pref-line));
@@ -70,12 +122,11 @@
   @apply box-border min-w-0 max-h-33 overflow-y-auto;
   min-height: var(--composer-control-size);
   height: var(--composer-control-size);
-  padding: 6px 4px;
-  line-height: 22px;
+  padding: calc((var(--composer-control-size) - var(--composer-line-height)) / 2) 4px;
+  line-height: var(--composer-line-height);
 }
-.workspace[data-density="compact"] form.composer textarea {
-  padding: 3px 4px;
-  line-height: 20px;
+.workspace form.composer textarea::placeholder {
+  line-height: inherit;
 }
 .workspace .composer .reply {
   @apply relative flex items-center gap-2 w-full;
@@ -109,6 +160,44 @@
   @apply flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-left;
   color: var(--pref-text);
   line-height: 1.35;
+}
+.workspace .composer .reply .edit-media-thumb {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--hairline, var(--pref-line));
+  background: var(--pref-bg);
+}
+.workspace .composer .reply .edit-replace-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--pref-focus) 36%, var(--pref-line));
+  background: color-mix(in srgb, var(--pref-focus) 14%, transparent);
+  color: var(--pref-focus);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.workspace .composer .reply .edit-replace-btn > .icon {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .workspace .composer .reply .edit-replace-btn:hover {
+    background: color-mix(in srgb, var(--pref-focus) 22%, transparent);
+    border-color: color-mix(in srgb, var(--pref-focus) 55%, var(--pref-line));
+  }
 }
 .workspace .composer .reply .tool {
   @apply flex-none w-6.5 h-6.5 p-0;
@@ -531,6 +620,7 @@
   right: 0;
   bottom: 0;
   height: 3px;
+  overflow: hidden;
   background: color-mix(in srgb, var(--pref-text) 10%, transparent);
   pointer-events: none;
 }
@@ -541,6 +631,15 @@
   border-radius: 0 2px 2px 0;
   transition: width 120ms linear;
 }
+.workspace .composer .composer-file-progress-fill.indeterminate {
+  width: 40%;
+  border-radius: 2px;
+  animation: composer-progress-slide 1.2s ease-in-out infinite;
+}
+@keyframes composer-progress-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(270%); }
+}
 .workspace .composer .picker button {
   @apply flex items-center gap-2 py-1.5 px-3 min-h-8;
   border-radius: 8px;
@@ -548,4 +647,13 @@
 .workspace .composer .picker .icon {
   @apply w-4 h-4;
   color: var(--pref-muted);
+}
+@media (max-width: 640px) {
+  .workspace .composer .composer-attach-summary .attach-hint {
+    display: none;
+  }
+  .workspace .composer .composer-file-chip {
+    min-width: min(196px, calc(100vw - 52px));
+    max-width: min(268px, calc(100vw - 44px));
+  }
 }

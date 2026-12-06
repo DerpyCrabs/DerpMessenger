@@ -1,5 +1,6 @@
 import { galleryItems, mediaViewer } from "./telegram-media/albums";
 import { messageTextForClipboard } from "../telegram/src/domain/messageText";
+import { parseTelegramLink } from "../telegram/src/ui/shared/telegramLink";
 import { firstUnreadRow } from "../telegram/src/ui/conversation/messageGroups";
 import { MentionPicker } from "./mention-picker";
 import { createTelegramMedia } from "./telegram-media";
@@ -8,6 +9,8 @@ import { dismissDrawer } from "./ui/drawer-motion";
 import { TelegramNotifications } from "./telegram-details-notifications";
 import { TelegramDetails } from "./telegram-details";
 import "./telegram-details.css";
+import { SharedMediaExplorer } from "./shared-media-modal";
+import "./shared-media.css";
 import { RoomWindow } from "./room-window";
 import { TypingActivity } from "./activity";
 import { uploadForm } from "./transfer";
@@ -39,12 +42,21 @@ import {
   type WorkspaceMessageType,
 } from "./workspace/model";
 import { WorkspaceEventSource, workspaceEventsSubscription } from "./workspace/events";
+import { SendLifecycle } from "./workspace/send-lifecycle";
 import {
   createBrowserHostAdapter,
   createTimelinePinController,
   findMessageElement,
   highlightMessageElement,
 } from "./workspace/browser-host";
+import {
+  AUTO_OLDER_RESET_PX,
+  adjustScrollAnchorForUserScroll,
+  captureScrollAnchor,
+  restoreScrollAnchor,
+  shouldLoadOlderTimeline,
+  type ScrollAnchor,
+} from "./workspace/scroll-anchor";
 import {
   ConfirmDialog,
   ConnectionBanner,
@@ -63,6 +75,9 @@ import {
   renderComposer,
   renderTimeline,
   reorderStagedFiles,
+  revokeAllFilePreviewUrls,
+  revokeFilePreviewUrl,
+  type EditingMediaInfo,
   type StagedSendMode,
 } from "./workspace/conversation";
 import {
@@ -73,6 +88,7 @@ import {
 } from "./workspace/sidebar";
 import {
   ChatNotificationsCard,
+  chatShareLink,
   renderInspectorPanel,
   SettingsDialog,
   type ThreadsFilter,
@@ -86,16 +102,25 @@ import {
   canEditMessage,
   fitMediaBox,
   hasFreshReactionPeople,
+  hasFreshRocketCustomEmojis,
   hasFreshRocketUserProfile,
+  isNewerMessageRef,
+  isSyntheticMessageId,
   messagePreview,
+  reconcileChatWithTimelineHead,
   rememberMediaDims,
   rememberReactionPeople,
+  rememberRocketCustomEmojis,
   rememberRocketUserProfile,
   rocketReaction,
   quickEmoji,
+  buildCompatVideoUrl,
+  markCompatVideoUrl,
   safeLink,
+  type RocketCustomEmoji,
   type RocketUserProfile,
 } from "./messages";
+import { attachMseCompatVideo } from "./video-mse";
 import { button, tool, type ViewHelper } from "./ui/controls";
 import { createTabIndicator } from "./ui/tab-icon";
 import tabIconSvg from "../public/favicon.svg?raw";
@@ -192,9 +217,56 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     threadsQuery = "",
     threadsCursor: string | null = null,
     threadsLoading = false,
+    threadsError = "",
     threadsRevision = 0,
     threadsTimer = 0,
     threadBackToList = false;
+  const pendingActions = new Set<string>();
+  const resolvedProfileUsernames = new Set<string>();
+  let copiedChatLinkId = "";
+  let copiedChatLinkTimer: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener("abort", () => clearTimeout(copiedChatLinkTimer), { once: true });
+  async function ensureTelegramUsername(chat: Chat | undefined) {
+    if (
+      !chat ||
+      chat.source !== "Telegram" ||
+      chat.username ||
+      !["Direct message", "Bot"].includes(chat.type) ||
+      resolvedProfileUsernames.has(chat.id)
+    ) {
+      return chat?.username;
+    }
+    resolvedProfileUsernames.add(chat.id);
+    try {
+      const profile = await api<{ username?: string }>(chatPath(chat.id, "/telegram"), "POST", {
+        action: "profile",
+      });
+      const uname = profile?.username?.trim().replace(/^@+/, "");
+      if (uname) {
+        const liveChat = snapshot.chats.find((item) => item.id === chat.id);
+        if (liveChat && !liveChat.username) {
+          liveChat.username = uname;
+          if (!signal.aborted) draw();
+        }
+        return uname;
+      }
+    } catch {
+      resolvedProfileUsernames.delete(chat.id);
+    }
+    return undefined;
+  }
+  const chatUnreadRevision = new Map<string, number>();
+  const lastReadHead = new Map<string, { headId: string; at: number }>();
+  function bumpChatUnreadRevision(chatId: string) {
+    lastReadHead.delete(chatId);
+    chatUnreadRevision.set(chatId, (chatUnreadRevision.get(chatId) ?? 0) + 1);
+  }
+  let lastUserInteractionAt = 0;
+  function isUserActivelyViewing() {
+    if (document.hidden) return false;
+    if (typeof document.hasFocus !== "function" || document.hasFocus()) return true;
+    return Date.now() - lastUserInteractionAt < 3_000;
+  }
   let confirmDelete = "",
     confirmDisconnect = "",
     confirming = false,
@@ -205,10 +277,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     recordMenu = false;
   const recording = new Recording();
   let transfer:
-    | { key: string; controller: AbortController; percent: number; files: ReadonlySet<File> }
+    | {
+        key: string;
+        chatId: string;
+        parent?: string;
+        preview: string;
+        startedAt: number;
+        uploadId: string;
+        controller: AbortController;
+        percent: number;
+        label: string;
+        indeterminate: boolean;
+        remoteStarted: boolean;
+        files: ReadonlySet<File>;
+      }
     | undefined;
   signal.addEventListener("abort", () => transfer?.controller.abort(), { once: true });
   signal.addEventListener("abort", () => recording.cancel(), { once: true });
+  signal.addEventListener("abort", () => revokeAllFilePreviewUrls(), { once: true });
   const files = new Map<string, File[]>();
   const mediaKinds = new WeakMap<File, RecordingKind | StagedSendMode>();
   function effectiveFileMode(file: File): StagedSendMode {
@@ -217,7 +303,48 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (kind === "media" || kind === "voice" || kind === "round-video") return "media";
     return isMediaCapableFile(file) ? "media" : "file";
   }
+  function editingMediaFor(
+    message: Message | undefined,
+    chat: Chat | undefined,
+  ): EditingMediaInfo | undefined {
+    if (!message || (!message.attachment && !message.media)) return undefined;
+    const kind = (message.media?.kind || message.kind || "").toLowerCase();
+    const replaceable =
+      chat?.source === "Telegram" &&
+      ["photo", "image", "video", "animation", "file", "document", "audio"].includes(kind);
+    const url = safeLink(message.attachment);
+    const thumbUrl =
+      url && (kind === "photo" || kind === "image")
+        ? url
+        : url && (kind === "video" || kind === "animation") && !/[?&]fileId=/.test(url)
+          ? url + (url.includes("?") ? "&" : "?") + "fileId=thumb"
+          : undefined;
+    return {
+      kind: kind || "file",
+      name: message.fileName || message.media?.name,
+      thumbUrl,
+      replaceable,
+    };
+  }
+  function clearStagedFiles(key: string) {
+    const existing = files.get(key);
+    if (!existing) return;
+    for (const file of existing) revokeFilePreviewUrl(file);
+    files.delete(key);
+  }
   function stage(key: string, added: File[]) {
+    if (!added.length) return;
+    if (editing) {
+      const info = editingMediaFor(getMessage(editing), selected());
+      if (!info?.replaceable) {
+        report(new Error("This message does not support replacing media"));
+        return;
+      }
+      clearStagedFiles(key);
+      files.set(key, [added[0]!]);
+      draw();
+      return;
+    }
     const current = files.get(key) ?? [];
     if (current.length + added.length > 10) {
       report(new Error("Choose up to 10 attachments"));
@@ -250,6 +377,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     visibleOrder: string[];
     promotedId?: string;
   } | null = null;
+  let pendingSidebarRevealChatId = "";
   const activeFlipCleanups = new WeakMap<HTMLElement, () => void>();
   const clearElementFlip = (el: HTMLElement) => {
     const cleanup = activeFlipCleanups.get(el);
@@ -347,8 +475,37 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   };
   const liveChatUpdates = new Map<
     string,
-    { timestamp: number; summary?: string; lastMessage?: Chat["lastMessage"]; recordedAt: number }
+    {
+      timestamp: number;
+      summary?: string;
+      lastMessage?: Chat["lastMessage"];
+      baseLastMessageId?: string;
+      recordedAt: number;
+      isEdit?: boolean;
+    }
   >();
+  function updateChatLastMessageSummary(chatId: string, edited: Message) {
+    const chat = snapshot.chats.find((c) => c.id === chatId);
+    if (!chat) return;
+    if (chat.source === "Rocket.Chat" && edited.parent) return;
+    const existingPatch = liveChatUpdates.get(chatId);
+    const currentLastId = String(chat.lastMessage?.id ?? existingPatch?.lastMessage?.id ?? "");
+    if (!currentLastId || currentLastId !== String(edited.id)) return;
+    const preview = messagePreview(edited) || edited.text || edited.fileName || edited.kind || "";
+    if (!preview) return;
+    chat.summary = preview;
+    const lastMessage = chat.lastMessage
+      ? { ...chat.lastMessage, id: edited.id }
+      : { id: edited.id, mine: edited.mine, timestamp: edited.timestamp };
+    chat.lastMessage = lastMessage;
+    liveChatUpdates.set(chatId, {
+      timestamp: chatOrderTime(chat) || edited.timestamp,
+      summary: preview,
+      lastMessage,
+      recordedAt: Date.now(),
+      isEdit: true,
+    });
+  }
   function sortChatsInPlace(chats: Chat[], accounts: Workspace["accounts"]) {
     const accountRank = new Map(accounts.map((a, i) => [a.id, i]));
     chats.sort((a, b) => {
@@ -367,21 +524,41 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     preview?: string,
     lastMessage?: Chat["lastMessage"],
     activityTimestamp?: number,
+    opts?: { follow?: boolean },
   ) {
     const chat = snapshot.chats.find((c) => c.id === chatId);
     if (!chat) return;
+    const prevRealId =
+      chat.lastMessage && !chat.lastMessage.delivery && !isSyntheticMessageId(chat.lastMessage.id)
+        ? chat.lastMessage.id
+        : liveChatUpdates.get(chatId)?.baseLastMessageId;
     const ts = Math.max(
       chatOrderTime(chat),
       Number(lastMessage?.timestamp) || 0,
       Number(activityTimestamp) || 0,
     );
     if (preview) chat.summary = preview;
-    if (lastMessage) chat.lastMessage = lastMessage;
+    if (lastMessage) {
+      // Never regress a newer real server lastMessage to an older/synthetic one.
+      if (!chat.lastMessage || isNewerMessageRef(lastMessage, chat.lastMessage) || String(lastMessage.id) === String(chat.lastMessage.id)) {
+        chat.lastMessage = lastMessage;
+      }
+    }
     if (ts > 0) chat.timestamp = ts;
+    const prevPatch = liveChatUpdates.get(chatId);
+    // Never pair a brand-new preview text with a stale lastMessage from an older message!
+    const nextPatchLastMessage = lastMessage
+      ? !prevPatch?.lastMessage || isNewerMessageRef(lastMessage, prevPatch.lastMessage) || String(lastMessage.id) === String(prevPatch.lastMessage.id)
+        ? lastMessage
+        : prevPatch.lastMessage
+      : preview
+        ? undefined
+        : prevPatch?.lastMessage;
     liveChatUpdates.set(chatId, {
       timestamp: ts,
-      summary: preview ?? liveChatUpdates.get(chatId)?.summary,
-      lastMessage: lastMessage ?? liveChatUpdates.get(chatId)?.lastMessage,
+      summary: preview ?? prevPatch?.summary,
+      lastMessage: nextPatchLastMessage,
+      baseLastMessageId: prevRealId,
       recordedAt: Date.now(),
     });
     if (chat.pinned) return;
@@ -392,20 +569,126 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (nextIdx !== prevIdx) {
       captureSidebarFlip(chatId);
       snapshot.chats = nextChats;
+      if (opts?.follow && chatId === history.id && nextIdx < prevIdx) {
+        pendingSidebarRevealChatId = chatId;
+      }
     }
   }
+  let pendingTimelineAnchor: ScrollAnchor | undefined;
+  let pendingThreadAnchor: ScrollAnchor | undefined;
+  let renderedTimelineChatId = "";
+  let renderedThreadId = "";
+  const flushPendingScrollAnchors = (
+    timelineEl?: HTMLElement | null,
+    targets: { timeline?: boolean; thread?: boolean } = { timeline: true, thread: true },
+  ) => {
+    if (targets.timeline !== false && pendingTimelineAnchor) {
+      const el = timelineEl ?? root.querySelector<HTMLElement>(".timeline");
+      if (el && el === pendingTimelineAnchor.container && !nearEnd) {
+        const shift = restoreScrollAnchor(pendingTimelineAnchor, history.id);
+        timelinePin.markProgrammaticScroll(el, Math.abs(shift) >= 0.5);
+      }
+      pendingTimelineAnchor = undefined;
+    }
+    if (targets.thread !== false && pendingThreadAnchor) {
+      const body = root.querySelector<HTMLElement>(".thread-body");
+      if (body && body === pendingThreadAnchor.container && panel === "thread") {
+        restoreScrollAnchor(pendingThreadAnchor, thread);
+      }
+      pendingThreadAnchor = undefined;
+    }
+  };
   const draw = () => {
     const composer = host.captureComposerSelection(draftKey());
+    const timelineEl = root.querySelector<HTMLElement>(".timeline");
+    if (
+      timelineEl &&
+      !nearEnd &&
+      !history.anchor &&
+      history.id &&
+      renderedTimelineChatId === history.id
+    ) {
+      if (
+        pendingTimelineAnchor &&
+        pendingTimelineAnchor.container === timelineEl &&
+        pendingTimelineAnchor.chatId === history.id
+      ) {
+        if (timelineEl.scrollHeight !== pendingTimelineAnchor.prevScrollHeight) {
+          flushPendingScrollAnchors(timelineEl, { timeline: true, thread: false });
+          pendingTimelineAnchor = captureScrollAnchor(timelineEl, history.id);
+        } else {
+          pendingTimelineAnchor = adjustScrollAnchorForUserScroll(
+            pendingTimelineAnchor,
+            timelineEl.scrollTop,
+          );
+        }
+      } else {
+        pendingTimelineAnchor = captureScrollAnchor(timelineEl, history.id);
+      }
+    } else {
+      pendingTimelineAnchor = undefined;
+    }
+    const threadEl = panel === "thread" ? root.querySelector<HTMLElement>(".thread-body") : null;
+    if (threadEl && thread && renderedThreadId === thread) {
+      const atThreadBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight <= 40;
+      if (atThreadBottom) {
+        pendingThreadAnchor = undefined;
+      } else if (
+        pendingThreadAnchor &&
+        pendingThreadAnchor.container === threadEl &&
+        pendingThreadAnchor.chatId === thread
+      ) {
+        if (threadEl.scrollHeight !== pendingThreadAnchor.prevScrollHeight) {
+          flushPendingScrollAnchors(undefined, { timeline: false, thread: true });
+          pendingThreadAnchor = captureScrollAnchor(threadEl, thread);
+        } else {
+          pendingThreadAnchor = adjustScrollAnchorForUserScroll(
+            pendingThreadAnchor,
+            threadEl.scrollTop,
+          );
+        }
+      } else {
+        pendingThreadAnchor = captureScrollAnchor(threadEl, thread);
+      }
+    } else {
+      pendingThreadAnchor = undefined;
+    }
+    renderedTimelineChatId = history.id;
+    renderedThreadId = panel === "thread" ? thread : "";
     update();
     host.scheduleAfterRender({
       composer,
       currentDraftKey: draftKey,
-      layout,
+      layout: () => {
+        flushPendingScrollAnchors();
+        layout();
+      },
       markVisibleRead: markVisibleHistoryRead,
       popupOpen: Boolean(menu || roomMenu || folderMenu !== null),
       menuAnchor,
       measureInbox: (nav) => {
         inboxWindow.measure(nav);
+        const revealId = pendingSidebarRevealChatId;
+        pendingSidebarRevealChatId = "";
+        if (nav && revealId) {
+          const availableFolders = railFolders();
+          const selectedFolder = availableFolders.find((f) => f.id === folder);
+          const needle = query.trim().toLowerCase();
+          const visible = snapshot.chats.filter(
+            (c) =>
+              (!account || c.accountId === account) &&
+              (selectedFolder ? contains(selectedFolder, c) : !!c.archived === archive) &&
+              (!unreadOnly || isChatUnread(c) || c.id === history.id) &&
+              c.name.toLowerCase().includes(needle),
+          );
+          const idx = visible.findIndex((c) => c.id === revealId);
+          if (idx >= 0) {
+            const scrolled = inboxWindow.reveal(nav, idx, {
+              smooth: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+            });
+            if (scrolled) pendingRoomFlip = null;
+          }
+        }
         if (nav) playSidebarFlip(nav);
       },
     });
@@ -414,7 +697,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   signal.addEventListener("abort", () => activity.close(), { once: true });
   let replying = "",
     widgetMessage = "";
-  const history = new Conversation(draw);
+  const sends = new SendLifecycle();
+  const history = new Conversation(() => {
+    if (history.id) sends.reconcileWithHistory(history.id, history.messages);
+    draw();
+  });
+  function currentConfirmedMessages(chatId: string): Message[] {
+    const out: Message[] = [];
+    if (history.id === chatId) {
+      out.push(...history.messages);
+      if (threadRows.length) out.push(...threadRows);
+      if (topics.rows.length) out.push(...topics.rows);
+    }
+    return out;
+  }
   function restoreChat() {
     if (history.id) return;
     const id = savedView.chatId || host.readSavedChatId();
@@ -438,32 +734,135 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     title: (id) => snapshot.chats.find((c) => c.id === id)?.name || "Voice message",
     signal,
   });
-  let queued: Message[] = [],
-    queueRevision = 0;
+  let queueRevision = 0;
   const queueReads = new ChatResource<Message[]>();
-  const localSends = new Map<string, { message: Message; body: Record<string, unknown> }>();
   const retryOnReconnect = new Set<string>();
   const sendingChats = new Map<string, Promise<void>>();
-  const deliveredRequests = new Set<string>();
-  function rememberDelivered(requestId?: string) {
-    if (!requestId) return;
-    deliveredRequests.add(requestId);
-    if (deliveredRequests.size > 200) {
-      deliveredRequests.delete(deliveredRequests.values().next().value!);
+  const localRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function clearLocalRetryTimer(id: string) {
+    const timer = localRetryTimers.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      localRetryTimers.delete(id);
     }
   }
+  const PENDING_SENDS_KEY = "derp.pending-sends.v1";
+  const PENDING_SEND_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  type PersistedPendingSend = {
+    requestId: string;
+    chatId: string;
+    body: Record<string, unknown>;
+    timestamp: number;
+    parent?: string;
+    text: string;
+  };
+  let pendingSendsRestored = false;
+  function readPendingSends(): PersistedPendingSend[] {
+    try {
+      const raw = window.localStorage.getItem(PENDING_SENDS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (entry): entry is PersistedPendingSend =>
+          Boolean(entry) &&
+          typeof entry === "object" &&
+          typeof entry.requestId === "string" &&
+          typeof entry.chatId === "string" &&
+          Boolean(entry.body) &&
+          typeof entry.body === "object" &&
+          typeof entry.timestamp === "number" &&
+          typeof entry.text === "string",
+      );
+    } catch {
+      return [];
+    }
+  }
+  function writePendingSends(items: PersistedPendingSend[]) {
+    try {
+      if (items.length === 0) window.localStorage.removeItem(PENDING_SENDS_KEY);
+      else window.localStorage.setItem(PENDING_SENDS_KEY, JSON.stringify(items));
+    } catch {}
+  }
+  function persistPendingSend(entry: PersistedPendingSend) {
+    const now = Date.now();
+    const next = readPendingSends().filter(
+      (item) => item.requestId !== entry.requestId && now - item.timestamp < PENDING_SEND_MAX_AGE_MS,
+    );
+    next.push(entry);
+    writePendingSends(next);
+  }
+  function removePendingSend(requestId?: string) {
+    if (!requestId) return;
+    const current = readPendingSends();
+    const next = current.filter((item) => item.requestId !== requestId);
+    if (next.length !== current.length) writePendingSends(next);
+  }
+  function restorePendingSends() {
+    if (pendingSendsRestored || signal.aborted) return;
+    pendingSendsRestored = true;
+    const now = Date.now();
+    const chatIds = new Set(snapshot.chats.map((c) => c.id));
+    const stored = readPendingSends();
+    if (!stored.length) return;
+    const kept: PersistedPendingSend[] = [];
+    const toDeliver: string[] = [];
+    for (const entry of stored) {
+      if (now - entry.timestamp >= PENDING_SEND_MAX_AGE_MS) continue;
+      if (!chatIds.has(entry.chatId)) continue;
+      kept.push(entry);
+      if (sends.localSends.has(entry.requestId) || sends.hasDelivered(entry.requestId)) continue;
+      const message: Message = {
+        id: "outbox:" + entry.requestId,
+        requestId: entry.requestId,
+        chatId: entry.chatId,
+        text: entry.text,
+        author: "You",
+        mine: true,
+        timestamp: entry.timestamp,
+        kind: "text",
+        delivery: "queued",
+        parent: entry.parent,
+      };
+      sends.enqueueLocal(entry.requestId, message, entry.body);
+      toDeliver.push(entry.requestId);
+    }
+    if (kept.length !== stored.length) writePendingSends(kept);
+    for (const requestId of toDeliver) deliverLocal(requestId);
+  }
+  function rememberDelivered(requestId?: string) {
+    sends.rememberDelivered(requestId);
+  }
   function filterActiveQueue(items: Message[]) {
-    return items.filter((m) => !m.requestId || !deliveredRequests.has(m.requestId));
+    return sends.filterActiveQueue(items);
   }
   function displayedQueue() {
-    return mergeMessages([...Array.from(localSends.values(), item => item.message)
-      .filter(message => message.chatId === history.id), ...filterActiveQueue(queued)]);
+    return sends.displayedQueue(history.id, currentConfirmedMessages(history.id));
   }
   let queueReconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  let outboxDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let outboxDebounceChatId = "";
+  function cancelOutboxDebounce() {
+    clearTimeout(outboxDebounceTimer);
+    outboxDebounceTimer = undefined;
+    outboxDebounceChatId = "";
+  }
+  function scheduleLoadQueue(chatId: string) {
+    if (!chatId || signal.aborted) return;
+    if (outboxDebounceChatId !== chatId) cancelOutboxDebounce();
+    outboxDebounceChatId = chatId;
+    clearTimeout(outboxDebounceTimer);
+    outboxDebounceTimer = setTimeout(() => {
+      outboxDebounceTimer = undefined;
+      const target = outboxDebounceChatId;
+      outboxDebounceChatId = "";
+      if (!signal.aborted && history.id === target) void loadQueue();
+    }, 150);
+  }
   let pendingUpdateReload = false;
   function maybeReloadForUpdate() {
     if (!pendingUpdateReload || signal.aborted) return;
-    if (localSends.size > 0 || transfer || queued.some((m) => m.delivery !== "failed")) return;
+    if (sends.hasAnyPending() || transfer) return;
     const active = document.activeElement;
     if (
       (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
@@ -480,7 +879,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     clearTimeout(queueReconcileTimer);
     queueReconcileTimer = undefined;
     if (signal.aborted || !history.id) return;
-    if (!queued.some((m) => m.delivery !== "failed")) {
+    if (
+      !sends.getQueued(history.id).some((m) => m.delivery !== "failed") &&
+      sends.settlingSends.size === 0
+    ) {
       maybeReloadForUpdate();
       return;
     }
@@ -492,19 +894,29 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       void loadQueue();
     }, 2000);
   }
-  signal.addEventListener("abort", () => clearTimeout(queueReconcileTimer), { once: true });
+  signal.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(queueReconcileTimer);
+      cancelOutboxDebounce();
+      for (const timer of localRetryTimers.values()) clearTimeout(timer);
+      localRetryTimers.clear();
+    },
+    { once: true },
+  );
   root.addEventListener("focusout", () => {
     if (pendingUpdateReload) setTimeout(maybeReloadForUpdate, 50);
   }, { signal });
   function deliverLocal(id: string) {
-    const item = localSends.get(id);
+    const item = sends.localSends.get(id);
     if (!item) return;
     const cid = item.message.chatId;
     retryOnReconnect.delete(id);
+    clearLocalRetryTimer(id);
     item.message.delivery = "queued";
     const job = (sendingChats.get(cid) ?? Promise.resolve()).then(async () => {
       try {
-        if (!localSends.has(id)) return;
+        if (!sends.localSends.has(id)) return;
         item.message.delivery = "sending";
         draw();
         const timeout =
@@ -512,45 +924,62 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             ? AbortSignal.timeout(15_000)
             : undefined;
         const accepted = await api<Message>(chatPath(cid, "/outbox"), "POST", item.body, timeout);
-        localSends.delete(id);
+        removePendingSend(id);
+        clearLocalRetryTimer(id);
         queueReads.invalidate(cid);
-        if (deliveredRequests.has(id) || (accepted.delivery as string) === "sent") {
-          rememberDelivered(id);
-          queued = queued.filter((m) => m.requestId !== id && m.id !== "outbox:" + id);
-          if ((accepted.delivery as string) === "sent" && history.id === cid) {
-            history.invalidate(cid);
-            void history.reload();
+        const outcome = sends.onPostOutboxResponse(
+          cid,
+          id,
+          accepted,
+          currentConfirmedMessages(cid),
+        );
+        if (outcome.kind === "confirmed") {
+          const delivered = outcome.message;
+          const liveChat = snapshot.chats.find((c) => c.id === cid);
+          if (liveChat && (!delivered.parent || liveChat.source === "Telegram")) {
+            const deliveredPreview =
+              messagePreview(delivered) || delivered.text || delivered.fileName || delivered.kind || "";
+            promoteChatToTop(
+              cid,
+              deliveredPreview || undefined,
+              {
+                id: delivered.id,
+                mine: delivered.mine,
+                timestamp: delivered.timestamp,
+                raw:
+                  typeof delivered.raw?.unread === "boolean"
+                    ? { unread: delivered.raw.unread }
+                    : undefined,
+              },
+              delivered.timestamp,
+            );
           }
+          history.applyDelivered(cid, delivered, id);
+          applyThreadMessage(cid, delivered);
           scheduleQueueReconcile();
           draw();
           return;
         }
-        if (accepted.id && !accepted.id.startsWith("outbox:")) {
-          rememberDelivered(id);
-          queued = queued.filter((m) => m.requestId !== id && m.id !== "outbox:" + id);
-          const liveChat = snapshot.chats.find((c) => c.id === cid);
-          if (liveChat && (!accepted.parent || liveChat.source === "Telegram")) {
-            liveChat.lastMessage = {
-              id: accepted.id,
-              mine: accepted.mine,
-              timestamp: accepted.timestamp,
-              raw:
-                typeof accepted.raw?.unread === "boolean"
-                  ? { unread: accepted.raw.unread }
-                  : undefined,
-            };
+        if (outcome.kind === "already-confirmed") {
+          scheduleQueueReconcile();
+          draw();
+          return;
+        }
+        if (outcome.kind === "settling-needs-reload") {
+          if (history.id === cid) {
+            history.invalidate(cid);
+            void history.reload();
+            if (panel === "thread" && thread) void loadThread();
           }
-          history.applyDelivered(cid, accepted, id);
-          applyThreadMessage(cid, accepted);
           scheduleQueueReconcile();
           draw();
           return;
         }
         if (history.id === cid) {
-          queued = filterActiveQueue(mergeMessages([...queued, accepted]));
+          const nextQueued = sends.getQueued(cid);
+          void queueReads.read(cid, () => Promise.resolve(nextQueued));
           scheduleQueueReconcile();
           draw();
-          void loadQueue();
         }
       } catch (reason) {
         if (isTransientError(reason)) {
@@ -558,10 +987,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           item.message.delivery = "queued";
           item.message.error = undefined;
           draw();
+          clearLocalRetryTimer(id);
           const retryTimer = setTimeout(() => {
+            localRetryTimers.delete(id);
             if (!signal.aborted && retryOnReconnect.has(id)) deliverLocal(id);
           }, 2500);
-          signal.addEventListener("abort", () => clearTimeout(retryTimer), { once: true });
+          localRetryTimers.set(id, retryTimer);
           return;
         }
         item.message.delivery = "failed";
@@ -579,38 +1010,43 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const cid = history.id,
       seq = ++queueRevision;
     if (!cid) return;
-    const prevPending = queued
-      .filter((m) => m.delivery !== "failed")
-      .map((m) => m.requestId || m.id);
     try {
       const items = filterActiveQueue(
         await queueReads.read(cid, () => api<Message[]>(chatPath(cid, "/outbox"))),
       );
       if (history.id === cid && seq === queueRevision) {
-        const nextIds = new Set(items.map((m) => m.requestId || m.id));
-        const clearedPending = prevPending.filter((pid) => !nextIds.has(pid));
-        queued = items;
+        const { clearedRequestIds, needsReload } = sends.onQueueLoaded(
+          cid,
+          items,
+          currentConfirmedMessages(cid),
+        );
         scheduleQueueReconcile();
         draw();
-        if (clearedPending.length > 0) {
-          for (const pid of clearedPending) {
-            rememberDelivered(pid.startsWith("outbox:") ? pid.slice(7) : pid);
-          }
+        if (clearedRequestIds.length > 0 || needsReload) {
           history.invalidate(cid);
           void history.reload();
+          if (panel === "thread" && thread) void loadThread();
           void refresh(selected()?.accountId);
         }
       }
     } catch (e) {
       if (history.id === cid && seq === queueRevision) {
-        if (queued.some((m) => m.delivery !== "failed")) scheduleQueueReconcile();
+        if (sends.getQueued(cid).some((m) => m.delivery !== "failed")) scheduleQueueReconcile();
         report(e);
       }
     }
   }
-  const topics = new Topics(() => history.id, draw, report);
+  const topics = new Topics(
+    () => history.id,
+    () => {
+      if (history.id && topics.rows.length) sends.reconcileWithHistory(history.id, topics.rows);
+      draw();
+    },
+    report,
+  );
   const mentions = new MentionPicker(drafts,draw);
   const selected = () => snapshot.chats.find((c) => c.id === history.id);
+  const isSelectedReadOnly = () => selected()?.permissions?.canSendMessages === false;
   const chatAdmin = new ChatAdmin(() => history.id, draw, refresh);
   const notifications = new TelegramNotifications(
     root,
@@ -648,13 +1084,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     refresh,
   );
-  const telegramDetails = new TelegramDetails(draw, async (id, mid) => {
+  const jumpToChatMessage = async (id: string, mid?: string, topicId?: string) => {
     const chat = snapshot.chats.find((c) => c.id === id);
     if (!chat) throw Error("This conversation is not available in your chat list.");
     if (id !== history.id) choose(id);
     panel = "";
     list = false;
+    if (topicId) {
+      await topics.select(topicId);
+    }
     if (mid) {
+      if (topicId) {
+        if (history.id !== id) return;
+        draw();
+        requestAnimationFrame(() =>
+          highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
+        );
+        return;
+      }
       if (history.anchor || !history.messages.some((m) => m.id === mid)) {
         await history.around(mid);
       }
@@ -664,7 +1111,122 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
       );
     } else draw();
-  });
+  };
+  async function openTelegramLink(href: string): Promise<boolean> {
+    const target = parseTelegramLink(href);
+    if (!target || (!target.peerId && !target.username && !target.chatInvite)) return false;
+    const currentChat = selected();
+    const account =
+      (currentChat?.source === "Telegram"
+        ? snapshot.accounts.find((a) => a.id === currentChat.accountId)
+        : undefined) ?? snapshot.accounts.find((a) => a.source === "Telegram");
+    if (!account) return false;
+    const accountId = account.id;
+    const postId = target.messageId ? String(target.commentId ?? target.messageId) : undefined;
+    const topicId = target.topicId ? String(target.topicId) : undefined;
+    if (sharedMedia.isOpen) sharedMedia.close();
+
+    if (target.peerId) {
+      const chatId = `${accountId}:${target.peerId}`;
+      if (!snapshot.chats.some((c) => c.id === chatId)) {
+        await refresh(accountId);
+      }
+      if (snapshot.chats.some((c) => c.id === chatId)) {
+        await jumpToChatMessage(chatId, postId, topicId);
+        return true;
+      }
+      botNotice =
+        "Private Telegram chat is not in your chat list — join it first or open externally.";
+      botUrl = href;
+      draw();
+      return true;
+    }
+
+    if (target.username) {
+      const needle = target.username.toLowerCase();
+      const existing = snapshot.chats.find(
+        (c) => c.accountId === accountId && c.username?.toLowerCase() === needle,
+      );
+      if (existing) {
+        await jumpToChatMessage(existing.id, postId, topicId);
+        return true;
+      }
+      const resolved = await api<{
+        result?: {
+          peer: { id: string; kind?: string };
+          title?: string;
+          username?: string;
+        };
+      }>("accounts/" + encodeURIComponent(accountId) + "/telegram", "POST", {
+        action: "resolve-username",
+        username: target.username,
+      });
+      const peer = resolved.result?.peer;
+      if (!peer?.id) {
+        botNotice = `Telegram chat @${target.username} could not be found.`;
+        botUrl = href;
+        draw();
+        return true;
+      }
+      const chatId = `${accountId}:${peer.id}`;
+      if (!snapshot.chats.some((c) => c.id === chatId)) {
+        const type =
+          peer.kind === "channel"
+            ? "Channel"
+            : peer.kind === "group" || peer.kind === "supergroup"
+              ? "Group"
+              : "Direct message";
+        snapshot = {
+          ...snapshot,
+          chats: [
+            ...snapshot.chats,
+            {
+              id: chatId,
+              accountId,
+              source: "Telegram",
+              name: resolved.result?.title || "@" + target.username,
+              username: resolved.result?.username || target.username,
+              type,
+              summary: "",
+              unread: 0,
+              muted: false,
+              archived: false,
+            },
+          ],
+        };
+      }
+      await jumpToChatMessage(chatId, postId, topicId);
+      return true;
+    }
+
+    if (target.chatInvite) {
+      const invite = await api<{
+        status?: string;
+        title?: string;
+        peer?: { id: string };
+      }>("accounts/" + encodeURIComponent(accountId) + "/telegram", "POST", {
+        action: "check-invite",
+        hash: target.chatInvite,
+      });
+      if (invite.peer?.id) {
+        const chatId = `${accountId}:${invite.peer.id}`;
+        if (!snapshot.chats.some((c) => c.id === chatId)) await refresh(accountId);
+        if (snapshot.chats.some((c) => c.id === chatId)) {
+          await jumpToChatMessage(chatId);
+          return true;
+        }
+      }
+      botNotice = invite.title
+        ? `Telegram invite: “${invite.title}”`
+        : "Telegram invite link";
+      botUrl = href;
+      draw();
+      return true;
+    }
+    return false;
+  }
+  const telegramDetails = new TelegramDetails(draw, jumpToChatMessage);
+  const sharedMedia = new SharedMediaExplorer(draw, jumpToChatMessage);
   const accountTools = new AccountTools(draw);
   const miniApp = new MiniApp(root, draw, signal);
   const botDialogs = new BotDialogs();
@@ -681,7 +1243,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     () => snapshot.chats,
     () => navigator.onLine,
     draw,
-    () => void loadNativeRail(),
+    () => void loadNativeRail(true),
     async (id) => {
       await refresh();
       choose(id);
@@ -692,14 +1254,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     ...snapshot.folders,
     ...(account && account === nativeRail.account ? nativeRail.rail() : []),
   ];
-  async function loadNativeRail() {
+  async function loadNativeRail(force = false) {
     const id = account;
-    if (!snapshot.accounts.some((a) => a.id === id && a.source === "Telegram")) {
+    const entry = snapshot.accounts.find((a) => a.id === id && a.source === "Telegram");
+    if (!entry || entry.error === "Sign in again" || entry.error === "Permission denied") {
       nativeRail.close();
       return;
     }
     try {
-      await nativeRail.load(id);
+      await nativeRail.load(id, force ? { force: true } : undefined);
       if (account === id) {
         if (folder && !railFolders().some((f) => f.id === folder)) folder = "";
         draw();
@@ -794,38 +1357,49 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     }
   }
+  type OpenBundle = {
+    history: History | null;
+    outbox: Message[];
+    drafts: {
+      thread: string;
+      editing: string;
+      text: string;
+      mentions?: { peerId: string; offset: number; length: number }[];
+    }[];
+  };
+  const inFlightOpens = new Map<
+    string,
+    { draftRev: number; promise: Promise<OpenBundle>; aborted?: () => boolean }
+  >();
   function prefetchChat(id: string) {
     if (!id || id === history.id || signal.aborted) return;
+    const freshEnough = history.hasCached(id) && Date.now() - (prefetchedAt.get(id) ?? 0) < 20_000;
+    if (freshEnough || prefetching.has(id) || prefetching.size >= 2 || inFlightOpens.has(id)) return;
     const chat = snapshot.chats.find((c) => c.id === id);
     if (chat?.avatar) prewarmImage(chat.avatar);
-    if (chat?.source === "Telegram" && !pinReads.peek(id)) {
-      loadPins(id);
-    }
-    const freshEnough = history.hasCached(id) && Date.now() - (prefetchedAt.get(id) ?? 0) < 20_000;
-    if (freshEnough || prefetching.has(id) || prefetching.size >= 2) return;
     prefetching.add(id);
-    void api<{
-      history: History | null;
-      outbox: Message[];
-      drafts: { thread: string; editing: string; text: string; mentions?: { peerId: string; offset: number; length: number }[] }[];
-    }>(chatPath(id, "/open"), "GET", undefined, signal)
+    const draftRev = drafts.captureRevision();
+    const promise = api<OpenBundle>(chatPath(id, "/open"), "GET", undefined, signal);
+    const entry = { draftRev, promise };
+    inFlightOpens.set(id, entry);
+    void promise
       .then((bundle) => {
         if (signal.aborted) return;
         prefetchedAt.set(id, Date.now());
         if (bundle.history) {
           history.hydrate(id, bundle.history);
-          prewarmMessagesMedia(bundle.history.messages);
         }
         if (!queueReads.peek(id)) {
           void queueReads.read(id, () => Promise.resolve(filterActiveQueue(bundle.outbox)));
         }
         if (!drafts.reads.peek(id)) {
-          drafts.hydrate(id, bundle.drafts);
+          drafts.hydrate(id, bundle.drafts, draftRev);
         }
       })
       .catch(() => {})
       .finally(() => {
         prefetching.delete(id);
+        if (inFlightOpens.get(id) === entry) inFlightOpens.delete(id);
       });
   }
   function choose(id: string) {
@@ -840,6 +1414,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     openController?.abort();
     openController = undefined;
+    cancelOutboxDebounce();
     composerDraftsReady = false;
     activePin = "";
     persistViewState(id);
@@ -871,6 +1446,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     panel = "";
     list = false;
     error = "";
+    collectionError = "";
     const restoredScroll = id ? savedScrolls.get(id) : undefined;
     nearEnd = restoredScroll ? restoredScroll.nearEnd : true;
     threadsList = [];
@@ -878,13 +1454,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     threadsQuery = "";
     threadsFilter = "all";
     threadsLoading = false;
+    threadsError = "";
     threadsRevision++;
     clearTimeout(threadsTimer);
     threadBackToList = false;
-    pendingPrepend = undefined;
+    pendingTimelineAnchor = undefined;
+    pendingThreadAnchor = undefined;
     lastAutoOlderCursor = "";
     const cachedQueue = queueReads.peek(id);
-    queued = cachedQueue?.value ?? [];
+    if (id && cachedQueue) sends.setQueued(id, cachedQueue.value);
     history.select(id);
     syncActiveChatPresence();
     const needOpenBundle = !!id && (!cachedQueue || !drafts.reads.peek(id) || !history.messages.length);
@@ -893,23 +1471,36 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const controller = new AbortController();
       openController = controller;
       const seq = ++queueRevision;
-      void api<{
-        history: History | null;
-        outbox: Message[];
-        drafts: { thread: string; editing: string; text: string; mentions?: { peerId: string; offset: number; length: number }[] }[];
-      }>(chatPath(id, "/open"), "GET", undefined, controller.signal)
+      const existingOpen = inFlightOpens.get(id);
+      let openPromise: Promise<OpenBundle>;
+      let draftRev: number;
+      if (existingOpen && !existingOpen.aborted?.()) {
+        openPromise = existingOpen.promise;
+        draftRev = existingOpen.draftRev;
+      } else {
+        draftRev = drafts.captureRevision();
+        openPromise = api<OpenBundle>(chatPath(id, "/open"), "GET", undefined, controller.signal);
+        const entry = { draftRev, promise: openPromise, aborted: () => controller.signal.aborted };
+        inFlightOpens.set(id, entry);
+        void openPromise.finally(() => {
+          if (inFlightOpens.get(id) === entry) inFlightOpens.delete(id);
+        });
+      }
+      void openPromise
         .then((bundle) => {
           if (controller.signal.aborted || history.id !== id) return;
+          prefetchedAt.set(id, Date.now());
           if (bundle.history) {
             history.hydrate(id, bundle.history);
             prewarmMessagesMedia(bundle.history.messages);
           }
           if (seq === queueRevision) {
-            queued = filterActiveQueue(bundle.outbox);
-            void queueReads.read(id, () => Promise.resolve(bundle.outbox));
+            sends.setQueued(id, bundle.outbox);
+            const nextQueued = sends.getQueued(id);
+            void queueReads.read(id, () => Promise.resolve(nextQueued));
             scheduleQueueReconcile();
           }
-          drafts.hydrate(id, bundle.drafts);
+          drafts.hydrate(id, bundle.drafts, draftRev);
           composerDraftsReady = true;
           draw();
         })
@@ -919,9 +1510,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           loadDrafts(id);
         });
     } else {
+      if (history.messages.length) prewarmMessagesMedia(history.messages);
       loadDrafts(id);
     }
     const chat = selected();
+    unreadOnOpen = chat?.unread || chat?.unreadMark ? chat : undefined;
     loadPins(id);
     draw();
     if (restoredScroll && !restoredScroll.nearEnd) {
@@ -929,12 +1522,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       requestAnimationFrame(() => {
         if (history.id !== id) return;
         const el = root.querySelector<HTMLElement>(".timeline");
-        if (el) el.scrollTop = targetTop;
+        if (el) {
+          el.scrollTop = targetTop;
+          timelinePin.markProgrammaticScroll(el, true);
+        }
       });
     }
     if (id && !host.isNarrowViewport()) focus(".composer textarea");
     if (chat?.type === "Forum") void topics.list();
-    unreadOnOpen = chat?.unread || chat?.unreadMark ? chat : undefined;
+    if (chat?.source === "Rocket.Chat") loadRocketCustomEmojis(chat.accountId);
   }
   function isTransientError(reason: unknown) {
     if (reason instanceof TypeError) return true;
@@ -975,12 +1571,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     draw();
   }
   let retrySnapshot: ReturnType<typeof setTimeout> | undefined;
-  let refreshController: AbortController | undefined;
   let refreshBackoff = 1000;
+  let activeRefresh: Promise<void> | null = null;
+  let queuedRefreshAll = false;
+  const queuedRefreshAccounts = new Set<string>();
+  let trailingRefreshPromise: Promise<void> | null = null;
+  let resolveTrailingRefresh: (() => void) | null = null;
   signal.addEventListener(
     "abort",
     () => {
-      refreshController?.abort();
       clearTimeout(retrySnapshot);
       clearTimeout(errorClearTimer);
     },
@@ -995,16 +1594,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       /* Retried automatically on reconnect. */
     }
   }
-  async function refresh(accountId?: string) {
+  async function runRefreshOnce(accountId?: string) {
     const version = ++revision;
-    refreshController?.abort();
-    const controller = new AbortController();
-    refreshController = controller;
     try {
       const path = accountId
         ? "workspace?accountId=" + encodeURIComponent(accountId)
         : "workspace";
-      const next = await api<Workspace>(path, "GET", undefined, controller.signal);
+      const next = await api<Workspace>(path, "GET", undefined, signal);
       if (version !== revision || signal.aborted) return;
       clearTimeout(retrySnapshot);
       refreshBackoff = 1000;
@@ -1036,8 +1632,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         queueReads.invalidate(chat.id);
         topics.firstPage.invalidate(chat.id);
         telegramDetails.appearance.reads.invalidate(chat.id);
+        chatUnreadRevision.delete(chat.id);
+        lastReadHead.delete(chat.id);
         for (const key of [...files.keys()]) {
-          try { if (JSON.parse(key)[0] === chat.id) files.delete(key); } catch {}
+          try {
+            if (JSON.parse(key)[0] === chat.id) {
+              for (const file of files.get(key) ?? []) revokeFilePreviewUrl(file);
+              files.delete(key);
+            }
+          } catch {}
         }
         for (const key of [...reactions.keys()]) {
           if (key.startsWith(chat.id + "\0") || key.startsWith(chat.id + ":")) reactions.delete(key);
@@ -1046,6 +1649,43 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const lostSelection = !!history.id && !selectableIds.has(history.id);
       void history.retain(selectableIds);
       void pinCache.retain(selectableIds);
+      // Enforce monotonic Telegram readOutboxMaxId across snapshot refreshes so a stale cached
+      // workspace payload can never flip an already-read message (✓✓) back to sent (✓).
+      const prevOutboxRead = new Map<string, number>();
+      for (const prevChat of snapshot.chats) {
+        if (typeof prevChat.readOutboxMaxId === "number" && Number.isFinite(prevChat.readOutboxMaxId)) {
+          prevOutboxRead.set(prevChat.id, prevChat.readOutboxMaxId);
+        }
+      }
+      for (const nextChat of next.chats) {
+        const prevMax = prevOutboxRead.get(nextChat.id);
+        if (
+          prevMax !== undefined &&
+          typeof nextChat.readOutboxMaxId === "number" &&
+          nextChat.readOutboxMaxId < prevMax
+        ) {
+          nextChat.readOutboxMaxId = prevMax;
+        }
+        const readGuard = lastReadHead.get(nextChat.id);
+        if (readGuard) {
+          const staleWindow = Date.now() - readGuard.at < 10_000;
+          const snapHeadId = nextChat.lastMessage?.id ? String(nextChat.lastMessage.id) : "";
+          const sameOrOlderHead =
+            !snapHeadId ||
+            snapHeadId === readGuard.headId ||
+            (/^\d+$/.test(snapHeadId) &&
+              /^\d+$/.test(readGuard.headId) &&
+              Number(snapHeadId) <= Number(readGuard.headId));
+          if (staleWindow && sameOrOlderHead) {
+            nextChat.unread = 0;
+            nextChat.unreadMark = false;
+            nextChat.unreadReactions = 0;
+            nextChat.unreadMentions = 0;
+          } else {
+            lastReadHead.delete(nextChat.id);
+          }
+        }
+      }
       if (liveChatUpdates.size) {
         const now = Date.now();
         let needsResort = false;
@@ -1057,7 +1697,50 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             continue;
           }
           const nextTime = chatOrderTime(nextChat);
-          if (nextTime >= livePatch.timestamp) {
+          if (livePatch.isEdit) {
+            if (
+              nextTime > livePatch.timestamp ||
+              String(nextChat.lastMessage?.id ?? "") !== String(livePatch.lastMessage?.id ?? "")
+            ) {
+              liveChatUpdates.delete(nextChat.id);
+              continue;
+            }
+            if (livePatch.summary && nextChat.summary !== livePatch.summary) {
+              nextChat.summary = livePatch.summary;
+            } else {
+              liveChatUpdates.delete(nextChat.id);
+            }
+            continue;
+          }
+          // If the server snapshot already contains the same or a newer real message ID
+          // (even when Telegram's 1-second server timestamp is < client Date.now()),
+          // always trust the server snapshot and drop the temporary live patch!
+          const nextRealId =
+            nextChat.lastMessage && !nextChat.lastMessage.delivery && !isSyntheticMessageId(nextChat.lastMessage.id)
+              ? nextChat.lastMessage.id
+              : undefined;
+          const patchLast = livePatch.lastMessage;
+          const patchSynthetic = !patchLast || Boolean(patchLast.delivery) || isSyntheticMessageId(patchLast.id);
+          if (nextRealId) {
+            if (
+              !patchSynthetic &&
+              patchLast &&
+              (String(nextRealId) === String(patchLast.id) || isNewerMessageRef(nextChat.lastMessage, patchLast))
+            ) {
+              liveChatUpdates.delete(nextChat.id);
+              continue;
+            }
+            if (
+              patchSynthetic &&
+              livePatch.baseLastMessageId &&
+              String(nextRealId) !== String(livePatch.baseLastMessageId) &&
+              nextTime + 2000 >= livePatch.timestamp
+            ) {
+              liveChatUpdates.delete(nextChat.id);
+              continue;
+            }
+          }
+          if (nextTime >= livePatch.timestamp && (!patchLast || !isNewerMessageRef(patchLast, nextChat.lastMessage))) {
             liveChatUpdates.delete(nextChat.id);
             continue;
           }
@@ -1070,7 +1753,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       if (initialized) captureSidebarFlip();
       snapshot = next;
+      {
+        const themeColor = next.settings.theme === "light" ? "#f5f6f8" : "#111317";
+        const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])')
+          ?? (() => {
+            const el = document.createElement("meta");
+            el.name = "theme-color";
+            document.head.appendChild(el);
+            return el;
+          })();
+        if (meta.content !== themeColor) meta.content = themeColor;
+        const androidBridge = (
+          window as unknown as { DerpAndroid?: { setTheme?: (isLight: boolean) => void } }
+        ).DerpAndroid;
+        androidBridge?.setTheme?.(next.settings.theme === "light");
+      }
+      for (const acc of next.accounts) {
+        if (acc.source === "Rocket.Chat" && !acc.error) loadRocketCustomEmojis(acc.id);
+      }
       if (!initialized) restoreChat();
+      if (!pendingSendsRestored) restorePendingSends();
       updateTab(next.chats);
       telegramManagement.notify();
       initialized = true;
@@ -1092,7 +1794,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         persistViewState();
       }
       if (lostSelection) {
-        queued = [];
+        if (history.id) sends.clearChatQueue(history.id);
         queueRevision++;
         topics.reset();
         void telegramDetails.appearance.select(undefined, draw);
@@ -1111,6 +1813,60 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         report(e);
       }
     }
+  }
+  function refresh(accountId?: string): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    if (activeRefresh) {
+      if (accountId) queuedRefreshAccounts.add(accountId);
+      else queuedRefreshAll = true;
+      if (!trailingRefreshPromise) {
+        trailingRefreshPromise = new Promise<void>((resolve) => {
+          resolveTrailingRefresh = resolve;
+        });
+      }
+      return trailingRefreshPromise;
+    }
+    let run!: Promise<void>;
+    run = (async () => {
+      let currentAccountId: string | undefined = accountId;
+      let currentResolve: (() => void) | null = null;
+      try {
+        while (!signal.aborted) {
+          try {
+            await runRefreshOnce(currentAccountId);
+          } finally {
+            if (currentResolve) {
+              const done = currentResolve;
+              currentResolve = null;
+              done();
+            }
+          }
+          if (!signal.aborted && (queuedRefreshAll || queuedRefreshAccounts.size > 0)) {
+            currentAccountId =
+              !queuedRefreshAll && queuedRefreshAccounts.size === 1
+                ? queuedRefreshAccounts.values().next().value
+                : undefined;
+            queuedRefreshAll = false;
+            queuedRefreshAccounts.clear();
+            currentResolve = resolveTrailingRefresh;
+            trailingRefreshPromise = null;
+            resolveTrailingRefresh = null;
+            continue;
+          }
+          break;
+        }
+      } finally {
+        if (activeRefresh === run) activeRefresh = null;
+        if (resolveTrailingRefresh) {
+          const done = resolveTrailingRefresh;
+          trailingRefreshPromise = null;
+          resolveTrailingRefresh = null;
+          done();
+        }
+      }
+    })();
+    activeRefresh = run;
+    return run;
   }
   let threadCursor: string | null = null,
     threadDepth = 1,
@@ -1181,19 +1937,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           ? threadRows.filter((m) => m.mine && Date.now() - m.timestamp < 15_000)
           : [];
       threadRows = mergeMessages([...rows, ...recentMine]);
+      sends.reconcileWithHistory(id, threadRows);
       threadCursor = cursor;
       threadError = "";
       if (more) threadDepth++;
       markThreadReadIfFocused(id, mid);
     } catch (e) {
       if (version === threadRevision && mid === thread && id === history.id) {
-        if (isTransientError(e) && retryAttempt < 2) {
+        if (isTransientError(e) && retryAttempt < 1) {
           scheduledRetry = true;
           threadRetryTimer = window.setTimeout(() => {
             if (!signal.aborted && version === threadRevision && mid === thread && id === history.id) {
               void loadThread(more, retryAttempt + 1);
             }
-          }, 1000 * (retryAttempt + 1));
+          }, 600);
         } else if (!silentRefresh) {
           threadError = e instanceof Error ? e.message : String(e);
           report(e);
@@ -1213,6 +1970,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (more && !cursor) return;
     const version = ++threadsRevision;
     threadsLoading = true;
+    threadsError = "";
     if (!more) {
       threadsList = [];
       threadsCursor = null;
@@ -1232,8 +1990,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         ? [...new Map([...threadsList, ...incoming].map((m) => [m.id, m])).values()]
         : incoming;
       threadsCursor = result.cursor ?? null;
+      threadsError = "";
     } catch (e) {
-      if (version === threadsRevision && id === history.id) report(e);
+      if (version === threadsRevision && id === history.id) {
+        threadsError = e instanceof Error ? e.message : String(e);
+        report(e);
+      }
     } finally {
       if (version === threadsRevision) {
         threadsLoading = false;
@@ -1264,7 +2026,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         workspaceChanged = false;
         workspaceAllAccounts = false;
         workspaceAccountIds.clear();
-        void refresh(scopedAccount).then(loadNativeRail);
+        void refresh(scopedAccount).then(() => {
+          if (
+            !scopedAccount ||
+            snapshot.accounts.find((a) => a.id === scopedAccount)?.source === "Telegram"
+          ) {
+            return loadNativeRail();
+          }
+        });
       }
       if (dirty.has(history.id)) {
         void history.reload();
@@ -1311,6 +2080,30 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     scheduleSync(true, history.id);
   }
   function handleStreamChange(change: StreamChange) {
+    if (change.kind === "upload-progress") {
+      if (transfer && change.uploadId && transfer.uploadId === change.uploadId) {
+        const raw =
+          typeof change.progress === "number" && Number.isFinite(change.progress)
+            ? change.progress
+            : 0;
+        transfer.remoteStarted = true;
+        if (raw < 0) {
+          transfer.indeterminate = true;
+          transfer.percent = 0;
+          transfer.label = "Uploading…";
+        } else if (change.stage === "sending" || raw >= 1) {
+          transfer.indeterminate = false;
+          transfer.percent = 99;
+          transfer.label = "Sending…";
+        } else {
+          transfer.indeterminate = false;
+          transfer.percent = Math.min(99, Math.max(5, Math.round(5 + raw * 94)));
+          transfer.label = "";
+        }
+        draw();
+      }
+      return;
+    }
     if (change.kind === "pins") {
       if (change.chatId) {
         pinReads.invalidate(change.chatId);
@@ -1329,52 +2122,27 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     if (change.kind === "message-live" && change.chatId && change.message) {
-      const incoming = change.message as Message;
-      let matchedRequestId: string | undefined;
-      if (incoming.mine) {
-        const needle = (incoming.text || "").trim();
-        const incomingParent = incoming.parent || "";
-        for (const [reqId, item] of localSends) {
-          if (
-            item.message.chatId === change.chatId &&
-            (item.message.text || "").trim() === needle &&
-            (item.message.parent || "") === incomingParent
-          ) {
-            matchedRequestId = reqId;
-            break;
-          }
-        }
-        if (!matchedRequestId) {
-          const match = queued.find(
-            (m) =>
-              m.delivery !== "failed" &&
-              m.chatId === change.chatId &&
-              (m.text || "").trim() === needle &&
-              (m.parent || "") === incomingParent,
-          );
-          if (match?.requestId) matchedRequestId = match.requestId;
-        }
-        if (matchedRequestId) {
-          rememberDelivered(matchedRequestId);
-          localSends.delete(matchedRequestId);
-          retryOnReconnect.delete(matchedRequestId);
-          queued = queued.filter(
-            (m) => m.requestId !== matchedRequestId && m.id !== "outbox:" + matchedRequestId,
-          );
-          queueReads.invalidate(change.chatId);
-          scheduleQueueReconcile();
-        }
+      const liveMatch = sends.onMessageLive(change.chatId, change.message as Message);
+      const incoming = liveMatch.message;
+      const matchedRequestId = liveMatch.matchedRequestId;
+      if (matchedRequestId) {
+        removePendingSend(matchedRequestId);
+        clearLocalRetryTimer(matchedRequestId);
+        retryOnReconnect.delete(matchedRequestId);
+        queueReads.invalidate(change.chatId);
+        scheduleQueueReconcile();
       }
       const isExisting =
         Boolean(change.isUpdate) ||
-        history.messages.some((m) => m.id === incoming.id) ||
-        threadRows.some((m) => m.id === incoming.id);
+        history.messages.some((m) => m.chatId === change.chatId && m.id === incoming.id) ||
+        threadRows.some((m) => m.chatId === change.chatId && m.id === incoming.id);
       history.applyDelivered(change.chatId, incoming, matchedRequestId);
       applyThreadMessage(change.chatId, incoming);
-      const isWindowFocused = () =>
-        !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+      const isWindowFocused = () => isUserActivelyViewing();
       const chat = snapshot.chats.find((c) => c.id === change.chatId);
-      if (chat && !isExisting) {
+      if (chat && isExisting) {
+        updateChatLastMessageSummary(change.chatId, incoming);
+      } else if (chat && !isExisting) {
         const preview = messagePreview(incoming) || incoming.text || incoming.fileName || incoming.kind || "";
         const activelyViewing =
           history.id === change.chatId && isWindowFocused() && nearEnd && !topics.active;
@@ -1390,6 +2158,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               const existing = chat.unreadThreads ?? [];
               if (!existing.includes(incoming.parent)) {
                 chat.unreadThreads = [...existing, incoming.parent];
+                bumpChatUnreadRevision(change.chatId);
               }
             }
           } else if (!activelyViewing) {
@@ -1398,6 +2167,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             } else {
               chat.unread = (chat.unread || 0) + 1;
             }
+            bumpChatUnreadRevision(change.chatId);
           }
         }
         if (!(chat.source === "Rocket.Chat" && incoming.parent && change.threadRelevant === false)) {
@@ -1421,22 +2191,34 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         updateTab(snapshot.chats);
         draw();
       } else if (isExisting) {
+        if (chat?.lastMessage && chat.lastMessage.id === incoming.id) {
+          chat.lastMessage = {
+            ...chat.lastMessage,
+            raw:
+              typeof incoming.raw?.unread === "boolean"
+                ? { unread: incoming.raw.unread }
+                : undefined,
+          };
+        }
         draw();
       }
       if (!isExisting && history.id === change.chatId && !incoming.mine && isWindowFocused() && nearEnd && !topics.active) {
+        lastReadHead.set(change.chatId, { headId: incoming.id, at: Date.now() });
         markVisibleHistoryRead(true);
       }
       return;
     }
       if (change.kind === "message-delivered" && change.chatId && change.message) {
-        const delivered = change.message as Message;
-        if (change.requestId) {
-          rememberDelivered(change.requestId);
-          localSends.delete(change.requestId);
-          retryOnReconnect.delete(change.requestId);
-          queued = queued.filter(
-            (m) => m.requestId !== change.requestId && m.id !== "outbox:" + change.requestId,
-          );
+        const delivered = sends.onMessageDelivered(
+          change.chatId,
+          change.message as Message,
+          change.requestId,
+        );
+        const resolvedReqId = change.requestId || sends.requestIdForConfirmed(delivered.id);
+        if (resolvedReqId) {
+          removePendingSend(resolvedReqId);
+          clearLocalRetryTimer(resolvedReqId);
+          retryOnReconnect.delete(resolvedReqId);
         }
         const liveChat = snapshot.chats.find((c) => c.id === change.chatId);
         if (liveChat) {
@@ -1457,15 +2239,36 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           );
         }
         queueReads.invalidate(change.chatId);
-        history.applyDelivered(change.chatId, delivered, change.requestId);
+        history.applyDelivered(change.chatId, delivered, resolvedReqId);
         applyThreadMessage(change.chatId, delivered);
         scheduleQueueReconcile();
         return;
       }
     if (change.kind === "outbox" || change.kind === "drafts") {
       if (change.kind === "outbox") {
+        const reqId = change.requestId;
+        if (change.action === "enqueued" && reqId && sends.hasTrackedRequest(reqId)) {
+          return;
+        }
+        if (
+          change.action === "delivered" &&
+          change.pendingCount === 0 &&
+          reqId &&
+          sends.hasDelivered(reqId) &&
+          !sends.hasAnyPending(change.chatId)
+        ) {
+          if (change.chatId) {
+            queueReads.invalidate(change.chatId);
+            if (change.chatId === history.id) {
+              void queueReads.read(change.chatId, () => Promise.resolve([]));
+            }
+          }
+          return;
+        }
         queueReads.invalidate(change.chatId);
-        if (change.chatId === history.id) void loadQueue();
+        if (change.chatId && change.chatId === history.id) {
+          scheduleLoadQueue(change.chatId);
+        }
       } else {
         drafts.reads.invalidate(change.chatId);
         if (change.chatId === history.id && !composerDraftsReady) loadDrafts(history.id);
@@ -1484,6 +2287,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         pinReads.invalidateAccount(change.accountId);
         topics.firstPage.invalidateAccount(change.accountId);
         telegramDetails.appearance.reads.invalidateAccount(change.accountId);
+      }
+      if (
+        !change.accountId ||
+        snapshot.accounts.find((a) => a.id === change.accountId)?.source === "Telegram"
+      ) {
+        nativeRail.invalidate(change.accountId);
       }
       if (selected()?.accountId === change.accountId) loadPins(history.id);
       scheduleSync(true, selected()?.accountId === change.accountId ? history.id : undefined, change.accountId);
@@ -1564,7 +2373,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       pinnedMessages: selected()?.source === "Telegram" ? pinReads.peek(history.id)?.value : undefined,
       activeMenuId: menu,
       telegramMedia,
-      renderKeyFor: (id) => history.renderKeyFor(id),
+      renderKeyFor: (id) => {
+        const fromSend = sends.renderKeyFor(id);
+        return fromSend !== id ? fromSend : history.renderKeyFor(id);
+      },
     });
   const typingText = (topic?: string) =>
     activity.status(history.id, topic || undefined, selected()?.type === "Direct message") || "";
@@ -1574,6 +2386,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const stagedFileModes = new Map<File, StagedSendMode>(
       stagedFiles.map((f) => [f, effectiveFileMode(f)]),
     );
+    const editingMedia = editing ? editingMediaFor(getMessage(editing), selected()) : undefined;
     return renderComposer(h, {
       draftKey: key,
       text: drafts.get(key) || "",
@@ -1583,12 +2396,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       replying,
       replyPreview: replying ? messagePreview(getMessage(replying)) || "Reply" : "",
       editing,
+      editingMedia,
       emojiOpen: emoji,
       emojiView: emoji ? expressions.view(h) : false,
       stagedFiles,
       stagedFileModes,
       supportsMediaToggle: selected()?.source === "Telegram",
       uploadPercent: transfer?.key === key ? transfer.percent : undefined,
+      uploadLabel: transfer?.key === key ? transfer.label : undefined,
+      uploadIndeterminate: transfer?.key === key ? transfer.indeterminate : undefined,
       uploadingFiles: transfer?.key === key ? transfer.files : undefined,
       recordMenu,
       recordingActive: recording.active,
@@ -1596,22 +2412,55 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       mentionsListId: mentions.listId(key),
       mentionsSelectedId: mentions.selectedId(key),
       busy,
+      readOnly: isSelectedReadOnly(),
       canRecord: typeof MediaRecorder !== "undefined" && Boolean(navigator.mediaDevices),
     });
   };
   const sidebar = (h: ViewHelper<WorkspaceMessageType>) => {
-    const pendingPreviews = new Map<string, Message>();
-    for (const { message } of localSends.values()) {
-      if (
-        !message.parent ||
-        snapshot.chats.find((c) => c.id === message.chatId)?.source === "Telegram"
-      ) {
-        pendingPreviews.set(message.chatId, message);
-      }
+    const pendingPreviews = sends.sidebarPendingPreviews(
+      (chatId, message) =>
+        !message.parent || snapshot.chats.find((c) => c.id === chatId)?.source === "Telegram",
+    );
+    if (
+      transfer &&
+      (!transfer.parent ||
+        snapshot.chats.find((c) => c.id === transfer!.chatId)?.source === "Telegram")
+    ) {
+      pendingPreviews.set(transfer.chatId, {
+        id: "upload:" + transfer.uploadId,
+        chatId: transfer.chatId,
+        author: "You",
+        kind: "file",
+        text: transfer.preview,
+        timestamp: transfer.startedAt,
+        mine: true,
+        delivery: "sending",
+      });
     }
+    // Guarantee the active chat's sidebar row can NEVER disagree with the live timeline head:
+    // both read the exact same last confirmed message and readOutboxMaxId.
+    const activeMainHead =
+      history.id && !history.anchor && !topics.active && history.messages.length > 0
+        ? (() => {
+            const activeChat = snapshot.chats.find((c) => c.id === history.id);
+            const isRocket = activeChat?.source === "Rocket.Chat";
+            for (let i = history.messages.length - 1; i >= 0; i--) {
+              const m = history.messages[i]!;
+              if (m.delivery || isSyntheticMessageId(m.id)) continue;
+              if (isRocket && m.parent) continue;
+              return m;
+            }
+            return undefined;
+          })()
+        : undefined;
+    const sidebarChats = activeMainHead
+      ? snapshot.chats.map((c) =>
+          c.id === history.id ? reconcileChatWithTimelineHead(c, activeMainHead) : c,
+        )
+      : snapshot.chats;
     const availableFolders = railFolders();
     const selectedFolder = availableFolders.find((f) => f.id === folder);
-    const visibleCount = snapshot.chats.filter(
+    const visibleCount = sidebarChats.filter(
       (c) =>
         (!account || c.accountId === account) &&
         (selectedFolder ? contains(selectedFolder, c) : !!c.archived === archive) &&
@@ -1623,7 +2472,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       ([id, author]) => ({ id, author }),
     );
     return renderSidebar(h, {
-      chats: snapshot.chats,
+      chats: sidebarChats,
       accounts: snapshot.accounts,
       availableFolders,
       selectedChat: selected(),
@@ -1684,7 +2533,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               searchTerm = term;
               searchRevision++;
               clearTimeout(searchTimer);
-              searchTimer = window.setTimeout(() => void find(), 220);
+              if (!term.trim()) {
+                const hasFilter = Object.values(searchFilters).some(Boolean);
+                if (hasFilter) {
+                  void find();
+                } else {
+                  searchHits = [];
+                  searchCursor = "";
+                  searchWarnings = "";
+                  searchBusy = false;
+                }
+                focus(".workspace-search input[name='term']");
+              } else {
+                searchTimer = window.setTimeout(() => void find(), 220);
+              }
               return WorkspaceMessage.SetSearchTerm({ term });
             },
             UpdateFilter: ({ key, value }) => {
@@ -1712,6 +2574,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   let memberNames: string[] = [];
   let collection: Message[] = [];
   let loadingCollection = false;
+  let collectionError = "";
   let collectionRevision = 0;
   let notificationLogEntries: NotificationLogEntry[] = [];
   let chatNotificationExplain: { chatId: string; summary: string } | undefined;
@@ -1931,8 +2794,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             return WorkspaceMessage.SetPanel({ panel: "accounts" });
           },
           CreateRoom: ({ accountId }) => {
+            panel = "";
             error = "";
             creatingRoom = accountId;
+            draw();
             return WorkspaceMessage.SetCreatingRoom({ accountId });
           },
           OpenFolders: () => {
@@ -1942,9 +2807,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         },
       });
     }
+    const chatNotifSummary = c
+      ? summarizePolicy({
+          exceptions: c.notificationExceptions ?? null,
+          schedule: c.notificationSchedule ?? null,
+          aiTriage: c.aiTriage ?? null,
+          aiPrompt: c.aiPrompt ?? null,
+        })
+      : undefined;
     return renderInspectorPanel(h, {
       panel,
       chat: c,
+      copiedChatLinkId,
       globalNotificationsView:
         panel === "notifications" &&
         renderNotificationEditor(h, {
@@ -1955,14 +2829,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           aiConfig: snapshot.settings.aiTriage ?? null,
           logEntries: notificationLogEntries,
         }),
-      chatNotificationsSummary:
-        c &&
-        summarizePolicy({
-          exceptions: c.notificationExceptions ?? null,
-          schedule: c.notificationSchedule ?? null,
-          aiTriage: c.aiTriage ?? null,
-          aiPrompt: c.aiPrompt ?? null,
-        }),
+      chatNotificationsSummary: chatNotifSummary,
       chatAdvancedNotificationsView:
         panel === "chat-notifications" &&
         c &&
@@ -1987,6 +2854,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             mode: c.notifications ?? "",
             previews:
               c.showPreviews === undefined ? "" : c.showPreviews ? "on" : "off",
+            advancedChatId: c.id,
+            ...(chatNotifSummary ? { advancedSummary: chatNotifSummary } : {}),
           },
           onEmit: {
             SetMode: ({ mode }) => {
@@ -2027,6 +2896,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       memberNames,
       collection,
       loadingCollection,
+      collectionError,
       threadCursor,
       threadLoading,
       threadError,
@@ -2035,6 +2905,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       threadsFilter,
       threadsQuery,
       threadsLoading,
+      threadsError,
       threadsCursor,
       collectionTimeline:
         panel === "pinned" || panel === "starred" ? timeline(h, collection, "thread") : [],
@@ -2042,10 +2913,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         panel === "thread"
           ? timeline(
               h,
-              mergeMessages([
-                ...threadRows,
-                ...displayedQueue().filter((m) => m.parent === thread),
-              ]),
+              sends.composeTimeline(history.id, threadRows, (m) => m.parent === thread),
               "thread",
             )
           : [],
@@ -2204,11 +3072,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                   ...timeline(
                     h,
                     topics.active
-                      ? mergeMessages([
-                          ...topics.rows,
-                          ...displayedQueue().filter((m) => m.parent === topics.active),
-                        ])
-                      : mergeMessages([...history.messages, ...displayedQueue()]).filter(
+                      ? sends.composeTimeline(
+                          history.id,
+                          topics.rows,
+                          (m) => m.parent === topics.active,
+                        )
+                      : sends.composeTimeline(
+                          history.id,
+                          history.messages,
                           (m) => c.source === "Telegram" || !m.parent,
                         ),
                     "chat",
@@ -2231,6 +3102,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               unread: Boolean(
                 menuChat.unread || menuChat.unreadMark || menuChat.unreadThreads?.length,
               ),
+              canCopyLink: Boolean(chatShareLink(menuChat)),
               canPin: menuChat.source === "Telegram",
               pinned: Boolean(menuChat.pinned),
               muted: Boolean(menuChat.muted),
@@ -2243,6 +3115,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               },
               MarkUnread: ({ chatId }) => {
                 void doAction("unread", chatId, root).catch(report);
+                return WorkspaceMessage.SetRoomMenu({ chatId: "" });
+              },
+              CopyLink: ({ chatId }) => {
+                void doAction("copy-chat-link", chatId, root).catch(report);
                 return WorkspaceMessage.SetRoomMenu({ chatId: "" });
               },
               TogglePinned: () => {
@@ -2307,6 +3183,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               );
           })(),
         renderNotifModal(h),
+        sharedMedia.isOpen && legacyNode(sharedMedia.view(h)),
         renderPanel(h, c),
         panel === "accounts" && !accountTools.account && !telegramManagement.active && !confirmDisconnect &&
           h.dialog.class("pref-dialog accounts-dialog").attr("aria-label", "Accounts").children(
@@ -2324,6 +3201,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             key: moreReactions,
             props: {
               messageId: moreReactions,
+              accountId:
+                selected()?.source === "Rocket.Chat" ? selected()?.accountId : undefined,
               emojis: [
                 ...new Set([
                   ...quickEmoji,
@@ -2337,7 +3216,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                   "💯",
                   "🥳",
                   "💡",
-                  "📌",
                   ...expressions.custom,
                 ]),
               ],
@@ -2389,39 +3267,76 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         legacyNode(rocketInteractions.view(h)),
         (forwarding || inlineSwitch !== undefined) &&
           c &&
-          ForwardDialog(h, {
-            key: inlineSwitch !== undefined ? "inline-switch" : "forward:" + forwarding,
-            props: {
-              mode: inlineSwitch !== undefined ? "choose-chat" : "forward",
-              chats: snapshot.chats
-                .filter((chat) => chat.accountId === c.accountId)
-                .map((chat) => ({ id: chat.id, name: chat.name })),
-            },
-            onEmit: {
-              Submit: ({ targetChatId }) => {
-                if (inlineSwitch !== undefined) {
-                  const text = inlineSwitch;
+          (() => {
+            const activeFolder = railFolders().find((f) => f.id === folder);
+            const eligible = snapshot.chats.filter(
+              (chat) =>
+                chat.accountId === c.accountId && chat.permissions?.canSendMessages !== false,
+            );
+            const primary = eligible.filter((chat) => Boolean(chat.archived) === archive);
+            const secondary = eligible.filter((chat) => Boolean(chat.archived) !== archive);
+            const ordered = [...primary, ...secondary];
+            return ForwardDialog(h, {
+              key: inlineSwitch !== undefined ? "inline-switch" : "forward:" + forwarding,
+              props: {
+                mode: inlineSwitch !== undefined ? "choose-chat" : "forward",
+                ...(activeFolder ? { folderName: activeFolder.name } : {}),
+                activeChatId: c.id,
+                chats: ordered.map((chat) => ({
+                  id: chat.id,
+                  name: chat.name,
+                  ...(chat.avatar ? { avatar: chat.avatar } : {}),
+                  source: chat.source,
+                  type: chat.type,
+                  ...(chat.username ? { username: chat.username } : {}),
+                  ...(chat.summary ? { summary: chat.summary } : {}),
+                  ...(chat.pinned ? { pinned: true } : {}),
+                  ...(chat.archived ? { archived: true } : {}),
+                  ...(activeFolder && contains(activeFolder, chat) ? { inFolder: true } : {}),
+                })),
+              },
+              onEmit: {
+                Submit: ({ targetChatId }) => {
+                  if (inlineSwitch !== undefined) {
+                    const text = inlineSwitch;
+                    inlineSwitch = undefined;
+                    choose(targetChatId);
+                    drafts.set(draftKey(), text);
+                    draw();
+                    focus(".composer textarea");
+                  } else if (forwarding) {
+                    const mid = forwarding;
+                    void run(async () => {
+                      const forwarded = await api<Message>(messageRoute(mid) + "/forward", "POST", {
+                        toChatId: targetChatId,
+                      });
+                      forwarding = "";
+                      history.invalidate(targetChatId);
+                      if (forwarded?.id) {
+                        promoteChatToTop(
+                          targetChatId,
+                          messagePreview(forwarded) || undefined,
+                          {
+                            id: forwarded.id,
+                            mine: true,
+                            timestamp: forwarded.timestamp,
+                          },
+                          forwarded.timestamp,
+                        );
+                        draw();
+                      }
+                    });
+                  }
+                  return WorkspaceMessage.SetForwarding({ messageId: "" });
+                },
+                Cancel: () => {
+                  forwarding = "";
                   inlineSwitch = undefined;
-                  choose(targetChatId);
-                  drafts.set(draftKey(), text);
-                  draw();
-                  focus(".composer textarea");
-                } else if (forwarding) {
-                  const mid = forwarding;
-                  void run(async () => {
-                    await api(messageRoute(mid) + "/forward", "POST", { toChatId: targetChatId });
-                    forwarding = "";
-                  });
-                }
-                return WorkspaceMessage.SetForwarding({ messageId: "" });
+                  return WorkspaceMessage.SetForwarding({ messageId: "" });
+                },
               },
-              Cancel: () => {
-                forwarding = "";
-                inlineSwitch = undefined;
-                return WorkspaceMessage.SetForwarding({ messageId: "" });
-              },
-            },
-          }),
+            });
+          })(),
         creatingRoom &&
           CreateRoomDialog(h, {
             key: "create-room:" + creatingRoom,
@@ -2502,6 +3417,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                 const prevFile = list[imageIndex];
                 const prevKind = prevFile ? mediaKinds.get(prevFile) : undefined;
                 if (prevKind) mediaKinds.set(file, prevKind);
+                if (prevFile && prevFile !== file) revokeFilePreviewUrl(prevFile);
                 files.set(
                   imageEditKey,
                   list.map((item, index) => (index === imageIndex ? file : item)),
@@ -2614,6 +3530,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   function finishClosePanel() {
     cancelQr();
+    const wasThread = panel === "thread";
     const restoreDetailsFocus = panel === "details";
     const restoreSettingsFocus = panel === "settings";
     const restoreAccountsFocus = panel === "accounts";
@@ -2625,6 +3542,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           : "";
     menu = "";
     editing = "";
+    if (wasThread) replying = "";
     emoji = false;
     thread = "";
     threadLoading = false;
@@ -2646,7 +3564,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     if (next === "details" || next === "chat-notifications") {
-      if (history.id) void loadChatNotificationExplain(history.id);
+      if (history.id) {
+        void loadChatNotificationExplain(history.id);
+        if (next === "details") void ensureTelegramUsername(selected());
+      }
       return;
     }
     if (next === "threads") {
@@ -2659,6 +3580,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (next === "members" || next === "starred" || next === "pinned") {
       memberNames = [];
       collection = [];
+      collectionError = "";
       loadingCollection = true;
       const id = history.id;
       void api<{ members?: { name?: string; username: string }[]; messages?: Message[] }>(
@@ -2668,12 +3590,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (generation !== collectionRevision || panel !== next || id !== history.id) return;
           memberNames = (result.members || []).map((entry) => entry.name || entry.username);
           collection = result.messages || [];
-          loadingCollection = false;
-          draw();
+          collectionError = "";
         })
         .catch((reason) => {
-          if (generation === collectionRevision && panel === next && id === history.id)
+          if (generation === collectionRevision && panel === next && id === history.id) {
+            collectionError = reason instanceof Error ? reason.message : String(reason);
             report(reason);
+          }
+        })
+        .finally(() => {
+          if (generation === collectionRevision) {
+            loadingCollection = false;
+            draw();
+          }
         });
     }
     menu = "";
@@ -2681,16 +3610,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     searchOpen = false;
     draw();
   }
-  function scrollEnd() {
-    if (panel !== "thread") {
+  function scrollEnd(expectedChatId = history.id, expectedThread = thread) {
+    const isThread = panel === "thread";
+    if (!isThread) {
       nearEnd = true;
       timelinePin.pinNow();
     }
     requestAnimationFrame(() => {
-      if (panel === "thread") {
+      if (signal.aborted || history.id !== expectedChatId) return;
+      if (isThread) {
+        if (panel !== "thread" || thread !== expectedThread) return;
         const list = root.querySelector<HTMLElement>(".thread-body");
         if (list) list.scrollTop = list.scrollHeight;
       } else {
+        if (panel === "thread") return;
         timelinePin.pinNow();
       }
     });
@@ -2717,24 +3650,101 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (thread) await loadThread();
     await refresh();
   };
+  function generateRequestId(): string {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    const bytes = new Uint8Array(16);
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+    bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
   const resizeComposer = (field: HTMLTextAreaElement) => host.resizeComposer(field);
   async function submitMessage() {
+    if (isSelectedReadOnly()) return;
     activity.stop();
     const key = draftKey(),
       attachments = files.get(key),
       draftText = drafts.get(key) || "",
+      isRocket = selected()?.source === "Rocket.Chat",
       entities = selected()?.source === "Telegram" ? drafts.mentions(key) : [],
       text = entities.length ? draftText : draftText.trim(),
       cid = history.id,
-      parent = panel === "thread" ? thread : replying || topics.active,
-      id = editing;
-    if (!cid || (!text && !attachments)) return;
+      parent = panel === "thread" ? thread : isRocket ? "" : replying || topics.active,
+      quoteMessageId = isRocket && replying ? replying : undefined,
+      quotedMessage = quoteMessageId ? getMessage(quoteMessageId) : undefined,
+      id = editing,
+      editingMedia = id ? editingMediaFor(getMessage(id), selected()) : undefined,
+      editingHasMedia = Boolean(editingMedia);
+    if (!cid || (!text && !attachments && !editingHasMedia)) return;
     const rich = entities.length ? { mentions: entities } : {};
     if (!attachments && !id) {
-      const requestId = crypto.randomUUID();
-      const message: Message = { id: "outbox:" + requestId, requestId, chatId: cid, text,
-        author: "You", mine: true, timestamp: Date.now(), kind: "text", delivery: "queued", parent };
-      localSends.set(requestId, { message, body: { id: requestId, text, ...rich, ...(parent ? {threadId: parent} : {}) } });
+      const requestId = generateRequestId();
+      const existingConfirmed = currentConfirmedMessages(cid);
+      const lastKnownTs = existingConfirmed.reduce(
+        (max, m) => (m.timestamp > max ? m.timestamp : max),
+        0,
+      );
+      const timestamp = Math.max(Date.now(), lastKnownTs);
+      const replyParent =
+        !isRocket && parent && parent !== topics.active ? getMessage(parent) : undefined;
+      const replyQuote = replyParent ? messagePreview(replyParent) : undefined;
+      const body = {
+        id: requestId,
+        text,
+        ...rich,
+        ...(parent ? { threadId: parent } : {}),
+        ...(quoteMessageId ? { quoteMessageId } : {}),
+      };
+      const message: Message = {
+        id: "outbox:" + requestId,
+        requestId,
+        chatId: cid,
+        text,
+        author: "You",
+        mine: true,
+        timestamp,
+        kind: "text",
+        delivery: "queued",
+        parent,
+        ...(replyQuote ? { replyQuote } : {}),
+        ...(entities.length
+          ? {
+              formats: entities.map((e) => ({
+                kind: "mentionName" as const,
+                offset: e.offset,
+                length: e.length,
+                userId: String(e.peerId),
+              })),
+            }
+          : {}),
+        ...(quotedMessage
+          ? {
+              raw: {
+                attachments: [
+                  {
+                    author_name: quotedMessage.author,
+                    text: messagePreview(quotedMessage),
+                    ts: new Date(quotedMessage.timestamp).toISOString(),
+                  },
+                ],
+              },
+            }
+          : {}),
+      };
+      persistPendingSend({ requestId, chatId: cid, body, timestamp, parent, text });
+      sends.enqueueLocal(
+        requestId,
+        message,
+        body,
+        existingConfirmed.map((m) => m.id),
+      );
       drafts.delete(key);
       void drafts.flush(key);
       mentions.clear();
@@ -2745,16 +3755,47 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         field.value = "";
         resizeComposer(field);
       }
-      promoteChatToTop(cid, parent && selected()?.source !== "Telegram" ? undefined : text);
+      const isRocketThreadSend = Boolean(parent && selected()?.source !== "Telegram");
+      promoteChatToTop(
+        cid,
+        isRocketThreadSend ? undefined : text,
+        isRocketThreadSend
+          ? undefined
+          : {
+              id: "outbox:" + requestId,
+              mine: true,
+              timestamp,
+              delivery: "sending",
+            },
+        timestamp,
+        { follow: true },
+      );
       draw();
-      scrollEnd();
+      scrollEnd(cid, panel === "thread" ? thread : "");
       if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
       deliverLocal(requestId);
       return;
     }
+    let completed = false;
     await run(async () => {
       if (attachments && !id) {
-        promoteChatToTop(cid, parent ? undefined : text || attachments[0]?.name || "Attachment");
+        const isRocketThreadUpload = Boolean(parent && selected()?.source === "Rocket.Chat");
+        const uploadPreview = text || attachments[0]?.name || "Attachment";
+        const uploadStartedAt = Date.now();
+        promoteChatToTop(
+          cid,
+          isRocketThreadUpload ? undefined : uploadPreview,
+          isRocketThreadUpload
+            ? undefined
+            : {
+                id: "upload:" + uploadStartedAt,
+                mine: true,
+                timestamp: uploadStartedAt,
+                delivery: "sending",
+              },
+          uploadStartedAt,
+          { follow: true },
+        );
         const batches: Array<{ items: File[]; kind?: RecordingKind | StagedSendMode }> = [];
         if (selected()?.source === "Telegram") {
           for (const file of attachments) {
@@ -2783,23 +3824,44 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (index === 0 && text) data.set("text", text);
           if (index === 0 && entities.length) data.set("mentions", JSON.stringify(entities));
           if (parent) data.set("threadId", parent);
+          if (index === 0 && quoteMessageId) data.set("quoteMessageId", quoteMessageId);
           if (entry.kind) data.set("mediaKind", entry.kind);
+          const uploadId =
+            typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+              ? crypto.randomUUID()
+              : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          data.set("uploadId", uploadId);
           const current = {
             key,
+            chatId: cid,
+            parent: parent || undefined,
+            preview: index === 0 ? uploadPreview : batch[0]?.name || "Attachment",
+            startedAt: uploadStartedAt,
+            uploadId,
             controller: new AbortController(),
             percent: 0,
+            label: "Preparing…",
+            indeterminate: false,
+            remoteStarted: false,
             files: new Set(batch),
           };
           transfer = current;
           draw();
+          let uploadedPayload: unknown;
           try {
-            await uploadForm(
+            uploadedPayload = await uploadForm(
               "/api/" + chatPath(cid, "/attachments"),
               data,
               current.controller.signal,
-              (percent) => {
-                if (current.percent !== percent) {
-                  current.percent = percent;
+              (localPercent) => {
+                if (current.remoteStarted) return;
+                // Browser -> local server is only the staging phase (0..5%); real
+                // upstream upload progress to Telegram/Rocket.Chat arrives via SSE.
+                const stagedPercent = Math.min(5, Math.max(0, Math.floor(localPercent * 0.05)));
+                const nextLabel = localPercent >= 100 ? "Uploading…" : "Preparing…";
+                if (current.percent !== stagedPercent || current.label !== nextLabel) {
+                  current.percent = stagedPercent;
+                  current.label = nextLabel;
                   draw();
                 }
               },
@@ -2811,30 +3873,160 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             if (transfer === current) transfer = undefined;
             draw();
           }
+          const uploadedMessages: Message[] = Array.isArray(
+            (uploadedPayload as { messages?: unknown })?.messages,
+          )
+            ? ((uploadedPayload as { messages: Message[] }).messages.filter(
+                (m): m is Message => Boolean(m && typeof m.id === "string"),
+              ))
+            : uploadedPayload && typeof (uploadedPayload as Message).id === "string"
+              ? [uploadedPayload as Message]
+              : [];
+          if (uploadedMessages.length > 0) {
+            for (const uploadedMsg of uploadedMessages) {
+              const normalized: Message = uploadedMsg.chatId
+                ? uploadedMsg
+                : { ...uploadedMsg, chatId: cid };
+              history.applyDelivered(cid, normalized);
+              applyThreadMessage(cid, normalized);
+            }
+            const tail = uploadedMessages[uploadedMessages.length - 1]!;
+            if (!isRocketThreadUpload) {
+              promoteChatToTop(
+                cid,
+                messagePreview(tail) || tail.text || tail.fileName || tail.kind || uploadPreview,
+                {
+                  id: tail.id,
+                  mine: tail.mine ?? true,
+                  timestamp: tail.timestamp,
+                  raw:
+                    typeof tail.raw?.unread === "boolean"
+                      ? { unread: tail.raw.unread }
+                      : undefined,
+                },
+                tail.timestamp,
+              );
+            }
+          }
+          for (const file of batch) revokeFilePreviewUrl(file);
           const remaining = (files.get(key) ?? []).filter((file) => !batch.includes(file));
           if (remaining.length) files.set(key, remaining);
           else files.delete(key);
           if (index === 0 && text && (drafts.get(key) || "") === draftText) drafts.delete(key);
         }
-      } else if (id)
-        await api(chatPath(cid, "/messages/" + encodeURIComponent(id)), "PATCH", { text, ...rich });
+      } else if (id && attachments && attachments.length > 0) {
+        const file = attachments[0]!;
+        const data = new FormData();
+        data.append("file", file, file.name);
+        data.set("text", text);
+        if (entities.length) data.set("mentions", JSON.stringify(entities));
+        if (selected()?.source === "Telegram") {
+          data.set("mediaKind", effectiveFileMode(file));
+        }
+        const uploadId =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        data.set("uploadId", uploadId);
+        const current = {
+          key,
+          chatId: cid,
+          parent: parent || undefined,
+          preview: text || file.name || "Attachment",
+          startedAt: Date.now(),
+          uploadId,
+          controller: new AbortController(),
+          percent: 0,
+          label: "Preparing…",
+          indeterminate: false,
+          remoteStarted: false,
+          files: new Set([file]),
+        };
+        transfer = current;
+        draw();
+        let editedPayload: unknown;
+        try {
+          editedPayload = await uploadForm(
+            "/api/" + chatPath(cid, "/messages/" + encodeURIComponent(id)),
+            data,
+            current.controller.signal,
+            (localPercent) => {
+              if (current.remoteStarted) return;
+              const stagedPercent = Math.min(5, Math.max(0, Math.floor(localPercent * 0.05)));
+              const nextLabel = localPercent >= 100 ? "Uploading…" : "Preparing…";
+              if (current.percent !== stagedPercent || current.label !== nextLabel) {
+                current.percent = stagedPercent;
+                current.label = nextLabel;
+                draw();
+              }
+            },
+            "PATCH",
+          );
+        } catch (error) {
+          if (current.controller.signal.aborted) return;
+          throw error;
+        } finally {
+          if (transfer === current) transfer = undefined;
+          draw();
+        }
+        const edited = editedPayload as Message | undefined;
+        if (edited?.id) {
+          const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
+          history.applyDelivered(cid, normalized);
+          applyThreadMessage(cid, normalized);
+          updateChatLastMessageSummary(cid, normalized);
+        }
+        clearStagedFiles(key);
+      } else if (id) {
+        const edited = await api<Message>(
+          chatPath(cid, "/messages/" + encodeURIComponent(id)),
+          "PATCH",
+          { text, ...rich },
+        );
+        if (edited?.id) {
+          const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
+          history.applyDelivered(cid, normalized);
+          applyThreadMessage(cid, normalized);
+          updateChatLastMessageSummary(cid, normalized);
+        }
+      }
       if ((drafts.get(key) || "") === draftText) drafts.delete(key);
       if (!drafts.get(key)) mentions.clear();
       if (history.id === cid) {
         if (editing === id) editing = "";
-        if (replying === parent) replying = "";
+        if (replying === parent || replying === quoteMessageId) replying = "";
         const textarea = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
         if (textarea && draftKey() === key) {
           textarea.value = drafts.get(key) || "";
           resizeComposer(textarea);
         }
-        queueReads.invalidate(cid);
-        await Promise.all([updateLists(), loadQueue()]);
-        scrollEnd();
-        if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
-        focus(".composer textarea");
-      } else await refresh();
+      }
+      completed = true;
     });
+    if (!completed || signal.aborted) return;
+    queueReads.invalidate(cid);
+    const targetAccountId = snapshot.chats.find((chat) => chat.id === cid)?.accountId;
+    if (history.id === cid) {
+      const expectedThread = panel === "thread" ? thread : "";
+      scrollEnd(cid, expectedThread);
+      if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
+      focus(".composer textarea");
+      void Promise.all([
+        history.reload(),
+        topics.active ? topics.select(topics.active) : Promise.resolve(),
+        expectedThread ? loadThread() : Promise.resolve(),
+        refresh(targetAccountId),
+        loadQueue(),
+      ])
+        .then(() => {
+          if (signal.aborted || history.id !== cid) return;
+          scrollEnd(cid, expectedThread);
+          if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
+        })
+        .catch(() => {});
+    } else {
+      void refresh(targetAccountId);
+    }
   }
   function beginEdit(message: Message) {
     editing = message.id;
@@ -2844,9 +4036,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     focus(".composer textarea", true);
   }
   let loadingOlder = false;
-  let pendingPrepend:
-    | { chatId: string; el: HTMLElement; prevHeight: number; prevTop: number }
-    | undefined;
   let lastAutoOlderCursor = "";
   async function loadOlderTimeline(automatic = false) {
     if (loadingOlder) return;
@@ -2860,48 +4049,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     loadingOlder = true;
     if (automatic) lastAutoOlderCursor = chatId + ":" + cursor;
     nearEnd = false;
-    const anchor = {
-      chatId,
-      el: timeline,
-      prevHeight: timeline.scrollHeight,
-      prevTop: timeline.scrollTop,
-    };
     try {
       if (topics.active) {
-        pendingPrepend = anchor;
         await topics.select(topics.active, true);
       } else {
-        pendingPrepend = anchor;
         await history.older();
       }
       if (history.id === chatId && !history.error) {
         lastAutoOlderCursor = "";
       }
-      requestAnimationFrame(() => {
-        if (pendingPrepend === anchor) {
-          pendingPrepend = undefined;
-          if (anchor.el.isConnected && history.id === chatId) {
-            const delta = anchor.el.scrollHeight - anchor.prevHeight;
-            if (delta > 0) anchor.el.scrollTop = anchor.prevTop + delta;
-          }
-        }
-      });
     } finally {
       loadingOlder = false;
     }
   }
   async function loadOlderThread() {
     if (!threadCursor || threadLoading) return;
-    const body = root.querySelector<HTMLElement>(".thread-body");
-    const prevHeight = body?.scrollHeight ?? 0;
-    const prevTop = body?.scrollTop ?? 0;
     await loadThread(true);
-    requestAnimationFrame(() => {
-      if (body?.isConnected) {
-        const delta = body.scrollHeight - prevHeight;
-        if (delta > 0) body.scrollTop = prevTop + delta;
-      }
-    });
   }
   async function doAction(action: string, v: string, b: HTMLElement) {
     const contextRoom = roomMenu;
@@ -2924,10 +4087,31 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         );
       return;
     }
+    if (action === "open-shared-media") {
+      const c = selected();
+      if (!c) return;
+      menu = "";
+      if (panel === "telegram-details" || panel === "media") panel = "";
+      await sharedMedia.open(c);
+      return;
+    }
+    if (action.startsWith("shared-media-")) {
+      await sharedMedia.act(action, v);
+      return;
+    }
+    if (action === "tg-detail-media-kind" && sharedMedia.isOpen) {
+      await sharedMedia.selectKind(v as Parameters<SharedMediaExplorer["selectKind"]>[0]);
+      return;
+    }
     if (action.startsWith("tg-detail-")) {
       const c = selected();
       if (!c || c.source !== "Telegram") return;
       menu = "";
+      if (action === "tg-detail-open" && v === "shared") {
+        if (panel === "telegram-details") panel = "";
+        await sharedMedia.open(c);
+        return;
+      }
       if (
         action === "tg-detail-open" ||
         ["tg-detail-receipts", "tg-detail-reactors", "tg-detail-tags", "tg-detail-voters"].includes(
@@ -2958,6 +4142,31 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (!v) return;
       notifModal = { scope: "folder", id: v };
       draw();
+      return;
+    }
+    if (action === "copy-chat-link") {
+      const targetId = v || contextRoom || history.id;
+      const targetChat = snapshot.chats.find((item) => item.id === targetId) ?? selected();
+      if (!targetChat) return;
+      if (targetChat.source === "Telegram" && !targetChat.username) {
+        await ensureTelegramUsername(targetChat);
+      }
+      const share = chatShareLink(targetChat);
+      if (!share) return;
+      try {
+        await host.copyText(share.url);
+        copiedChatLinkId = targetChat.id;
+        clearTimeout(copiedChatLinkTimer);
+        copiedChatLinkTimer = setTimeout(() => {
+          if (copiedChatLinkId === targetChat.id) {
+            copiedChatLinkId = "";
+            if (!signal.aborted) draw();
+          }
+        }, 1800);
+        draw();
+      } catch (err) {
+        report(err);
+      }
       return;
     }
     if (action === "open-chat-notifications") {
@@ -3339,8 +4548,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       case "latest":
         if (history.anchor) {
+          const cid = history.id;
           await history.latest();
-          scrollEnd();
+          if (history.id === cid) scrollEnd(cid, "");
         } else {
           nearEnd = true;
           const el = root.querySelector<HTMLElement>(".timeline");
@@ -3378,7 +4588,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "forward":
         forwarding = v;
         menu = "";
-        break;
+        draw();
+        focus(".forward-dialog input[type='search']");
+        return;
       case "create-room":
         error = "";
         creatingRoom = v;
@@ -3388,6 +4600,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         forwarding = creatingRoom = "";
         break;
       case "panel":
+        if (v === "media") {
+          const c = selected();
+          if (c) {
+            void sharedMedia.open(c).catch(report);
+            return;
+          }
+        }
         if (panel === v) closePanel();
         else openPanel(v as Panel);
         return;
@@ -3398,6 +4617,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (authState === "qr") return;
         await beginQr();
         return;
+      case "reconnect-account": {
+        const entry = snapshot.accounts.find((a) => a.id === v);
+        if (!entry) return;
+        cancelQr();
+        error = "";
+        login = entry.source === "Telegram" ? "telegram" : "rocket";
+        authFlow = "";
+        authState = "phone";
+        authError = "";
+        openPanel("accounts");
+        break;
+      }
       case "login-provider":
         cancelQr();
         error = "";
@@ -3439,13 +4670,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "copy-message": {
         const message = getMessage(v);
         draw();
-        if (message) await navigator.clipboard.writeText(messageTextForClipboard({
+        if (message) await host.copyText(messageTextForClipboard({
           body: message.text, richMessage: message.richMessage,
         }));
         return;
       }
       case "copy-invite":
-        await navigator.clipboard.writeText(v);
+        await host.copyText(v);
         botNotice = "Copied";
         break;
       case "account-tools":
@@ -3569,7 +4800,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (m?.botKeyboard?.singleUse) hiddenKeyboard = mid;
         }
         if (command.kind === "copy") {
-          await navigator.clipboard.writeText(command.copyText || command.text);
+          await host.copyText(command.copyText || command.text);
           botNotice = "Copied";
         }
         if (command.kind === "switch-inline") {
@@ -3609,24 +4840,38 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "chat-setting": {
         const c = contextRoom ? snapshot.chats.find(chat => chat.id === contextRoom) : selected();
         if (!c || !["archived", "muted", "pinned"].includes(v)) return;
-        if (v === "pinned") {
-          if (c.source !== "Telegram") return;
-          await run(async () => {
+        const field = v as "archived" | "muted" | "pinned";
+        if (field === "pinned" && c.source !== "Telegram") return;
+        const actionKey = `chat-setting:${c.id}:${field}`;
+        if (pendingActions.has(actionKey)) return;
+        pendingActions.add(actionKey);
+        const prev = Boolean(c[field]);
+        const next = !prev;
+        c[field] = next;
+        draw();
+        try {
+          if (field === "pinned") {
             await api(chatPath(c.id, "/telegram"), "POST", {
               action: "pin-dialog",
-              selected: !c.pinned,
+              selected: next,
             });
-            await refresh(c.accountId);
-          });
-          return;
+          } else {
+            await api(chatPath(c.id), "PATCH", { [field]: next });
+          }
+          void refresh(c.accountId);
+        } catch (err) {
+          c[field] = prev;
+          const live = snapshot.chats.find((chat) => chat.id === c.id);
+          if (live) live[field] = prev;
+          draw();
+          report(err);
+        } finally {
+          pendingActions.delete(actionKey);
         }
-        await run(async () => {
-          await api(chatPath(c.id), "PATCH", { [v]: !c[v as "archived" | "muted"] });
-          await refresh(c.accountId);
-        });
         return;
       }
       case "attach":
+      case "replace-edit-media":
         root.querySelector<HTMLInputElement>("[name=attachment]")?.click();
         return;
       case "cancel-upload":
@@ -3679,39 +4924,78 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         break;
       }
-      case "clear-files":
-        files.delete(draftKey());
+      case "clear-files": {
+        const key = draftKey();
+        for (const file of files.get(key) ?? []) revokeFilePreviewUrl(file);
+        files.delete(key);
         break;
+      }
       case "unstage": {
-        const next = (files.get(draftKey()) ?? []).filter((_, index) => index !== Number(v));
-        if (next.length) files.set(draftKey(), next);
-        else files.delete(draftKey());
+        const key = draftKey();
+        const indexToRemove = Number(v);
+        const current = files.get(key) ?? [];
+        const removed = current[indexToRemove];
+        if (removed) revokeFilePreviewUrl(removed);
+        const next = current.filter((_, index) => index !== indexToRemove);
+        if (next.length) files.set(key, next);
+        else files.delete(key);
         break;
       }
       case "pin":
       case "star": {
         const m = getMessage(v);
         if (!m) return;
-        const pins = pinReads.peek(history.id)?.value;
-        const pinned = pins ? pins.some(pin => pin.id === v) : m.pinned || m.raw?.pinned;
-        const selected = action === "pin" ? !pinned : !m.starred;
-        await run(async () => {
-          const id = history.id;
-          await api(messageRoute(v) + "/" + action, "PUT", { selected });
+        const cid = history.id;
+        const actionKey = `${action}:${v}`;
+        if (!cid || pendingActions.has(actionKey)) return;
+        const pins = pinReads.peek(cid)?.value;
+        const pinned = pins ? pins.some(pin => pin.id === v) : Boolean(m.pinned || m.raw?.pinned);
+        const nextSelected = action === "pin" ? !pinned : !m.starred;
+        pendingActions.add(actionKey);
+        const prevPinned = m.pinned;
+        const prevStarred = m.starred;
+        if (action === "pin") m.pinned = nextSelected;
+        else m.starred = nextSelected;
+        draw();
+        try {
+          await api(chatPath(cid, "/messages/" + encodeURIComponent(v)) + "/" + action, "PUT", {
+            selected: nextSelected,
+          });
           if (action === "pin") {
-            pinReads.invalidate(id);
-            if (history.id === id) loadPins(id);
+            pinReads.invalidate(cid);
+            if (history.id === cid) loadPins(cid);
           }
-          await updateLists();
-        });
+          history.invalidate(cid);
+          if (history.id === cid) {
+            void (async () => {
+              await history.reload();
+              if (history.id !== cid) return;
+              if (topics.active) await topics.select(topics.active);
+              if (panel === "thread" && thread) await loadThread();
+              if (panel === "pinned" || panel === "starred") openPanel(panel);
+            })().catch(() => {});
+          }
+        } catch (err) {
+          if (action === "pin") m.pinned = prevPinned;
+          else m.starred = prevStarred;
+          draw();
+          report(err);
+        } finally {
+          pendingActions.delete(actionKey);
+        }
         return;
       }
       case "retry-queued":
       case "cancel-queued":
-        if (localSends.has(v)) {
-          if (localSends.get(v)?.message.delivery !== "sending") {
+        if (sends.localSends.has(v)) {
+          if (sends.localSends.get(v)?.message.delivery !== "sending") {
             if (action === "retry-queued") deliverLocal(v);
-            else { retryOnReconnect.delete(v); localSends.delete(v); }
+            else {
+              retryOnReconnect.delete(v);
+              clearLocalRetryTimer(v);
+              sends.cancelLocal(v);
+              removePendingSend(v);
+            }
             draw();
           }
           return;
@@ -3727,30 +5011,76 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         });
         return;
       case "read":
-      case "unread":
-        await run(async () => {
-          const targetId = v || history.id;
-          const liveChat = snapshot.chats.find((c) => c.id === targetId);
-          const payload = action === "read" ? { readThreads: true } : {};
-          await api(chatPath(targetId, "/" + action), "POST", payload);
-          if (action === "read" && liveChat) {
-            liveChat.unread = 0;
-            liveChat.unreadMark = false;
-            liveChat.unreadThreads = [];
-            liveChat.unreadReactions = 0;
-            liveChat.unreadMentions = 0;
-            if (targetId === history.id) {
-              threadsList = threadsList.map((m) => ({ ...m, threadUnread: false }));
+      case "unread": {
+        const targetId = v || history.id;
+        if (!targetId) return;
+        const actionKey = `read-state:${targetId}`;
+        if (pendingActions.has(actionKey)) return;
+        pendingActions.add(actionKey);
+        const liveChat = snapshot.chats.find((c) => c.id === targetId);
+        const prevState = liveChat
+          ? {
+              unread: liveChat.unread,
+              unreadMark: liveChat.unreadMark,
+              unreadThreads: liveChat.unreadThreads ? [...liveChat.unreadThreads] : undefined,
+              unreadReactions: liveChat.unreadReactions,
+              unreadMentions: liveChat.unreadMentions,
             }
+          : undefined;
+        const prevThreadsList = targetId === history.id ? threadsList : undefined;
+        if (action === "read" && liveChat) {
+          if (liveChat.lastMessage?.id) {
+            lastReadHead.set(targetId, { headId: String(liveChat.lastMessage.id), at: Date.now() });
+          }
+          liveChat.unread = 0;
+          liveChat.unreadMark = false;
+          liveChat.unreadThreads = [];
+          liveChat.unreadReactions = 0;
+          liveChat.unreadMentions = 0;
+          if (targetId === history.id) {
+            threadsList = threadsList.map((m) => ({ ...m, threadUnread: false }));
+          }
+          updateTab(snapshot.chats);
+          draw();
+        } else if (action === "unread") {
+          bumpChatUnreadRevision(targetId);
+          if (liveChat) {
+            liveChat.unreadMark = true;
             updateTab(snapshot.chats);
             draw();
           }
-          await refresh(liveChat?.accountId);
+        }
+        try {
+          const readMaxId =
+            action === "read" && liveChat?.source === "Telegram" && liveChat.lastMessage?.id && /^[1-9]\d*$/.test(String(liveChat.lastMessage.id))
+              ? { maxMessageId: String(liveChat.lastMessage.id) }
+              : {};
+          const payload = action === "read" ? { readThreads: true, ...readMaxId } : {};
+          await api(chatPath(targetId, "/" + action), "POST", payload);
+          void refresh(liveChat?.accountId);
           if (action === "read" && panel === "threads" && targetId === history.id) {
             void loadThreads(false);
           }
-        });
+        } catch (err) {
+          if (action === "read") lastReadHead.delete(targetId);
+          if (liveChat && prevState) {
+            liveChat.unread = prevState.unread;
+            liveChat.unreadMark = prevState.unreadMark;
+            liveChat.unreadThreads = prevState.unreadThreads;
+            liveChat.unreadReactions = prevState.unreadReactions;
+            liveChat.unreadMentions = prevState.unreadMentions;
+          }
+          if (prevThreadsList && targetId === history.id) {
+            threadsList = prevThreadsList;
+          }
+          updateTab(snapshot.chats);
+          draw();
+          report(err);
+        } finally {
+          pendingActions.delete(actionKey);
+        }
         return;
+      }
       case "disconnect":
         error = "";
         confirmDisconnect = v;
@@ -3785,7 +5115,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         replying = v;
         editing = "";
         menu = "";
-        panel = "";
+        if (panel !== "thread") panel = "";
         focus(".composer textarea");
         break;
       case "cancel-reply":
@@ -3820,21 +5150,33 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "threads-more":
         await loadThreads(true);
         return;
+      case "retry-threads":
+        void loadThreads(false);
+        return;
+      case "retry-collection":
+        if (panel === "members" || panel === "starred" || panel === "pinned") {
+          openPanel(panel);
+        }
+        return;
       case "thread-more":
         await loadOlderThread();
         return;
       case "thread-retry":
         await loadThread(false, 0);
         return;
-      case "thread":
+      case "thread": {
+        const cid = history.id;
         threadBackToList = panel === "threads";
         thread = v;
         editing = "";
         threadRows = [];
         openPanel("thread");
         await loadThread();
-        scrollEnd();
+        if (history.id === cid && panel === "thread" && thread === v) {
+          scrollEnd(cid, v);
+        }
         return;
+      }
       case "older":
         await loadOlderTimeline(false);
         return;
@@ -3854,6 +5196,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       }
       case "cancel-edit":
+        clearStagedFiles(draftKey());
         drafts.delete(draftKey());
         editing = "";
         focus(".composer textarea");
@@ -3883,20 +5226,80 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const c = selected();
         if (!c) return;
         const e = c.source === "Rocket.Chat" ? rocketReaction(symbol) : symbol;
+        const actionKey = `reaction:${c.id}:${id}:${e}`;
+        if (pendingActions.has(actionKey)) return;
+        pendingActions.add(actionKey);
         const k = JSON.stringify([c.id, id, e]);
+        const hadReactionKey = reactions.has(k);
+        const prevReactionVal = reactions.get(k);
         const already =
-          reactions.get(k) ??
+          prevReactionVal ??
           (getMessage(id)?.myEmoji?.includes(e) ||
             !!getMessage(id)?.raw?.reactions?.[e]?.usernames?.includes(
               snapshot.accounts.find((a) => a.id === c.accountId)?.name,
             ));
-        await run(async () => {
-          await api(messageRoute(id) + "/reactions", "POST", { emoji: e, react: !already });
-          reactions.set(k, !already);
-          moreReactions = "";
-          menu = "";
-          await updateLists();
-        });
+        const nextReact = !already;
+        moreReactions = "";
+        menu = "";
+        reactions.set(k, nextReact);
+        const seen = new Set<Message>();
+        const snapshots: Array<{
+          msg: Message;
+          myEmoji: string[] | undefined;
+          emojiCounts: Record<string, number> | undefined;
+        }> = [];
+        for (const m of messages()) {
+          if (m.id !== id || (m.chatId && m.chatId !== c.id) || seen.has(m)) continue;
+          seen.add(m);
+          snapshots.push({
+            msg: m,
+            myEmoji: m.myEmoji ? [...m.myEmoji] : undefined,
+            emojiCounts: m.emojiCounts ? { ...m.emojiCounts } : undefined,
+          });
+          const prevMy = m.myEmoji ?? [];
+          const hasMine = prevMy.includes(e);
+          if (nextReact) {
+            if (!hasMine) m.myEmoji = [...prevMy, e];
+            const nextCounts = { ...(m.emojiCounts ?? {}) };
+            nextCounts[e] = (nextCounts[e] ?? 0) + (hasMine ? 0 : 1);
+            m.emojiCounts = nextCounts;
+          } else {
+            if (hasMine) m.myEmoji = prevMy.filter((item) => item !== e);
+            if (m.emojiCounts && e in m.emojiCounts) {
+              const nextCounts = { ...m.emojiCounts };
+              const nextVal = (nextCounts[e] ?? 1) - 1;
+              if (nextVal <= 0) delete nextCounts[e];
+              else nextCounts[e] = nextVal;
+              m.emojiCounts = nextCounts;
+            }
+          }
+        }
+        draw();
+        try {
+          await api(
+            chatPath(c.id, "/messages/" + encodeURIComponent(id)) + "/reactions",
+            "POST",
+            { emoji: e, react: nextReact },
+          );
+          history.invalidate(c.id);
+          if (history.id === c.id) {
+            void history.reload();
+            if (panel === "thread" && thread && threadRows.some((m) => m.id === id)) {
+              void loadThread();
+            }
+          }
+        } catch (err) {
+          if (hadReactionKey) reactions.set(k, prevReactionVal!);
+          else reactions.delete(k);
+          for (const snap of snapshots) {
+            snap.msg.myEmoji = snap.myEmoji;
+            snap.msg.emojiCounts = snap.emojiCounts;
+          }
+          draw();
+          report(err);
+        } finally {
+          pendingActions.delete(actionKey);
+        }
         return;
       }
       case "expression-source":
@@ -4011,6 +5414,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "close-search":
         closeSearch();
         break;
+      case "clear-inbox-search":
+        query = "";
+        focus('.list-controls input[name="search"]');
+        break;
       case "search-result": {
         const [id, mid] = JSON.parse(v) as [string, string];
         const result = searchHits.find((m) => m.id === mid && (m.chatId || history.id) === id);
@@ -4048,12 +5455,164 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     draw();
   }
+  const tryVideoCompatFallback = (video: HTMLVideoElement, forceOnError = false) => {
+    if (video.dataset.compatTried === "1") return;
+    const rawSrc = video.getAttribute("src") || video.currentSrc || "";
+    if (!rawSrc || rawSrc.startsWith("blob:")) return;
+    if (!/\/api\/chats\/[^?]+\/messages\/[^?]+\/attachment\b/.test(rawSrc)) return;
+    const alreadyCompat = /[?&]compat=h264\b/.test(rawSrc);
+    const nonSeekableLiveCompat =
+      alreadyCompat && video.readyState >= 1 && video.seekable.length === 0;
+    if (alreadyCompat && !nonSeekableLiveCompat) return;
+    if (!forceOnError && !nonSeekableLiveCompat && (video.videoWidth > 0 || video.videoHeight > 0)) return;
+    const wasPlaying = !video.paused && !video.ended;
+    const resumeAt = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
+    const elDuration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    const attrDuration = Number(video.dataset.duration);
+    const knownDuration =
+      elDuration > 0
+        ? elDuration
+        : Number.isFinite(attrDuration) && attrDuration > 0
+          ? attrDuration
+          : 0;
+    video.dataset.compatTried = "1";
+    const nextSrc = buildCompatVideoUrl(rawSrc, knownDuration);
+    if (!nextSrc) return;
+    const assignDirect = () => {
+      markCompatVideoUrl(rawSrc, knownDuration);
+      if (wasPlaying || resumeAt > 0 || forceOnError) {
+        video.addEventListener(
+          "loadedmetadata",
+          () => {
+            if (resumeAt > 0 && Number.isFinite(video.duration) && resumeAt < video.duration) {
+              try {
+                video.currentTime = resumeAt;
+              } catch {}
+            }
+            if (wasPlaying || forceOnError) void video.play().catch(() => {});
+          },
+          { once: true },
+        );
+      }
+      // Let the vDOM update `src` once so subsequent draw() calls see no diff and never reload the video.
+      draw();
+    };
+    void attachMseCompatVideo(video, nextSrc, {
+      knownDuration,
+      resumeAt,
+      autoplay: wasPlaying || forceOnError,
+      // Do NOT change resolveVideoUrl while MSE owns `video.src = blob:...`, otherwise the next
+      // draw() sees a vNode src diff and calls setAttribute("src", blobUrl), reloading MediaSource
+      // and triggering MEDIA_ELEMENT_ERROR: Format error!
+      onObjectUrl: (objectUrl) => {
+        if (!objectUrl && !video.isConnected) {
+          markCompatVideoUrl(rawSrc, knownDuration);
+        }
+      },
+      onFallbackDirect: assignDirect,
+    });
+  };
+  root.addEventListener(
+    "play",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLVideoElement)) return;
+      if (target.readyState >= 1) {
+        if (
+          (target.videoWidth === 0 && target.videoHeight === 0) ||
+          (/[?&]compat=h264\b/.test(target.getAttribute("src") || "") && target.seekable.length === 0)
+        ) {
+          tryVideoCompatFallback(target, false);
+        }
+      } else if (target.dataset.compatPlayBound !== "1") {
+        target.dataset.compatPlayBound = "1";
+        target.addEventListener(
+          "loadedmetadata",
+          () => {
+            delete target.dataset.compatPlayBound;
+            if (
+              !target.paused &&
+              ((target.videoWidth === 0 && target.videoHeight === 0) ||
+                (/[?&]compat=h264\b/.test(target.getAttribute("src") || "") && target.seekable.length === 0))
+            ) {
+              tryVideoCompatFallback(target, false);
+            }
+          },
+          { once: true },
+        );
+      }
+    },
+    { capture: true, signal },
+  );
+  root.addEventListener(
+    "loadedmetadata",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLVideoElement)) return;
+      if (target.dataset.autoMuted === "1") {
+        target.muted = true;
+        target.defaultMuted = true;
+        target.loop = true;
+      }
+      if (
+        target.videoWidth === 0 &&
+        target.videoHeight === 0 &&
+        (target.autoplay || target.dataset.autoMuted === "1" || !target.paused)
+      ) {
+        tryVideoCompatFallback(target, false);
+        return;
+      }
+      if (
+        target.dataset.autoMuted === "1" &&
+        target.videoWidth > 0 &&
+        target.paused &&
+        (!Number.isFinite(target.duration) || target.duration > 0.1)
+      ) {
+        void target.play().catch(() => {});
+      }
+    },
+    { capture: true, signal },
+  );
+  root.addEventListener(
+    "loadeddata",
+    (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLVideoElement)) return;
+      if (target.dataset.autoMuted === "1") {
+        target.muted = true;
+        target.defaultMuted = true;
+        if (
+          target.videoWidth > 0 &&
+          target.paused &&
+          (!Number.isFinite(target.duration) || target.duration > 0.1)
+        ) {
+          void target.play().catch(() => {});
+        }
+      }
+      if (
+        (!target.paused || target.autoplay || target.dataset.autoMuted === "1") &&
+        target.videoWidth === 0 &&
+        target.videoHeight === 0
+      ) {
+        tryVideoCompatFallback(target, false);
+      }
+    },
+    { capture: true, signal },
+  );
   root.addEventListener(
     "error",
     (event) => {
-      const image = event.target;
-      if (image instanceof HTMLImageElement && image.classList.contains("telegram-avatar-image"))
-        image.hidden = true;
+      const target = event.target;
+      if (target instanceof HTMLImageElement && target.classList.contains("telegram-avatar-image")) {
+        target.hidden = true;
+        return;
+      }
+      if (
+        target instanceof HTMLVideoElement &&
+        (target.error?.code === 3 || target.error?.code === 4)
+      ) {
+        tryVideoCompatFallback(target, true);
+      }
     },
     { capture: true, signal },
   );
@@ -4106,6 +5665,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "click",
     (e) => {
       if (
+        sharedMedia.isOpen &&
+        e.target instanceof HTMLDialogElement &&
+        e.target.classList.contains("shared-media-dialog")
+      ) {
+        sharedMedia.close();
+        return;
+      }
+      if (
+        sharedMedia.previewId &&
+        e.target instanceof HTMLElement &&
+        (e.target.classList.contains("sm-lightbox-stage") ||
+          e.target.classList.contains("sm-lightbox-canvas"))
+      ) {
+        sharedMedia.closePreview();
+        return;
+      }
+      if (
         notifModal &&
         e.target instanceof HTMLDialogElement &&
         e.target.classList.contains("notif-modal-dialog")
@@ -4116,8 +5692,34 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       const b = (e.target as Element).closest<HTMLElement>("[data-action]");
       if (b?.dataset.euiAction) return;
-      if (b) void doAction(b.dataset.action!, b.dataset.value || "", b).catch(report);
-      else if (
+      if (b) {
+        void doAction(b.dataset.action!, b.dataset.value || "", b).catch(report);
+        return;
+      }
+      if (
+        e.button === 0 &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.target instanceof Element
+      ) {
+        const anchor = e.target.closest<HTMLAnchorElement>("a[href]");
+        if (
+          anchor &&
+          !anchor.hasAttribute("download") &&
+          !anchor.closest(".workspace-notice") &&
+          parseTelegramLink(anchor.href)
+        ) {
+          const parsed = parseTelegramLink(anchor.href);
+          if (parsed && (parsed.peerId || parsed.username || parsed.chatInvite)) {
+            e.preventDefault();
+            void openTelegramLink(anchor.href).catch(report);
+            return;
+          }
+        }
+      }
+      if (
         roomMenu ||
         folderMenu !== null ||
         menu ||
@@ -4130,6 +5732,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     },
     { signal },
+  );
+  root.addEventListener(
+    "wheel",
+    (e) => {
+      const tabs = e.target instanceof Element ? e.target.closest<HTMLElement>(".sm-tabs") : null;
+      if (!tabs || tabs.scrollWidth <= tabs.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        tabs.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: false, signal },
   );
   let searchTimer = 0;
   root.addEventListener(
@@ -4148,6 +5762,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (el.name === "search") {
         query = el.value;
         draw();
+      }
+      if (el.name === "shared-media-query") {
+        sharedMedia.setQuery(el.value);
+        return;
       }
       if (el.name === "threads-query") {
         threadsQuery = el.value;
@@ -4179,7 +5797,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (el instanceof HTMLTextAreaElement) mentions.update(el, draftKey(), selected());
         if (changedMode) draw();
         const send = el.form?.querySelector<HTMLButtonElement>("[type=submit]");
-        if (send) send.disabled = ((files.has(draftKey()) || Boolean(editing)) && busy) || (!el.value.trim() && !files.has(draftKey()));
+        const editingHasMedia = Boolean(editing && editingMediaFor(getMessage(editing), selected()));
+        if (send) {
+          send.disabled =
+            ((files.has(draftKey()) || Boolean(editing)) && busy) ||
+            (!el.value.trim() && !files.has(draftKey()) && !editingHasMedia);
+        }
         if (el instanceof HTMLTextAreaElement) resizeComposer(el);
       }
     },
@@ -4324,6 +5947,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (el.name === "attachment" && el.files?.[0]) {
+        if (isSelectedReadOnly()) {
+          el.value = "";
+          return;
+        }
         stage(draftKey(), Array.from(el.files));
         el.value = "";
         draw();
@@ -4362,7 +5989,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (form.dataset.form === "message") {
-        void submitMessage();
+        void submitMessage().catch(report);
         return;
       }
       if (form.dataset.form === "bot-consent" && botDialogs.pointer) {
@@ -4439,6 +6066,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     (e) => {
       e.preventDefault();
       if (confirming && e.target instanceof HTMLElement && e.target.matches(".confirm-dialog")) return;
+      if (e.target instanceof HTMLElement && e.target.matches(".shared-media-dialog")) {
+        if (sharedMedia.previewId) sharedMedia.closePreview();
+        else sharedMedia.close();
+        return;
+      }
       if (e.target instanceof HTMLElement && e.target.matches(".notif-modal-dialog")) {
         notifModal = null;
         draw();
@@ -4489,8 +6121,27 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       { signal },
     );
   root.addEventListener(
+    "scroll",
+    (e) => {
+      if (e.target instanceof HTMLElement && e.target.classList.contains("sm-body")) {
+        sharedMedia.handleScroll(e.target);
+      }
+    },
+    { signal, capture: true, passive: true },
+  );
+  root.addEventListener(
+    "error",
+    (e) => {
+      if (e.target instanceof HTMLImageElement && e.target.dataset.smThumbId) {
+        sharedMedia.markThumbFailed(e.target.dataset.smThumbId);
+      }
+    },
+    { signal, capture: true },
+  );
+  root.addEventListener(
     "keydown",
     (e) => {
+      if (sharedMedia.handleKeydown(e, root)) return;
       if(image && (e.key==="ArrowRight" || e.key==="ArrowLeft") && !(e.target instanceof HTMLVideoElement)){
         e.preventDefault();stepImage(e.key==="ArrowRight"?1:-1);return;
       }
@@ -4559,6 +6210,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (roomMenu) focus('.room[data-value="' + CSS.escape(roomMenu) + '"]');
           roomMenu = menu = "";
         } else if (editing) {
+          clearStagedFiles(draftKey());
           drafts.delete(draftKey());
           editing = "";
           focus(".composer textarea");
@@ -4581,11 +6233,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     () => markVisibleHistoryRead(),
   );
   let markedReadKey = "";
+  let markedReadAt = 0;
   const markReadInFlight = new Set<string>();
+  const markReadPendingForce = new Set<string>();
   function markVisibleHistoryRead(force = false) {
-    const focused =
-      !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
-    if (!focused || !history.id || topics.active) return;
+    if (!isUserActivelyViewing() || !history.id || topics.active) return;
     if (panel === "thread" && thread) {
       markThreadReadIfFocused(history.id, thread);
     }
@@ -4632,40 +6284,70 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     if (!force && !openingUnread && !nearEnd) return;
     const key = `${chat.id}:${headId}:${chat.unread ?? 0}:${chat.unreadMark ? 1 : 0}:${chat.unreadReactions ?? 0}:${chat.unreadMentions ?? 0}`;
-    if (markedReadKey === key || markReadInFlight.has(chat.id)) return;
+    if (markReadInFlight.has(chat.id)) {
+      if (force) markReadPendingForce.add(chat.id);
+      return;
+    }
+    if (markedReadKey === key && Date.now() - markedReadAt < 2_000) return;
     markedReadKey = key;
+    markedReadAt = Date.now();
     markReadInFlight.add(chat.id);
     const targetId = chat.id;
-    const readPayload = chat.source === "Rocket.Chat" ? { readThreads: false } : {};
+    const unreadRev = chatUnreadRevision.get(targetId) ?? 0;
+    const readPayload =
+      chat.source === "Rocket.Chat"
+        ? { readThreads: false }
+        : headId && /^[1-9]\d*$/.test(headId)
+          ? { maxMessageId: headId }
+          : {};
     void api(chatPath(targetId, "/read"), "POST", readPayload)
       .then(() => {
-        const liveChat = snapshot.chats.find((c) => c.id === targetId);
-        if (
-          liveChat &&
-          (liveChat.unread || liveChat.unreadMark || liveChat.unreadReactions || liveChat.unreadMentions)
-        ) {
-          liveChat.unread = 0;
-          liveChat.unreadMark = false;
-          liveChat.unreadReactions = 0;
-          liveChat.unreadMentions = 0;
-          updateTab(snapshot.chats);
-          draw();
+        if ((chatUnreadRevision.get(targetId) ?? 0) === unreadRev) {
+          if (headId) lastReadHead.set(targetId, { headId, at: Date.now() });
+          const liveChat = snapshot.chats.find((c) => c.id === targetId);
+          if (
+            liveChat &&
+            (liveChat.unread || liveChat.unreadMark || liveChat.unreadReactions || liveChat.unreadMentions)
+          ) {
+            liveChat.unread = 0;
+            liveChat.unreadMark = false;
+            liveChat.unreadReactions = 0;
+            liveChat.unreadMentions = 0;
+            updateTab(snapshot.chats);
+            draw();
+          }
         }
         if (!live) return refresh();
       })
       .catch((reason) => {
         if (markedReadKey === key) markedReadKey = "";
+        lastReadHead.delete(targetId);
         report(reason);
       })
       .finally(() => {
         markReadInFlight.delete(targetId);
+        const needsForcedFollowUp = markReadPendingForce.delete(targetId);
+        if (!signal.aborted && history.id === targetId) {
+          const currentHead = history.messages.at(-1)?.id || "";
+          const liveChat = snapshot.chats.find((c) => c.id === targetId);
+          const stillUnread = Boolean(
+            liveChat &&
+              (liveChat.unread ||
+                liveChat.unreadMark ||
+                liveChat.unreadReactions ||
+                liveChat.unreadMentions),
+          );
+          if (needsForcedFollowUp || stillUnread || (currentHead && currentHead !== headId)) {
+            queueMicrotask(() => {
+              if (!signal.aborted) markVisibleHistoryRead(needsForcedFollowUp);
+            });
+          }
+        }
       });
   }
   const threadReadInFlight = new Set<string>();
   function markThreadReadIfFocused(chatId: string, threadId: string) {
-    const focused =
-      !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
-    if (!focused || !chatId || !threadId) return;
+    if (!isUserActivelyViewing() || !chatId || !threadId) return;
     const liveChat = snapshot.chats.find((c) => c.id === chatId);
     if (!liveChat || liveChat.source !== "Rocket.Chat") return;
     const wasUnread = Boolean(
@@ -4686,6 +6368,33 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   const reactionPeopleInFlight = new Set<string>();
   const rocketUsersInFlight = new Set<string>();
+  const rocketEmojisInFlight = new Set<string>();
+  const rocketEmojisRetryAfter = new Map<string, number>();
+  function loadRocketCustomEmojis(accountId: string) {
+    if (!accountId || signal.aborted) return;
+    if (hasFreshRocketCustomEmojis(accountId) || rocketEmojisInFlight.has(accountId)) return;
+    const retryAfter = rocketEmojisRetryAfter.get(accountId) ?? 0;
+    if (Date.now() < retryAfter) return;
+    rocketEmojisInFlight.add(accountId);
+    void api<{ emojis?: RocketCustomEmoji[] }>(
+      "accounts/" + encodeURIComponent(accountId) + "/emojis",
+      "GET",
+      undefined,
+      signal,
+    )
+      .then((res) => {
+        if (signal.aborted) return;
+        rocketEmojisRetryAfter.delete(accountId);
+        rememberRocketCustomEmojis(accountId, res.emojis || []);
+        draw();
+      })
+      .catch(() => {
+        rocketEmojisRetryAfter.set(accountId, Date.now() + 60_000);
+      })
+      .finally(() => {
+        rocketEmojisInFlight.delete(accountId);
+      });
+  }
   function loadRocketUserProfile(accountId: string, username: string) {
     const clean = username.trim();
     if (!accountId || !clean) return;
@@ -4841,12 +6550,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           rememberMediaDims(img.getAttribute("src") || img.currentSrc, img.naturalWidth, img.naturalHeight);
           if (pic.classList.contains("picture-pending")) {
+            const threadBody = pic.closest<HTMLElement>(".thread-body");
+            const threadAnchor =
+              threadBody &&
+              thread &&
+              threadBody.scrollHeight - threadBody.scrollTop - threadBody.clientHeight > 40
+                ? captureScrollAnchor(threadBody, thread)
+                : undefined;
             const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
             if (box) {
               pic.style.width = box.width + "px";
               pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
             }
             pic.classList.remove("picture-pending");
+            if (threadAnchor) restoreScrollAnchor(threadAnchor, thread);
           }
         }
       }
@@ -4893,7 +6610,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   root.addEventListener(
     "paste",
     (e) => {
-      if (!history.id || editing) return;
+      if (!history.id || isSelectedReadOnly()) return;
+      if (editing && !editingMediaFor(getMessage(editing), selected())?.replaceable) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("dialog, .workspace-search, .inbox-search")) return;
       const data = e.clipboardData;
@@ -4933,6 +6651,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const conv = root.querySelector<HTMLElement>(".conversation");
     if (conv) conv.dataset.dropping = active ? "true" : "";
   };
+  const canAcceptExternalFileDrop = (target: EventTarget | null): boolean => {
+    if (!history.id || isSelectedReadOnly()) return false;
+    if (editing && !editingMediaFor(getMessage(editing), selected())?.replaceable) return false;
+    if (host.isNarrowViewport() && list) return false;
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (!el || el.closest(".inbox, .sidebar")) return false;
+    return Boolean(el.closest(".conversation, .drawer, .inspector"));
+  };
   root.addEventListener(
     "dragstart",
     (e) => {
@@ -4963,7 +6694,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "dragenter",
     (e) => {
       if (draggingAttachIndex >= 0) return;
-      if (!history.id || editing || !e.dataTransfer?.types?.includes("Files")) return;
+      if (!e.dataTransfer?.types?.includes("Files") || !canAcceptExternalFileDrop(e.target)) return;
       dragDepth++;
       setDropping(true);
     },
@@ -4999,7 +6730,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         item.dataset.dropSide = side;
         return;
       }
-      if (!history.id || editing || !e.dataTransfer?.types?.includes("Files")) return;
+      if (!e.dataTransfer?.types?.includes("Files") || !canAcceptExternalFileDrop(e.target)) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = "copy";
     },
@@ -5009,7 +6740,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "dragleave",
     (e) => {
       if (draggingAttachIndex >= 0) return;
-      if (!dragDepth) return;
+      if (!dragDepth || !canAcceptExternalFileDrop(e.target)) return;
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0) setDropping(false);
     },
@@ -5039,7 +6770,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       dragDepth = 0;
       setDropping(false);
-      if (!history.id || editing || !e.dataTransfer?.files?.length) return;
+      if (!canAcceptExternalFileDrop(e.target) || !e.dataTransfer?.files?.length) return;
       e.preventDefault();
       stage(draftKey(), Array.from(e.dataTransfer.files));
       focus(".composer textarea");
@@ -5052,25 +6783,55 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const el = e.target as HTMLElement;
       if (el.matches?.('nav[aria-label="Chat list"]')) inboxWindow.measure(el);
       if (el.matches?.(".timeline")) {
+        const isProgrammatic = timelinePin.isProgrammaticScroll(el);
+        if (pendingTimelineAnchor && pendingTimelineAnchor.container === el && !isProgrammatic) {
+          if (el.scrollHeight !== pendingTimelineAnchor.prevScrollHeight && !nearEnd) {
+            flushPendingScrollAnchors(el, { timeline: true, thread: false });
+          } else {
+            pendingTimelineAnchor = adjustScrollAnchorForUserScroll(
+              pendingTimelineAnchor,
+              el.scrollTop,
+            );
+          }
+        }
         const atBottom = timelinePin.noteScroll(el, { anchored: Boolean(history.anchor), nearEnd });
+        if (el.scrollTop > AUTO_OLDER_RESET_PX) lastAutoOlderCursor = "";
+        const activeCursor = topics.active ? topics.cursor : history.cursor;
         if (
-          !atBottom &&
-          el.scrollHeight > el.clientHeight + 80 &&
-          el.scrollTop <= 240 &&
-          (topics.active ? topics.cursor : history.cursor)
+          shouldLoadOlderTimeline({
+            scrollTop: el.scrollTop,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            atBottom,
+            hasCursor: Boolean(activeCursor),
+            loading: loadingOlder || (!topics.active && history.loading),
+            suppressedCursor: lastAutoOlderCursor,
+            activeCursorKey: history.id + ":" + (activeCursor || ""),
+          })
         ) {
           void loadOlderTimeline(true);
         }
       }
-      if (
-        el.matches?.(".thread-body") &&
-        panel === "thread" &&
-        threadCursor &&
-        !threadLoading &&
-        el.scrollHeight > el.clientHeight + 80 &&
-        el.scrollTop <= 180
-      ) {
-        void loadOlderThread();
+      if (el.matches?.(".thread-body")) {
+        if (pendingThreadAnchor && pendingThreadAnchor.container === el) {
+          if (el.scrollHeight !== pendingThreadAnchor.prevScrollHeight) {
+            flushPendingScrollAnchors(undefined, { timeline: false, thread: true });
+          } else {
+            pendingThreadAnchor = adjustScrollAnchorForUserScroll(
+              pendingThreadAnchor,
+              el.scrollTop,
+            );
+          }
+        }
+        if (
+          panel === "thread" &&
+          threadCursor &&
+          !threadLoading &&
+          el.scrollHeight > el.clientHeight + 80 &&
+          el.scrollTop <= 180
+        ) {
+          void loadOlderThread();
+        }
       }
     },
     { signal, capture: true },
@@ -5079,8 +6840,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   let lastReportedActiveAt = 0;
   function syncActiveChatPresence(force = false) {
     if (signal.aborted) return;
-    const focused =
-      !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+    const focused = isUserActivelyViewing();
     const next = focused && history.id ? history.id : null;
     const now = Date.now();
     if (!force && next === lastReportedActiveChat && (!next || now - lastReportedActiveAt < 40_000)) {
@@ -5091,14 +6851,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     void api("active-chat", "POST", { chatId: next }).catch(() => {});
   }
   const activeChatHeartbeat = setInterval(() => {
-    if (!document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus()) && history.id) {
-      syncActiveChatPresence(true);
+    if (isUserActivelyViewing() && history.id) {
+      syncActiveChatPresence(false);
     }
   }, 45_000);
   signal.addEventListener("abort", () => clearInterval(activeChatHeartbeat), { once: true });
+  const noteDirectInteraction = () => {
+    if (document.hidden) return;
+    lastUserInteractionAt = Date.now();
+    syncActiveChatPresence();
+    markVisibleHistoryRead();
+  };
+  root.addEventListener("pointerdown", noteDirectInteraction, { signal, capture: true });
+  root.addEventListener("keydown", noteDirectInteraction, { signal, capture: true });
   document.addEventListener(
     "visibilitychange",
     () => {
+      if (document.hidden) lastUserInteractionAt = 0;
       syncActiveChatPresence();
       markVisibleHistoryRead();
     },
@@ -5112,7 +6881,37 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  window.addEventListener("blur", () => syncActiveChatPresence(), { signal });
+  // Smoothly adapt when folding/unfolding foldable phones (e.g. Samsung Galaxy Z Fold).
+  if (typeof window.matchMedia === "function") {
+    const narrowQuery = window.matchMedia("(max-width: 640px)");
+    const onViewportFoldChange = (ev: MediaQueryListEvent) => {
+      if (signal.aborted) return;
+      if (!ev.matches) {
+        if (list) list = false;
+      } else if (!history.id) {
+        list = true;
+      }
+      const nav = root.querySelector<HTMLElement>('nav[aria-label="Chat list"]');
+      if (nav) inboxWindow.measure(nav);
+      draw();
+    };
+    narrowQuery.addEventListener("change", onViewportFoldChange, { signal });
+  }
+  if (window.visualViewport) {
+    const onVisualViewportResize = () => {
+      if (signal.aborted) return;
+      if (nearEnd && !history.anchor) timelinePin.pinNow();
+    };
+    window.visualViewport.addEventListener("resize", onVisualViewportResize, { signal });
+  }
+  window.addEventListener(
+    "blur",
+    () => {
+      lastUserInteractionAt = 0;
+      syncActiveChatPresence();
+    },
+    { signal },
+  );
   window.addEventListener("pagehide", () => {
     lastReportedActiveChat = null;
     void api("active-chat", "POST", { chatId: null }).catch(() => {});
@@ -5130,7 +6929,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  const observer = new MutationObserver(() => {
+  const observer = new MutationObserver((records) => {
     const composer = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
     if (composer && loadedComposerKey !== draftKey()) {
       composerDraftsReady = false;
@@ -5138,13 +6937,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     if (composer) host.syncComposerSize(composer);
     const el = root.querySelector<HTMLElement>(".timeline");
-    if (el && pendingPrepend && pendingPrepend.chatId === history.id && pendingPrepend.el === el) {
-      const delta = el.scrollHeight - pendingPrepend.prevHeight;
-      if (delta > 0) {
-        el.scrollTop = pendingPrepend.prevTop + delta;
-        pendingPrepend = undefined;
-      }
-    }
+    const threadBody = root.querySelector<HTMLElement>(".thread-body");
+    // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
+    // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
     root
       .querySelectorAll<HTMLImageElement>(
         ".timeline .picture:not([data-loaded='true']) img, .timeline .album-item-trigger:not([data-loaded='true']) img, .thread-body .picture:not([data-loaded='true']) img, .thread-body .album-item-trigger:not([data-loaded='true']) img",
@@ -5170,10 +6965,42 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           );
         }
       });
+    const recordTouches = (container: HTMLElement | null) =>
+      Boolean(
+        container &&
+          records.some(
+            (r) =>
+              r.target === container ||
+              (r.target instanceof Node && container.contains(r.target)) ||
+              Array.from(r.addedNodes).some(
+                (n) => n === container || (n instanceof Element && n.contains(container)),
+              ),
+          ),
+      );
+    const shouldFlushTimeline = Boolean(
+      pendingTimelineAnchor &&
+        el &&
+        (recordTouches(el) || el.scrollHeight !== pendingTimelineAnchor.prevScrollHeight),
+    );
+    const shouldFlushThread = Boolean(
+      pendingThreadAnchor &&
+        threadBody &&
+        (recordTouches(threadBody) ||
+          threadBody.scrollHeight !== pendingThreadAnchor.prevScrollHeight),
+    );
+    if (shouldFlushTimeline || shouldFlushThread) {
+      flushPendingScrollAnchors(el, {
+        timeline: shouldFlushTimeline,
+        thread: shouldFlushThread,
+      });
+    }
     timelinePin.sync(el, {
       chatId: history.id,
       anchored: Boolean(history.anchor),
       nearEnd,
+    });
+    root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => {
+      if (d.isConnected) d.showModal();
     });
     markVisibleHistoryRead();
   });

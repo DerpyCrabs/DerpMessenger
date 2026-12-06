@@ -1,22 +1,31 @@
 import { HistoryCache, type CachedPage } from "./history-cache.ts";
 import { ApiRequestError, api, chatPath } from "./api.ts";
 import type { Message, History } from "./types";
+import { compareMessages } from "./workspace/send-lifecycle.ts";
 
 export function mergeMessages(messages: Message[]) {
   const byId = new Map<string, Message>();
+  const indexMap = new Map<Message, number>();
+  let idx = 0;
   for (const m of messages) {
     const prev = byId.get(m.id);
     if (prev && prev.parent && !m.parent) {
-      byId.set(m.id, {
+      const merged: Message = {
         ...m,
         parent: prev.parent,
         ...(prev.replyQuote && !m.replyQuote ? { replyQuote: prev.replyQuote } : {}),
-      });
+        ...(prev.formats?.length && !m.formats?.length ? { formats: prev.formats } : {}),
+      };
+      byId.set(m.id, merged);
+      indexMap.set(merged, idx++);
     } else {
       byId.set(m.id, m);
+      indexMap.set(m, idx++);
     }
   }
-  return [...byId.values()].sort((a, b) => a.timestamp - b.timestamp);
+  return [...byId.values()].sort((a, b) =>
+    compareMessages(a, b, { indexFor: (m) => indexMap.get(m) }),
+  );
 }
 
 function isAbortError(error: unknown) {
@@ -84,13 +93,15 @@ export class Conversation {
   renderKeyFor(id: string) {
     return this.renderKeys.get(id) ?? id;
   }
-  applyDelivered(chatId: string, message: Message, requestId?: string) {
-    if (requestId && message.id && !message.id.startsWith("outbox:")) {
-      this.renderKeys.set(message.id, "outbox:" + requestId);
-      if (this.renderKeys.size > 200) {
-        this.renderKeys.delete(this.renderKeys.keys().next().value!);
-      }
+  bindRenderKey(id: string, requestId: string) {
+    if (!id || !requestId || id.startsWith("outbox:")) return;
+    this.renderKeys.set(id, "outbox:" + requestId);
+    if (this.renderKeys.size > 200) {
+      this.renderKeys.delete(this.renderKeys.keys().next().value!);
     }
+  }
+  applyDelivered(chatId: string, message: Message, requestId?: string) {
+    if (requestId) this.bindRenderKey(message.id, requestId);
     const now = Date.now();
     const recent = (this.liveRecent.get(chatId) ?? []).filter(
       (entry) => now - entry.seenAt < 15_000 && entry.message.id !== message.id,
@@ -225,11 +236,14 @@ export class Conversation {
         if (!this.anchor && this.cache.peek(this.id)) return;
       }
       const now = Date.now();
-      const loadedIds = new Set(all.map((m) => m.id));
+      const loadedById = new Map(all.map((m) => [m.id, m]));
       const pendingRecent = !this.anchor
-        ? (this.liveRecent.get(this.id) ?? []).filter(
-            (entry) => now - entry.seenAt < 15_000 && !loadedIds.has(entry.message.id),
-          )
+        ? (this.liveRecent.get(this.id) ?? []).filter((entry) => {
+            if (now - entry.seenAt >= 15_000) return false;
+            const loaded = loadedById.get(entry.message.id);
+            if (!loaded) return true;
+            return (entry.message.editedAt ?? 0) > (loaded.editedAt ?? 0);
+          })
         : [];
       if (pendingRecent.length) this.liveRecent.set(this.id, pendingRecent);
       else this.liveRecent.delete(this.id);

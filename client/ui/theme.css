@@ -27,8 +27,7 @@
   --danger-soft: var(--derp-error-soft);
   --glass-bg: color-mix(in srgb, var(--derp-panel) 90%, transparent);
   --shadow-composer:
-    0 10px 26px -10px rgb(0 0 0 / 60%),
-    0 -14px 26px -10px color-mix(in srgb, var(--canvas-chat) 90%, transparent),
+    0 8px 24px -10px rgb(0 0 0 / 55%),
     inset 0 1px rgb(255 255 255 / 5%);
   --shadow-popover: var(--derp-shadow-popover);
   --shadow-fab: 0 6px 20px -4px rgb(0 0 0 / 50%);
@@ -53,8 +52,7 @@
   --danger-soft: var(--derp-error-soft);
   --glass-bg: color-mix(in srgb, #ffffff 88%, transparent);
   --shadow-composer:
-    0 10px 26px -14px rgb(15 23 42 / 22%),
-    0 -10px 22px -10px rgb(241 242 245 / 92%),
+    0 8px 22px -12px rgb(15 23 42 / 20%),
     0 1px 2px rgb(15 23 42 / 6%);
   --shadow-popover: var(--derp-shadow-popover);
   --shadow-fab: 0 6px 18px -4px rgb(15 23 42 / 24%);

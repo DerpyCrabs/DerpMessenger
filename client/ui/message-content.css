@@ -42,6 +42,7 @@
 .recipient-dialog {
   width: min(520px, 100%);
   @apply flex flex-col;
+  max-height: min(80vh, 480px);
   max-height: min(80dvh, 480px);
   @apply overflow-hidden;
   border: 1px solid var(--pref-line);
@@ -97,4 +98,9 @@
 .recipient-list .icon {
   @apply w-4 h-4;
   color: var(--pref-muted);
+}
+@media (max-width: 640px) {
+  .recipient-dialog {
+    max-height: calc(100dvh - 24px);
+  }
 }

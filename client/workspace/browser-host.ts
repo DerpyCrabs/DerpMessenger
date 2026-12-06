@@ -1,3 +1,10 @@
+import {
+  captureScrollAnchor,
+  compensateAboveViewportResize,
+  restoreScrollAnchor,
+  type ScrollAnchor,
+} from "./scroll-anchor";
+
 export interface ComposerSelectionSnapshot {
   readonly field: HTMLTextAreaElement;
   readonly key: string;
@@ -20,6 +27,9 @@ export interface TimelinePinController {
   sync(timeline: HTMLElement | null, opts: { chatId: string; anchored: boolean; nearEnd: boolean }): void;
   pinNow(): void;
   noteScroll(timeline: HTMLElement, opts: { anchored: boolean; nearEnd: boolean }): boolean;
+  isProgrammaticScroll(timeline: HTMLElement): boolean;
+  markProgrammaticScroll(timeline: HTMLElement, didScroll?: boolean): void;
+  compensateLayoutShift(timeline?: HTMLElement | null): number;
   disconnect(): void;
 }
 
@@ -31,27 +41,88 @@ export function createTimelinePinController(
   let activeChatId = "";
   let currentAnchored = false;
   let currentNearEnd = true;
+  let prevScrollTop = 0;
   let prevScrollHeight = 0;
   let prevClientHeight = 0;
+  let liveAnchor: ScrollAnchor | undefined;
+  let lastProgrammaticScrollTop: number | null = null;
   let resizeObserver: ResizeObserver | undefined;
 
+  const refreshLiveAnchor = (el: HTMLElement) => {
+    if (!currentNearEnd && !currentAnchored && activeChatId) {
+      liveAnchor = captureScrollAnchor(el, activeChatId);
+    } else {
+      liveAnchor = undefined;
+    }
+  };
+
   const pinElement = (el: HTMLElement) => {
+    const before = el.scrollTop;
     el.scrollTop = el.scrollHeight;
+    const actual = el.scrollTop;
+    if (Math.abs(actual - before) >= 0.5) {
+      lastProgrammaticScrollTop = actual;
+    }
+    prevScrollTop = actual;
     prevScrollHeight = el.scrollHeight;
     prevClientHeight = el.clientHeight;
+    liveAnchor = undefined;
+  };
+
+  const compensateLayoutShift = (el?: HTMLElement | null): number => {
+    const target = el ?? activeEl;
+    if (!target || !target.isConnected) return 0;
+    if (currentNearEnd && !currentAnchored) {
+      if (target.scrollHeight !== prevScrollHeight || target.clientHeight !== prevClientHeight) {
+        pinElement(target);
+        onLayoutPinned?.();
+      }
+      return 0;
+    }
+    if (currentAnchored) {
+      prevScrollTop = target.scrollTop;
+      prevScrollHeight = target.scrollHeight;
+      prevClientHeight = target.clientHeight;
+      liveAnchor = undefined;
+      return 0;
+    }
+    let shift = 0;
+    if (liveAnchor && liveAnchor.container === target && liveAnchor.chatId === activeChatId) {
+      const before = target.scrollTop;
+      shift = restoreScrollAnchor(liveAnchor, activeChatId);
+      if (Math.abs(target.scrollTop - before) >= 0.5) {
+        lastProgrammaticScrollTop = target.scrollTop;
+      }
+    }
+    prevScrollTop = target.scrollTop;
+    prevScrollHeight = target.scrollHeight;
+    prevClientHeight = target.clientHeight;
+    refreshLiveAnchor(target);
+    return shift;
   };
 
   const handleMediaLoad = (event: Event) => {
     if (!activeEl || !activeEl.isConnected) return;
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
+    const target = event.target as HTMLElement | null;
+    if (!target || typeof target.tagName !== "string") return;
     if (target.tagName !== "IMG" && target.tagName !== "VIDEO") return;
     if (currentNearEnd && !currentAnchored) {
       pinElement(activeEl);
       onLayoutPinned?.();
-    } else {
-      prevScrollHeight = activeEl.scrollHeight;
-      prevClientHeight = activeEl.clientHeight;
+    } else if (!currentAnchored) {
+      if (liveAnchor && liveAnchor.container === activeEl && liveAnchor.chatId === activeChatId) {
+        compensateLayoutShift(activeEl);
+      } else {
+        const before = activeEl.scrollTop;
+        compensateAboveViewportResize(activeEl, target, prevScrollHeight);
+        if (Math.abs(activeEl.scrollTop - before) >= 0.5) {
+          lastProgrammaticScrollTop = activeEl.scrollTop;
+        }
+        prevScrollTop = activeEl.scrollTop;
+        prevScrollHeight = activeEl.scrollHeight;
+        prevClientHeight = activeEl.clientHeight;
+        refreshLiveAnchor(activeEl);
+      }
     }
   };
 
@@ -59,15 +130,20 @@ export function createTimelinePinController(
     resizeObserver?.disconnect();
     resizeObserver = undefined;
     activeEl?.removeEventListener("load", handleMediaLoad, true);
+    activeEl?.removeEventListener("loadedmetadata", handleMediaLoad, true);
     activeEl = null;
+    liveAnchor = undefined;
+    lastProgrammaticScrollTop = null;
   };
 
   const attach = (el: HTMLElement) => {
     detach();
     activeEl = el;
+    prevScrollTop = el.scrollTop;
     prevScrollHeight = el.scrollHeight;
     prevClientHeight = el.clientHeight;
     el.addEventListener("load", handleMediaLoad, true);
+    el.addEventListener("loadedmetadata", handleMediaLoad, true);
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
         if (!activeEl || !activeEl.isConnected) return;
@@ -75,13 +151,16 @@ export function createTimelinePinController(
           pinElement(activeEl);
           onLayoutPinned?.();
         } else {
-          prevScrollHeight = activeEl.scrollHeight;
-          prevClientHeight = activeEl.clientHeight;
+          compensateLayoutShift(activeEl);
         }
       });
       resizeObserver.observe(el);
     }
   };
+
+  const isProgrammaticScroll = (timeline: HTMLElement) =>
+    lastProgrammaticScrollTop !== null &&
+    Math.abs(timeline.scrollTop - lastProgrammaticScrollTop) < 1;
 
   return {
     sync(timeline, { chatId, anchored, nearEnd }) {
@@ -89,6 +168,10 @@ export function createTimelinePinController(
       activeChatId = chatId;
       currentAnchored = anchored;
       currentNearEnd = nearEnd;
+      if (switchedChat) {
+        liveAnchor = undefined;
+        lastProgrammaticScrollTop = null;
+      }
       if (!timeline) {
         detach();
         return;
@@ -99,25 +182,43 @@ export function createTimelinePinController(
         timeline.scrollHeight !== prevScrollHeight || timeline.clientHeight !== prevClientHeight;
       if ((switchedChat || mountedNew || geometryChanged) && currentNearEnd && !currentAnchored) {
         pinElement(timeline);
+      } else if (!switchedChat && !mountedNew && geometryChanged && !currentNearEnd && !currentAnchored) {
+        compensateLayoutShift(timeline);
       } else {
+        prevScrollTop = timeline.scrollTop;
         prevScrollHeight = timeline.scrollHeight;
         prevClientHeight = timeline.clientHeight;
+        refreshLiveAnchor(timeline);
       }
     },
     pinNow() {
       currentNearEnd = true;
+      liveAnchor = undefined;
       if (activeEl?.isConnected && !currentAnchored) pinElement(activeEl);
     },
     noteScroll(timeline, { anchored, nearEnd }) {
       currentAnchored = anchored;
       currentNearEnd = nearEnd;
       if (timeline !== activeEl) attach(timeline);
+
+      if (isProgrammaticScroll(timeline)) {
+        lastProgrammaticScrollTop = null;
+        prevScrollTop = timeline.scrollTop;
+        prevScrollHeight = timeline.scrollHeight;
+        prevClientHeight = timeline.clientHeight;
+        refreshLiveAnchor(timeline);
+        return currentNearEnd;
+      }
+      lastProgrammaticScrollTop = null;
+
+      const scrolledUp = timeline.scrollTop < prevScrollTop - 1;
       const geometryChanged =
         timeline.scrollHeight !== prevScrollHeight || timeline.clientHeight !== prevClientHeight;
-      if (geometryChanged && currentNearEnd && !currentAnchored) {
+      if (geometryChanged && currentNearEnd && !currentAnchored && !scrolledUp) {
         pinElement(timeline);
         return true;
       }
+      prevScrollTop = timeline.scrollTop;
       prevScrollHeight = timeline.scrollHeight;
       prevClientHeight = timeline.clientHeight;
       const atBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 40;
@@ -125,8 +226,20 @@ export function createTimelinePinController(
         currentNearEnd = atBottom;
         onNearEndChange(atBottom);
       }
+      refreshLiveAnchor(timeline);
       return atBottom;
     },
+    isProgrammaticScroll,
+    markProgrammaticScroll(timeline, didScroll) {
+      if (timeline !== activeEl) attach(timeline);
+      const changed = didScroll ?? Math.abs(timeline.scrollTop - prevScrollTop) >= 0.5;
+      lastProgrammaticScrollTop = changed ? timeline.scrollTop : null;
+      prevScrollTop = timeline.scrollTop;
+      prevScrollHeight = timeline.scrollHeight;
+      prevClientHeight = timeline.clientHeight;
+      refreshLiveAnchor(timeline);
+    },
+    compensateLayoutShift,
     disconnect: detach,
   };
 }
@@ -322,7 +435,22 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
       }
     },
     async copyText(text: string) {
-      await navigator.clipboard.writeText(text);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand("copy");
+      } finally {
+        area.remove();
+      }
     },
   };
 }

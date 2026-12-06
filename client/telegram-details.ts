@@ -1,4 +1,4 @@
-import { api, chatPath } from "./api";
+import { api, chatPath } from "./api.ts";
 import { button, tool, panelRow } from "./ui/controls";
 import type { Chat, Message } from "./types";
 import { TelegramAppearance } from "./telegram-details-appearance";
@@ -53,13 +53,22 @@ export class TelegramDetails {
   themes: TelegramTheme[] = [];
   wallpapers: TelegramWallpaper[] = [];
   appearance = new TelegramAppearance();
+  private countsByChat = new Map<string, SharedMediaCounts>();
+  private countsInFlight = new Set<string>();
   private offset?: Offset;
   private cursor?: string;
   private revision = 0;
+  copiedLink = false;
+  private copiedLinkTimer?: ReturnType<typeof setTimeout>;
+  private draw: () => void;
+  private jump: (id: string, mid?: string) => Promise<void>;
   constructor(
-    private draw: () => void,
-    private jump: (id: string, mid?: string) => Promise<void>,
-  ) {}
+    draw: () => void,
+    jump: (id: string, mid?: string) => Promise<void>,
+  ) {
+    this.draw = draw;
+    this.jump = jump;
+  }
   get title() {
     return pages[this.page];
   }
@@ -67,6 +76,7 @@ export class TelegramDetails {
     this.revision++;
     this.chat = undefined;
     this.message = undefined;
+    this.counts = undefined;
     this.busy = false;
     this.error = "";
   }
@@ -90,10 +100,14 @@ export class TelegramDetails {
     this.emoji = Object.keys(message?.emojiCounts || {})[0] || "";
     this.contactEdit = false;
     this.confirmContact = false;
+    this.copiedLink = false;
+    clearTimeout(this.copiedLinkTimer);
+    this.copiedLinkTimer = undefined;
     this.tagEdit = "";
     this.kind = "photos";
     this.tab = "theme";
     this.selectedTags = [...(message?.savedReactions ?? [])];
+    this.counts = this.countsByChat.get(chat.id);
     await this.load();
   }
   async load(more = false) {
@@ -108,21 +122,39 @@ export class TelegramDetails {
       this.people = undefined;
       this.cursor = undefined;
       this.offset = undefined;
-      this.counts = undefined;
     }
     this.draw();
     try {
       if (this.page === "shared") {
-        const [counts, result] = await Promise.all([
-          this.counts || this.request<SharedMediaCounts>("shared-media-counts"),
-          this.request<{ messages: Message[]; nextOffset?: Offset }>("shared-media", {
+        const chatId = this.chat.id;
+        if (!this.counts && !this.countsInFlight.has(chatId)) {
+          this.countsInFlight.add(chatId);
+          void this.request<SharedMediaCounts>("shared-media-counts")
+            .then(
+              (counts) => {
+                this.countsByChat.set(chatId, counts);
+                if (this.chat?.id === chatId) {
+                  this.counts = counts;
+                  this.draw();
+                }
+              },
+              () => {
+                /* Ignore count errors so shared-media rows still render. */
+              },
+            )
+            .finally(() => {
+              this.countsInFlight.delete(chatId);
+            });
+        }
+        const result = await this.request<{ messages: Message[]; nextOffset?: Offset }>(
+          "shared-media",
+          {
             kind: this.kind,
             count: 40,
             ...(this.offset && { offset: this.offset }),
-          }),
-        ]);
+          },
+        );
         if (r === this.revision) {
-          this.counts = counts;
           this.rows.push(...result.messages);
           this.offset = result.nextOffset;
         }
@@ -256,6 +288,38 @@ export class TelegramDetails {
       if (d) {
         await this.account("pin-saved-dialog", { peerId: value, pinned: !d.pinned });
         await this.load();
+      }
+      return;
+    }
+    if (name === "copy-profile-link") {
+      if (!value) return;
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(value);
+        } else {
+          const area = document.createElement("textarea");
+          area.value = value;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          try {
+            document.execCommand("copy");
+          } finally {
+            area.remove();
+          }
+        }
+        this.copiedLink = true;
+        clearTimeout(this.copiedLinkTimer);
+        this.copiedLinkTimer = setTimeout(() => {
+          this.copiedLink = false;
+          this.draw();
+        }, 1800);
+        this.draw();
+      } catch (e) {
+        this.error = (e as Error).message;
+        this.draw();
       }
       return;
     }
@@ -418,33 +482,58 @@ export class TelegramDetails {
         ),
       this.page === "profile" &&
         p &&
-        h.div
-          .class("tg-profile")
-          .children(
-            h.strong.children(
-              [p.firstName, p.lastName].filter(Boolean).join(" ") || this.chat?.name,
-            ),
-            p.username && h.p.children("@" + p.username),
-            p.phone && h.p.children(p.phone),
-            p.bio && h.p.children(p.bio),
-            p.birthday &&
-              h.p.children(
-                [p.birthday.day, p.birthday.month, p.birthday.year].filter(Boolean).join("."),
+        (() => {
+          const cleanUsername = p.username?.trim().replace(/^@+/, "");
+          const peerPart = this.chat
+            ? this.chat.id.startsWith(this.chat.accountId + ":")
+              ? this.chat.id.slice(this.chat.accountId.length + 1)
+              : this.chat.id
+            : "";
+          const userIdMatch = /^u:([1-9]\d*)$/.exec(peerPart);
+          const profileLink = cleanUsername
+            ? `https://t.me/${encodeURIComponent(cleanUsername)}`
+            : userIdMatch
+              ? `tg://user?id=${userIdMatch[1]}`
+              : "";
+          return h.div
+            .class("tg-profile")
+            .children(
+              h.strong.children(
+                [p.firstName, p.lastName].filter(Boolean).join(" ") || this.chat?.name,
               ),
-            !this.contactEdit &&
-              row(p.isContact ? "Edit contact" : "Add contact", "edit-contact", "", "user-round"),
-            this.contactEdit &&
-              h.form
-                .attr("data-form", "tg-detail")
-                .children(
-                  field("First name", "firstName", p.firstName, 80, true),
-                  field("Last name", "lastName", p.lastName, 80),
-                  field("Phone", "phone", p.phone, 32),
-                  h.button.attr("type", "submit").children("Save"),
-                  p.isContact &&
-                    b(this.confirmContact ? "Confirm removal" : "Remove contact", "remove-contact"),
+              cleanUsername && h.p.children("@" + cleanUsername),
+              p.phone && h.p.children(p.phone),
+              p.bio && h.p.children(p.bio),
+              p.birthday &&
+                h.p.children(
+                  [p.birthday.day, p.birthday.month, p.birthday.year].filter(Boolean).join("."),
                 ),
-          ),
+              profileLink &&
+                row(
+                  this.copiedLink
+                    ? "Link copied"
+                    : cleanUsername
+                      ? `Copy link (t.me/${cleanUsername})`
+                      : "Copy user link",
+                  "copy-profile-link",
+                  profileLink,
+                  this.copiedLink ? "check" : "link",
+                ),
+              !this.contactEdit &&
+                row(p.isContact ? "Edit contact" : "Add contact", "edit-contact", "", "user-round"),
+              this.contactEdit &&
+                h.form
+                  .attr("data-form", "tg-detail")
+                  .children(
+                    field("First name", "firstName", p.firstName, 80, true),
+                    field("Last name", "lastName", p.lastName, 80),
+                    field("Phone", "phone", p.phone, 32),
+                    h.button.attr("type", "submit").children("Save"),
+                    p.isContact &&
+                      b(this.confirmContact ? "Confirm removal" : "Remove contact", "remove-contact"),
+                  ),
+            );
+        })(),
       this.page === "voters" &&
         this.message?.poll &&
         h.div.children(

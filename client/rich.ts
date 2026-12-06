@@ -20,13 +20,41 @@ const tags: Record<string, string> = {
   diffDelete: "del",
   diffReplace: "mark",
 };
-function decorate(h: any, kind: string, child: any, url?: string) {
+function decorate(
+  h: any,
+  kind: string,
+  child: any,
+  url?: string,
+  rawSlice?: string,
+  userId?: string,
+) {
   if ((kind === "link" || kind === "textUrl") && safeLink(url))
     return h.a
       .attr("href", safeLink(url))
       .attr("target", "_blank")
       .attr("rel", "noopener noreferrer")
       .children(child);
+  if (kind === "mention") {
+    const uname = rawSlice ? /^@([A-Za-z0-9_]{3,64})$/.exec(rawSlice.trim())?.[1] : undefined;
+    if (uname) {
+      return h.a
+        .class("md-mention tg-mention")
+        .attr("href", "https://t.me/" + uname)
+        .attr("target", "_blank")
+        .attr("rel", "noopener noreferrer")
+        .children(child);
+    }
+    return h.span.class("md-mention tg-mention").children(child);
+  }
+  if (kind === "mentionName") {
+    return h.span
+      .class("md-mention tg-mention")
+      .attr("data-peer-id", userId || undefined)
+      .children(child);
+  }
+  if (kind === "botCommand") {
+    return h.span.class("md-mention tg-command").children(child);
+  }
   if (kind === "spoiler")
     return h.details.class("inline-spoiler").children(h.summary.children("Spoiler"), child);
   return tags[kind] ? h[tags[kind]].children(child) : child;
@@ -53,9 +81,10 @@ function renderInlineRanges(
   ).sort((a, b) => a - b);
   return cuts.slice(0, -1).map((from, i) => {
     const to = cuts[i + 1]!;
+    const slice = text.slice(from, to);
     return active
       .filter((r) => r.offset <= from && r.offset + r.length >= to)
-      .reduce<any>((value, r) => decorate(h, r.kind, value, r.url), text.slice(from, to));
+      .reduce<any>((value, r) => decorate(h, r.kind, value, r.url, slice, r.userId), slice);
   });
 }
 

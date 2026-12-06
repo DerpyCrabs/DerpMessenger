@@ -76,6 +76,34 @@ export class RoomWindow {
     }
     return true;
   }
+  reveal(nav: HTMLElement, index: number, opts?: { smooth?: boolean }): boolean {
+    if (index < 0 || index >= this.count) return false;
+    const selector = '[data-room-index="' + index + '"]';
+    const row = nav.querySelector<HTMLElement>(selector);
+    let targetTop: number;
+    if (row && typeof nav.getBoundingClientRect === "function" && typeof row.getBoundingClientRect === "function") {
+      const navRect = nav.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      if (navRect.height > 0 && rowRect.top >= navRect.top && rowRect.bottom <= navRect.bottom) {
+        return false;
+      }
+      targetTop = Math.max(0, nav.scrollTop + (rowRect.top - navRect.top) - (index > 0 ? 8 : 0));
+    } else {
+      let prefixHeight = 0;
+      for (const el of nav.querySelectorAll<HTMLElement>(".account-status-banner, .archive-row")) {
+        prefixHeight += el.offsetHeight;
+      }
+      targetTop = index === 0 ? 0 : Math.max(0, prefixHeight + index * this.row - 8);
+    }
+    if (Math.abs(nav.scrollTop - targetTop) < 2) return false;
+    if (opts?.smooth && typeof nav.scrollTo === "function") {
+      nav.scrollTo({ top: targetTop, behavior: "smooth" });
+    } else {
+      nav.scrollTop = targetTop;
+    }
+    this.measure(nav);
+    return true;
+  }
   close() {
     this.observer?.disconnect();
   }

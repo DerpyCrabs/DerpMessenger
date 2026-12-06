@@ -344,10 +344,131 @@ const SHORTCODES: Record<string, string> = {
   flag_us: "🇺🇸",
   white_flag: "🏳️",
   checkered_flag: "🏁",
+  // Modern Emoji 13.1 / 14 / 15 / 15.1 / 16 & JoyPixels/Rocket.Chat aliases
+  face_with_eye_bags: "🫩",
+  face_holding_back_tears: "🥹",
+  face_with_peeking_eye: "🫣",
+  peeking_eye: "🫣",
+  face_with_open_eyes_and_hand_over_mouth: "🤭",
+  face_with_hand_over_mouth: "🤭",
+  face_with_diagonal_mouth: "🫤",
+  shaking_face: "🫨",
+  head_shaking_horizontally: "🙂‍↔️",
+  head_shaking_vertically: "🙂‍↕️",
+  face_in_clouds: "😶‍🌫️",
+  face_exhaling: "😮‍💨",
+  face_with_spiral_eyes: "😵‍💫",
+  smiling_face_with_tear: "🥲",
+  biting_lip: "🫦",
+  heart_on_fire: "❤️‍🔥",
+  mending_heart: "❤️‍🩹",
+  grey_heart: "🩶",
+  light_blue_heart: "🩵",
+  thumbs_up: "👍",
+  thumbs_down: "👎",
+  index_pointing_at_the_viewer: "🫵",
+  rightwards_hand: "🫱",
+  leftwards_hand: "🫲",
+  palm_down_hand: "🫳",
+  palm_up_hand: "🫴",
+  leftwards_pushing_hand: "🫷",
+  rightwards_pushing_hand: "🫸",
+  hand_with_index_finger_and_thumb_crossed: "🫰",
+  moai: "🗿",
+  moyai: "🗿",
+  troll: "🧌",
+  goose: "🪿",
+  crow: "🐦‍⬛",
+  phoenix: "🐦‍🔥",
+  jellyfish: "🪼",
+  moose: "🫎",
+  donkey: "🫏",
+  wing: "🪽",
+  lime: "🍋‍🟩",
+  broken_chain: "⛓️‍💥",
+  mirror_ball: "🪩",
+  melting: "🫠",
+  salute: "🫡",
+  face_with_monocle: "🧐",
+  face_with_raised_eyebrow: "🤨",
+  face_with_symbols_on_mouth: "🤬",
+  face_with_symbols_over_mouth: "🤬",
+  face_vomiting: "🤮",
+  face_with_head_bandage: "🤕",
+  face_with_medical_mask: "😷",
+  smiling_face_with_three_hearts: "🥰",
+  smiling_face_with_hearts: "🥰",
+  money_mouth_face: "🤑",
+  zipper_mouth_face: "🤐",
+  cowboy_hat_face: "🤠",
+  grinning_face: "😀",
+  grinning_face_with_big_eyes: "😃",
+  grinning_face_with_smiling_eyes: "😄",
+  beaming_face_with_smiling_eyes: "😁",
+  grinning_squinting_face: "😆",
+  grinning_face_with_sweat: "😅",
+  face_with_tears_of_joy: "😂",
+  winking_face: "😉",
+  smiling_face_with_smiling_eyes: "😊",
+  smiling_face_with_halo: "😇",
+  smiling_face_with_heart_eyes: "😍",
+  face_blowing_a_kiss: "😘",
+  crying_face: "😢",
+  loudly_crying_face: "😭",
+  face_screaming_in_fear: "😱",
+  angry_face: "😠",
+  pouting_face: "😡",
+  enraged_face: "😡",
+  smiling_face_with_sunglasses: "😎",
+  party_popper: "🎉",
+  clapping_hands: "👏",
+  folded_hands: "🙏",
+  raising_hands: "🙌",
+  flexed_biceps: "💪",
+  waving_hand: "👋",
+  victory_hand: "✌️",
+  sign_of_the_horns: "🤘",
+  pile_of_poo: "💩",
+  sweat_drops: "💦",
+  dash: "💨",
+  clinking_glasses: "🥂",
+  champagne_glass: "🥂",
+  moneybag: "💰",
+  money_with_wings: "💸",
+  coin: "🪙",
+  pirate_flag: "🏴‍☠️",
+  people_hugging: "🫂",
+  frog: "🐸",
+  penguin: "🐧",
+  whale: "🐳",
+  shark: "🦈",
+  dragon: "🐉",
+  bee: "🐝",
+  butterfly: "🦋",
+  rose: "🌹",
+  wilted_flower: "🥀",
+  four_leaf_clover: "🍀",
+  mushroom: "🍄",
+  gift: "🎁",
+  crystal_ball: "🔮",
+  magic_wand: "🪄",
+  pill: "💊",
+  bomb: "💣",
+  dart: "🎯",
+  soccer: "⚽",
+  basketball: "🏀",
+  video_game: "🎮",
+  computer: "💻",
+  laptop: "💻",
+  iphone: "📱",
+  battery: "🔋",
+  scissors: "✂️",
+  wastebasket: "🗑️",
+  trash: "🗑️",
   triangular_flag_on_post: "🚩",
 };
 
-const REVERSE: Record<string, string> = {
+const PREFERRED_REVERSE: Record<string, string> = {
   "👍": ":thumbsup:",
   "👎": ":thumbsdown:",
   "👌": ":ok_hand:",
@@ -369,7 +490,21 @@ const REVERSE: Record<string, string> = {
   "💪": ":muscle:",
   "🙌": ":raised_hands:",
   "✨": ":sparkles:",
+  "🫩": ":face_with_eye_bags:",
 };
+
+const stripVs16 = (s: string) => s.replace(/\uFE0F/g, "");
+const REVERSE = new Map<string, string>();
+for (const [emoji, code] of Object.entries(PREFERRED_REVERSE)) {
+  REVERSE.set(emoji, code);
+  REVERSE.set(stripVs16(emoji), code);
+}
+for (const [name, emoji] of Object.entries(SHORTCODES)) {
+  const code = `:${name}:`;
+  if (!REVERSE.has(emoji)) REVERSE.set(emoji, code);
+  const plain = stripVs16(emoji);
+  if (!REVERSE.has(plain)) REVERSE.set(plain, code);
+}
 
 const TONE_SUFFIX = /_?tone[1-5]$/i;
 const TONE_MODIFIERS: Record<string, string> = {
@@ -406,5 +541,8 @@ export function replaceEmojiShortcodes(text: string): string {
 }
 
 export function rocketReaction(emoji: string): string {
-  return REVERSE[emoji] || emoji;
+  const trimmed = emoji.trim();
+  if (!trimmed) return emoji;
+  if (/^:[^:\s]+(?:::skin-tone-[2-6])?:$/i.test(trimmed)) return trimmed;
+  return REVERSE.get(trimmed) || REVERSE.get(stripVs16(trimmed)) || trimmed;
 }

@@ -6,6 +6,7 @@
   @apply m-auto p-dialog;
   width: min(400px, calc(100vw - 24px));
   height: fit-content;
+  max-height: min(600px, calc(100vh - 32px));
   max-height: min(600px, calc(100dvh - 32px));
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -118,4 +119,10 @@
 }
 .folder-dialog .folder-body label {
   @apply text-start;
+}
+@media (max-width: 640px) {
+  .workspace .folder-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 20px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
 }

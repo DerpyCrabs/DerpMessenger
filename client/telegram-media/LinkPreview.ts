@@ -1,4 +1,5 @@
 import { icon } from "../ui/controls";
+import { resolveVideoUrl } from "../ui/safe-link";
 import { Command, Component, UiSchema } from "@effect/ui";
 import { Html } from "@effect/ui/html";
 import { Effect, Schema } from "effect";
@@ -106,16 +107,22 @@ export function createLinkPreview() {
             .children(
               m.url
                 ? h.video
-                    .attr("src", m.url)
+                    .attr("src", resolveVideoUrl(m.url))
                     .attr("poster", m.poster || undefined)
-                    .attr("controls", "")
+                    .attr(
+                      "data-duration",
+                      typeof media.duration === "number" && media.duration > 0
+                        ? String(media.duration)
+                        : undefined,
+                    )
+                    .attr("controls", media.kind === "animation" ? undefined : "")
                     .attr("autoplay", "")
                     .attr("playsinline", "")
                     .attr("loop", media.kind === "animation" ? "" : undefined)
                     .attr("muted", media.kind === "animation" ? "" : undefined)
-                    .attr("preload", "none")
+                    .attr("data-auto-muted", media.kind === "animation" ? "1" : undefined)
+                    .attr("preload", "auto")
                     .attr("aria-label", p.title || media.name)
-                    .on("error", Msg.Failed())
                 : h.button
                     .class("link-preview-play")
                     .disabled(m.loading)

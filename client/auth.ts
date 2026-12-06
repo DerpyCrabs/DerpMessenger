@@ -25,33 +25,44 @@ export function loginView<Msg>(
         .attr("autocomplete", complete)
         .attr("required", ""),
     );
-  const providers = h.div.class("login-options").children(
-    ...([["rocket", "rocketchat", "Rocket.Chat"], ["telegram", "telegram", "Telegram"]] as const)
-      .map(([id, glyph, name]) => {
-        const choice = button(h, "", "login-provider", id, "inspector-row");
-        return (id === "telegram" && !config.telegramConfigured
-          ? choice.attr("disabled", "").attr("title", "Telegram is unavailable on this server")
-          : choice).children(icon(h, glyph), name);
-      }),
+  const providers = h.div.class("accounts-add-section").children(
+    accounts.length > 0 && h.div.class("inspector-group-title").children("Add account"),
+    h.div.class("login-options").children(
+      ...([["rocket", "rocketchat", "Rocket.Chat"], ["telegram", "telegram", "Telegram"]] as const)
+        .map(([id, glyph, name]) => {
+          const choice = button(h, "", "login-provider", id, "inspector-row");
+          return (id === "telegram" && !config.telegramConfigured
+            ? choice.attr("disabled", "").attr("title", "Telegram is unavailable on this server")
+            : choice).children(icon(h, glyph), name);
+        }),
+    ),
   );
   return h.div.class("accounts-view").children(
-    ...(!provider ? accounts : []).map((a) =>
-      h.div
-        .class("account-entry")
-        .key(a.id)
-        .children(
-          icon(h, brand(a.source)),
-          h.div.children(
-            h.strong.children(a.name),
-            h.small.children(a.url || a.source),
-            a.error && h.small.attr("role", "alert").children(a.error),
-          ),
-          a.source === "Telegram" &&
-            tool(h, "settings-2", "Telegram account settings", "account-tools", a.id),
-          button(h, "Disconnect", "disconnect", a.id, "account-disconnect")
-            .attr("aria-label", "Disconnect " + a.name),
+    !provider &&
+      accounts.length > 0 &&
+      h.div.class("inspector-card accounts-list").children(
+        ...accounts.map((a) =>
+          h.div
+            .class("account-entry")
+            .key(a.id)
+            .children(
+              h.span.class("account-entry-icon").attr("aria-hidden", "true").children(icon(h, brand(a.source))),
+              h.div.children(
+                h.strong.children(a.name),
+                h.small.children(a.url || a.source),
+                a.error && h.small.attr("role", "alert").children(a.error),
+              ),
+              a.error === "Sign in again" &&
+                button(h, "Sign in", "reconnect-account", a.id, "account-reconnect")
+                  .attr("aria-label", "Sign in to " + a.name),
+              a.source === "Telegram" &&
+                a.error !== "Sign in again" &&
+                tool(h, "settings-2", "Telegram account settings", "account-tools", a.id),
+              button(h, "Disconnect", "disconnect", a.id, "account-disconnect")
+                .attr("aria-label", "Disconnect " + a.name),
+            ),
         ),
-    ),
+      ),
     !provider && providers,
     provider === "rocket" &&
       h.form

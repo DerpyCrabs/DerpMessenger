@@ -120,27 +120,32 @@ export const ConfirmDialog = Html.component({
   view: (h) => {
     const { mode, confirming, error, hasScopedDeletion, allowSelf, allowEveryone } = h.props;
     const isDelete = mode === "delete";
+    const showSelf = Boolean(isDelete && hasScopedDeletion && allowSelf);
+    const showPrimary = Boolean(!hasScopedDeletion || allowEveryone);
+    const stacked = showSelf && showPrimary;
+
     const cancelBtn = (confirming ? h.button.attr("disabled", "") : h.button)
       .attr("type", "button")
+      .class("confirm-btn confirm-btn-cancel")
       .attr("data-action", "cancel-confirm")
       .attr("data-eui-action", "1")
       .on("click", ConfirmMsg.Cancel())
       .children("Cancel");
     const selfBtn =
-      isDelete &&
-      hasScopedDeletion &&
-      allowSelf &&
+      showSelf &&
       (confirming ? h.button.attr("disabled", "") : h.button)
         .attr("type", "button")
+        .class("confirm-btn " + (showPrimary ? "confirm-btn-danger-soft" : "confirm-btn-danger"))
         .attr("data-action", "confirm")
         .attr("data-value", "self")
         .attr("data-eui-action", "1")
         .on("click", ConfirmMsg.Confirm({ scope: "self" }))
-        .children("Delete for me");
+        .children(confirming && !showPrimary ? "Deleting…" : "Delete for me");
     const primaryBtn =
-      (!hasScopedDeletion || allowEveryone) &&
+      showPrimary &&
       (confirming ? h.button.attr("disabled", "") : h.button)
         .attr("type", "button")
+        .class("confirm-btn confirm-btn-danger")
         .attr("data-action", "confirm")
         .attr("data-eui-action", "1")
         .on("click", ConfirmMsg.Confirm({ scope: "everyone" }))
@@ -155,13 +160,31 @@ export const ConfirmDialog = Html.component({
                 : "Delete"
               : "Disconnect",
         );
+
+    const subtitle = isDelete
+      ? stacked
+        ? "Choose whether to remove this message just for you or for everyone in this chat."
+        : "This message will be permanently removed and cannot be undone."
+      : "This account will be signed out and removed from your workspace.";
+
     return h.dialog
-      .class("pref-dialog confirm-dialog")
+      .class("pref-dialog confirm-dialog" + (stacked ? " confirm-dialog-stacked" : ""))
       .on("cancel", ConfirmMsg.Cancel(), { preventDefault: true })
       .children(
-        h.h2.children(isDelete ? "Delete message?" : "Disconnect account?"),
-        error && h.p.attr("role", "alert").children(error),
-        h.footer.children(cancelBtn, selfBtn, primaryBtn),
+        h.div.class("confirm-dialog-head").children(
+          h.span
+            .class("confirm-dialog-icon")
+            .attr("aria-hidden", "true")
+            .children(icon(h, isDelete ? "trash-2" : "shield")),
+          h.div.class("confirm-dialog-copy").children(
+            h.h2.children(isDelete ? "Delete message?" : "Disconnect account?"),
+            h.p.children(subtitle),
+          ),
+        ),
+        error && h.p.class("confirm-dialog-error").attr("role", "alert").children(error),
+        h.footer.children(
+          ...(stacked ? [primaryBtn, selfBtn, cancelBtn] : [cancelBtn, selfBtn, primaryBtn]),
+        ),
       );
   },
 });

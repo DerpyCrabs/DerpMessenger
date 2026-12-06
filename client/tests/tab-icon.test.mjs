@@ -20,6 +20,13 @@ test("tab counts follow every account, including reads and disconnects", () => {
   update([{ source: "Rocket.Chat", unread: 162 }]);
   assert.match(svg(), /Rocket.Chat: 162<\/title><rect x="4"[^>]*width="12"/);
   assert.doesNotMatch(svg(), /#1679ae/);
+  update([
+    { source: "Rocket.Chat", type: "Private room", unread: 5 },
+    { source: "Rocket.Chat", type: "Private room", unread: 0, unreadThreads: ["t1"] },
+    { source: "Rocket.Chat", type: "Channel", unread: 2, unreadMentions: 1 },
+    { source: "Rocket.Chat", type: "Direct message", unread: 2 },
+  ]);
+  assert.match(svg(), /Rocket.Chat: 4<\/title><rect x="8"[^>]*fill="#bd304a"/);
   update([]);
   assert.equal(link.href, "/favicon.svg");
 });

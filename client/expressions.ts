@@ -1,6 +1,7 @@
 import { TgsPlayer } from "./ui/TgsPlayer";
 import { api, chatPath } from "./api";
 import { button } from "./ui/controls";
+import { rememberRocketCustomEmojis, rocketCustomEmojiUrl } from "./messages";
 import { emojiEntries } from "../telegram/src/ui/composer/emojiData";
 import type { Chat } from "./types";
 type Asset = { id: string; emoji?: string; title?: string; mimeType?: string };
@@ -43,8 +44,13 @@ export class Expressions {
     try {
       const path = "accounts/" + encodeURIComponent(c.accountId);
       if (tab === "emoji" && c.source === "Rocket.Chat") {
-        const result = await api<{ emojis: { name: string }[] }>(path + "/emojis");
-        if (revision === this.revision) this.custom = result.emojis.map((e) => ":" + e.name + ":");
+        const result = await api<{
+          emojis: { name: string; aliases?: string[]; extension?: string }[];
+        }>(path + "/emojis");
+        rememberRocketCustomEmojis(c.accountId, result.emojis || []);
+        if (revision === this.revision) {
+          this.custom = (result.emojis || []).map((e) => ":" + e.name + ":");
+        }
       } else if (tab === "stickers" && this.source === "packs") {
         if (this.pack) {
           const result = await api<{ stickers: Asset[] }>(path + "/telegram", "POST", {
@@ -143,7 +149,23 @@ export class Expressions {
       h.div.class("expression-assets").children(
         ...(this.tab === "emoji"
           ? emoji.length
-            ? emoji.map(value => button(h, value, "insert-emoji", value).attr("aria-label", "Insert " + value))
+            ? emoji.map((value) => {
+                const customUrl =
+                  c.source === "Rocket.Chat" ? rocketCustomEmojiUrl(c.accountId, value) : undefined;
+                const btn = button(h, customUrl ? "" : value, "insert-emoji", value)
+                  .attr("aria-label", "Insert " + value)
+                  .attr("title", value);
+                return customUrl
+                  ? btn.children(
+                      h.img
+                        .class("reaction-custom-emoji")
+                        .attr("src", customUrl)
+                        .attr("alt", value)
+                        .attr("loading", "lazy")
+                        .attr("decoding", "async"),
+                    )
+                  : btn;
+              })
             : [h.p.children("No emoji found")]
           : this.assets.map((asset) => {
               const path =

@@ -163,3 +163,56 @@ test("a failed draft clear does not resurrect stale server draft and retries on 
   await drafts.retryPendingClears();
   assert.equal(serverDraft, "");
 });
+
+test("captureRevision prevents stale hydrate from overwriting a draft typed while /open was in flight", async () => {
+  const writes = [];
+  const drafts = new Drafts(async (_path, method, body) => {
+    if (method === "PUT") writes.push(body);
+    return [];
+  });
+  const mainKey = JSON.stringify(["a:1", "", ""]);
+  const threadKey = JSON.stringify(["a:1", "t1", ""]);
+  const capturedRev = drafts.captureRevision();
+  // User types and even flushes a draft while /open is still in flight.
+  drafts.set(mainKey, "typed locally");
+  await drafts.flush(mainKey);
+  assert.equal(writes.at(-1).text, "typed locally");
+  // Stale /open payload arrives with older server draft for mainKey and untouched threadKey.
+  drafts.hydrate(
+    "a:1",
+    [
+      { thread: "", editing: "", text: "stale server text", mentions: [] },
+      { thread: "t1", editing: "", text: "server thread draft", mentions: [] },
+    ],
+    capturedRev,
+  );
+  assert.equal(drafts.get(mainKey), "typed locally");
+  assert.equal(drafts.get(threadKey), "server thread draft");
+});
+
+test("set debounces trailing saves by 750ms while flush sends immediately", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const writes = [];
+  const drafts = new Drafts(async (_path, method, body) => {
+    if (method === "PUT") writes.push(body.text);
+    return [];
+  });
+  const key = JSON.stringify(["a:1", "", ""]);
+  drafts.set(key, "h");
+  t.mock.timers.tick(500);
+  assert.deepEqual(writes, []);
+  drafts.set(key, "hello");
+  t.mock.timers.tick(749);
+  assert.deepEqual(writes, []);
+  t.mock.timers.tick(1);
+  await Promise.resolve();
+  assert.deepEqual(writes, ["hello"]);
+
+  // Immediate flush bypasses the 750ms debounce timer.
+  drafts.set(key, "send now");
+  await drafts.flush(key);
+  assert.deepEqual(writes, ["hello", "send now"]);
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.deepEqual(writes, ["hello", "send now"]);
+});

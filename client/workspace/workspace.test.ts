@@ -12,9 +12,10 @@ import {
 import { WorkspaceEventSource, workspaceEventsSubscription } from "./events";
 import { ConfirmDialog, ConnectionBanner, NoticeBanner, PinnedBar } from "./components";
 import { CreateRoomDialog, ForwardDialog, ReactionPickerDialog, RoomContextMenu } from "./modals";
-import { ConversationHeader, renderTimeline } from "./conversation";
-import { WorkspaceSearchPanel } from "./sidebar";
-import { ChatNotificationsCard, SettingsDialog } from "./inspector";
+import { ConversationHeader, renderComposer, renderTimeline } from "./conversation";
+import { buildHighlightedSnippet, WorkspaceSearchPanel } from "./sidebar";
+import { ChatNotificationsCard, chatShareLink, renderInspectorPanel, SettingsDialog } from "./inspector";
+import type { Chat, Message } from "../types";
 
 describe("@effect/ui Workspace architecture (headless TestHost)", () => {
   it("drives WorkspaceModel transitions via Subscription and pure reducer without DOM globals", async () => {
@@ -279,6 +280,10 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
                 events.push("unread:" + chatId);
                 return Msg.Done();
               },
+              CopyLink: ({ chatId }) => {
+                events.push("copy-link:" + chatId);
+                return Msg.Done();
+              },
               TogglePinned: ({ chatId }) => {
                 events.push("pin:" + chatId);
                 return Msg.Done();
@@ -420,6 +425,7 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       const root = yield* TestHost.mount(Host, {});
       yield* TestHost.settle;
       Locator.fire(root.get(Locator.attr("name", "term")), "input", { value: "release" });
+      Locator.fire(root.get(Locator.attr("data-action", "search-clear")), "click");
       Locator.fire(root.get(Locator.attr("name", "kind")), "change", { value: "files" });
       Locator.fire(root.get(Locator.attr("data-action", "search-scope")), "click");
       Locator.fire(root.get(Locator.text("More results")), "click");
@@ -430,12 +436,21 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
 
     expect(events).toEqual([
       "term:release",
+      "term:",
       "filter:kind=files",
       "scope",
       "more",
       "hit:tg-1:c1:m42",
       "close",
     ]);
+
+    // Verify long snippet centers around the matched word and highlights it cleanly
+    const segments = buildHighlightedSnippet(
+      "у нас не хватало всего 160 функций winAPI, а потом мы прогнали Geekbench 7 на CPU",
+      "geekbench",
+    );
+    expect(segments.some((s) => s.match && s.text.toLowerCase() === "geekbench")).toBe(true);
+    expect(segments[0]!.text.startsWith("…")).toBe(true);
   });
 
   it("SettingsDialog and ForwardDialog emit typed navigation, switch, and submit events", async () => {
@@ -476,9 +491,10 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
             key: "forward",
             props: {
               mode: "forward",
+              folderName: "Work",
               chats: [
-                { id: "rc-1:r1", name: "General" },
-                { id: "rc-1:r2", name: "Random" },
+                { id: "rc-1:r1", name: "General", source: "Rocket.Chat", type: "Channel", inFolder: true },
+                { id: "rc-1:r2", name: "Random", source: "Rocket.Chat", type: "Private room", inFolder: false },
               ],
             },
             onEmit: {
@@ -499,7 +515,12 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       Locator.fire(root.get(Locator.text("Notification sound")), "click");
       Locator.fire(root.get(Locator.text("Create room")), "click");
       Locator.fire(root.get(Locator.text("Chat folders")), "click");
-      Locator.fire(root.get(Locator.attr("name", "target")), "change", { value: "rc-1:r2" });
+      // Default scope shows current folder ("Work"), switching to "All chats" reveals Random
+      expect(root.query(Locator.attr("data-forward-chat", "rc-1:r1"))).toBeDefined();
+      expect(root.query(Locator.attr("data-forward-chat", "rc-1:r2"))).toBeUndefined();
+      Locator.fire(root.get(Locator.text("All chats")), "click");
+      yield* TestHost.settle;
+      Locator.fire(root.get(Locator.attr("data-forward-chat", "rc-1:r2")), "click");
       yield* TestHost.settle;
       Locator.fire(root.get(Locator.attr("data-form", "forward")), "submit");
       yield* TestHost.settle;
@@ -690,8 +711,88 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(displayReaction(":ok_hand:")).toBe("👌");
     expect(displayReaction(":white_check_mark:")).toBe("✅");
     expect(displayReaction(":thumbsup_tone2:")).toBe("👍🏼");
+    expect(displayReaction(":face_with_eye_bags:")).toBe("🫩");
     expect(displayReaction(":unknown_custom:")).toBe(":unknown_custom:");
     expect(rocketReaction("👌")).toBe(":ok_hand:");
+    expect(rocketReaction("🫩")).toBe(":face_with_eye_bags:");
+    expect(rocketReaction("🤯")).toBe(":exploding_head:");
+    expect(rocketReaction("❤️‍🔥")).toBe(":heart_on_fire:");
+    expect(rocketReaction(":tak:")).toBe(":tak:");
+
+    const { rememberRocketCustomEmojis } = await import("../messages");
+    rememberRocketCustomEmojis("rc-acc", [{ name: "tak", aliases: ["tak_alt"], extension: "png" }]);
+    const rcChat: Chat = {
+      id: "rc-acc:room1",
+      accountId: "rc-acc",
+      source: "Rocket.Chat",
+      name: "Team",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const CustomEmojiMsg = UiSchema.TaggedEnum({ Noop: {} });
+    const CustomEmojiHost = Html.component({
+      name: "RocketCustomEmojiHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: CustomEmojiMsg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+            rows: [
+              {
+                id: "m-rc-1",
+                chatId: rcChat.id,
+                author: "Alice",
+                mine: false,
+                kind: "text",
+                text: "Nice",
+                timestamp: 1_700_000_000_000,
+                emojiCounts: {
+                  ":tak:": 2,
+                  ":tak_alt:": 1,
+                  ":face_with_eye_bags:": 1,
+                },
+                raw: {
+                  reactions: {
+                    ":tak:": { usernames: ["alice", "bob"] },
+                    ":tak_alt:": { usernames: ["carol"] },
+                    ":face_with_eye_bags:": { usernames: ["dave"] },
+                  },
+                },
+              },
+            ],
+          }),
+        ),
+    });
+    const customEmojiCheck = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(CustomEmojiHost, {});
+      yield* TestHost.settle;
+      const pills = root
+        .all(Locator.attr("data-action", "reaction"))
+        .map((btn) => btn.attrs?.["aria-label"]);
+      const imgs = root
+        .all(Locator.tag("img"))
+        .filter((img) => img.attrs?.["class"] === "reaction-custom-emoji")
+        .map((img) => img.attrs?.["src"]);
+      return { pills, imgs };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    expect(customEmojiCheck.pills).toEqual([":tak: 2", ":tak_alt: 1", "🫩 1"]);
+    expect(customEmojiCheck.imgs).toEqual([
+      "/api/accounts/rc-acc/rocket-emoji?name=tak",
+      "/api/accounts/rc-acc/rocket-emoji?name=tak",
+      "/api/accounts/rc-acc/rocket-emoji?name=tak",
+      "/api/accounts/rc-acc/rocket-emoji?name=tak",
+    ]);
 
     const conv = new Conversation(() => {});
     conv.id = "tg:u:1";
@@ -1733,7 +1834,7 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(text).toContain("ai_mcp:show");
   });
 
-  it("distinguishes passive Rocket.Chat channel activity from important DMs, mentions, and participating threads", async () => {
+  it("distinguishes regular Rocket.Chat group/channel activity from important DMs and explicit mentions", async () => {
     const { isImportantUnread } = await import("./sidebar");
     const base = {
       id: "rc-1:r1",
@@ -1744,18 +1845,14 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       muted: false,
       archived: false,
     };
-    // Passive Private room alert (unread: 0, unreadMark: true) is NOT important
+    // Passive Private room alert and regular room unread are NOT important (gray subtle badge)
     expect(isImportantUnread({ ...base, type: "Private room", unread: 0, unreadMark: true })).toBe(
       false,
     );
-    // Direct message with unreadMark or unread IS important
-    expect(isImportantUnread({ ...base, type: "Direct message", unread: 0, unreadMark: true })).toBe(
-      true,
+    expect(isImportantUnread({ ...base, type: "Private room", unread: 4, unreadMark: true })).toBe(
+      false,
     );
-    // Private room with mentions or participating unread threads IS important
-    expect(
-      isImportantUnread({ ...base, type: "Private room", unread: 0, unreadMark: true, unreadMentions: 1 }),
-    ).toBe(true);
+    // Participating unread threads in a Private room ARE important (blue badge)
     expect(
       isImportantUnread({
         ...base,
@@ -1764,6 +1861,26 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
         unreadMark: true,
         unreadThreads: ["t1"],
       }),
+    ).toBe(true);
+    // Muted group mentions are NOT important
+    expect(
+      isImportantUnread({
+        ...base,
+        type: "Channel",
+        unread: 2,
+        userMentions: 0,
+        groupMentions: 2,
+        unreadMentions: 2,
+        muteGroupMentions: true,
+      }),
+    ).toBe(false);
+    // Direct message with unreadMark or unread IS important
+    expect(isImportantUnread({ ...base, type: "Direct message", unread: 0, unreadMark: true })).toBe(
+      true,
+    );
+    // Private room with explicit mention IS important
+    expect(
+      isImportantUnread({ ...base, type: "Private room", unread: 0, unreadMark: true, unreadMentions: 1 }),
     ).toBe(true);
     // Muted room is never important
     expect(isImportantUnread({ ...base, type: "Direct message", unread: 2, muted: true })).toBe(
@@ -2100,5 +2217,1269 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(result.figcaptions).toBe(1);
     expect(result.text).toContain("Сделай картинку");
     expect(result.text).not.toContain("photoСделай");
+  });
+
+  it("renders read-only composer banner and hides textarea when readOnly is true (unless editing)", async () => {
+    const { renderComposer } = await import("./conversation");
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const baseParams = {
+      draftKey: "tg:ch1",
+      text: "",
+      panel: "",
+      historyMessages: [],
+      hiddenKeyboard: "",
+      replying: "",
+      replyPreview: "",
+      editing: "",
+      emojiOpen: false,
+      emojiView: false,
+      stagedFiles: [],
+      recordMenu: false,
+      recordingActive: false,
+      mentionsView: false,
+      busy: false,
+      canRecord: true,
+    };
+    const Host = Html.component({
+      name: "ReadOnlyComposerHost",
+      props: Schema.Struct({ readOnly: Schema.Boolean, editing: Schema.String }),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          renderComposer(h, {
+            ...baseParams,
+            readOnly: h.props.readOnly,
+            editing: h.props.editing,
+          }),
+        ),
+    });
+
+    const ro = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, { readOnly: true, editing: "" });
+      yield* TestHost.settle;
+      return {
+        text: root.text(),
+        readonlyCount: root.all(Locator.attr("role", "status")).length,
+        textareaCount: root.all(Locator.attr("name", "message")).length,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(ro.readonlyCount).toBe(1);
+    expect(ro.textareaCount).toBe(0);
+    expect(ro.text).toContain("You cannot send messages in this chat");
+
+    const editingState = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, { readOnly: true, editing: "m1" });
+      yield* TestHost.settle;
+      return {
+        textareaCount: root.all(Locator.attr("name", "message")).length,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(editingState.textareaCount).toBe(1);
+  });
+
+  it("omits Reply and Reply in thread from messageMenu when chat.permissions.canSendMessages is false", async () => {
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const readOnlyChat: Chat = {
+      id: "tg:ch:1",
+      accountId: "tg",
+      source: "Telegram" as const,
+      name: "Announcements",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+      permissions: {
+        canSendMessages: false,
+        canSendMedia: false,
+        canSendStickers: false,
+        canSendGifs: false,
+        canPinMessages: false,
+        canEditMessages: false,
+        canDeleteMessages: false,
+        canDeleteForEveryone: false,
+        canDeleteChat: false,
+        canDeleteChannel: false,
+        canLeave: true,
+        canViewMembers: false,
+      },
+    };
+    const writableChat: Chat = {
+      ...readOnlyChat,
+      id: "tg:ch:2",
+      permissions: { ...readOnlyChat.permissions!, canSendMessages: true },
+    };
+    const msg = {
+      id: "m1",
+      chatId: readOnlyChat.id,
+      author: "Admin",
+      mine: false,
+      kind: "text",
+      text: "Release notes",
+      timestamp: 1_700_000_000_000,
+    };
+
+    const mountMenu = (chat: typeof readOnlyChat) => {
+      const Host = Html.component({
+        name: "MenuPermHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            ...renderTimeline(h, {
+              scope: "chat",
+              chat,
+              allChats: [chat],
+              activeMenuId: "m1",
+              rows: [msg],
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        return {
+          replyBtns: root.all(Locator.attr("data-action", "reply")).length,
+          threadBtns: root.all(Locator.attr("data-action", "thread")).length,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const blocked = await mountMenu(readOnlyChat);
+    expect(blocked.replyBtns).toBe(0);
+    expect(blocked.threadBtns).toBe(0);
+
+    const allowed = await mountMenu(writableChat);
+    expect(allowed.replyBtns).toBeGreaterThan(0);
+    expect(allowed.threadBtns).toBeGreaterThan(0);
+  });
+
+  it("renders inspector loading, error, and retry states for members, pinned/starred, and threads", async () => {
+    const { renderInspectorPanel } = await import("./inspector");
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const chat = {
+      id: "rc:a:r1",
+      accountId: "rc:a",
+      source: "Rocket.Chat" as const,
+      name: "General",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+
+    const renderPanel = (overrides: Record<string, unknown>) => {
+      const Host = Html.component({
+        name: "InspectorStateHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            renderInspectorPanel(h, {
+              panel: "members",
+              chat,
+              telegramDetailsTitle: "",
+              telegramDetailsView: false,
+              threadTypingStatus: "",
+              historyMessages: [],
+              memberNames: [],
+              collection: [],
+              loadingCollection: false,
+              threadCursor: null,
+              threadLoading: false,
+              collectionTimeline: [],
+              threadTimeline: [],
+              threadComposer: false,
+              ...(overrides as any),
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        return {
+          text: root.text(),
+          retryCollection: root.all(Locator.attr("data-action", "retry-collection")).length,
+          retryThreads: root.all(Locator.attr("data-action", "retry-threads")).length,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const membersLoading = await renderPanel({ panel: "members", loadingCollection: true });
+    expect(membersLoading.text).toContain("Loading members…");
+    expect(membersLoading.text).not.toContain("No members");
+
+    const membersError = await renderPanel({
+      panel: "members",
+      loadingCollection: false,
+      collectionError: "Failed to load members",
+    });
+    expect(membersError.text).toContain("Failed to load members");
+    expect(membersError.text).not.toContain("No members");
+    expect(membersError.retryCollection).toBe(1);
+
+    const pinnedLoading = await renderPanel({ panel: "pinned", loadingCollection: true });
+    expect(pinnedLoading.text).toContain("Loading messages…");
+    expect(pinnedLoading.text).not.toContain("No messages");
+
+    const starredError = await renderPanel({
+      panel: "starred",
+      loadingCollection: false,
+      collectionError: "Network timeout",
+    });
+    expect(starredError.text).toContain("Network timeout");
+    expect(starredError.text).not.toContain("No messages");
+    expect(starredError.retryCollection).toBe(1);
+
+    const threadsError = await renderPanel({
+      panel: "threads",
+      threadsLoading: false,
+      threadsList: [],
+      threadsError: "Could not fetch threads",
+    });
+    expect(threadsError.text).toContain("Could not fetch threads");
+    expect(threadsError.text).not.toContain("No threads in this room");
+    expect(threadsError.retryThreads).toBe(1);
+  });
+
+  it("revokes staged file preview object URLs individually and in bulk", async () => {
+    const { renderComposer, revokeAllFilePreviewUrls, revokeFilePreviewUrl } = await import(
+      "./conversation"
+    );
+    revokeAllFilePreviewUrls();
+    const created: string[] = [];
+    const revoked: string[] = [];
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = (() => {
+      const url = `blob:test-${created.length + 1}`;
+      created.push(url);
+      return url;
+    }) as typeof URL.createObjectURL;
+    URL.revokeObjectURL = ((url: string) => {
+      revoked.push(url);
+    }) as typeof URL.revokeObjectURL;
+
+    try {
+      const f1 = new File(["a"], "one.png", { type: "image/png" });
+      const f2 = new File(["b"], "two.png", { type: "image/png" });
+      const Msg = UiSchema.TaggedEnum({ Noop: {} });
+      const Host = Html.component({
+        name: "BlobRevokeHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            renderComposer(h, {
+              draftKey: "tg:1",
+              text: "",
+              panel: "",
+              historyMessages: [],
+              hiddenKeyboard: "",
+              replying: "",
+              replyPreview: "",
+              editing: "",
+              emojiOpen: false,
+              emojiView: false,
+              stagedFiles: [f1, f2],
+              recordMenu: false,
+              recordingActive: false,
+              mentionsView: false,
+              busy: false,
+              canRecord: false,
+            }),
+          ),
+      });
+
+      await Effect.gen(function* () {
+        yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+      expect(created).toEqual(["blob:test-1", "blob:test-2"]);
+
+      revokeFilePreviewUrl(f1);
+      expect(revoked).toEqual(["blob:test-1"]);
+
+      // Revoking same file again is a no-op
+      revokeFilePreviewUrl(f1);
+      expect(revoked).toEqual(["blob:test-1"]);
+
+      // Bulk revoke cleans remaining tracked URLs
+      revokeAllFilePreviewUrls();
+      expect(revoked).toEqual(["blob:test-1", "blob:test-2"]);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it("caches formatShortDate per calendar day and renders accurate date dividers across multiple days", async () => {
+    const { formatShortDate } = await import("./conversation");
+    const day1Morning = new Date(2026, 4, 10, 9, 15).getTime();
+    const day1Evening = new Date(2026, 4, 10, 21, 45).getTime();
+    const day2Morning = new Date(2026, 4, 11, 8, 0).getTime();
+
+    expect(formatShortDate(day1Morning)).toBe(formatShortDate(day1Evening));
+    expect(formatShortDate(day1Morning)).not.toBe(formatShortDate(day2Morning));
+
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const Host = Html.component({
+      name: "DateDividerHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            allChats: [],
+            activeMenuId: "",
+            rows: [
+              {
+                id: "d1a",
+                chatId: "tg:1",
+                author: "Alice",
+                mine: false,
+                kind: "text",
+                text: "Morning",
+                timestamp: day1Morning,
+              },
+              {
+                id: "d1b",
+                chatId: "tg:1",
+                author: "Alice",
+                mine: false,
+                kind: "text",
+                text: "Evening",
+                timestamp: day1Evening,
+              },
+              {
+                id: "d2a",
+                chatId: "tg:1",
+                author: "Bob",
+                mine: false,
+                kind: "text",
+                text: "Next day",
+                timestamp: day2Morning,
+              },
+            ],
+          }),
+        ),
+    });
+
+    const dividers = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const divs = root.all(Locator.tag("div")) as ReadonlyArray<{
+        attrs?: Record<string, string>;
+      }>;
+      return {
+        dateCount: divs.filter((el) => el.attrs?.class === "date").length,
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(dividers.dateCount).toBe(2);
+    expect(dividers.text).toContain(formatShortDate(day1Morning));
+    expect(dividers.text).toContain(formatShortDate(day2Morning));
+  });
+
+  it("renders GFM tables, task lists, h4 headings, Rocket.Chat ~strike~, angle links, and inline custom/unicode emojis", async () => {
+    const { rememberRocketCustomEmojis } = await import("../messages");
+    rememberRocketCustomEmojis("rc-md", [{ name: "tak", extension: "png" }]);
+    const rcChat: Chat = {
+      id: "rc-md:r1",
+      accountId: "rc-md",
+      source: "Rocket.Chat",
+      name: "Dev",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const mdText = [
+      "#### Параметры",
+      "| Куда отправляем | Параметр | `paramCode` |",
+      "| --- | :--- | ---: |",
+      "| Условия | Валюта номинала | `currencyDenomination` |",
+      "| Ограничения | Инструмент | `instrument` |",
+      "",
+      "- [x] Готово :tak: :face_with_eye_bags:",
+      "- [ ] ~устарело~ <https://example.com/docs|Документация> и `:tak:`",
+    ].join("\n");
+
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const Host = Html.component({
+      name: "RocketMarkdownHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+            rows: [
+              {
+                id: "md1",
+                chatId: rcChat.id,
+                author: "Alex",
+                mine: true,
+                kind: "text",
+                text: mdText,
+                timestamp: 1_700_000_000_000,
+              },
+            ],
+          }),
+        ),
+    });
+
+    const parsed = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      return {
+        tables: root.all(Locator.tag("table")).length,
+        headers: root.all(Locator.tag("th")).length,
+        cells: root.all(Locator.tag("td")).length,
+        codes: root.all(Locator.tag("code")).length,
+        dels: root.all(Locator.tag("del")).length,
+        links: root.all(Locator.tag("a")).map((a) => a.attrs?.["href"]),
+        customImgs: root
+          .all(Locator.tag("img"))
+          .filter((img) => img.attrs?.["class"] === "md-custom-emoji")
+          .map((img) => img.attrs?.["src"]),
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(parsed.tables).toBe(1);
+    expect(parsed.headers).toBe(3);
+    expect(parsed.cells).toBe(6);
+    expect(parsed.codes).toBe(4); // paramCode, currencyDenomination, instrument, :tak:
+    expect(parsed.dels).toBe(1);
+    expect(parsed.links).toEqual(["https://example.com/docs"]);
+    expect(parsed.customImgs).toEqual(["/api/accounts/rc-md/rocket-emoji?name=tak"]);
+    expect(parsed.text).toContain("🫩");
+    expect(parsed.text).toContain(":tak:"); // preserved inside inline code
+  });
+
+  it("strips Rocket.Chat phantom quote link prefix and renders quote avatar, author, time, and full text", async () => {
+    const rcChat: Chat = {
+      id: "rc-q:room1",
+      accountId: "rc-q",
+      source: "Rocket.Chat",
+      name: "Ops",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const Host = Html.component({
+      name: "RocketQuoteHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+            rows: [
+              {
+                id: "q1",
+                chatId: rcChat.id,
+                author: "Соловьев Артем",
+                mine: false,
+                kind: "text",
+                text: "[ ](https://chat.example.com/group/ops?msg=orig123) ",
+                timestamp: 1_700_000_060_000,
+                raw: {
+                  attachments: [
+                    {
+                      author_name: "Могутов Евгений",
+                      author_icon: "/avatar/mogutovev",
+                      message_link: "https://chat.example.com/group/ops?msg=orig123",
+                      ts: "2026-12-03T09:03:00.000Z",
+                      text: "Первая строка\nВторая строка\nТретья строка",
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+    });
+
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      return {
+        links: root.all(Locator.tag("a")).length,
+        quoteAvatars: root
+          .all(Locator.tag("img"))
+          .map((img) => img.attrs?.["src"])
+          .filter((src) => src?.includes("mogutovev")),
+        times: root.all(Locator.tag("time")).length,
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.links).toBe(0);
+    expect(res.quoteAvatars).toEqual(["/api/accounts/rc-q/rocket-avatar?u=mogutovev"]);
+    expect(res.times).toBeGreaterThanOrEqual(2); // hover time + quote time
+    expect(res.text).toContain("Могутов Евгений");
+    expect(res.text).toContain("Третья строка");
+  });
+
+  it("treats delivered Rocket.Chat messages without raw.unread as read (check-check) and raw.unread=true as sent (check)", async () => {
+    const rcChat: Chat = {
+      id: "rc-read:dm1",
+      accountId: "rc-read",
+      source: "Rocket.Chat",
+      name: "Denis",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const Host = Html.component({
+      name: "RocketReadReceiptHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+            rows: [
+              {
+                id: "m-read",
+                chatId: rcChat.id,
+                author: "You",
+                mine: true,
+                kind: "text",
+                text: "Already read",
+                timestamp: 1_700_000_000_000,
+                raw: { _id: "m-read" },
+              },
+              {
+                id: "m-unread",
+                chatId: rcChat.id,
+                author: "You",
+                mine: true,
+                kind: "text",
+                text: "Not read yet",
+                timestamp: 1_700_000_010_000,
+                raw: { _id: "m-unread", unread: true },
+              },
+            ],
+          }),
+        ),
+    });
+
+    const receipts = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      return {
+        readCount: root.all(Locator.attr("aria-label", "Read")).length,
+        sentCount: root.all(Locator.attr("aria-label", "Sent")).length,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(receipts.readCount).toBe(1);
+    expect(receipts.sentCount).toBe(1);
+  });
+
+  it("exposes Reply (quote) in both chat and thread scopes for Rocket.Chat, plus Reply in thread in chat scope", async () => {
+    const rcChat: Chat = {
+      id: "rc-reply:g1",
+      accountId: "rc-reply",
+      source: "Rocket.Chat",
+      name: "Ops",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const msg = {
+      id: "m1",
+      chatId: rcChat.id,
+      author: "Alice",
+      mine: false,
+      kind: "text",
+      text: "Заполните пж",
+      timestamp: 1_700_000_000_000,
+    };
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const Host = Html.component({
+      name: "RocketReplyActionsHost",
+      props: Schema.Struct({ scope: Schema.Literals(["chat", "thread"]) }),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: h.props.scope,
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "m1",
+            rows: [msg],
+          }),
+        ),
+    });
+
+    const chatActions = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, { scope: "chat" });
+      yield* TestHost.settle;
+      return {
+        replyButtons: root.all(Locator.attr("data-action", "reply")).length,
+        threadButtons: root.all(Locator.attr("data-action", "thread")).length,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    const threadActions = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, { scope: "thread" });
+      yield* TestHost.settle;
+      return {
+        replyButtons: root.all(Locator.attr("data-action", "reply")).length,
+        threadButtons: root.all(Locator.attr("data-action", "thread")).length,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(chatActions.replyButtons).toBe(2); // hover button + menu item
+    expect(chatActions.threadButtons).toBe(2); // hover button + menu item
+    expect(threadActions.replyButtons).toBe(2); // hover button + menu item inside thread too!
+    expect(threadActions.threadButtons).toBe(0);
+  });
+
+  it("keeps sidebar and timeline read receipts strictly in sync even when snapshot lastMessage lags behind timeline head or uploads", async () => {
+    const {
+      isNewerMessageRef,
+      isOutgoingMessageRead,
+      reconcileChatWithTimelineHead,
+    } = await import("../messages");
+    const { renderSidebar } = await import("./sidebar");
+
+    // Stale snapshot chat: summary already updated to photo caption, but lastMessage.id still points
+    // to previous already-read message 1330344 (<= readOutboxMaxId 1330344).
+    const staleChat: Chat = {
+      id: "tg-1:u:42",
+      accountId: "tg-1",
+      source: "Telegram",
+      name: "Daria Belik",
+      type: "Direct message",
+      summary: "но выбранная архитектура помогает",
+      unread: 0,
+      readOutboxMaxId: 1330344,
+      muted: false,
+      archived: false,
+      timestamp: 1796550074500,
+      lastMessage: {
+        id: "1330344",
+        mine: true,
+        timestamp: 1796549975000,
+      },
+    };
+    const timelineHead = {
+      id: "1330345",
+      chatId: staleChat.id,
+      author: "You",
+      mine: true,
+      kind: "image",
+      text: "но выбранная архитектура помогает",
+      timestamp: 1796550074000,
+    };
+
+    // Numeric Telegram ID comparison beats 1-second timestamp ties / millisecond drift
+    expect(isNewerMessageRef(timelineHead, staleChat.lastMessage)).toBe(true);
+    expect(isNewerMessageRef({ id: "1330345", timestamp: 1796550074000 }, { id: "1330344", timestamp: 1796550074000 })).toBe(true);
+    // Pending synthetic IDs can NEVER show as Read
+    expect(isOutgoingMessageRead({ id: "upload:123", delivery: "sending" }, staleChat)).toBe(false);
+    expect(isOutgoingMessageRead({ id: "outbox:abc" }, staleChat)).toBe(false);
+
+    const reconciled = reconcileChatWithTimelineHead(staleChat, timelineHead);
+    expect(reconciled.lastMessage?.id).toBe("1330345");
+    // Single source of truth: both sidebar and timeline evaluate Sent (false), NOT Read (true)
+    expect(isOutgoingMessageRead(timelineHead, reconciled)).toBe(false);
+    expect(isOutgoingMessageRead(reconciled.lastMessage!, reconciled)).toBe(false);
+
+    // Mount both sidebar and timeline side-by-side and assert exact receipt parity
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const PairHost = Html.component({
+      name: "ReadReceiptParityHost",
+      props: Schema.Struct({ readOutboxMaxId: Schema.Number }),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) => {
+        const chat = reconcileChatWithTimelineHead(
+          { ...staleChat, readOutboxMaxId: h.props.readOutboxMaxId },
+          timelineHead,
+        );
+        return h.div.children(
+          renderSidebar(h, {
+            chats: [chat],
+            accounts: [],
+            availableFolders: [],
+            selectedChat: chat,
+            activeChatId: chat.id,
+            accountFilter: "",
+            folderFilter: "",
+            archiveView: false,
+            query: "",
+            initialized: true,
+            pendingPreviews: new Map(),
+            windowRange: { start: 0, end: 1, before: 0, after: 0 },
+            topicsEnabled: false,
+            topicsView: false,
+            searchOpen: false,
+            searchPanelView: false,
+          }),
+          h.div.class("timeline").children(
+            ...renderTimeline(h, {
+              scope: "chat",
+              chat,
+              allChats: [chat],
+              activeMenuId: "",
+              rows: [timelineHead],
+            }),
+          ),
+        );
+      },
+    });
+
+    const readReceipts = (root: { all: (loc: any) => readonly unknown[] }) => {
+      const spans = root.all(Locator.tag("span")) as Array<{ attrs?: Record<string, string> }>;
+      const sidebar = spans.find((s) => (s.attrs?.class || "").includes("room-receipt"));
+      const timeline = spans.find((s) => (s.attrs?.class || "").includes("read-ticks"));
+      return {
+        sidebarReceipt: sidebar?.attrs?.["aria-label"],
+        timelineReceipt: timeline?.attrs?.["aria-label"],
+      };
+    };
+
+    const beforeRead = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(PairHost, { readOutboxMaxId: 1330344 });
+      yield* TestHost.settle;
+      return readReceipts(root);
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(beforeRead).toEqual({ sidebarReceipt: "Sent", timelineReceipt: "Sent" });
+
+    const afterRead = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(PairHost, { readOutboxMaxId: 1330345 });
+      yield* TestHost.settle;
+      return readReceipts(root);
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(afterRead).toEqual({ sidebarReceipt: "Read", timelineReceipt: "Read" });
+  });
+
+  it("invariant: entering a chat never changes its sidebar preview for any Telegram or Rocket.Chat message type", async () => {
+    const { formatMessagePreview } = await import("../../shared/message-preview.mjs");
+    const { messagePreview, reconcileChatWithTimelineHead } = await import("../messages");
+    const { rocketMessage } = await import("../../server/rocket-provider.mjs");
+
+    const telegramSamples: Array<{ label: string; msg: any; expected: string }> = [
+      {
+        label: "photo with synthetic filename",
+        msg: {
+          id: "3347",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "photo",
+          fileName: "photo-5235771382908526479.jpg",
+          media: { kind: "photo", name: "photo-5235771382908526479.jpg", mimeType: "image/jpeg" },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Photo",
+      },
+      {
+        label: "video with duration and synthetic filename",
+        msg: {
+          id: "3346",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "video",
+          fileName: "-1392131971045039866.mp4",
+          media: { kind: "video", name: "-1392131971045039866.mp4", duration: 65 },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Video · 1:05",
+      },
+      {
+        label: "video with caption",
+        msg: {
+          id: "3348",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "В мире близоруких всё — кошки",
+          kind: "video",
+          fileName: "-1392131971045039866.mp4",
+          media: { kind: "video", name: "-1392131971045039866.mp4", duration: 65 },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "В мире близоруких всё — кошки",
+      },
+      {
+        label: "round video message",
+        msg: {
+          id: "3349",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "round-video",
+          fileName: "round.mp4",
+          media: { kind: "round-video", duration: 12 },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Video message · 0:12",
+      },
+      {
+        label: "voice message",
+        msg: {
+          id: "3350",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "voice",
+          fileName: "voice.ogg",
+          media: { kind: "voice", duration: 9 },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Voice message · 0:09",
+      },
+      {
+        label: "animation GIF",
+        msg: {
+          id: "3351",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "animation",
+          fileName: "anim.mp4",
+          media: { kind: "animation", name: "anim.mp4" },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "GIF",
+      },
+      {
+        label: "sticker",
+        msg: {
+          id: "3352",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "sticker",
+          fileName: "sticker.webp",
+          media: { kind: "sticker", name: "sticker.webp" },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Sticker",
+      },
+      {
+        label: "document file",
+        msg: {
+          id: "3353",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "file",
+          fileName: "report.pdf",
+          media: { kind: "file", name: "report.pdf" },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "report.pdf",
+      },
+      {
+        label: "poll",
+        msg: {
+          id: "3354",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "poll",
+          poll: { question: "Lunch?", quiz: false, options: [] },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Poll: Lunch?",
+      },
+      {
+        label: "story",
+        msg: {
+          id: "3355",
+          chatId: "tg-1:c:3895509677",
+          author: "Gray",
+          text: "",
+          kind: "story",
+          story: { authorName: "Daria" },
+          timestamp: 1_765_000_000_000,
+          mine: false,
+        },
+        expected: "Story · Daria",
+      },
+    ];
+
+    for (const { label, msg, expected } of telegramSamples) {
+      const serverSummary = formatMessagePreview(msg);
+      expect(serverSummary, label).toBe(expected);
+      expect(messagePreview(msg), label).toBe(expected);
+
+      const chatBeforeOpen: Chat = {
+        id: msg.chatId,
+        accountId: "tg-1",
+        source: "Telegram",
+        name: "Memes veterans",
+        type: "Group",
+        summary: serverSummary,
+        unread: 0,
+        muted: true,
+        archived: false,
+        timestamp: msg.timestamp,
+        lastMessage: { id: msg.id, mine: msg.mine, timestamp: msg.timestamp },
+      };
+      const chatAfterOpen = reconcileChatWithTimelineHead(chatBeforeOpen, msg);
+      expect(chatAfterOpen.summary, `entering chat changed summary for ${label}`).toBe(
+        chatBeforeOpen.summary,
+      );
+    }
+
+    // Rocket.Chat photo upload & quoted reply: server rocketMessage + formatMessagePreview must match timeline head!
+    const rcPhotoRaw = {
+      _id: "rc-p1",
+      rid: "room-1",
+      msg: "",
+      ts: new Date(1_765_000_000_000).toISOString(),
+      u: { _id: "u2", username: "alice", name: "Alice" },
+      file: { _id: "f1", name: "screenshot-123.png", type: "image/png" },
+      attachments: [
+        { title: "screenshot-123.png", title_link: "/file-upload/f1/screenshot-123.png", image_url: "/file-upload/f1/screenshot-123.png" },
+      ],
+    };
+    const rcPhotoMsg = { ...rocketMessage(rcPhotoRaw, "u1", "rc-1"), chatId: "rc-1:room-1" };
+    const rcPhotoSummary = formatMessagePreview(rcPhotoMsg);
+    expect(rcPhotoSummary).toBe("Photo");
+    const rcChatBefore: Chat = {
+      id: "rc-1:room-1",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "general",
+      type: "Channel",
+      summary: rcPhotoSummary,
+      unread: 0,
+      muted: false,
+      archived: false,
+      timestamp: rcPhotoMsg.timestamp,
+      lastMessage: { id: rcPhotoMsg.id, mine: false, timestamp: rcPhotoMsg.timestamp },
+    };
+    expect(reconcileChatWithTimelineHead(rcChatBefore, rcPhotoMsg as any).summary).toBe(
+      rcChatBefore.summary,
+    );
+  });
+
+  it("renderComposer shows clear Replace media controls when editing a Telegram media message", async () => {
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const replacement = new File([new Uint8Array([137, 80, 78, 71])], "fixed.png", {
+      type: "image/png",
+    });
+    const mountComposer = (stagedFiles: File[], text: string) => {
+      const Host = Html.component({
+        name: "EditMediaComposerHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            renderComposer(h, {
+              draftKey: '["tg:u:1","","m-photo"]',
+              text,
+              panel: "",
+              historyMessages: [],
+              hiddenKeyboard: "",
+              replying: "",
+              replyPreview: "",
+              editing: "m-photo",
+              editingMedia: {
+                kind: "photo",
+                name: "old.jpg",
+                thumbUrl: "/api/chats/tg%3Au%3A1/messages/m-photo/attachment?v=1",
+                replaceable: true,
+              },
+              emojiOpen: false,
+              emojiView: false,
+              stagedFiles,
+              stagedFileModes: new Map(stagedFiles.map((f) => [f, "media" as const])),
+              supportsMediaToggle: true,
+              recordMenu: false,
+              recordingActive: false,
+              mentionsView: false,
+              busy: false,
+              canRecord: false,
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        const thumb = root.all(Locator.tag("img")).find((n) => n.attrs?.class === "edit-media-thumb");
+        const fileInput = root.all(Locator.attr("name", "attachment"))[0];
+        const submitBtn = root.all(Locator.attr("type", "submit"))[0];
+        return {
+          text: root.text(),
+          replaceBtns: root.all(Locator.attr("data-action", "replace-edit-media")).length,
+          addBtns: root.all(Locator.attr("data-action", "attach")).length,
+          thumbSrc: thumb?.attrs?.src,
+          fileInputMultiple: fileInput?.attrs?.multiple,
+          submitDisabled: submitBtn?.attrs?.disabled,
+          cropBtns: root.all(Locator.attr("data-action", "edit-image")).length,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const beforeStage = await mountComposer([], "");
+    expect(beforeStage.text).toContain("Edit photo");
+    expect(beforeStage.text).toContain("Replace media");
+    expect(beforeStage.replaceBtns).toBe(2); // inline banner button + paperclip button
+    expect(beforeStage.thumbSrc).toBe("/api/chats/tg%3Au%3A1/messages/m-photo/attachment?v=1");
+    expect(beforeStage.fileInputMultiple).toBeUndefined();
+    expect(beforeStage.submitDisabled).toBeUndefined(); // empty caption allowed on media edit
+
+    const afterStage = await mountComposer([replacement], "");
+    expect(afterStage.text).toContain("Replacing photo");
+    expect(afterStage.text).toContain("Change media");
+    expect(afterStage.addBtns).toBe(0); // + Add hidden during single-media edit
+    expect(afterStage.cropBtns).toBeGreaterThan(0); // Image Editor available on replacement photo
+    expect(afterStage.submitDisabled).toBeUndefined();
+  });
+
+  it("preserves cache-busting ?v= query param when deriving Telegram video poster URLs", async () => {
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const tgChat: Chat = {
+      id: "tg:u:1",
+      accountId: "tg",
+      source: "Telegram",
+      name: "Alice",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const editedVideo: Message = {
+      id: "m-vid",
+      chatId: tgChat.id,
+      author: "You",
+      mine: true,
+      kind: "video",
+      text: "updated clip",
+      timestamp: 1_765_000_000_000,
+      editedAt: 1_765_000_050_000,
+      attachment: "/api/chats/tg%3Au%3A1/messages/m-vid/attachment?v=1765000050-clip2",
+      media: { kind: "video", name: "clip2.mp4", mimeType: "video/mp4", width: 640, height: 360, duration: 12 },
+    };
+    const Host = Html.component({
+      name: "EditedVideoTimelineHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Msg,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            scope: "chat",
+            chat: tgChat,
+            allChats: [tgChat],
+            activeMenuId: "",
+            rows: [editedVideo],
+          }),
+        ),
+    });
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const vid = root.all(Locator.tag("video"))[0];
+      return {
+        src: vid?.attrs?.src,
+        poster: vid?.attrs?.poster,
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.src).toContain("?v=1765000050-clip2");
+    expect(res.poster).toContain("?v=1765000050-clip2&fileId=thumb");
+    expect(res.poster).not.toContain("?fileId=thumb");
+  });
+
+  it("chatShareLink and Chat Details expose copyable user/bot links and keep Notifications in one cohesive card", async () => {
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const botChat: Chat = {
+      id: "tg-1:u:8214003197",
+      accountId: "tg-1",
+      source: "Telegram",
+      name: "ShadowNET VPN",
+      type: "Bot",
+      username: "ShadowNetVpnBot",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const dmNoUsername: Chat = {
+      ...botChat,
+      id: "tg-1:u:415663321",
+      name: "Private User",
+      type: "Direct message",
+      username: undefined,
+    };
+    const privateGroup: Chat = {
+      ...botChat,
+      id: "tg-1:c:999",
+      name: "Private Group",
+      type: "Group",
+      username: undefined,
+    };
+
+    expect(chatShareLink(botChat)).toEqual({
+      url: "https://t.me/ShadowNetVpnBot",
+      label: "@ShadowNetVpnBot",
+      handle: "ShadowNetVpnBot",
+    });
+    expect(chatShareLink(dmNoUsername)).toEqual({
+      url: "tg://user?id=415663321",
+      label: "tg://user?id=415663321",
+    });
+    expect(chatShareLink(privateGroup)).toBeUndefined();
+
+    const mountInspector = (copiedChatLinkId: string) => {
+      const Host = Html.component({
+        name: "InspectorDetailsHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            renderInspectorPanel(h, {
+              panel: "details",
+              chat: botChat,
+              copiedChatLinkId,
+              chatNotificationsSummary: "Inherit",
+              chatNotificationsView: ChatNotificationsCard(h, {
+                key: "notif",
+                props: {
+                  muted: false,
+                  muteUntil: null,
+                  mode: "",
+                  previews: "",
+                  advancedChatId: botChat.id,
+                  advancedSummary: "Inherit",
+                },
+              }),
+              telegramDetailsTitle: "",
+              telegramDetailsView: false,
+              threadTypingStatus: "",
+              historyMessages: [],
+              memberNames: [],
+              collection: [],
+              loadingCollection: false,
+              threadCursor: null,
+              threadLoading: false,
+              collectionTimeline: [],
+              threadTimeline: [],
+              threadComposer: false,
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        return {
+          text: root.text(),
+          copyBtns: root.all(Locator.attr("data-action", "copy-chat-link")).length,
+          advancedBtns: root.all(Locator.attr("data-action", "open-chat-notifications")).length,
+          legacyOverlapCards: root
+            .all(Locator.tag("div"))
+            .filter((n) => (n.attrs?.class ?? "").includes("notif-advanced-link-card")).length,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const idle = await mountInspector("");
+    expect(idle.copyBtns).toBe(2); // header @username pill + Actions row
+    expect(idle.text).toContain("@ShadowNetVpnBot");
+    expect(idle.text).toContain("Copy link");
+    expect(idle.text).toContain("Exceptions, schedule & AI");
+    expect(idle.advancedBtns).toBe(1);
+    expect(idle.legacyOverlapCards).toBe(0);
+
+    const copied = await mountInspector(botChat.id);
+    expect(copied.text).toContain("Link copied");
   });
 });

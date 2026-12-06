@@ -115,6 +115,8 @@ export const StreamChangePayload = Schema.Struct({
   chatId: Schema.optionalKey(Schema.String),
   accountId: Schema.optionalKey(Schema.String),
   requestId: Schema.optionalKey(Schema.String),
+  action: Schema.optionalKey(Schema.String),
+  pendingCount: Schema.optionalKey(Schema.Number),
   message: Schema.optionalKey(Schema.Unknown),
   isUpdate: Schema.optionalKey(Schema.Boolean),
   threadRelevant: Schema.optionalKey(Schema.Boolean),
@@ -122,6 +124,9 @@ export const StreamChangePayload = Schema.Struct({
   name: Schema.optionalKey(Schema.String),
   activities: Schema.optionalKey(Schema.Array(Schema.String)),
   threadId: Schema.optionalKey(Schema.String),
+  uploadId: Schema.optionalKey(Schema.String),
+  progress: Schema.optionalKey(Schema.Number),
+  stage: Schema.optionalKey(Schema.String),
 });
 export type StreamChange = typeof StreamChangePayload.Type;
 

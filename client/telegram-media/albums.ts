@@ -1,11 +1,20 @@
 import type { Message } from "../types";
 import { button, icon, tool } from "../ui/controls";
-import { safeLink } from "../ui/safe-link";
+import { resolveVideoUrl, safeLink } from "../ui/safe-link";
 
 const movie = (m: Message) =>
-  m.kind === "video" || m.kind === "animation" || m.media?.mimeType?.startsWith("video/");
+  m.kind === "video" ||
+  m.kind === "animation" ||
+  m.media?.mimeType?.startsWith("video/") ||
+  m.story?.media?.kind === "video" ||
+  m.story?.media?.kind === "animation" ||
+  Boolean(m.story?.media?.mimeType?.startsWith("video/"));
 const photo = (m: Message) =>
-  m.kind === "photo" || m.kind === "image" || m.media?.mimeType?.startsWith("image/");
+  m.kind === "photo" ||
+  m.kind === "image" ||
+  m.media?.mimeType?.startsWith("image/") ||
+  m.story?.media?.kind === "photo" ||
+  Boolean(m.story?.media?.mimeType?.startsWith("image/"));
 export const viewable = (m: Message) =>
   !!safeLink(m.attachment) &&
   Boolean(movie(m) || photo(m) || (m.kind === "sticker" && !/\.tgs$/i.test(m.fileName || "")));
@@ -83,7 +92,19 @@ export function albumGrid(h: any, album: Message[]) {
                 : [
                     movie(m)
                       ? h.video
-                          .attr("src", src)
+                          .attr("src", resolveVideoUrl(src))
+                          .attr(
+                            "poster",
+                            src && !/[?&]fileId=/.test(src) && m.chatId.startsWith("tg")
+                              ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
+                              : undefined,
+                          )
+                          .attr(
+                            "data-duration",
+                            typeof m.media?.duration === "number" && m.media.duration > 0
+                              ? String(m.media.duration)
+                              : undefined,
+                          )
                           .attr("preload", "metadata")
                           .attr("muted", "")
                           .attr("playsinline", "")
@@ -139,13 +160,34 @@ export function mediaViewer(h: any, current: Message, items: Message[]) {
           index > 0 &&
             tool(h, "chevron-left", "Previous image", "step-image", "-1", "gallery-prev"),
           movie(current)
-            ? h.video
-                .key(current.id)
-                .attr("src", src)
-                .attr("controls", "")
-                .attr("playsinline", "")
-                .attr("preload", "metadata")
-                .attr("aria-label", name)
+            ? (() => {
+                const isVideoSticker = current.kind === "sticker";
+                const isGif = current.kind === "animation";
+                const autoMuted = isVideoSticker || isGif;
+                const poster =
+                  !isVideoSticker && src && !/[?&]fileId=/.test(src) && current.chatId.startsWith("tg")
+                    ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
+                    : undefined;
+                return h.video
+                  .key(current.id)
+                  .class(isVideoSticker ? "video-sticker" : undefined)
+                  .attr("src", resolveVideoUrl(src))
+                  .attr("poster", poster)
+                  .attr(
+                    "data-duration",
+                    typeof current.media?.duration === "number" && current.media.duration > 0
+                      ? String(current.media.duration)
+                      : undefined,
+                  )
+                  .attr("controls", isVideoSticker ? undefined : "")
+                  .attr("autoplay", "")
+                  .attr("loop", autoMuted ? "" : undefined)
+                  .attr("muted", autoMuted ? "" : undefined)
+                  .attr("data-auto-muted", autoMuted ? "1" : undefined)
+                  .attr("playsinline", "")
+                  .attr("preload", "auto")
+                  .attr("aria-label", name);
+              })()
             : h.img.key(current.id).attr("src", src).attr("alt", name),
           index + 1 < items.length &&
             tool(h, "chevron-right", "Next image", "step-image", "1", "gallery-next"),

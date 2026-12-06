@@ -3,6 +3,10 @@ type UnreadChat = {
   type?: string;
   unread?: number;
   unreadMark?: boolean;
+  unreadMentions?: number;
+  userMentions?: number;
+  groupMentions?: number;
+  muteGroupMentions?: boolean;
   unreadThreads?: readonly string[];
   muted?: boolean;
   archived?: boolean;
@@ -57,6 +61,17 @@ export function createTabIndicator(link: HTMLLinkElement | null, baseSvg: string
       const base = Math.max(0, Math.trunc(chat.unread || 0));
       if (chat.source === "Telegram") {
         telegram += base;
+      } else if (chat.type && chat.type !== "Direct message") {
+        const direct =
+          chat.userMentions !== undefined
+            ? Math.max(0, Math.trunc(chat.userMentions))
+            : Math.max(0, Math.trunc(chat.unreadMentions ?? 0));
+        const group =
+          !chat.muteGroupMentions && chat.groupMentions
+            ? Math.max(0, Math.trunc(chat.groupMentions))
+            : 0;
+        const threads = chat.unreadThreads?.length ?? 0;
+        rocket += direct + group + threads;
       } else {
         const threads = chat.unreadThreads?.length ?? 0;
         const dmFallback = chat.type === "Direct message" && !base && !threads && chat.unreadMark ? 1 : 0;

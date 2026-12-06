@@ -1,7 +1,7 @@
 import { UiSchema, type View } from "@effect/ui";
 import { Html } from "@effect/ui/html";
 import { Schema } from "effect";
-import { brand, initials, telegramAvatar } from "../messages";
+import { brand, initials, isOutgoingMessageRead, telegramAvatar } from "../messages";
 import { button, icon, tool, type ViewHelper } from "../ui/controls";
 import { contains } from "../ui/folder-dialog";
 import { resizeHandle } from "../ui/pane-sizing";
@@ -21,7 +21,75 @@ const SearchHitSchema = Schema.Struct({
   heading: Schema.String,
   dateLabel: Schema.String,
   text: Schema.String,
+  avatar: Schema.optional(Schema.String),
+  tone: Schema.optional(Schema.Number),
 });
+
+function nameTone(name: string): number {
+  return Array.from(name || "?").reduce((n, v) => n + v.charCodeAt(0), 0) % 4;
+}
+
+export function buildHighlightedSnippet(
+  rawText: string,
+  rawQuery: string,
+): Array<{ text: string; match: boolean }> {
+  const text = rawText.replace(/\s+/g, " ").trim();
+  if (!text) return [];
+  const query = rawQuery.trim();
+  if (!query) return [{ text, match: false }];
+
+  const lower = text.toLowerCase();
+  const phrase = query.toLowerCase();
+  let needles: string[] = [];
+  if (lower.includes(phrase)) {
+    needles = [phrase];
+  } else {
+    const tokens = Array.from(
+      new Set(
+        phrase
+          .split(/\s+/)
+          .filter((t) => t.length >= 2)
+          .sort((a, b) => b.length - a.length),
+      ),
+    );
+    needles = tokens.filter((t) => lower.includes(t));
+  }
+  if (!needles.length) return [{ text, match: false }];
+
+  // Center the preview window around the first match when it sits deep inside a long message
+  let firstIdx = text.length;
+  for (const n of needles) {
+    const idx = lower.indexOf(n);
+    if (idx >= 0 && idx < firstIdx) firstIdx = idx;
+  }
+
+  let windowed = text;
+  if (firstIdx > 36) {
+    let start = Math.max(0, firstIdx - 24);
+    const space = text.indexOf(" ", start);
+    if (space > start && space < firstIdx - 4) start = space + 1;
+    windowed = "…" + text.slice(start);
+  }
+
+  const escaped = needles.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  const segments: Array<{ text: string; match: boolean }> = [];
+  let lastIndex = 0;
+  for (const m of windowed.matchAll(re)) {
+    const idx = m.index ?? 0;
+    if (idx > lastIndex) {
+      segments.push({ text: windowed.slice(lastIndex, idx), match: false });
+    }
+    if (m[0]) {
+      segments.push({ text: m[0], match: true });
+    }
+    lastIndex = idx + m[0].length;
+  }
+  if (lastIndex < windowed.length) {
+    segments.push({ text: windowed.slice(lastIndex), match: false });
+  }
+  return segments.length ? segments : [{ text: windowed, match: false }];
+}
 
 const SearchMsg = UiSchema.TaggedEnum({
   Close: {},
@@ -80,6 +148,22 @@ export const WorkspaceSearchPanel = Html.component({
     }),
   view: (h) => {
     const p = h.props;
+    const hasActiveFilters = Boolean(
+      p.filters.accountId ||
+        p.filters.kind ||
+        p.filters.minDate ||
+        p.filters.maxDate ||
+        p.filters.fromPeerId,
+    );
+    const resultCountLabel = p.busy
+      ? p.hits.length
+        ? `${p.hits.length} loaded…`
+        : "Searching…"
+      : p.hits.length
+        ? `${p.hits.length}${p.hasCursor ? "+" : ""} ${p.hits.length === 1 && !p.hasCursor ? "result" : "results"}`
+        : p.term.trim() || hasActiveFilters
+          ? "No results"
+          : "";
     return h.section.class("workspace-search").children(
       h.form
         .attr("data-form", "search")
@@ -89,7 +173,7 @@ export const WorkspaceSearchPanel = Html.component({
           h.header.children(
             h.button
               .attr("type", "button")
-              .class("tool ")
+              .class("tool")
               .attr("data-action", "close-search")
               .attr("data-eui-action", "1")
               .attr("aria-label", "Back to chats")
@@ -105,29 +189,48 @@ export const WorkspaceSearchPanel = Html.component({
                 .attr("placeholder", p.global ? "Search all chats" : "Search this chat")
                 .value(p.term)
                 .on("input", ({ value }) => SearchMsg.UpdateTerm({ term: value })),
+              p.term.length > 0 &&
+                h.button
+                  .attr("type", "button")
+                  .class("search-clear")
+                  .attr("data-action", "search-clear")
+                  .attr("data-eui-action", "1")
+                  .attr("aria-label", "Clear search")
+                  .attr("title", "Clear search")
+                  .on("click", SearchMsg.UpdateTerm({ term: "" }))
+                  .children(icon(h, "x")),
             ),
             h.button
               .attr("type", "button")
-              .class("tool ")
+              .class("tool")
               .attr("data-action", "search-filters")
               .attr("data-eui-action", "1")
+              .attr("data-active", String(p.filtersOpen || hasActiveFilters))
               .attr("aria-label", "Search filters")
               .attr("title", "Search filters")
               .attr("aria-expanded", String(p.filtersOpen))
               .on("click", SearchMsg.ToggleFilters())
               .children(icon(h, "sliders-horizontal")),
           ),
+          h.div.class("search-meta").children(
+            h.button
+              .attr("type", "button")
+              .class("search-scope-pill" + (p.global ? " is-global" : ""))
+              .attr("data-action", "search-scope")
+              .attr("data-eui-action", "1")
+              .attr("title", p.global ? "Switch to current chat" : "Switch to all chats")
+              .on("click", SearchMsg.ToggleScope())
+              .children(
+                icon(h, p.global ? "messages-square" : "message-circle"),
+                h.span.children(p.global ? "All chats" : p.chatName || "This chat"),
+              ),
+            resultCountLabel && h.span.class("search-count").children(resultCountLabel),
+          ),
           p.filtersOpen &&
             h.div.class("search-filters").children(
-              h.button
-                .attr("type", "button")
-                .attr("data-action", "search-scope")
-                .attr("data-eui-action", "1")
-                .on("click", SearchMsg.ToggleScope())
-                .children(p.global ? "All chats" : p.chatName || "This chat"),
               p.global &&
                 h.label.children(
-                  "Account",
+                  h.span.children("Account"),
                   h.select
                     .attr("name", "accountId")
                     .value(p.filters.accountId)
@@ -141,14 +244,14 @@ export const WorkspaceSearchPanel = Html.component({
                     ),
                 ),
               h.label.children(
-                "Type",
+                h.span.children("Type"),
                 h.select
                   .attr("name", "kind")
                   .value(p.filters.kind)
                   .on("change", ({ value }) => SearchMsg.UpdateFilter({ key: "kind", value }))
                   .children(
                     ...["", "photos", "videos", "files", "audio", "links", "voice", "gifs"].map(
-                      (k) => h.option.attr("value", k).children(k || "All types"),
+                      (k) => h.option.attr("value", k).children(k ? k[0]!.toUpperCase() + k.slice(1) : "All types"),
                     ),
                   ),
               ),
@@ -159,7 +262,7 @@ export const WorkspaceSearchPanel = Html.component({
                 ] as const
               ).map(([key, label]) =>
                 h.label.children(
-                  label,
+                  h.span.children(label),
                   h.input
                     .attr("type", "date")
                     .attr("name", key)
@@ -170,7 +273,7 @@ export const WorkspaceSearchPanel = Html.component({
               p.isTelegram &&
                 !p.global &&
                 h.label.children(
-                  "Sender",
+                  h.span.children("Sender"),
                   h.select
                     .attr("name", "fromPeerId")
                     .value(p.filters.fromPeerId)
@@ -185,33 +288,48 @@ export const WorkspaceSearchPanel = Html.component({
             ),
         ),
       h.div.class("search-hits").children(
-        p.busy && h.p.children("Searching…"),
-        p.warnings && h.p.attr("role", "status").children(p.warnings),
-        p.hasCursor &&
-          h.button
+        p.warnings && h.p.class("search-warning").attr("role", "status").children(p.warnings),
+        p.busy && !p.hits.length && h.p.class("search-empty").children("Searching…"),
+        !p.busy && p.term && !p.hits.length && h.p.class("search-empty").children("No matching messages"),
+        ...p.hits.map((hit) => {
+          const avatarImg = telegramAvatar(h, hit.avatar);
+          const tone = hit.tone ?? nameTone(hit.heading);
+          const segments = buildHighlightedSnippet(hit.text, p.term);
+          return h.button
             .attr("type", "button")
-            .attr("data-action", "search-more")
-            .attr("data-eui-action", "1")
-            .on("click", SearchMsg.LoadMore())
-            .children("More results"),
-        !p.busy && p.term && !p.hits.length && h.p.children("No matching messages"),
-        ...p.hits.map((hit) =>
-          h.button
-            .attr("type", "button")
+            .class("search-hit")
             .attr("data-action", "search-result")
             .attr("data-value", JSON.stringify([hit.chatId, hit.messageId]))
             .attr("data-eui-action", "1")
             .on("click", SearchMsg.SelectResult({ chatId: hit.chatId, messageId: hit.messageId }))
             .children(
               h.span
-                .class("hit-copy")
-                .children(
-                  h.strong.children(hit.heading),
-                  h.time.children(hit.dateLabel),
-                  h.span.children(hit.text),
-                ),
-            ),
-        ),
+                .class("hit-avatar tone" + tone)
+                .attr("aria-hidden", "true")
+                .children(avatarImg || initials(hit.heading) || "?"),
+              h.span.class("hit-copy").children(
+                h.span
+                  .class("hit-head")
+                  .children(h.strong.children(hit.heading), h.time.children(hit.dateLabel)),
+                h.span
+                  .class("hit-snippet")
+                  .children(
+                    ...segments.map((seg) =>
+                      seg.match ? h.mark.class("search-match").children(seg.text) : seg.text,
+                    ),
+                  ),
+              ),
+            );
+        }),
+        p.hasCursor &&
+          h.button
+            .attr("type", "button")
+            .class("search-more-btn")
+            .attr("data-action", "search-more")
+            .attr("data-eui-action", "1")
+            .attr("disabled", p.busy ? "true" : undefined)
+            .on("click", SearchMsg.LoadMore())
+            .children(p.busy ? "Loading…" : "More results"),
       ),
     );
   },
@@ -234,35 +352,24 @@ export function isChatUnread(c: Chat) {
 /**
  * Important unread (warrants a prominent blue counter on the account switcher):
  * - Rocket.Chat Direct messages: any unread or unreadMark or unreadThreads (unless muted)
- * - Rocket.Chat Channels / Private rooms: ONLY explicit unread/mentions/participating threads
- *   (NOT passive `unreadMark` with `unread === 0`, which Rocket.Chat treats as low-priority activity)
+ * - Rocket.Chat Channels / Private rooms: ONLY explicit mentions (@user, or @all/@here when not muted)
+ *   or unread participating threads (`unreadThreads`)
+ *   (regular room messages and passive unreadMark use the subtle gray badge)
  * - Telegram: any unmuted unread chat
  */
+export function rocketRoomMentionCount(c: Pick<Chat, "userMentions" | "groupMentions" | "unreadMentions" | "muteGroupMentions">) {
+  const direct = c.userMentions !== undefined ? Math.max(0, c.userMentions) : Math.max(0, c.unreadMentions ?? 0);
+  const group = !c.muteGroupMentions && c.groupMentions ? Math.max(0, c.groupMentions) : 0;
+  return direct + group;
+}
+
 export function isImportantUnread(c: Chat) {
   if (c.muted || c.archived) return false;
   if (c.source === "Rocket.Chat") {
     if (c.type === "Direct message") return isChatUnread(c);
-    return Boolean(
-      (c.unread && c.unread > 0) ||
-        (c.unreadMentions && c.unreadMentions > 0) ||
-        (c.unreadThreads && c.unreadThreads.length > 0),
-    );
+    return rocketRoomMentionCount(c) > 0 || (c.unreadThreads?.length ?? 0) > 0;
   }
   return isChatUnread(c);
-}
-
-function isSidebarOutgoingRead(
-  last: NonNullable<Chat["lastMessage"]>,
-  chat: Chat,
-) {
-  if (chat.readOutboxMaxId !== undefined) {
-    const id = Number(last.id);
-    return Number.isFinite(id) && id > 0 && id <= chat.readOutboxMaxId;
-  }
-  if (typeof last.raw?.unread === "boolean") {
-    return !last.raw.unread;
-  }
-  return false;
 }
 
 export interface SidebarRenderParams<Msg> {
@@ -292,13 +399,22 @@ export function buildSearchHits(
   activeChatId: string,
   global: boolean,
 ) {
-  return hits.map((m) => ({
-    chatId: m.chatId || activeChatId,
-    messageId: m.id,
-    heading: global ? chats.find((c) => c.id === m.chatId)?.name || m.author : m.author,
-    dateLabel: formatShortDate(m.timestamp),
-    text: m.text,
-  }));
+  return hits.map((m) => {
+    const chatId = m.chatId || activeChatId;
+    const chat = chats.find((c) => c.id === chatId);
+    const heading = global ? chat?.name || m.author : m.author;
+    const avatar = global ? chat?.avatar || m.avatar : m.avatar || (chat?.type === "Direct message" && !m.mine ? chat.avatar : undefined);
+    const text = m.text || m.attachment || "";
+    return {
+      chatId,
+      messageId: m.id,
+      heading,
+      dateLabel: formatShortDate(m.timestamp),
+      text,
+      ...(avatar ? { avatar } : {}),
+      tone: nameTone(heading),
+    };
+  });
 }
 
 export function renderSidebar<Msg>(
@@ -374,6 +490,11 @@ export function renderSidebar<Msg>(
               .attr("placeholder", p.archiveView ? "Search archived chats" : "Search chats")
               .attr("aria-label", "Search chats")
               .attr("value", p.query),
+            p.query.length > 0 &&
+              button(h, "", "clear-inbox-search", "", "search-clear")
+                .attr("aria-label", "Clear chat search")
+                .attr("title", "Clear chat search")
+                .children(icon(h, "x")),
           ),
           button(
             h,
@@ -405,6 +526,23 @@ export function renderSidebar<Msg>(
         ),
       !p.topicsEnabled &&
         h.nav.attr("aria-label", "Chat list").children(
+          ...p.accounts
+            .filter((a) => (!p.accountFilter || a.id === p.accountFilter) && Boolean(a.error))
+            .map((a) =>
+              h.div
+                .class("account-status-banner")
+                .key("account-error-" + a.id)
+                .attr("role", "alert")
+                .children(
+                  icon(h, brand(a.source)),
+                  h.span.class("account-status-copy").children(
+                    h.strong.children(a.name || a.source),
+                    h.small.children(a.error!),
+                  ),
+                  a.error === "Sign in again" &&
+                    button(h, "Sign in", "reconnect-account", a.id, "account-status-action"),
+                ),
+            ),
           (p.archiveView || (!p.folderFilter && p.chats.some((c) => c.archived))) &&
             button(h, "", "archive-list", "", "archive-row")
               .attr("aria-label", p.archiveView ? "Back to chats" : "Archived chats")
@@ -441,7 +579,7 @@ export function renderSidebar<Msg>(
             const pendingSend =
               lastOutgoing?.delivery === "queued" || lastOutgoing?.delivery === "sending";
             const outgoingRead =
-              Boolean(lastOutgoing && !lastOutgoing.delivery && isSidebarOutgoingRead(lastOutgoing, c));
+              Boolean(lastOutgoing && !lastOutgoing.delivery && isOutgoingMessageRead(lastOutgoing, c));
             const outgoingReceipt = lastOutgoing
               ? pendingSend
                 ? h.span
@@ -506,7 +644,11 @@ export function renderSidebar<Msg>(
                       h.strong.children(c.name, c.muted && icon(h, "bell-off")),
                       outgoingReceipt,
                     ),
-                    h.small.children(pendingPreview?.text ?? c.summary),
+                    h.small.children(
+                      (pendingPreview?.text ?? c.summary ?? "")
+                        .replace(/^\[\s*\]\(https?:\/\/[^\s)]+\)\s*/i, "")
+                        .trim() || (c.summary?.startsWith("[ ](") ? "Quoted message" : ""),
+                    ),
                   ),
                 c.unread ||
                   c.unreadMark ||
@@ -572,6 +714,11 @@ export function renderSidebar<Msg>(
               const hasImportantUnread = importantUnreadChats.length > 0;
               const sumImportant = (list: readonly Chat[]) =>
                 list.reduce((sum, c) => {
+                  if (c.source === "Rocket.Chat" && c.type !== "Direct message") {
+                    const mentions = rocketRoomMentionCount(c);
+                    const threads = c.unreadThreads?.length ?? 0;
+                    return sum + Math.max(1, mentions + threads);
+                  }
                   const threads = c.unreadThreads?.length ?? 0;
                   const count = (c.unread || 0) + threads;
                   return sum + (count > 0 ? count : 1);
@@ -582,6 +729,16 @@ export function renderSidebar<Msg>(
                 ? sumImportant(importantUnreadChats)
                 : sumAll(allUnreadChats);
               const accountUnreadChats = allUnreadChats.length;
+              const accountHasError = Boolean(a.error);
+              const accountTitle =
+                a.name +
+                " · " +
+                a.source +
+                (accountHasError
+                  ? ` — ${a.error}`
+                  : accountUnreadChats
+                    ? ` (${accountUnreadChats} unread)`
+                    : "");
               return button(
                 h,
                 "",
@@ -589,29 +746,22 @@ export function renderSidebar<Msg>(
                 a.id,
                 "tool " +
                   (p.accountFilter === a.id ? "selected" : "") +
-                  (badgeVal > 0 ? " has-badge" : ""),
+                  (badgeVal > 0 || accountHasError ? " has-badge" : ""),
               )
-                .attr(
-                  "aria-label",
-                  a.name +
-                    " · " +
-                    a.source +
-                    (accountUnreadChats ? ` (${accountUnreadChats} unread)` : ""),
-                )
-                .attr(
-                  "title",
-                  a.name +
-                    " · " +
-                    a.source +
-                    (accountUnreadChats ? ` (${accountUnreadChats} unread)` : ""),
-                )
+                .attr("aria-label", accountTitle)
+                .attr("title", accountTitle)
                 .children(
                   icon(h, brand(a.source)),
-                  badgeVal > 0 &&
-                    h.span
-                      .class("account-badge" + (hasImportantUnread ? "" : " subtle"))
-                      .attr("aria-hidden", "true")
-                      .children(badgeVal > 99 ? "99+" : String(badgeVal)),
+                  accountHasError
+                    ? h.span
+                        .class("account-badge error")
+                        .attr("aria-hidden", "true")
+                        .children("!")
+                    : badgeVal > 0 &&
+                        h.span
+                          .class("account-badge" + (hasImportantUnread ? "" : " subtle"))
+                          .attr("aria-hidden", "true")
+                          .children(badgeVal > 99 ? "99+" : String(badgeVal)),
                 );
             }),
           ),

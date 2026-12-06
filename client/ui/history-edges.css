@@ -31,11 +31,11 @@
 }
 [data-history-below]::after {
   bottom: var(--history-bottom);
-  height: 32px;
+  height: 18px;
   background: linear-gradient(
     to top,
-    var(--chat, var(--canvas-chat, var(--derp-bg))) 18%,
-    color-mix(in srgb, var(--chat, var(--canvas-chat, var(--derp-bg))) 68%, transparent) 55%,
-    transparent
+    color-mix(in srgb, var(--chat, var(--canvas-chat, var(--derp-bg))) 84%, transparent) 0%,
+    color-mix(in srgb, var(--chat, var(--canvas-chat, var(--derp-bg))) 32%, transparent) 48%,
+    transparent 100%
   );
 }

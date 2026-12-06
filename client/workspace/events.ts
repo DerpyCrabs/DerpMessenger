@@ -20,6 +20,8 @@ export class WorkspaceEventSource extends Context.Service<
           let watchdogTimer: ReturnType<typeof setInterval> | undefined;
           let backoffMs = 500;
           let knownBuildId = "";
+          let connectStartedAt = 0;
+          let lastActivityAt = 0;
 
           const clearReconnect = () => {
             if (reconnectTimer !== undefined) {
@@ -32,6 +34,7 @@ export class WorkspaceEventSource extends Context.Service<
             if (!source) return;
             source.removeEventListener("ready", onReady);
             source.removeEventListener("change", onChange);
+            source.removeEventListener("ping", onPing);
             source.removeEventListener("error", onError);
             source.close();
             source = undefined;
@@ -48,8 +51,13 @@ export class WorkspaceEventSource extends Context.Service<
             }, delay);
           };
 
+          const onPing = () => {
+            lastActivityAt = Date.now();
+          };
+
           const onReady = (event: MessageEvent) => {
             backoffMs = 500;
+            lastActivityAt = Date.now();
             clearReconnect();
             try {
               const parsed = JSON.parse(String(event.data || "{}"));
@@ -74,6 +82,7 @@ export class WorkspaceEventSource extends Context.Service<
           };
 
           const onChange = (event: MessageEvent) => {
+            lastActivityAt = Date.now();
             try {
               const change = JSON.parse(String(event.data)) as StreamChange;
               Queue.offerUnsafe(queue, WorkspaceMessage.StreamChange({ change }));
@@ -85,10 +94,13 @@ export class WorkspaceEventSource extends Context.Service<
           const connect = () => {
             if (closed) return;
             closeSource();
+            connectStartedAt = Date.now();
+            lastActivityAt = connectStartedAt;
             try {
               source = new EventSource(url);
               source.addEventListener("ready", onReady);
               source.addEventListener("change", onChange);
+              source.addEventListener("ping", onPing);
               source.addEventListener("error", onError);
             } catch {
               Queue.offerUnsafe(queue, WorkspaceMessage.StreamDisconnected());
@@ -96,9 +108,34 @@ export class WorkspaceEventSource extends Context.Service<
             }
           };
 
+          const isStale = (now: number) => {
+            if (!source || source.readyState === EventSource.CLOSED) return true;
+            if (source.readyState === EventSource.CONNECTING && now - connectStartedAt > 12_000) {
+              return true;
+            }
+            if (source.readyState === EventSource.OPEN && lastActivityAt > 0 && now - lastActivityAt > 50_000) {
+              return true;
+            }
+            return false;
+          };
+
           const onWake = () => {
             if (closed || (typeof document !== "undefined" && document.hidden)) return;
-            if (!source || source.readyState === EventSource.CLOSED) {
+            if (isStale(Date.now())) {
+              backoffMs = 500;
+              scheduleReconnect(true);
+            }
+          };
+
+          const onPageHide = (event: PageTransitionEvent) => {
+            if (!event.persisted) closed = true;
+            clearReconnect();
+            closeSource();
+          };
+
+          const onPageShow = () => {
+            closed = false;
+            if (isStale(Date.now())) {
               backoffMs = 500;
               scheduleReconnect(true);
             }
@@ -106,6 +143,8 @@ export class WorkspaceEventSource extends Context.Service<
 
           if (typeof window !== "undefined") {
             window.addEventListener("online", onWake);
+            window.addEventListener("pagehide", onPageHide);
+            window.addEventListener("pageshow", onPageShow);
           }
           if (typeof document !== "undefined") {
             document.addEventListener("visibilitychange", onWake);
@@ -114,10 +153,12 @@ export class WorkspaceEventSource extends Context.Service<
           connect();
           watchdogTimer = setInterval(() => {
             if (closed) return;
-            if (!source || source.readyState === EventSource.CLOSED) {
+            if (isStale(Date.now())) {
+              Queue.offerUnsafe(queue, WorkspaceMessage.StreamDisconnected());
+              closeSource();
               scheduleReconnect(true);
             }
-          }, 15_000);
+          }, 10_000);
 
           yield* Effect.addFinalizer(() =>
             Effect.sync(() => {
@@ -127,6 +168,8 @@ export class WorkspaceEventSource extends Context.Service<
               closeSource();
               if (typeof window !== "undefined") {
                 window.removeEventListener("online", onWake);
+                window.removeEventListener("pagehide", onPageHide);
+                window.removeEventListener("pageshow", onPageShow);
               }
               if (typeof document !== "undefined") {
                 document.removeEventListener("visibilitychange", onWake);

@@ -7,8 +7,27 @@ import { initials, messageRow, telegramAvatar } from "../messages";
 import { button, icon, tool, type ViewHelper } from "../ui/controls";
 import type { Chat, Message } from "../types";
 
-export const formatShortDate = (ms: number) =>
-  new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const shortDateCache = new Map<string, string>();
+
+export const formatShortDate = (ms: number): string => {
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "";
+  const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+  let formatted = shortDateCache.get(key);
+  if (formatted === undefined) {
+    formatted = shortDateFormatter.format(d);
+    if (shortDateCache.size >= 400) {
+      shortDateCache.delete(shortDateCache.keys().next().value!);
+    }
+    shortDateCache.set(key, formatted);
+  }
+  return formatted;
+};
 
 // ---------------------------------------------------------------------------
 // ConversationHeader (@effect/ui component)
@@ -129,6 +148,14 @@ export const ConversationHeader = Html.component({
         h.button
           .attr("type", "button")
           .class("tool ")
+          .attr("data-action", "open-shared-media")
+          .attr("aria-label", "Shared media")
+          .attr("title", "Shared media")
+          .children(icon(h, "images")),
+      p.hasChat &&
+        h.button
+          .attr("type", "button")
+          .class("tool ")
           .attr("data-action", "search")
           .attr("data-eui-action", "1")
           .attr("aria-label", "Search messages")
@@ -207,13 +234,16 @@ export function renderTimeline<Msg>(
       for (const part of parts) albumById.set(part.id, parts);
     }
   }
+  let prevDateLabel = "";
   return groups.flatMap((parts, i) => {
     const m = parts[0]!;
     const previous = groups[i - 1]?.at(-1);
     const next = groups[i + 1]?.[0];
+    const dateLabel = formatShortDate(m.timestamp);
+    const showDate = !previous || dateLabel !== prevDateLabel;
+    prevDateLabel = dateLabel;
     return [
-      (!previous || formatShortDate(m.timestamp) !== formatShortDate(previous.timestamp)) &&
-        h.div.class("date").children(h.span.children(formatShortDate(m.timestamp))),
+      showDate && h.div.class("date").children(h.span.children(dateLabel)),
       messageRow(
         h,
         m,
@@ -268,6 +298,13 @@ export function reorderStagedFiles<T>(
   return copy;
 }
 
+export interface EditingMediaInfo {
+  readonly kind: string;
+  readonly name?: string;
+  readonly thumbUrl?: string;
+  readonly replaceable: boolean;
+}
+
 export interface ComposerRenderParams {
   readonly draftKey: string;
   readonly text: string;
@@ -277,12 +314,15 @@ export interface ComposerRenderParams {
   readonly replying: string;
   readonly replyPreview: string;
   readonly editing: string;
+  readonly editingMedia?: EditingMediaInfo;
   readonly emojiOpen: boolean;
   readonly emojiView: unknown;
   readonly stagedFiles: readonly File[];
   readonly stagedFileModes?: ReadonlyMap<File, StagedSendMode>;
   readonly supportsMediaToggle?: boolean;
   readonly uploadPercent?: number;
+  readonly uploadLabel?: string;
+  readonly uploadIndeterminate?: boolean;
   readonly uploadingFiles?: ReadonlySet<File>;
   readonly recordMenu: boolean;
   readonly recordingActive: boolean;
@@ -291,9 +331,10 @@ export interface ComposerRenderParams {
   readonly mentionsSelectedId?: string;
   readonly busy: boolean;
   readonly canRecord: boolean;
+  readonly readOnly?: boolean;
 }
 
-const filePreviewUrls = new WeakMap<File, string>();
+const filePreviewUrls = new Map<File, string>();
 function previewUrlFor(file: File): string | undefined {
   if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
   let url = filePreviewUrls.get(file);
@@ -306,6 +347,26 @@ function previewUrlFor(file: File): string | undefined {
     }
   }
   return url;
+}
+export function revokeFilePreviewUrl(file: File): void {
+  const url = filePreviewUrls.get(file);
+  if (!url) return;
+  filePreviewUrls.delete(file);
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {}
+  }
+}
+export function revokeAllFilePreviewUrls(): void {
+  for (const url of filePreviewUrls.values()) {
+    if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {}
+    }
+  }
+  filePreviewUrls.clear();
 }
 function formatBytes(bytes: number) {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
@@ -325,6 +386,12 @@ export function renderComposer<Msg>(
   h: ViewHelper<Msg>,
   p: ComposerRenderParams,
 ): View.Content<Msg, never> {
+  if (p.readOnly && !p.editing) {
+    return h.div
+      .class("composer composer-readonly")
+      .attr("role", "status")
+      .children(icon(h, "lock-keyhole"), h.span.children("You cannot send messages in this chat"));
+  }
   const keys = p.panel === "thread" ? undefined : latestKeyboard([...p.historyMessages]);
   const hasFiles = p.stagedFiles.length > 0;
   const uploading = p.uploadPercent !== undefined;
@@ -338,16 +405,36 @@ export function renderComposer<Msg>(
     mediaCapableFiles.length > 0 && mediaCapableFiles.every((f) => effectiveMode(f) === "file");
   const showModeToggle = Boolean(p.supportsMediaToggle && mediaCapableFiles.length > 0);
   const showOrder = p.stagedFiles.length > 1;
+  const editingHasMedia = Boolean(p.editing && p.editingMedia);
+  const canReplaceEditMedia = Boolean(p.editing && p.editingMedia?.replaceable);
   const sendDisabled =
-    ((hasFiles || Boolean(p.editing)) && p.busy) || (!p.text.trim() && !hasFiles);
-  const countLabel =
+    ((hasFiles || Boolean(p.editing)) && p.busy) ||
+    (!p.text.trim() && !hasFiles && !editingHasMedia);
+  const singleKindWord =
     p.stagedFiles.length === 1
       ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"
         ? p.stagedFiles[0]!.type.startsWith("video/")
-          ? "1 video"
-          : "1 photo"
-        : "1 file"
+          ? "video"
+          : "photo"
+        : "file"
+      : "";
+  const countLabel =
+    p.stagedFiles.length === 1
+      ? p.editing
+        ? `Replacing ${singleKindWord}`
+        : `1 ${singleKindWord}`
       : `${p.stagedFiles.length} attachments`;
+  const editKindLabel = (() => {
+    const k = p.editingMedia?.kind?.toLowerCase() ?? "";
+    if (k === "photo" || k === "image") return "Edit photo";
+    if (k === "video") return "Edit video";
+    if (k === "animation") return "Edit GIF";
+    if (k === "audio") return "Edit audio";
+    if (k === "file" || k === "document") {
+      return p.editingMedia?.name ? `Edit file · ${p.editingMedia.name}` : "Edit file";
+    }
+    return editingHasMedia ? "Edit media" : "Edit message";
+  })();
   return h.form
     .class("composer")
     .attr("data-form", "message")
@@ -365,10 +452,26 @@ export function renderComposer<Msg>(
           ),
       p.editing &&
         h.div
-          .class("reply")
+          .class("reply" + (canReplaceEditMedia ? " edit-media-banner" : ""))
           .children(
             icon(h, "pencil"),
-            h.span.class("reply-text").children("Edit message"),
+            p.editingMedia?.thumbUrl &&
+              h.img
+                .class("edit-media-thumb")
+                .attr("src", p.editingMedia.thumbUrl)
+                .attr("alt", ""),
+            h.span.class("reply-text").children(editKindLabel),
+            canReplaceEditMedia &&
+              !uploading &&
+              h.button
+                .attr("type", "button")
+                .class("edit-replace-btn")
+                .attr("data-action", "replace-edit-media")
+                .attr("title", "Choose a new file, or paste / drop media here")
+                .children(
+                  icon(h, "images"),
+                  h.span.children(hasFiles ? "Change media" : "Replace media"),
+                ),
             tool(h, "x", "Cancel edit", "cancel-edit"),
           ),
       p.emojiOpen && (p.emojiView as View.Content<Msg, never>),
@@ -406,6 +509,7 @@ export function renderComposer<Msg>(
                       .children(icon(h, "file-text"), h.span.children("File")),
                   ),
               !uploading &&
+                !p.editing &&
                 p.stagedFiles.length < 10 &&
                 h.button
                   .attr("type", "button")
@@ -552,7 +656,11 @@ export function renderComposer<Msg>(
                       h.strong.children(file.name),
                       h.div.class("composer-file-sub").children(
                         uploading
-                          ? h.small.children(activeFile ? `${pct}%` : "Waiting…")
+                          ? h.small.children(
+                              activeFile
+                                ? p.uploadLabel || `${pct}%`
+                                : "Waiting…",
+                            )
                           : sizeText && h.small.children(sizeText),
                         !uploading &&
                           (isImg || isVid) &&
@@ -597,8 +705,15 @@ export function renderComposer<Msg>(
                         .attr("aria-valuenow", String(pct))
                         .children(
                           h.span
-                            .class("composer-file-progress-fill")
-                            .style({ width: `${activeFile ? pct : 0}%` }),
+                            .class(
+                              "composer-file-progress-fill" +
+                                (activeFile && p.uploadIndeterminate ? " indeterminate" : ""),
+                            )
+                            .style(
+                              activeFile && p.uploadIndeterminate
+                                ? {}
+                                : { width: `${activeFile ? pct : 0}%` },
+                            ),
                         ),
                   );
               }),
@@ -620,12 +735,20 @@ export function renderComposer<Msg>(
             tool(h, "square", "Finish recording", "stop-recording"),
             tool(h, "x", "Discard recording", "cancel-recording"),
           ),
-      !p.editing && tool(h, "paperclip", "Attach file", "attach"),
-      h.input
-        .attr("name", "attachment")
-        .attr("type", "file")
-        .attr("multiple", "")
-        .attr("hidden", ""),
+      (!p.editing || canReplaceEditMedia) &&
+        tool(
+          h,
+          "paperclip",
+          canReplaceEditMedia ? "Replace media" : "Attach file",
+          canReplaceEditMedia ? "replace-edit-media" : "attach",
+        ),
+      (p.editing
+        ? h.input.attr("name", "attachment").attr("type", "file").attr("hidden", "")
+        : h.input
+            .attr("name", "attachment")
+            .attr("type", "file")
+            .attr("multiple", "")
+            .attr("hidden", "")),
       p.mentionsView as View.Content<Msg, never>,
       h.textarea
         .key(p.draftKey)
@@ -636,7 +759,13 @@ export function renderComposer<Msg>(
         .attr("aria-activedescendant", p.mentionsSelectedId)
         .attr(
           "placeholder",
-          p.editing ? "Edit message…" : p.panel === "thread" ? "Reply in thread…" : "Message…",
+          p.editing
+            ? editingHasMedia
+              ? "Edit caption…"
+              : "Edit message…"
+            : p.panel === "thread"
+              ? "Reply in thread…"
+              : "Message…",
         )
         .attr("rows", "1")
         .children(p.text),
@@ -650,11 +779,11 @@ export function renderComposer<Msg>(
         ),
       tool(h, "smile", "Emoji", "emoji"),
       !p.text.trim() && !p.editing && !hasFiles && p.canRecord
-        ? tool(h, "mic", "Record a message", "record-menu").attr(
-            "aria-expanded",
-            String(p.recordMenu),
-          )
+        ? tool(h, "mic", "Record a message", "record-menu")
+            .key("composer-record")
+            .attr("aria-expanded", String(p.recordMenu))
         : (sendDisabled ? h.button.attr("disabled", "") : h.button)
+            .key("composer-send")
             .attr("type", "submit")
             .attr("aria-label", "Send")
             .children(icon(h, "send")),

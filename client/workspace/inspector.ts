@@ -254,6 +254,8 @@ export const ChatNotificationsCard = Html.component({
     muteUntil: Schema.NullOr(Schema.Number),
     mode: ChatNotificationOverrideSchema,
     previews: PreviewOverrideSchema,
+    advancedChatId: Schema.optionalKey(Schema.String),
+    advancedSummary: Schema.optionalKey(Schema.String),
   }),
   model: Schema.Struct({}),
   message: ChatNotifMsg,
@@ -347,6 +349,20 @@ export const ChatNotificationsCard = Html.component({
             ),
           ),
         ),
+        p.advancedChatId &&
+          panelRow(
+            h,
+            "settings-2",
+            "Exceptions, schedule & AI",
+            "open-chat-notifications",
+            p.advancedChatId,
+          )
+            .class("inspector-row notif-advanced-row")
+            .children(
+              p.advancedSummary &&
+                h.small.class("notif-row-tail").children(p.advancedSummary),
+              icon(h, "chevron-right").class("icon row-chevron"),
+            ),
       ),
     );
   },
@@ -372,9 +388,39 @@ function formatThreadWhen(ms: number) {
   return d.toDateString() === now.toDateString() ? threadTime.format(d) : threadDate.format(d);
 }
 
+export interface ChatShareLink {
+  readonly url: string;
+  readonly label: string;
+  readonly handle?: string;
+}
+
+export function chatShareLink(
+  chat?: Pick<Chat, "id" | "accountId" | "source" | "type" | "username">,
+): ChatShareLink | undefined {
+  if (!chat || chat.source !== "Telegram") return undefined;
+  const cleanUser = chat.username?.trim().replace(/^@+/, "");
+  if (cleanUser) {
+    return {
+      url: `https://t.me/${encodeURIComponent(cleanUser)}`,
+      label: `@${cleanUser}`,
+      handle: cleanUser,
+    };
+  }
+  const peer = chat.id.startsWith(chat.accountId + ":")
+    ? chat.id.slice(chat.accountId.length + 1)
+    : chat.id;
+  const match = /^u:([1-9]\d*)$/.exec(peer);
+  if (match && ["Direct message", "Bot"].includes(chat.type)) {
+    const url = `tg://user?id=${match[1]}`;
+    return { url, label: url };
+  }
+  return undefined;
+}
+
 export interface InspectorRenderParams {
   readonly panel: Panel;
   readonly chat?: Chat;
+  readonly copiedChatLinkId?: string;
   readonly chatNotificationsView?: unknown;
   readonly chatNotificationsSummary?: string;
   readonly chatAdvancedNotificationsView?: unknown;
@@ -386,6 +432,7 @@ export interface InspectorRenderParams {
   readonly memberNames: readonly string[];
   readonly collection: readonly Message[];
   readonly loadingCollection: boolean;
+  readonly collectionError?: string;
   readonly threadCursor: string | null;
   readonly threadLoading: boolean;
   readonly threadError?: string;
@@ -394,6 +441,7 @@ export interface InspectorRenderParams {
   readonly threadsFilter?: ThreadsFilter;
   readonly threadsQuery?: string;
   readonly threadsLoading?: boolean;
+  readonly threadsError?: string;
   readonly threadsCursor?: string | null;
   readonly collectionTimeline: readonly unknown[];
   readonly threadTimeline: readonly unknown[];
@@ -423,6 +471,8 @@ export function renderInspectorPanel<Msg>(
 
   const selectedMedia = p.historyMessages.filter((m) => safeLink(m.attachment));
   const chatTone = c ? Array.from(c.name).reduce((n, v) => n + v.charCodeAt(0), 0) % 4 : 0;
+  const shareLink = chatShareLink(c);
+  const linkCopied = Boolean(c && p.copiedChatLinkId === c.id);
   const unreadThreadIds = new Set(c?.unreadThreads ?? []);
   const activeThreadsFilter = p.threadsFilter ?? "all";
   const visibleThreads = (p.threadsList ?? []).filter((m) => {
@@ -465,7 +515,21 @@ export function renderInspectorPanel<Msg>(
             h.span
               .class("identity-avatar tone" + chatTone)
               .children(initials(c.name), telegramAvatar(h, c.avatar)),
-            h.div.children(h.h2.children(c.name), h.p.children(c.source + " · " + providerName(c))),
+            h.div.children(
+              h.h2.children(c.name),
+              h.p.children(c.source + " · " + providerName(c)),
+              shareLink &&
+                h.button
+                  .attr("type", "button")
+                  .class("identity-link-btn" + (linkCopied ? " copied" : ""))
+                  .attr("data-action", "copy-chat-link")
+                  .attr("data-value", c.id)
+                  .attr("title", `Copy link (${shareLink.url})`)
+                  .children(
+                    icon(h, linkCopied ? "check" : "copy"),
+                    h.span.children(linkCopied ? "Link copied" : shareLink.label),
+                  ),
+            ),
           ),
           h.div.class("inspector-quick-grid").children(
             button(h, "", "chat-setting", "muted", "inspector-quick-tile")
@@ -480,14 +544,24 @@ export function renderInspectorPanel<Msg>(
               h.span.children("Mark unread"),
             ),
           ),
-          p.chatNotificationsView ? (p.chatNotificationsView as View.Content<Msg, never>) : false,
-          h.div.class("inspector-card notif-advanced-link-card").children(
-            panelRow(h, "settings-2", "Exceptions, schedule & AI", "open-chat-notifications", c.id).children(
-              p.chatNotificationsSummary &&
-                h.small.class("notif-row-tail").children(p.chatNotificationsSummary),
-              icon(h, "chevron-right").class("icon row-chevron"),
-            ),
-          ),
+          p.chatNotificationsView
+            ? (p.chatNotificationsView as View.Content<Msg, never>)
+            : h.div.class("inspector-group").children(
+                h.div.class("inspector-group-title").children("Notifications"),
+                h.div.class("inspector-card").children(
+                  panelRow(
+                    h,
+                    "settings-2",
+                    "Exceptions, schedule & AI",
+                    "open-chat-notifications",
+                    c.id,
+                  ).children(
+                    p.chatNotificationsSummary &&
+                      h.small.class("notif-row-tail").children(p.chatNotificationsSummary),
+                    icon(h, "chevron-right").class("icon row-chevron"),
+                  ),
+                ),
+              ),
           h.div.class("inspector-group").children(
             h.div.class("inspector-group-title").children("Chat"),
             h.div.class("inspector-card").children(
@@ -503,7 +577,7 @@ export function renderInspectorPanel<Msg>(
                 navRow(h, "bookmark", "Saved messages", "panel", "starred"),
               c.source === "Telegram"
                 ? navRow(h, "images", "Shared media", "tg-detail-open", "shared")
-                : navRow(h, "paperclip", "Attachments", "panel", "media"),
+                : navRow(h, "images", "Shared media", "open-shared-media", ""),
               c.source === "Telegram" &&
                 navRow(h, "bookmark", "Saved chats", "tg-detail-open", "saved"),
               c.source === "Telegram" &&
@@ -526,6 +600,17 @@ export function renderInspectorPanel<Msg>(
           h.div.class("inspector-group").children(
             h.div.class("inspector-group-title").children("Actions"),
             h.div.class("inspector-card").children(
+              shareLink &&
+                panelRow(
+                  h,
+                  linkCopied ? "check" : "link",
+                  linkCopied ? "Link copied" : "Copy link",
+                  "copy-chat-link",
+                  c.id,
+                ).children(
+                  shareLink.handle &&
+                    h.small.class("notif-row-tail").children(`t.me/${shareLink.handle}`),
+                ),
               c.source === "Telegram" &&
                 panelRow(
                   h,
@@ -549,14 +634,44 @@ export function renderInspectorPanel<Msg>(
           .class("details choices")
           .children(
             ...p.memberNames.map((name) => h.div.class("panel-row").children(name)),
-            !p.loadingCollection && !p.memberNames.length && h.p.children("No members"),
+            p.loadingCollection &&
+              !p.memberNames.length &&
+              h.p.class("thread-status").attr("role", "status").children("Loading members…"),
+            !p.loadingCollection &&
+              p.collectionError &&
+              h.div
+                .class("thread-error-box")
+                .attr("role", "status")
+                .children(
+                  h.span.children(p.collectionError),
+                  button(h, "Retry", "retry-collection"),
+                ),
+            !p.loadingCollection &&
+              !p.collectionError &&
+              !p.memberNames.length &&
+              h.p.children("No members"),
           ),
       (p.panel === "pinned" || p.panel === "starred") &&
         h.div
           .class("thread-body")
           .children(
             ...(p.collectionTimeline as ReadonlyArray<View.Content<Msg, never>>),
-            !p.loadingCollection && !p.collection.length && h.p.children("No messages"),
+            p.loadingCollection &&
+              !p.collection.length &&
+              h.p.class("thread-status").attr("role", "status").children("Loading messages…"),
+            !p.loadingCollection &&
+              p.collectionError &&
+              h.div
+                .class("thread-error-box")
+                .attr("role", "status")
+                .children(
+                  h.span.children(p.collectionError),
+                  button(h, "Retry", "retry-collection"),
+                ),
+            !p.loadingCollection &&
+              !p.collectionError &&
+              !p.collection.length &&
+              h.p.children("No messages"),
           ),
       p.panel === "threads" &&
         h.div.class("threads-panel").children(
@@ -589,6 +704,16 @@ export function renderInspectorPanel<Msg>(
           h.div.class("threads-list").children(
             p.threadsLoading && !visibleThreads.length && h.p.class("empty").children("Loading threads…"),
             !p.threadsLoading &&
+              p.threadsError &&
+              h.div
+                .class("thread-error-box")
+                .attr("role", "status")
+                .children(
+                  h.span.children(p.threadsError),
+                  button(h, "Retry", "retry-threads"),
+                ),
+            !p.threadsLoading &&
+              !p.threadsError &&
               !visibleThreads.length &&
               h.p.class("empty").children(
                 activeThreadsFilter === "all"

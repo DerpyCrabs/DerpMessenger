@@ -2,6 +2,7 @@ import { UiSchema } from "@effect/ui";
 import { Html } from "@effect/ui/html";
 import { Schema } from "effect";
 import { icon } from "../ui/controls";
+import { brand, initials, rocketCustomEmojiUrl, telegramAvatar } from "../messages";
 
 // ---------------------------------------------------------------------------
 // RoomContextMenu
@@ -9,6 +10,7 @@ import { icon } from "../ui/controls";
 
 const RoomMenuMsg = UiSchema.TaggedEnum({
   ToggleRead: {},
+  CopyLink: {},
   TogglePinned: {},
   ToggleMuted: {},
   ToggleArchived: {},
@@ -17,6 +19,7 @@ const RoomMenuMsg = UiSchema.TaggedEnum({
 export const RoomMenuEvents = UiSchema.TaggedEnum({
   MarkRead: { chatId: Schema.String },
   MarkUnread: { chatId: Schema.String },
+  CopyLink: { chatId: Schema.String },
   TogglePinned: { chatId: Schema.String },
   ToggleMuted: { chatId: Schema.String },
   ToggleArchived: { chatId: Schema.String },
@@ -28,6 +31,7 @@ export const RoomContextMenu = Html.component({
     chatId: Schema.String,
     name: Schema.String,
     unread: Schema.Boolean,
+    canCopyLink: Schema.optionalKey(Schema.Boolean),
     canPin: Schema.optionalKey(Schema.Boolean),
     pinned: Schema.optionalKey(Schema.Boolean),
     muted: Schema.Boolean,
@@ -46,12 +50,13 @@ export const RoomContextMenu = Html.component({
             ? RoomMenuEvents.MarkRead({ chatId: $.props.chatId })
             : RoomMenuEvents.MarkUnread({ chatId: $.props.chatId }),
         ),
+      CopyLink: () => $.emit(RoomMenuEvents.CopyLink({ chatId: $.props.chatId })),
       TogglePinned: () => $.emit(RoomMenuEvents.TogglePinned({ chatId: $.props.chatId })),
       ToggleMuted: () => $.emit(RoomMenuEvents.ToggleMuted({ chatId: $.props.chatId })),
       ToggleArchived: () => $.emit(RoomMenuEvents.ToggleArchived({ chatId: $.props.chatId })),
     }),
   view: (h) => {
-    const { chatId, name, unread, canPin, pinned, muted, archived } = h.props;
+    const { chatId, name, unread, canCopyLink, canPin, pinned, muted, archived } = h.props;
     return h.div
       .class("actions menu live-message-menu")
       .attr("role", "menu")
@@ -82,6 +87,15 @@ export const RoomContextMenu = Html.component({
           .attr("data-eui-action", "1")
           .on("click", RoomMenuMsg.ToggleMuted())
           .children(muted ? "Unmute" : "Mute"),
+        Boolean(canCopyLink) &&
+          h.button
+            .attr("type", "button")
+            .attr("role", "menuitem")
+            .attr("data-action", "copy-chat-link")
+            .attr("data-value", chatId)
+            .attr("data-eui-action", "1")
+            .on("click", RoomMenuMsg.CopyLink())
+            .children("Copy link"),
         h.button
           .attr("type", "button")
           .attr("role", "menuitem")
@@ -121,6 +135,7 @@ export const ReactionPickerDialog = Html.component({
   props: Schema.Struct({
     messageId: Schema.String,
     emojis: Schema.Array(Schema.String),
+    accountId: Schema.optionalKey(Schema.String),
   }),
   model: Schema.String,
   message: ReactionMsg,
@@ -142,7 +157,7 @@ export const ReactionPickerDialog = Html.component({
     }),
   view: (h, custom) =>
     h.dialog
-      .class("pref-dialog action-dialog")
+      .class("pref-dialog action-dialog reaction-dialog")
       .attr("aria-label", "Choose reaction")
       .on("cancel", ReactionMsg.Close(), { preventDefault: true })
       .children(
@@ -155,7 +170,7 @@ export const ReactionPickerDialog = Html.component({
               h.h2.children("Choose reaction"),
               h.button
                 .attr("type", "button")
-                .class("tool ")
+                .class("tool")
                 .attr("data-action", "close-reactions")
                 .attr("data-eui-action", "1")
                 .attr("aria-label", "Close")
@@ -163,27 +178,39 @@ export const ReactionPickerDialog = Html.component({
                 .on("click", ReactionMsg.Close())
                 .children(icon(h, "x")),
             ),
-            h.div.class("expression-assets").children(
-              ...h.props.emojis.map((emoji) =>
-                h.button
+            h.div.class("expression-assets reaction-grid").children(
+              ...h.props.emojis.map((emoji) => {
+                const customUrl = rocketCustomEmojiUrl(h.props.accountId, emoji);
+                return h.button
                   .attr("type", "button")
                   .attr("data-action", "reaction")
                   .attr("data-value", JSON.stringify([h.props.messageId, emoji]))
                   .attr("data-eui-action", "1")
+                  .attr("title", emoji)
                   .on("click", ReactionMsg.Choose({ emoji }))
-                  .children(emoji),
-              ),
+                  .children(
+                    customUrl
+                      ? h.img
+                          .class("reaction-custom-emoji")
+                          .attr("src", customUrl)
+                          .attr("alt", emoji)
+                          .attr("loading", "lazy")
+                          .attr("decoding", "async")
+                      : emoji,
+                  );
+              }),
             ),
-            h.label.children(
-              "Emoji",
+            h.div.class("reaction-custom-row").children(
               h.input
                 .attr("name", "reaction")
+                .attr("aria-label", "Custom emoji")
+                .attr("placeholder", "Custom emoji…")
                 .attr("required", "")
                 .attr("maxlength", "64")
                 .value(custom)
                 .on("input", ({ value }) => ReactionMsg.Input({ value })),
+              h.button.attr("type", "submit").class("reaction-submit").children("React"),
             ),
-            h.footer.children(h.button.attr("type", "submit").children("React")),
           ),
       ),
 });
@@ -192,8 +219,30 @@ export const ReactionPickerDialog = Html.component({
 // ForwardDialog
 // ---------------------------------------------------------------------------
 
+const ForwardChatItem = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  avatar: Schema.optionalKey(Schema.String),
+  source: Schema.optionalKey(Schema.String),
+  type: Schema.optionalKey(Schema.String),
+  username: Schema.optionalKey(Schema.String),
+  summary: Schema.optionalKey(Schema.String),
+  pinned: Schema.optionalKey(Schema.Boolean),
+  archived: Schema.optionalKey(Schema.Boolean),
+  inFolder: Schema.optionalKey(Schema.Boolean),
+});
+
+const ForwardModel = Schema.Struct({
+  selectedTarget: Schema.String,
+  query: Schema.String,
+  scope: Schema.Literals(["folder", "all"]),
+});
+
 const ForwardMsg = UiSchema.TaggedEnum({
   SelectTarget: { chatId: Schema.String },
+  PickAndSubmit: { chatId: Schema.String },
+  UpdateQuery: { query: Schema.String },
+  SetScope: { scope: Schema.Literals(["folder", "all"]) },
   Submit: {},
   Cancel: {},
 });
@@ -203,28 +252,100 @@ export const ForwardEvents = UiSchema.TaggedEnum({
   Cancel: {},
 });
 
+function forwardChatSubtitle(chat: Schema.Schema.Type<typeof ForwardChatItem>, isCurrent: boolean) {
+  const cleanSummary = (chat.summary ?? "")
+    .replace(/^\[\s*\]\(https?:\/\/[^\s)]+\)\s*/i, "")
+    .trim();
+  const base =
+    cleanSummary ||
+    (chat.username ? "@" + chat.username : "") ||
+    chat.type ||
+    "";
+  const prefix = [isCurrent ? "Current chat" : "", chat.archived ? "Archived" : ""]
+    .filter(Boolean)
+    .join(" · ");
+  if (prefix && base) return `${prefix} · ${base}`;
+  return prefix || base;
+}
+
+function filterForwardChats(
+  chats: readonly Schema.Schema.Type<typeof ForwardChatItem>[],
+  query: string,
+  scope: "folder" | "all",
+  hasFolderScope: boolean,
+) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return hasFolderScope && scope === "folder"
+      ? chats.filter((chat) => chat.inFolder)
+      : [...chats];
+  }
+  const matches = chats.filter((chat) => {
+    const name = chat.name.toLowerCase();
+    const username = (chat.username ?? "").toLowerCase();
+    const type = (chat.type ?? "").toLowerCase();
+    return name.includes(needle) || username.includes(needle) || type.includes(needle);
+  });
+  if (hasFolderScope && scope === "folder") {
+    return [
+      ...matches.filter((chat) => chat.inFolder),
+      ...matches.filter((chat) => !chat.inFolder),
+    ];
+  }
+  return matches;
+}
+
 export const ForwardDialog = Html.component({
   name: "WorkspaceForwardDialog",
   props: Schema.Struct({
     mode: Schema.Literals(["forward", "choose-chat"]),
-    chats: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
+    chats: Schema.Array(ForwardChatItem),
+    folderName: Schema.optionalKey(Schema.String),
+    activeChatId: Schema.optionalKey(Schema.String),
   }),
-  model: Schema.String,
+  model: ForwardModel,
   message: ForwardMsg,
   events: ForwardEvents,
 }).make({
-  init: () => "",
+  init: () => ({ selectedTarget: "", query: "", scope: "folder" as const }),
   update: ($, msg) =>
     ForwardMsg.match(msg, {
-      SelectTarget: ({ chatId }) => chatId,
-      Submit: () =>
-        $.model ? $.emit(ForwardEvents.Submit({ targetChatId: $.model })) : $.model,
+      SelectTarget: ({ chatId }) => ({ ...$.model, selectedTarget: chatId }),
+      PickAndSubmit: ({ chatId }) =>
+        $.evolve({ selectedTarget: chatId }).emit(ForwardEvents.Submit({ targetChatId: chatId })),
+      UpdateQuery: ({ query }) => ({ ...$.model, query }),
+      SetScope: ({ scope }) => ({ ...$.model, scope }),
+      Submit: () => {
+        if ($.model.selectedTarget) {
+          return $.emit(ForwardEvents.Submit({ targetChatId: $.model.selectedTarget }));
+        }
+        const hasFolderScope =
+          Boolean($.props.folderName) && $.props.chats.some((chat) => chat.inFolder);
+        const visible = filterForwardChats(
+          $.props.chats,
+          $.model.query,
+          $.model.scope,
+          hasFolderScope,
+        );
+        if ($.model.query.trim() && visible.length === 1) {
+          return $.evolve({ selectedTarget: visible[0]!.id }).emit(
+            ForwardEvents.Submit({ targetChatId: visible[0]!.id }),
+          );
+        }
+        return $.model;
+      },
       Cancel: () => $.emit(ForwardEvents.Cancel()),
     }),
-  view: (h, selectedTarget) => {
+  view: (h, model) => {
     const isChoose = h.props.mode === "choose-chat";
+    const hasFolderScope =
+      Boolean(h.props.folderName) && h.props.chats.some((chat) => chat.inFolder);
+    const visible = filterForwardChats(h.props.chats, model.query, model.scope, hasFolderScope);
+    const selectedChat = h.props.chats.find((chat) => chat.id === model.selectedTarget);
+    const canSubmit =
+      Boolean(model.selectedTarget) || (Boolean(model.query.trim()) && visible.length === 1);
     return h.dialog
-      .class("pref-dialog action-dialog")
+      .class("pref-dialog action-dialog forward-dialog")
       .attr("aria-label", isChoose ? "Choose chat" : "Forward message")
       .on("cancel", ForwardMsg.Cancel(), { preventDefault: true })
       .children(
@@ -233,29 +354,119 @@ export const ForwardDialog = Html.component({
           .attr("data-eui-form", "1")
           .on("submit", ForwardMsg.Submit())
           .children(
-            h.h2.children(isChoose ? "Choose chat" : "Forward message"),
-            h.label.children(
-              "Chat",
-              h.select
-                .attr("name", "target")
-                .attr("required", "")
-                .value(selectedTarget)
-                .on("change", ({ value }) => ForwardMsg.SelectTarget({ chatId: value }))
-                .children(
-                  h.option.attr("value", "").children("Choose a chat"),
-                  ...h.props.chats.map((chat) =>
-                    h.option.attr("value", chat.id).children(chat.name),
-                  ),
-                ),
+            h.header.children(
+              h.h2.children(isChoose ? "Choose chat" : "Forward message"),
+              h.button
+                .attr("type", "button")
+                .class("tool")
+                .attr("data-action", "action-dismiss")
+                .attr("data-eui-action", "1")
+                .attr("aria-label", "Close")
+                .on("click", ForwardMsg.Cancel())
+                .children(icon(h, "x")),
             ),
+            h.div.class("forward-controls").children(
+              h.label.class("inbox-search forward-search").children(
+                icon(h, "search"),
+                h.input
+                  .attr("type", "search")
+                  .attr("name", "query")
+                  .attr("autocomplete", "off")
+                  .attr("aria-label", "Search chats")
+                  .attr("placeholder", "Search chats…")
+                  .value(model.query)
+                  .on("input", ({ value }) => ForwardMsg.UpdateQuery({ query: value })),
+                model.query.length > 0 &&
+                  h.button
+                    .attr("type", "button")
+                    .class("search-clear")
+                    .attr("aria-label", "Clear chat search")
+                    .on("click", ForwardMsg.UpdateQuery({ query: "" }))
+                    .children(icon(h, "x")),
+              ),
+              hasFolderScope &&
+                h.div
+                  .class("forward-scope-tabs")
+                  .attr("role", "group")
+                  .attr("aria-label", "Chat scope")
+                  .children(
+                    h.button
+                      .attr("type", "button")
+                      .attr("aria-pressed", String(model.scope === "folder"))
+                      .on("click", ForwardMsg.SetScope({ scope: "folder" }))
+                      .children(h.props.folderName!),
+                    h.button
+                      .attr("type", "button")
+                      .attr("aria-pressed", String(model.scope === "all"))
+                      .on("click", ForwardMsg.SetScope({ scope: "all" }))
+                      .children("All chats"),
+                  ),
+            ),
+            h.div
+              .class("forward-chat-list")
+              .attr("role", "listbox")
+              .attr("aria-label", "Chats")
+              .children(
+                ...visible.map((chat) => {
+                  const isSelected = model.selectedTarget === chat.id;
+                  const isCurrent = h.props.activeChatId === chat.id;
+                  const subtitle = forwardChatSubtitle(chat, isCurrent);
+                  const tone =
+                    Array.from(chat.name).reduce((n, v) => n + v.charCodeAt(0), 0) % 4;
+                  return h.button
+                    .key(chat.id)
+                    .attr("type", "button")
+                    .class("forward-chat-row" + (isSelected ? " selected" : ""))
+                    .attr("role", "option")
+                    .attr("aria-selected", String(isSelected))
+                    .attr("data-forward-chat", chat.id)
+                    .on("click", ForwardMsg.SelectTarget({ chatId: chat.id }))
+                    .on("dblclick", ForwardMsg.PickAndSubmit({ chatId: chat.id }))
+                    .children(
+                      h.span.class("room-identity tone" + tone).children(
+                        h.span.children(initials(chat.name)),
+                        telegramAvatar(h, chat.avatar),
+                        chat.pinned &&
+                          h.span
+                            .class("pin-mark")
+                            .attr("title", "Pinned")
+                            .attr("aria-hidden", "true")
+                            .children(icon(h, "pin")),
+                        chat.source &&
+                          h.span
+                            .class(
+                              "source-mark " +
+                                (chat.source === "Telegram" ? "telegram" : "rocket"),
+                            )
+                            .children(icon(h, brand(chat.source))),
+                      ),
+                      h.span.class("forward-chat-meta").children(
+                        h.strong.children(chat.name),
+                        subtitle && h.small.children(subtitle),
+                      ),
+                      h.span
+                        .class("forward-chat-check" + (isSelected ? " checked" : ""))
+                        .attr("aria-hidden", "true")
+                        .children(isSelected && icon(h, "check")),
+                    );
+                }),
+                !visible.length &&
+                  h.p
+                    .class("forward-empty")
+                    .children(model.query.trim() ? "No matching chats" : "No available chats"),
+              ),
             h.footer.children(
+              selectedChat &&
+                h.span.class("forward-selected-summary").children("To: " + selectedChat.name),
               h.button
                 .attr("type", "button")
                 .attr("data-action", "action-dismiss")
                 .attr("data-eui-action", "1")
                 .on("click", ForwardMsg.Cancel())
                 .children("Cancel"),
-              h.button.attr("type", "submit").children(isChoose ? "Choose" : "Forward"),
+              (canSubmit ? h.button : h.button.attr("disabled", ""))
+                .attr("type", "submit")
+                .children(isChoose ? "Choose" : "Forward"),
             ),
           ),
       );
@@ -347,7 +558,17 @@ export const CreateRoomDialog = Html.component({
           .attr("data-eui-form", "1")
           .on("submit", CreateRoomMsg.Submit())
           .children(
-            h.header.children(h.h2.children("Create room")),
+            h.header.children(
+              h.h2.children("Create room"),
+              h.button
+                .attr("type", "button")
+                .class("tool")
+                .attr("data-action", "action-dismiss")
+                .attr("data-eui-action", "1")
+                .attr("aria-label", "Close")
+                .on("click", CreateRoomMsg.Cancel())
+                .children(icon(h, "x")),
+            ),
             h.div.class("folder-body").children(
               accounts.length > 1 &&
                 h.label.children(
