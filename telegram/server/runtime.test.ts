@@ -4,6 +4,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openTelegramAccount } from './runtime';
+import { createMtprotoError } from '../src/telegram/mtproto/errors';
 import { createFixtureTelegramTransport } from '../src/telegram/transports/fixtureTransport';
 import { telegramProvider } from '../../server/telegram/provider';
 import type { TransportSessionStorage } from '../src/telegram/persistence/store';
@@ -166,5 +167,37 @@ it('shares first-page reads across callers, surfaces live updates and preserves 
     expect(window.__televechaFixture!.stats.getHistory).toBe(0);
   } finally {
     await offline.close();
+  }
+});
+
+it('rejects markRead when upstream readHistory fails instead of returning a false success', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-read-fail-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  let failRead = true;
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const originalRead = transport.readHistory;
+    return {
+      ...transport,
+      readHistory: (...args: Parameters<typeof originalRead>) =>
+        failRead
+          ? Effect.fail(createMtprotoError('transport', 'upstream readHistory failed'))
+          : originalRead(...args),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  try {
+    const unreadDialog = (await runtime.dialogs()).dialogs.find((d) => d.unreadCount > 0);
+    expect(unreadDialog).toBeDefined();
+    await expect(
+      runtime.markRead(unreadDialog!.peer.id, { maxMessageId: unreadDialog!.topMessageId }),
+    ).rejects.toThrow(/Could not mark/);
+    failRead = false;
+    await runtime.markRead(unreadDialog!.peer.id, { maxMessageId: unreadDialog!.topMessageId });
+    const after = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === unreadDialog!.peer.id);
+    expect(after?.unreadCount).toBe(0);
+  } finally {
+    await runtime.close();
   }
 });

@@ -1802,6 +1802,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         panel = "";
       }
       draw();
+      if (!signal.aborted && history.id && !topics.active && isUserActivelyViewing() && nearEnd) {
+        const activeChat = selected();
+        if (
+          activeChat &&
+          (activeChat.unread ||
+            activeChat.unreadMark ||
+            activeChat.unreadReactions ||
+            activeChat.unreadMentions) &&
+          !readRetryTimer
+        ) {
+          markVisibleHistoryRead();
+        }
+      }
     } catch (e) {
       if (version === revision && !signal.aborted) {
         if (isTransientError(e)) {
@@ -6234,10 +6247,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   );
   let markedReadKey = "";
   let markedReadAt = 0;
+  let readRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let readRetryChatId = "";
+  let readRetryDelay = 2_000;
+  function clearReadRetry() {
+    if (readRetryTimer !== undefined) {
+      clearTimeout(readRetryTimer);
+      readRetryTimer = undefined;
+    }
+    readRetryChatId = "";
+    readRetryDelay = 2_000;
+  }
+  signal.addEventListener("abort", clearReadRetry, { once: true });
   const markReadInFlight = new Set<string>();
   const markReadPendingForce = new Set<string>();
   function markVisibleHistoryRead(force = false) {
     if (!isUserActivelyViewing() || !history.id || topics.active) return;
+    if (readRetryChatId && readRetryChatId !== history.id) clearReadRetry();
     if (panel === "thread" && thread) {
       markThreadReadIfFocused(history.id, thread);
     }
@@ -6289,6 +6315,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     if (markedReadKey === key && Date.now() - markedReadAt < 2_000) return;
+    if (readRetryTimer !== undefined && readRetryChatId === chat.id) {
+      clearTimeout(readRetryTimer);
+      readRetryTimer = undefined;
+    }
     markedReadKey = key;
     markedReadAt = Date.now();
     markReadInFlight.add(chat.id);
@@ -6300,8 +6330,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         : headId && /^[1-9]\d*$/.test(headId)
           ? { maxMessageId: headId }
           : {};
+    let readFailed = false;
     void api(chatPath(targetId, "/read"), "POST", readPayload)
       .then(() => {
+        if (readRetryChatId === targetId) clearReadRetry();
         if ((chatUnreadRevision.get(targetId) ?? 0) === unreadRev) {
           if (headId) lastReadHead.set(targetId, { headId, at: Date.now() });
           const liveChat = snapshot.chats.find((c) => c.id === targetId);
@@ -6320,14 +6352,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (!live) return refresh();
       })
       .catch((reason) => {
+        readFailed = true;
         if (markedReadKey === key) markedReadKey = "";
         lastReadHead.delete(targetId);
-        report(reason);
+        if (!signal.aborted && history.id === targetId && isUserActivelyViewing() && nearEnd) {
+          const delay = readRetryChatId === targetId ? readRetryDelay : 2_000;
+          readRetryChatId = targetId;
+          readRetryDelay = Math.min(delay * 2, 15_000);
+          clearTimeout(readRetryTimer);
+          readRetryTimer = setTimeout(() => {
+            readRetryTimer = undefined;
+            if (!signal.aborted && history.id === targetId) markVisibleHistoryRead();
+          }, delay);
+        }
+        if (force || !isTransientError(reason)) report(reason);
       })
       .finally(() => {
         markReadInFlight.delete(targetId);
         const needsForcedFollowUp = markReadPendingForce.delete(targetId);
-        if (!signal.aborted && history.id === targetId) {
+        if (!signal.aborted && history.id === targetId && !readFailed) {
           const currentHead = history.messages.at(-1)?.id || "";
           const liveChat = snapshot.chats.find((c) => c.id === targetId);
           const stillUnread = Boolean(

@@ -372,6 +372,7 @@ function makeMessagingEngineModule(
   });
   const retryMarkRead = Effect.fn('MessagingEngine.retryMarkRead')(function* (peerId: string) {
     if (!peerId) return;
+    yield* engineTasks.cancelDelay('inboxRead', peerId);
     if (!currentSnapshot().online) yield* retrySync();
     const dialog = currentSnapshot().dialogs.find(({ peer }) => peer.id === peerId);
     if (dialog) yield* markRead(dialog, dialog.topMessageId);

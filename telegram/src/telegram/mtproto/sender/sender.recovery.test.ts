@@ -72,16 +72,22 @@ const incomingPacket = (
 
 interface SentWireMessage {
   messageId: bigint;
+  sequenceNumber: number;
   body: TlObject;
 }
 
-function outgoingMessagesWithIds(body: Uint8Array, messageId: bigint): SentWireMessage[] {
+function outgoingMessagesWithIds(
+  body: Uint8Array,
+  messageId: bigint,
+  sequenceNumber: number,
+): SentWireMessage[] {
   const id = readUint32Le(body);
-  if (id === 0xc4f9186b) return [{ messageId, body: { _: 'help.getConfig' } }];
+  if (id === 0xc4f9186b) return [{ messageId, sequenceNumber, body: { _: 'help.getConfig' } }];
   if (id === 0xf3427b8c) {
     return [
       {
         messageId,
+        sequenceNumber,
         body: {
           _: 'ping_delay_disconnect',
           pingId: bytesToBigInt(body.slice(4, 12), { littleEndian: true, signed: true }),
@@ -93,6 +99,7 @@ function outgoingMessagesWithIds(body: Uint8Array, messageId: bigint): SentWireM
     return [
       {
         messageId,
+        sequenceNumber,
         body: {
           _: 'get_future_salts',
           num: readInt32Le(body, 4),
@@ -100,20 +107,23 @@ function outgoingMessagesWithIds(body: Uint8Array, messageId: bigint): SentWireM
       },
     ];
   }
-  if (id !== containerId) return [{ messageId, body: decodeTl(body) as TlObject }];
+  if (id !== containerId) return [{ messageId, sequenceNumber, body: decodeTl(body) as TlObject }];
   const messages: SentWireMessage[] = [];
   let offset = 8;
   for (let index = 0; index < readInt32Le(body, 4); index += 1) {
     const childId = bytesToBigInt(body.slice(offset, offset + 8), { littleEndian: true });
+    const childSeq = readInt32Le(body, offset + 8);
     const length = readInt32Le(body, offset + 12);
-    messages.push(...outgoingMessagesWithIds(body.slice(offset + 16, offset + 16 + length), childId));
+    messages.push(
+      ...outgoingMessagesWithIds(body.slice(offset + 16, offset + 16 + length), childId, childSeq),
+    );
     offset += 16 + length;
   }
   return messages;
 }
 
 function outgoingMessages(body: Uint8Array): TlObject[] {
-  return outgoingMessagesWithIds(body, 0n).map(({ body: message }) => message);
+  return outgoingMessagesWithIds(body, 0n, 0).map(({ body: message }) => message);
 }
 
 const waitUntil = (predicate: () => boolean, label = 'predicate') =>
@@ -148,6 +158,7 @@ const makeServerWithClock = (getNow: () => number) =>
                     const aes = yield* material(packet.slice(8, 24), 0);
                     const data = aesIgeDecrypt(aes.key, aes.iv, packet.slice(24));
                     const messageId = bytesToBigInt(data.slice(16, 24), { littleEndian: true });
+                    const sequenceNumber = readInt32Le(data, 24);
                     const body = data.slice(32, 32 + readInt32Le(data, 28));
                     attempt.sent.push({
                       sessionId: bytesToBigInt(data.slice(8, 16), {
@@ -155,7 +166,7 @@ const makeServerWithClock = (getNow: () => number) =>
                         signed: true,
                       }),
                       messages: outgoingMessages(body),
-                      wire: outgoingMessagesWithIds(body, messageId),
+                      wire: outgoingMessagesWithIds(body, messageId, sequenceNumber),
                     });
                   }),
                 ),
@@ -284,13 +295,13 @@ describe('MTProto connection recovery', () => {
     run(
       Effect.gen(function* () {
         const { sender, attempts } = yield* makeServer;
-        yield* TestClock.adjust('15 seconds');
+        yield* TestClock.adjust('10 seconds');
         yield* waitUntil(() =>
           attempts[0]!.sent.some(({ messages }) =>
             messages.some((message) => message._ === 'ping_delay_disconnect'),
           ),
         );
-        yield* TestClock.adjust('15 seconds');
+        yield* TestClock.adjust('8 seconds');
         expect(attempts[0]!.closed).toBe(true);
         expect(yield* sender.connected).toBe(false);
         yield* TestClock.adjust('10 millis');
@@ -360,11 +371,12 @@ describe('MTProto connection recovery', () => {
         const first = attempts[0]!;
         const sessionId = first.sent[0]!.sessionId;
 
-        yield* TestClock.adjust('15 seconds');
+        yield* TestClock.adjust('10 seconds');
         const findWire = (name: string) =>
           first.sent.flatMap(({ wire }) => wire).find(({ body }) => body._ === name);
         yield* waitUntil(() => findWire('ping_delay_disconnect') !== undefined, 'ping sent');
         const pingMsg = findWire('ping_delay_disconnect')!;
+        expect(pingMsg.sequenceNumber & 1).toBe(0);
         yield* Queue.offer(
           first.incoming,
           yield* incomingPacket(
@@ -378,6 +390,9 @@ describe('MTProto connection recovery', () => {
         yield* waitUntil(() => findWire('get_future_salts') !== undefined, 'get_future_salts sent');
         const saltsReq = findWire('get_future_salts')!;
         expect(saltsReq.body.num).toBe(64);
+        expect(saltsReq.sequenceNumber & 1).toBe(0);
+        // Service messages must not consume content-related sequence numbers.
+        expect(saltsReq.sequenceNumber).toBe(pingMsg.sequenceNumber);
         const baseSec = Math.floor(now / 1_000);
         const rotatedSalt = 42n;
         yield* Queue.offer(

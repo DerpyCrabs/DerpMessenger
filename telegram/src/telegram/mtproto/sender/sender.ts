@@ -34,13 +34,22 @@ const MAX_GZIP_NESTING = 16;
 const MAX_MESSAGE_COPY_NESTING = 16;
 const MAX_ACK_IDS = 8_192;
 const MAX_INCOMING_MESSAGE_HISTORY = 1_000;
-const DEFAULT_PING_INTERVAL_MS = 15_000;
-const DEFAULT_PING_TIMEOUT_MS = 15_000;
+const DEFAULT_PING_INTERVAL_MS = 10_000;
+const DEFAULT_PING_TIMEOUT_MS = 8_000;
 const PING_DISCONNECT_SECONDS = 75;
 const DEFAULT_RECONNECT_DELAY_MS = 1_000;
 const FUTURE_SALTS_COUNT = 64;
 const FUTURE_SALTS_REFRESH_MARGIN_SECONDS = 45 * 60;
+const FUTURE_SALTS_RETRY_COOLDOWN_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+const NON_CONTENT_RELATED_REQUESTS = new Set([
+  'msgs_ack',
+  'msgs_state_info',
+  'ping',
+  'ping_delay_disconnect',
+  'get_future_salts',
+  'destroy_session',
+]);
 const SEQUENTIAL_REQUESTS = new Set([
   'messages.sendMessage',
   'messages.sendMedia',
@@ -62,6 +71,7 @@ interface PendingRequest {
   queued: boolean;
   settled: boolean;
   expectResponse: boolean;
+  contentRelated: boolean;
 }
 
 interface IncomingMessage {
@@ -321,6 +331,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
       queued: false,
       settled: false,
       expectResponse: false,
+      contentRelated: false,
     });
   });
 
@@ -388,7 +399,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
               }
             }
             const body = gzipBody(encodeRequest(value));
-            const message = activeState.prepare(body, request.expectResponse);
+            const message = activeState.prepare(body, request.contentRelated);
             request.messageId = message.messageId;
             request.sequenceNumber = message.sequenceNumber;
             prepared.push(message);
@@ -963,6 +974,9 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         throw createMtprotoError('protocol', 'Telegram sent an inapplicable bad-message notice.');
       }
       const requests = badMessageId === undefined ? [] : takeRequests(badMessageId);
+      console.warn(
+        `[mtproto] bad_msg_notification dc=${options.dcId} purpose=${options.purpose ?? 'api'} code=${errorCode ?? 0} requests=${requests.map((r) => r.request._).join(',') || 'none'}`,
+      );
       if (errorCode === 16 || errorCode === 17) {
         timeOffset =
           Number(message.messageId >> 32n) - Math.floor((options.now ?? Date.now)() / 1_000);
@@ -1096,6 +1110,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         queued: false,
         settled: false,
         expectResponse: false,
+        contentRelated: false,
       });
       scheduleFlush();
       return;
@@ -1316,14 +1331,31 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         yield* publishConnectionState(true);
         scheduleFlush();
         let futureSaltsInFlight = false;
+        let futureSaltsCooldownUntil = 0;
         const refreshFutureSaltsIfNeeded = () => {
-          if (futureSaltsInFlight || !connected || !encryptedState) return Effect.void;
-          const serverTime = Math.floor((options.now ?? Date.now)() / 1_000) + timeOffset;
+          const nowMs = (options.now ?? Date.now)();
+          if (
+            futureSaltsInFlight ||
+            !connected ||
+            !encryptedState ||
+            nowMs < futureSaltsCooldownUntil
+          ) {
+            return Effect.void;
+          }
+          const serverTime = Math.floor(nowMs / 1_000) + timeOffset;
           if (encryptedState.saltValidUntil() - serverTime >= FUTURE_SALTS_REFRESH_MARGIN_SECONDS) {
             return Effect.void;
           }
           futureSaltsInFlight = true;
           return invoke({ _: 'get_future_salts', num: FUTURE_SALTS_COUNT }).pipe(
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                futureSaltsCooldownUntil = (options.now ?? Date.now)() + FUTURE_SALTS_RETRY_COOLDOWN_MS;
+                console.warn(
+                  `[mtproto] get_future_salts failed dc=${options.dcId}: ${errorMessage(error)}`,
+                );
+              }),
+            ),
             Effect.ignore,
             Effect.ensuring(
               Effect.sync(() => {
@@ -1367,6 +1399,9 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         Effect.result,
       );
       if (Result.isSuccess(result)) return;
+      console.warn(
+        `[mtproto] connection dc=${options.dcId} purpose=${options.purpose ?? 'api'} ended: ${errorMessage(result.failure)}`,
+      );
       if (terminalError !== undefined || reconnectFailures >= (options.reconnect?.retries ?? 5)) {
         return yield* Effect.fail(result.failure);
       }
@@ -1397,6 +1432,7 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
         queued: false,
         settled: false,
         expectResponse: true,
+        contentRelated: !NON_CONTENT_RELATED_REQUESTS.has(request._),
       };
       enqueue(pending);
       scheduleFlush();

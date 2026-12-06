@@ -847,6 +847,17 @@ export async function openTelegramAccount(
         }
         if (snapDialog.unreadCount > 0 || knownMax <= snapDialog.topMessageId) {
           await Effect.runPromise(engine.retryMarkRead(id));
+          const after = engine.snapshot().dialogs.find((d) => d.peer.id === id);
+          const markedUpToKnown =
+            !after || (knownMax > 0 ? after.readInboxMaxId >= knownMax : after.unreadCount === 0);
+          if (!markedUpToKnown) {
+            const errMsg = engine.snapshot().operationError;
+            throw new Error(
+              errMsg && errMsg.startsWith('Could not mark ')
+                ? errMsg
+                : 'Could not mark Telegram chat as read',
+            );
+          }
         }
       } else if (knownMax > 0) {
         await Effect.runPromise(transport.readHistory(target, knownMax));
