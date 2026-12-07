@@ -2,6 +2,7 @@ import { UiSchema, type View } from "@effect/ui";
 import { Html } from "@effect/ui/html";
 import { Schema } from "effect";
 import { initials, safeLink, telegramAvatar } from "../messages";
+import { buildRocketLink } from "../rocket-links";
 import { button, icon, panelRow, tool, type ViewHelper } from "../ui/controls";
 import { resizeHandle } from "../ui/pane-sizing";
 import type { Chat, Message } from "../types";
@@ -395,9 +396,19 @@ export interface ChatShareLink {
 }
 
 export function chatShareLink(
-  chat?: Pick<Chat, "id" | "accountId" | "source" | "type" | "username">,
+  chat?: Pick<Chat, "id" | "accountId" | "source" | "type" | "username" | "slug" | "name">,
+  accountUrl?: string,
 ): ChatShareLink | undefined {
-  if (!chat || chat.source !== "Telegram") return undefined;
+  if (!chat) return undefined;
+  if (chat.source === "Rocket.Chat") {
+    const url = buildRocketLink(accountUrl, chat);
+    if (!url) return undefined;
+    return {
+      url,
+      label: url.replace(/^https?:\/\//i, ""),
+    };
+  }
+  if (chat.source !== "Telegram") return undefined;
   const cleanUser = chat.username?.trim().replace(/^@+/, "");
   if (cleanUser) {
     return {
@@ -420,7 +431,11 @@ export function chatShareLink(
 export interface InspectorRenderParams {
   readonly panel: Panel;
   readonly chat?: Chat;
+  readonly accountUrl?: string;
   readonly copiedChatLinkId?: string;
+  readonly threadId?: string;
+  readonly threadShareUrl?: string;
+  readonly threadLinkCopied?: boolean;
   readonly chatNotificationsView?: unknown;
   readonly chatNotificationsSummary?: string;
   readonly chatAdvancedNotificationsView?: unknown;
@@ -471,7 +486,7 @@ export function renderInspectorPanel<Msg>(
 
   const selectedMedia = p.historyMessages.filter((m) => safeLink(m.attachment));
   const chatTone = c ? Array.from(c.name).reduce((n, v) => n + v.charCodeAt(0), 0) % 4 : 0;
-  const shareLink = chatShareLink(c);
+  const shareLink = chatShareLink(c, p.accountUrl);
   const linkCopied = Boolean(c && p.copiedChatLinkId === c.id);
   const unreadThreadIds = new Set(c?.unreadThreads ?? []);
   const activeThreadsFilter = p.threadsFilter ?? "all";
@@ -496,6 +511,16 @@ export function renderInspectorPanel<Msg>(
         p.panel === "thread" &&
           p.threadTypingStatus &&
           h.small.class("typing-indicator").attr("role", "status").children(p.threadTypingStatus),
+        p.panel === "thread" &&
+          p.threadShareUrl &&
+          tool(
+            h,
+            p.threadLinkCopied ? "check" : "link",
+            p.threadLinkCopied ? "Thread link copied" : "Copy thread link",
+            "copy-thread-link",
+            p.threadId || "",
+            p.threadLinkCopied ? "copied" : "",
+          ),
         p.panel === "threads" &&
           c &&
           unreadThreadIds.size > 0 &&

@@ -72,8 +72,9 @@ function isRedundantMediaAttachment(a: any, m: Message) {
   if (!a || typeof a !== "object" || !m.attachment) return false;
   if (a.text || a.author_name || (Array.isArray(a.fields) && a.fields.length > 0)) return false;
   const sameLink = Boolean(a.title_link && a.title_link === m.attachment);
+  const sameImage = Boolean(a.image_url && a.image_url === m.attachment);
   const sameName = Boolean(a.title && m.fileName && a.title === m.fileName);
-  return sameLink || sameName;
+  return sameLink || sameImage || sameName;
 }
 function hasVisibleProviderDocs(m: Message) {
   const raw = m.raw || {};
@@ -84,7 +85,16 @@ function hasVisibleProviderDocs(m: Message) {
     if (isRedundantMediaAttachment(a, m)) {
       return Boolean(a.description && a.description !== m.text);
     }
-    return Boolean(a?.text || a?.title || a?.description || a?.fields?.length);
+    return Boolean(
+      a?.text ||
+        a?.title ||
+        a?.description ||
+        a?.fields?.length ||
+        a?.image_url ||
+        a?.video_url ||
+        a?.audio_url ||
+        a?.attachments?.length,
+    );
   });
 }
 export type ReactionPerson = {
@@ -430,9 +440,60 @@ function providerDocument(
         : false;
     }
     const nested = Array.isArray(a.attachments) ? a.attachments : [];
-    const hasContent = Boolean(a.text || a.title || a.description || a.fields?.length || nested.length);
+    const imageUrl = safeLink(a.image_url);
+    const videoUrl = safeLink(a.video_url);
+    const audioUrl = safeLink(a.audio_url);
+    const hasContent = Boolean(
+      a.text ||
+        a.title ||
+        a.description ||
+        a.fields?.length ||
+        imageUrl ||
+        videoUrl ||
+        audioUrl ||
+        nested.length,
+    );
     if (!hasContent) return false;
     const url = safeLink(a.title_link || a.author_link);
+    const imageDims =
+      a.image_dimensions &&
+      Number(a.image_dimensions.width) > 0 &&
+      Number(a.image_dimensions.height) > 0
+        ? {
+            width: Number(a.image_dimensions.width),
+            height: Number(a.image_dimensions.height),
+          }
+        : undefined;
+    const imageBox = imageDims ? fitMediaBox(imageDims.width, imageDims.height, 360, 320, 140) : undefined;
+    const imagePreviewNode = imageUrl
+      ? (() => {
+          let imgEl = h.img
+            .class("rc-attachment-img")
+            .attr("src", imageUrl)
+            .attr("alt", a.title || "Attachment")
+            .attr("loading", "lazy")
+            .attr("decoding", "async");
+          if (imageDims) {
+            imgEl = imgEl
+              .attr("width", String(imageDims.width))
+              .attr("height", String(imageDims.height));
+          }
+          let btn = button(
+            h,
+            "",
+            "image-url",
+            JSON.stringify({ url: imageUrl, name: a.title || "Image" }),
+            "picture rc-attachment-picture",
+          ).attr("aria-label", "Open " + (a.title || "image"));
+          if (imageBox && imageDims) {
+            btn = btn.attr(
+              "style",
+              `width:${imageBox.width}px;aspect-ratio:${imageDims.width}/${imageDims.height}`,
+            );
+          }
+          return btn.children(imgEl);
+        })()
+      : false;
     const quoteAuthor =
       typeof a.author_name === "string" && a.author_name.trim()
         ? rocketNamesByUser.get(a.author_name.trim().toLowerCase()) || a.author_name.trim()
@@ -467,11 +528,21 @@ function providerDocument(
       a.title &&
         (url
           ? h.a
+              .class(imageUrl ? "rc-attachment-title" : undefined)
               .attr("href", url)
               .attr("target", "_blank")
               .attr("rel", "noopener noreferrer")
               .children(a.title)
-          : h.strong.children(a.title)),
+          : h.strong.class(imageUrl ? "rc-attachment-title" : undefined).children(a.title)),
+      imagePreviewNode,
+      videoUrl &&
+        h.video
+          .class("rc-attachment-video")
+          .attr("controls", "")
+          .attr("preload", "metadata")
+          .attr("playsinline", "")
+          .attr("src", resolveVideoUrl(videoUrl)),
+      audioUrl && h.audio.attr("controls", "").attr("preload", "none").attr("src", audioUrl),
       cleanAttachmentText &&
         h.div
           .class("rc-quote-body")
@@ -535,6 +606,24 @@ export function isOutgoingMessageRead(
     return true;
   }
   return false;
+}
+
+export function isTimelineBehindChatHead(
+  chat: Pick<Chat, "source" | "lastMessage"> | undefined,
+  messages: readonly Pick<Message, "id" | "timestamp" | "delivery">[],
+): boolean {
+  const head = chat?.lastMessage;
+  if (!head || head.delivery || isSyntheticMessageId(head.id)) return false;
+  if (messages.some((m) => String(m.id) === String(head.id))) return false;
+  let latestConfirmed: Pick<Message, "id" | "timestamp" | "delivery"> | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const candidate = messages[i]!;
+    if (!candidate.delivery && !isSyntheticMessageId(candidate.id)) {
+      latestConfirmed = candidate;
+      break;
+    }
+  }
+  return isNewerMessageRef(head, latestConfirmed);
 }
 
 export function reconcileChatWithTimelineHead(
@@ -670,12 +759,45 @@ export function messageBody(
   inlineMeta?: { placed: boolean; render: () => any },
   chat?: Chat,
 ) {
-  const url = safeLink(m.attachment);
+  const localBlobUrl =
+    m.id.startsWith("upload:") &&
+    m.delivery === "sending" &&
+    typeof m.attachment === "string" &&
+    m.attachment.startsWith("blob:")
+      ? m.attachment
+      : undefined;
+  const url = localBlobUrl || safeLink(m.attachment);
   const name =
     m.fileName || (typeof m.raw?.file?.name === "string" ? m.raw.file.name : "Attachment");
   const kind = m.kind.toLowerCase();
   const photo = kind === "sticker" || isVisualPhoto(m);
-  let media = album ? albumGrid(h, album) : telegramMedia?.body(h, m, scope);
+  let media = album ? albumGrid(h, album) : localBlobUrl ? undefined : telegramMedia?.body(h, m, scope);
+  if (!url && !media && !m.story && m.id.startsWith("upload:") && m.delivery === "sending") {
+    const sizeBytes =
+      typeof m.media?.size === "number" && m.media.size > 0 ? m.media.size : undefined;
+    const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
+    const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
+    const sizeLabel =
+      sizeBytes !== undefined
+        ? sizeBytes >= 1024 * 1024
+          ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
+          : sizeBytes >= 1024
+            ? `${Math.round(sizeBytes / 1024)} KB`
+            : `${sizeBytes} B`
+        : "";
+    const subLabel = [ext, sizeLabel, "Uploading…"].filter(Boolean).join(" · ");
+    media = h.div
+      .class("file")
+      .children(
+        h.span.class("file-icon-badge").attr("aria-hidden", "true").children(icon(h, "file-text")),
+        h.span
+          .class("file-meta")
+          .children(
+            h.span.class("file-name").children(name),
+            h.span.class("file-sub").children(subLabel),
+          ),
+      );
+  }
   if (url && !media && !m.story) {
     if (kind === "sticker" && (m.media?.mimeType?.includes("tgsticker") || /\.tgs$/i.test(name)))
       media = TgsPlayer(h, { key: m.id, props: { source: url, label: name } });
@@ -1030,9 +1152,25 @@ export function messageBody(
     (m.formats?.length
       ? formatted(h, displayText, m.formats, trailingTextMeta)
       : richText(h, displayText, trailingTextMeta, mentionRenderer, emojiRenderer));
+  const fwdOwner = m.forwardedFrom ? m : album?.find((part) => part.forwardedFrom);
+  const fwd = fwdOwner?.forwardedFrom;
+  const canJumpForwarded = Boolean(
+    chat?.source === "Telegram" &&
+      fwd &&
+      (fwd.savedPeerId || fwd.peerId || fwd.username || m.savedPeerId),
+  );
   return h.div.class("real-message-content").children(
     m.service?.text && m.service.text !== m.text && h.p.children(m.service.text),
-    m.forwardedFrom && h.small.class("forwarded-label").children("Forwarded from " + m.forwardedFrom.name),
+    fwd &&
+      (canJumpForwarded
+        ? button(
+            h,
+            "Forwarded from " + fwd.name,
+            "jump-forwarded",
+            fwdOwner!.id,
+            "forwarded-label forwarded-link",
+          ).attr("title", `Open ${fwd.name}`)
+        : h.small.class("forwarded-label").children("Forwarded from " + fwd.name)),
     mediaBeforeCaption && renderedVisualMedia,
     mediaBeforeCaption && captionNode
       ? h.div.class("bubble-caption").children(captionNode)
@@ -1196,7 +1334,11 @@ export function messageRow(
       : undefined;
   const isMediaBubble = Boolean(
     (album && !album.every((p) => p.kind === "file")) ||
-      (!album && safeLink(m.attachment) && !m.linkPreview && (isVisualPhoto(m) || isVisualVideo(m))),
+      (!album &&
+        ((m.id.startsWith("upload:") && m.delivery === "sending" && m.attachment?.startsWith("blob:")) ||
+          safeLink(m.attachment)) &&
+        !m.linkPreview &&
+        (isVisualPhoto(m) || isVisualVideo(m))),
   );
   const rowClass = [
     "message",
@@ -1403,6 +1545,9 @@ export function messageRow(
 function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
   const options = chat?.deletion?.[m.mine ? "own" : "incoming"];
   const canSend = chat?.permissions?.canSendMessages !== false;
+  const isRocketThreadRoot =
+    !telegram &&
+    (scope === "thread" ? !m.parent : Boolean(!m.parent && (m.comments?.count || m.raw?.tcount)));
   return h.div
               .class("actions menu live-message-menu")
               .children(
@@ -1418,6 +1563,12 @@ function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
                   ),
                 button(h, "", "open-reactions", m.id).children(icon(h, "smile"), "More reactions"),
                 (m.text || m.richMessage) && button(h, "", "copy-message", m.id).children(icon(h, "copy"), "Copy text"),
+                !telegram &&
+                  !m.delivery &&
+                  button(h, "", "copy-message-link", m.id).children(
+                    icon(h, "link"),
+                    isRocketThreadRoot ? "Copy thread link" : "Copy link",
+                  ),
                 !m.service && canSend && button(h, "", "reply", m.id).children(icon(h, "reply"), "Reply"),
                 scope === "chat" &&
                   !m.service &&

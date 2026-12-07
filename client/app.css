@@ -38,8 +38,13 @@
 .live-app .live-emoji-picker button {
   @apply justify-center min-w-7 p-1;
 }
+.live-app .real-message-content {
+  min-width: 0;
+  max-width: 100%;
+}
 .live-app .real-message-content p {
-  @apply whitespace-pre-wrap wrap-anywhere;
+  @apply whitespace-pre-wrap;
+  overflow-wrap: break-word;
 }
 .live-app .real-message-content video,
 .live-app .real-message-content img {
@@ -1032,10 +1037,14 @@
 .live-app .conversation {
   --chat: var(--canvas-chat);
   background: var(--canvas-chat);
+  container-type: inline-size;
+  container-name: chat-pane;
 }
 .live-app .inspector {
   background: var(--pref-panel);
   border-left: 1px solid var(--hairline);
+  container-type: inline-size;
+  container-name: inspector-pane;
 }
 .live-app .top {
   background: var(--pref-panel);
@@ -1631,7 +1640,7 @@
   border: 1px solid var(--bubble-in-border);
   box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
   overflow: hidden; /* Inner strips like .thread-bar clip to exact bubble contour */
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 .live-app :is(.timeline, .thread-body) .message.outgoing > .body {
   background: var(--bubble-out);
@@ -1691,6 +1700,10 @@
   min-height: 0;
   margin-bottom: 2px;
 }
+.live-app :is(.timeline, .thread-body) .message > .body > header > strong {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
 .live-app :is(.timeline, .thread-body) .message > .body > header > .header-time {
   position: absolute;
   width: 1px;
@@ -1724,6 +1737,7 @@
 .live-app :is(.timeline, .thread-body) .message .body p {
   margin: 0;
   line-height: 1.48;
+  overflow-wrap: break-word;
 }
 .live-app :is(.timeline, .thread-body) .message .body p + p {
   margin-top: 4px;
@@ -1863,6 +1877,24 @@
   line-height: 1.3;
   color: var(--pref-focus);
   margin-bottom: 3px;
+}
+.live-app button.forwarded-label.forwarded-link {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: start;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (hover: hover) and (pointer: fine) {
+  .live-app button.forwarded-label.forwarded-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
 }
 .live-app .message.media-message .forwarded-label {
   padding: 3px 8px 5px;
@@ -2008,13 +2040,15 @@
   line-height: 1.45;
   background: color-mix(in srgb, var(--pref-bg) 55%, transparent);
   border: 1px solid var(--hairline-subtle);
+  max-width: 100%;
   overflow-x: auto;
+  scrollbar-width: thin;
 }
 .live-app :is(.timeline, .thread-body) .message .body .file {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 220px;
+  min-width: min(220px, 100%);
   max-width: 100%;
   margin-top: 6px;
   padding: 8px 11px 8px 9px;
@@ -2213,6 +2247,8 @@
 }
 .live-app .message .body .md-codeblock {
   margin: 6px 0;
+  min-width: 0;
+  max-width: 100%;
   border-radius: 9px;
   overflow: hidden;
   border: 1px solid var(--hairline-subtle);
@@ -2266,7 +2302,9 @@
   background: transparent;
   font-size: 12.5px;
   line-height: 1.48;
+  max-width: 100%;
   overflow-x: auto;
+  scrollbar-width: thin;
 }
 .live-app .message .body .md-list {
   margin: 4px 0;
@@ -2410,6 +2448,43 @@
   border-left: 2.5px solid color-mix(in srgb, var(--pref-focus) 72%, var(--hairline-subtle));
   background: color-mix(in srgb, var(--pref-text) 5%, transparent);
   color: var(--pref-text);
+}
+.live-app .message .body .rc-attachment-title {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--pref-muted);
+  margin-bottom: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live-app .message .body .rc-attachment-picture {
+  display: block;
+  max-width: 100%;
+  margin: 4px 0 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: transparent;
+  cursor: zoom-in;
+}
+.live-app .message .body .rc-attachment-picture .rc-attachment-img {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+}
+.live-app .message .body .rc-attachment-video {
+  display: block;
+  max-width: 100%;
+  max-height: 320px;
+  margin-top: 4px;
+  border-radius: 8px;
 }
 .live-app .message .body .rc-quote-head {
   display: flex;
@@ -2765,7 +2840,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-width: 240px;
+  min-width: min(240px, 100%);
+  max-width: 100%;
   padding: 2px 0;
 }
 .live-app .rocket-videoconf-head {
@@ -2801,9 +2877,10 @@
 }
 .live-app .rocket-videoconf-title-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 .live-app .rocket-videoconf-title-row strong {
   font-size: 13.5px;
@@ -2811,6 +2888,7 @@
   line-height: 1.35;
   color: var(--pref-text);
   min-width: 0;
+  overflow-wrap: break-word;
 }
 .live-app .rocket-videoconf-status {
   display: inline-flex;
@@ -2844,6 +2922,8 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 12px;
   color: var(--pref-muted);
 }
@@ -3014,7 +3094,8 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  min-width: 230px;
+  min-width: min(230px, 100%);
+  max-width: 100%;
   padding: 2px 0;
 }
 .live-app .contact-block > .avatar {
@@ -3042,8 +3123,8 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  min-width: 210px;
-  max-width: 280px;
+  min-width: min(210px, 100%);
+  max-width: min(280px, 100%);
   padding: 2px 0;
 }
 .live-app .story-head {
@@ -3156,7 +3237,8 @@
 }
 
 .live-app .live-poll {
-  min-width: 260px;
+  min-width: min(260px, 100%);
+  max-width: 100%;
   gap: 6px;
   padding: 2px 0;
   border: 0;
@@ -3225,7 +3307,8 @@
 
 .live-app .widget-launch {
   width: 100%;
-  min-width: 220px;
+  min-width: min(220px, 100%);
+  max-width: 100%;
   padding: 8px 11px;
   margin-top: 4px;
   border-radius:
@@ -3926,6 +4009,19 @@
   color: var(--pref-muted);
 }
 
+@container chat-pane (max-width: 460px) {
+  .live-app .conversation > .top {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+  .live-app .conversation > .top .chat-title {
+    gap: 8px;
+  }
+  .live-app .conversation > .top .source-tag {
+    display: none;
+  }
+}
+
 /* Mobile responsive polish (placed last to win cascade over desktop bubble/modal widths) */
 @media (max-width: 640px) {
   .live-app {
@@ -4070,6 +4166,131 @@
   }
   .live-app .search-filters {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Adaptive narrow-pane layout for hover-capable pointers (half-screen desktop windows & Thread drawer) */
+@media (hover: hover) and (pointer: fine) {
+  .live-app .thread-body .message:hover,
+  .live-app .thread-body .message:focus-within {
+    z-index: 6;
+  }
+  .live-app .thread-body .message > .body {
+    max-width: calc(100% - var(--avatar) - 10px);
+  }
+  .live-app .thread-body .message.outgoing > .body {
+    max-width: calc(100% - 10px);
+  }
+  .live-app .thread-body .message.media-message > .body {
+    min-width: min(140px, 100%);
+    max-width: calc(100% - var(--avatar) - 10px);
+  }
+  .live-app .thread-body .message.outgoing.media-message > .body {
+    max-width: calc(100% - 10px);
+  }
+  .live-app .thread-body .message-hover-actions {
+    position: absolute;
+    top: -10px;
+    right: 4px;
+    z-index: 6;
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px;
+    border-radius: 10px;
+    background: var(--pref-panel);
+    border: 1px solid var(--hairline);
+    box-shadow: 0 4px 12px rgb(0 0 0 / 26%);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+  .live-app .thread-body .message.outgoing .message-hover-actions {
+    left: 4px;
+    right: auto;
+  }
+  .live-app .thread-body .message:hover .message-hover-actions,
+  .live-app .thread-body .message:focus-within .message-hover-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .live-app .thread-body .message-hover-time {
+    position: static;
+    padding: 0 4px;
+    font-size: 11px;
+    line-height: 1;
+  }
+  @container chat-pane (max-width: 580px) {
+    .live-app .timeline {
+      padding: 12px 10px 8px;
+    }
+    .live-app .timeline .message:hover,
+    .live-app .timeline .message:focus-within {
+      z-index: 6;
+    }
+    .live-app .timeline .message > .body {
+      max-width: calc(100% - var(--avatar) - 10px);
+    }
+    .live-app .timeline .message.outgoing > .body {
+      max-width: calc(100% - 10px);
+    }
+    .live-app .timeline .message.media-message > .body {
+      min-width: min(160px, 100%);
+      max-width: calc(100% - var(--avatar) - 10px);
+    }
+    .live-app .timeline .message.outgoing.media-message > .body {
+      max-width: calc(100% - 10px);
+    }
+    .live-app .timeline .message.media-message > .body:has(.message-album),
+    .live-app .timeline .body:has(.message-album),
+    .live-app .timeline .body:has(.link-preview) {
+      width: calc(100% - var(--avatar) - 10px);
+    }
+    .live-app .timeline .message.outgoing.media-message > .body:has(.message-album),
+    .live-app .timeline .message.outgoing > .body:has(.message-album),
+    .live-app .timeline .message.outgoing > .body:has(.link-preview) {
+      width: calc(100% - 10px);
+    }
+    .live-app .timeline .body:has(.round-video-player) {
+      width: min(248px, calc(100% - var(--avatar) - 10px));
+    }
+    .live-app .timeline .message.outgoing > .body:has(.round-video-player) {
+      width: min(248px, calc(100% - 10px));
+    }
+    .live-app .timeline .message-hover-actions {
+      position: absolute;
+      top: -10px;
+      right: 4px;
+      z-index: 6;
+      display: inline-flex;
+      flex-wrap: nowrap;
+      align-items: center;
+      gap: 2px;
+      padding: 2px 4px;
+      border-radius: 10px;
+      background: var(--pref-panel);
+      border: 1px solid var(--hairline);
+      box-shadow: 0 4px 12px rgb(0 0 0 / 26%);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 120ms ease;
+    }
+    .live-app .timeline .message.outgoing .message-hover-actions {
+      left: 4px;
+      right: auto;
+    }
+    .live-app .timeline .message:hover .message-hover-actions,
+    .live-app .timeline .message:focus-within .message-hover-actions {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .live-app .timeline .message-hover-time {
+      position: static;
+      padding: 0 4px;
+      font-size: 11px;
+      line-height: 1;
+    }
   }
 }
 

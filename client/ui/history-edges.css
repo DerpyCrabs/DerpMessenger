@@ -6,7 +6,7 @@
 .message-scroll-shell:has(> [data-testid="message-scroller"]) {
   @apply relative;
 }
-@media (min-width: 941px) {
+@media (min-width: 1141px) {
   .inspector:has(> .thread-body) {
     @apply relative;
   }

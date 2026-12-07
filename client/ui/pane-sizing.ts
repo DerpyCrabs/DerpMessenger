@@ -2,10 +2,12 @@ import type { ViewHelper } from "./controls";
 
 type Side = "sidebar" | "inspector";
 const sides: Side[] = ["sidebar", "inspector"];
-const minimum = { sidebar: 60, inspector: 232 };
-const maximum = { sidebar: 480, inspector: 480 };
-const defaultMax = { sidebar: 320, inspector: 360 };
-const defaultMin = { sidebar: 248, inspector: 250 };
+const minimum = { sidebar: 60, inspector: 280 };
+const maximum = { sidebar: 480, inspector: 520 };
+const defaultMax = { sidebar: 320, inspector: 400 };
+const defaultMin = { sidebar: 248, inspector: 280 };
+const MIN_CONVERSATION_WIDTH = 440;
+const INSPECTOR_DOCK_MIN_WIDTH = 1141;
 
 export function resizeHandle<Msg>(h: ViewHelper<Msg>, side: Side) {
   return h.div
@@ -48,10 +50,12 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     if (side === "sidebar") return minimum.sidebar + (root.querySelector<HTMLElement>(".sidebar > .folder-rail")?.offsetWidth ?? 0);
     return minimum[side];
   };
+  const inspectorDocked = () => root.clientWidth >= INSPECTOR_DOCK_MIN_WIDTH;
   const available = (side: Side) => {
     const other = side === "sidebar" ? "inspector" : "sidebar";
-    const reserve = root.querySelector("#" + other + "-pane") ? minimumFor(other) : 0;
-    return Math.min(maximum[side], root.clientWidth - 360 - reserve);
+    const otherDocked = other === "sidebar" || inspectorDocked();
+    const reserve = otherDocked && root.querySelector("#" + other + "-pane") ? minimumFor(other) : 0;
+    return Math.min(maximum[side], root.clientWidth - MIN_CONVERSATION_WIDTH - reserve);
   };
   function layout(priority: Side = "sidebar") {
     if (root.clientWidth <= 940) {
@@ -65,9 +69,16 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
       }
       return;
     }
-    let room = root.clientWidth - 360;
-    const order: Side[] = [priority, priority === "sidebar" ? "inspector" : "sidebar"];
-    for (const side of order) {
+    const dockInspector = inspectorDocked();
+    if (!dockInspector) {
+      const inspectorPane = root.querySelector<HTMLElement>('[data-resize="inspector"]')?.parentElement;
+      if (inspectorPane) inspectorPane.style.removeProperty("--inspector-width");
+    }
+    let room = root.clientWidth - MIN_CONVERSATION_WIDTH;
+    const activeSides: Side[] = dockInspector
+      ? [priority, priority === "sidebar" ? "inspector" : "sidebar"]
+      : ["sidebar"];
+    for (const side of activeSides) {
       const handle = root.querySelector<HTMLElement>('[data-resize="' + side + '"]');
       if (!handle) continue;
       const max = available(side);

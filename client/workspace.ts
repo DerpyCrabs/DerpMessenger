@@ -16,6 +16,7 @@ import { TypingActivity } from "./activity";
 import { uploadForm } from "./transfer";
 import { Recording, type RecordingKind } from "./recording";
 import { RocketInteractions } from "./rocket-interactions";
+import { buildRocketLink, findRocketChatForLink, parseRocketLink } from "./rocket-links";
 import { ImageEditor } from "./image-editor/ImageEditor";
 import "./image-editor/editor.css";
 import { ChatAdmin } from "./chat-admin";
@@ -106,6 +107,7 @@ import {
   hasFreshRocketUserProfile,
   isNewerMessageRef,
   isSyntheticMessageId,
+  isTimelineBehindChatHead,
   messagePreview,
   reconcileChatWithTimelineHead,
   rememberMediaDims,
@@ -194,6 +196,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     editing = "",
     thread = "",
     image = "";
+  let imagePreview: { url: string; name: string } | null = null;
   let searchGlobal = false,
     filtersOpen = false,
     searchCursor = "",
@@ -225,7 +228,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   const resolvedProfileUsernames = new Set<string>();
   let copiedChatLinkId = "";
   let copiedChatLinkTimer: ReturnType<typeof setTimeout> | undefined;
-  signal.addEventListener("abort", () => clearTimeout(copiedChatLinkTimer), { once: true });
+  let copiedThreadLinkId = "";
+  let copiedThreadLinkTimer: ReturnType<typeof setTimeout> | undefined;
+  let copyNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener(
+    "abort",
+    () => {
+      clearTimeout(copiedChatLinkTimer);
+      clearTimeout(copiedThreadLinkTimer);
+      clearTimeout(copyNoticeTimer);
+    },
+    { once: true },
+  );
+  const accountUrlFor = (chat?: Pick<Chat, "accountId">) =>
+    chat ? snapshot.accounts.find((a) => a.id === chat.accountId)?.url : undefined;
   async function ensureTelegramUsername(chat: Chat | undefined) {
     if (
       !chat ||
@@ -1225,6 +1241,212 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     return false;
   }
+  async function openRocketLink(href: string): Promise<boolean> {
+    const parsed = parseRocketLink(href, snapshot.accounts);
+    if (!parsed) return false;
+    if (sharedMedia.isOpen) sharedMedia.close();
+
+    let chat = findRocketChatForLink(parsed, snapshot.chats);
+    if (!chat) {
+      await refresh(parsed.accountId);
+      chat = findRocketChatForLink(parsed, snapshot.chats);
+    }
+    if (!chat) {
+      botNotice = "Rocket.Chat room is not in your chat list — open it externally.";
+      botUrl = href;
+      draw();
+      return true;
+    }
+
+    const targetChatId = chat.id;
+    botNotice = "";
+    botUrl = "";
+
+    if (parsed.threadId) {
+      const targetThreadId = parsed.threadId;
+      const targetReplyId = parsed.messageId;
+      if (history.id !== targetChatId) choose(targetChatId);
+      list = false;
+      threadBackToList = false;
+      thread = targetThreadId;
+      editing = "";
+      threadRows = [];
+      openPanel("thread");
+      const needsRoot = !history.messages.some((m) => m.id === targetThreadId);
+      const aroundTask = needsRoot
+        ? history.around(targetThreadId).catch(() => {})
+        : Promise.resolve();
+      await Promise.all([loadThread(), aroundTask]);
+      if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
+        return true;
+      }
+      const rootMsg = history.messages.find((m) => m.id === targetThreadId);
+      if (rootMsg && !threadRows.some((m) => m.id === rootMsg.id)) {
+        threadRows = mergeMessages([rootMsg, ...threadRows]);
+      }
+      if (targetReplyId && targetReplyId !== targetThreadId) {
+        for (
+          let extra = 0;
+          extra < 3 && threadCursor && !threadRows.some((m) => m.id === targetReplyId);
+          extra++
+        ) {
+          await loadThread(true);
+          if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
+            return true;
+          }
+        }
+        draw();
+        requestAnimationFrame(() => {
+          if (
+            signal.aborted ||
+            history.id !== targetChatId ||
+            panel !== "thread" ||
+            thread !== targetThreadId
+          )
+            return;
+          const threadBody = root.querySelector<HTMLElement>(".thread-body");
+          const targetEl = threadBody ? findMessageElement(threadBody, targetReplyId, false) : null;
+          if (targetEl) highlightMessageElement(targetEl, { highlight: true });
+          else scrollEnd(targetChatId, targetThreadId);
+        });
+      } else {
+        draw();
+        requestAnimationFrame(() => {
+          if (
+            signal.aborted ||
+            history.id !== targetChatId ||
+            panel !== "thread" ||
+            thread !== targetThreadId
+          )
+            return;
+          const mainEl = findMessageElement(root, targetThreadId, true);
+          if (mainEl) highlightMessageElement(mainEl, { highlight: true });
+        });
+        scrollEnd(targetChatId, targetThreadId);
+      }
+      return true;
+    }
+
+    if (parsed.messageId) {
+      const targetMsgId = parsed.messageId;
+      await jumpToChatMessage(targetChatId, targetMsgId);
+      if (history.id !== targetChatId) return true;
+      const loaded = history.messages.find((m) => m.id === targetMsgId);
+      if (loaded?.parent) {
+        const parentId = loaded.parent;
+        threadBackToList = false;
+        thread = parentId;
+        editing = "";
+        threadRows = [];
+        openPanel("thread");
+        await loadThread();
+        if (history.id === targetChatId && panel === "thread" && thread === parentId) {
+          draw();
+          requestAnimationFrame(() => {
+            if (
+              signal.aborted ||
+              history.id !== targetChatId ||
+              panel !== "thread" ||
+              thread !== parentId
+            )
+              return;
+            const threadBody = root.querySelector<HTMLElement>(".thread-body");
+            const targetEl = threadBody ? findMessageElement(threadBody, targetMsgId, false) : null;
+            if (targetEl) highlightMessageElement(targetEl, { highlight: true });
+          });
+        }
+      }
+      return true;
+    }
+
+    await jumpToChatMessage(targetChatId);
+    return true;
+  }
+  async function openForwardedSource(message: Message): Promise<boolean> {
+    const currentChat = selected();
+    if (!currentChat || currentChat.source !== "Telegram") return false;
+    const fwd = message.forwardedFrom;
+    const targetPeerId = fwd?.savedPeerId || fwd?.peerId || message.savedPeerId;
+    const targetMsgId = fwd?.messageId !== undefined ? String(fwd.messageId) : undefined;
+    const username = fwd?.username?.trim().replace(/^@+/, "");
+    if (!targetPeerId && !username) return false;
+    const accountId = currentChat.accountId;
+    if (sharedMedia.isOpen) sharedMedia.close();
+
+    if (targetPeerId) {
+      const chatId = `${accountId}:${targetPeerId}`;
+      if (!snapshot.chats.some((c) => c.id === chatId)) {
+        await refresh(accountId);
+      }
+      if (snapshot.chats.some((c) => c.id === chatId)) {
+        await jumpToChatMessage(chatId, targetMsgId);
+        return true;
+      }
+    }
+
+    if (username) {
+      const existing = snapshot.chats.find(
+        (c) => c.accountId === accountId && c.username?.toLowerCase() === username.toLowerCase(),
+      );
+      if (existing) {
+        await jumpToChatMessage(existing.id, targetMsgId);
+        return true;
+      }
+      const resolved = await api<{
+        result?: {
+          peer: { id: string; kind?: string };
+          title?: string;
+          username?: string;
+        };
+      }>("accounts/" + encodeURIComponent(accountId) + "/telegram", "POST", {
+        action: "resolve-username",
+        username,
+      });
+      const peer = resolved.result?.peer;
+      if (peer?.id) {
+        const chatId = `${accountId}:${peer.id}`;
+        if (!snapshot.chats.some((c) => c.id === chatId)) {
+          const type =
+            peer.kind === "channel"
+              ? "Channel"
+              : peer.kind === "group" || peer.kind === "supergroup"
+                ? "Group"
+                : "Direct message";
+          snapshot = {
+            ...snapshot,
+            chats: [
+              ...snapshot.chats,
+              {
+                id: chatId,
+                accountId,
+                source: "Telegram",
+                name: resolved.result?.title || fwd?.name || "@" + username,
+                username: resolved.result?.username || username,
+                type,
+                summary: "",
+                unread: 0,
+                muted: false,
+                archived: false,
+              },
+            ],
+          };
+        }
+        await jumpToChatMessage(chatId, targetMsgId);
+        return true;
+      }
+    }
+
+    botNotice = "Original chat is not in your chat list — join it first or open externally.";
+    if (username) {
+      botUrl = `https://t.me/${encodeURIComponent(username)}${targetMsgId ? "/" + encodeURIComponent(targetMsgId) : ""}`;
+    } else if (targetPeerId?.startsWith("c:") && targetMsgId) {
+      botUrl = `https://t.me/c/${encodeURIComponent(targetPeerId.slice(2))}/${encodeURIComponent(targetMsgId)}`;
+    } else {
+      botUrl = "";
+    }
+    draw();
+    return true;
+  }
   const telegramDetails = new TelegramDetails(draw, jumpToChatMessage);
   const sharedMedia = new SharedMediaExplorer(draw, jumpToChatMessage);
   const accountTools = new AccountTools(draw);
@@ -1435,6 +1657,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     recordMenu = false;
     recording.cancel();
     menu = editing = thread = image = botNotice = botUrl = "";
+    imagePreview = null;
     threadLoading = false;
     threadError = "";
     clearTimeout(threadRetryTimer);
@@ -1464,6 +1687,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const cachedQueue = queueReads.peek(id);
     if (id && cachedQueue) sends.setQueued(id, cachedQueue.value);
     history.select(id);
+    {
+      const chosenChat = selected();
+      const headId = chosenChat?.lastMessage?.id ?? "";
+      if (
+        chosenChat &&
+        headId &&
+        !history.loading &&
+        !history.anchor &&
+        isTimelineBehindChatHead(chosenChat, history.messages) &&
+        lastHeadSelfHeal.get(id) !== headId
+      ) {
+        lastHeadSelfHeal.set(id, headId);
+        history.invalidate(id);
+        void history.reload();
+      }
+    }
     syncActiveChatPresence();
     const needOpenBundle = !!id && (!cachedQueue || !drafts.reads.peek(id) || !history.messages.length);
     if (needOpenBundle) {
@@ -1572,6 +1811,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   let retrySnapshot: ReturnType<typeof setTimeout> | undefined;
   let refreshBackoff = 1000;
+  const lastHeadSelfHeal = new Map<string, string>();
   let activeRefresh: Promise<void> | null = null;
   let queuedRefreshAll = false;
   const queuedRefreshAccounts = new Set<string>();
@@ -1751,8 +1991,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         if (needsResort) sortChatsInPlace(next.chats, next.accounts);
       }
+      const prevChatsById = new Map(snapshot.chats.map((chat) => [chat.id, chat]));
       if (initialized) captureSidebarFlip();
       snapshot = next;
+      for (const nextChat of next.chats) {
+        if (nextChat.id === history.id || !history.hasCached(nextChat.id)) continue;
+        const prevChat = prevChatsById.get(nextChat.id);
+        const headMoved =
+          (Boolean(nextChat.lastMessage?.id) &&
+            !nextChat.lastMessage?.delivery &&
+            nextChat.lastMessage?.id !== prevChat?.lastMessage?.id) ||
+          (nextChat.timestamp ?? 0) > (prevChat?.timestamp ?? 0) ||
+          (nextChat.unread ?? 0) > (prevChat?.unread ?? 0);
+        if (headMoved) {
+          history.invalidate(nextChat.id);
+        }
+      }
       {
         const themeColor = next.settings.theme === "light" ? "#f5f6f8" : "#111317";
         const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])')
@@ -1802,6 +2056,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         panel = "";
       }
       draw();
+      if (!signal.aborted && history.id && !topics.active) {
+        const activeChat = selected();
+        const headId = activeChat?.lastMessage?.id ?? "";
+        if (
+          activeChat &&
+          headId &&
+          !history.anchor &&
+          !history.loading &&
+          isTimelineBehindChatHead(activeChat, history.messages) &&
+          lastHeadSelfHeal.get(activeChat.id) !== headId
+        ) {
+          lastHeadSelfHeal.set(activeChat.id, headId);
+          history.invalidate(activeChat.id);
+          void history.reload();
+        }
+      }
       if (!signal.aborted && history.id && !topics.active && isUserActivelyViewing() && nearEnd) {
         const activeChat = selected();
         if (
@@ -2828,10 +3098,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           aiPrompt: c.aiPrompt ?? null,
         })
       : undefined;
+    const chatAccountUrl = accountUrlFor(c);
     return renderInspectorPanel(h, {
       panel,
       chat: c,
+      accountUrl: chatAccountUrl,
       copiedChatLinkId,
+      threadId: panel === "thread" ? thread : "",
+      threadShareUrl:
+        panel === "thread" && c && thread
+          ? buildRocketLink(chatAccountUrl, c, { threadId: thread })
+          : undefined,
+      threadLinkCopied: Boolean(thread && copiedThreadLinkId === thread),
       globalNotificationsView:
         panel === "notifications" &&
         renderNotificationEditor(h, {
@@ -3115,7 +3393,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               unread: Boolean(
                 menuChat.unread || menuChat.unreadMark || menuChat.unreadThreads?.length,
               ),
-              canCopyLink: Boolean(chatShareLink(menuChat)),
+              canCopyLink: Boolean(chatShareLink(menuChat, accountUrlFor(menuChat))),
               canPin: menuChat.source === "Telegram",
               pinned: Boolean(menuChat.pinned),
               muted: Boolean(menuChat.muted),
@@ -3419,6 +3697,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             },
           }),
         img && legacyNode(mediaViewer(h, img, galleryItems(img, messages()))),
+        !img &&
+          imagePreview &&
+          (() => {
+            const previewMsg: Message = {
+              id: "preview-image",
+              chatId: history.id || "",
+              author: "",
+              mine: false,
+              timestamp: Date.now(),
+              kind: "photo",
+              text: "",
+              fileName: imagePreview.name,
+              attachment: imagePreview.url,
+            };
+            return legacyNode(mediaViewer(h, previewMsg, [previewMsg]));
+          })(),
         imageEditKey &&
           files.has(imageEditKey) &&
           ImageEditor(h, {
@@ -3679,11 +3973,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
   const resizeComposer = (field: HTMLTextAreaElement) => host.resizeComposer(field);
-  async function submitMessage() {
+  async function submitMessage(submittedForm?: HTMLFormElement) {
     if (isSelectedReadOnly()) return;
     activity.stop();
-    const key = draftKey(),
-      attachments = files.get(key),
+    const key = draftKey();
+    const activeField =
+      submittedForm?.querySelector<HTMLTextAreaElement>("textarea[name=message]") ??
+      root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+    if (activeField && activeField.value !== (drafts.get(key) || "")) {
+      drafts.set(key, activeField.value);
+    }
+    const attachments = files.get(key),
       draftText = drafts.get(key) || "",
       isRocket = selected()?.source === "Rocket.Chat",
       entities = selected()?.source === "Telegram" ? drafts.mentions(key) : [],
@@ -3696,6 +3996,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       editingMedia = id ? editingMediaFor(getMessage(id), selected()) : undefined,
       editingHasMedia = Boolean(editingMedia);
     if (!cid || (!text && !attachments && !editingHasMedia)) return;
+    const clearActiveComposer = () => {
+      drafts.delete(key);
+      void drafts.flush(key);
+      mentions.clear();
+      if (activeField) {
+        activeField.value = "";
+        resizeComposer(activeField);
+      }
+    };
+    const syncComposerField = (targetKey: string) => {
+      if (history.id !== cid || draftKey() !== targetKey) return;
+      const textarea =
+        submittedForm?.isConnected
+          ? submittedForm.querySelector<HTMLTextAreaElement>("textarea[name=message]")
+          : root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+      if (textarea) {
+        textarea.value = drafts.get(targetKey) || "";
+        resizeComposer(textarea);
+      }
+    };
     const rich = entities.length ? { mentions: entities } : {};
     if (!attachments && !id) {
       const requestId = generateRequestId();
@@ -3758,16 +4078,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         body,
         existingConfirmed.map((m) => m.id),
       );
-      drafts.delete(key);
-      void drafts.flush(key);
-      mentions.clear();
+      clearActiveComposer();
       replying = "";
       nearEnd = true;
-      const field = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
-      if (field) {
-        field.value = "";
-        resizeComposer(field);
-      }
       const isRocketThreadSend = Boolean(parent && selected()?.source !== "Telegram");
       promoteChatToTop(
         cid,
@@ -3789,48 +4102,177 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       deliverLocal(requestId);
       return;
     }
-    let completed = false;
-    await run(async () => {
-      if (attachments && !id) {
-        const isRocketThreadUpload = Boolean(parent && selected()?.source === "Rocket.Chat");
-        const uploadPreview = text || attachments[0]?.name || "Attachment";
-        const uploadStartedAt = Date.now();
-        promoteChatToTop(
-          cid,
-          isRocketThreadUpload ? undefined : uploadPreview,
-          isRocketThreadUpload
-            ? undefined
-            : {
-                id: "upload:" + uploadStartedAt,
-                mine: true,
-                timestamp: uploadStartedAt,
-                delivery: "sending",
-              },
-          uploadStartedAt,
-          { follow: true },
-        );
-        const batches: Array<{ items: File[]; kind?: RecordingKind | StagedSendMode }> = [];
-        if (selected()?.source === "Telegram") {
-          for (const file of attachments) {
-            const rawKind = mediaKinds.get(file);
-            if (rawKind === "voice" || rawKind === "round-video") {
-              batches.push({ items: [file], kind: rawKind });
-              continue;
-            }
-            const mode = effectiveFileMode(file);
-            const prev = batches.at(-1);
-            if (prev && prev.kind === mode && prev.items.length < 10) {
-              prev.items.push(file);
-            } else {
-              batches.push({ items: [file], kind: mode });
-            }
+
+    const targetAccountId = snapshot.chats.find((chat) => chat.id === cid)?.accountId;
+    const expectedThread = panel === "thread" ? thread : "";
+    const savedReplying = replying;
+    const savedAttachments = attachments ? [...attachments] : undefined;
+    const savedKinds = new Map<File, RecordingKind | StagedSendMode>();
+    if (savedAttachments) {
+      for (const file of savedAttachments) {
+        const kind = mediaKinds.get(file);
+        if (kind) savedKinds.set(file, kind);
+      }
+    }
+    const restoreFileMeta = (restored: readonly File[]) => {
+      for (const file of restored) {
+        const kind = savedKinds.get(file);
+        if (kind) mediaKinds.set(file, kind);
+      }
+    };
+
+    if (savedAttachments && !id) {
+      const isTelegram = selected()?.source === "Telegram";
+      const isRocketThreadUpload = Boolean(parent && selected()?.source === "Rocket.Chat");
+      const uploadPreview = text || savedAttachments[0]?.name || "Attachment";
+      const existingConfirmed = currentConfirmedMessages(cid);
+      const lastKnownTs = existingConfirmed.reduce(
+        (max, m) => (m.timestamp > max ? m.timestamp : max),
+        0,
+      );
+      const uploadStartedAt = Math.max(Date.now(), lastKnownTs);
+      const replyParent =
+        !isRocket && parent && parent !== topics.active ? getMessage(parent) : undefined;
+      const replyQuote = replyParent ? messagePreview(replyParent) : undefined;
+      const rawBatches: Array<{ items: File[]; kind?: RecordingKind | StagedSendMode }> = [];
+      if (isTelegram) {
+        for (const file of savedAttachments) {
+          const rawKind = mediaKinds.get(file);
+          if (rawKind === "voice" || rawKind === "round-video") {
+            rawBatches.push({ items: [file], kind: rawKind });
+            continue;
           }
-        } else {
-          for (const file of attachments) {
-            batches.push({ items: [file], kind: mediaKinds.get(file) });
+          const mode = effectiveFileMode(file);
+          const prev = rawBatches.at(-1);
+          if (prev && prev.kind === mode && prev.items.length < 10) {
+            prev.items.push(file);
+          } else {
+            rawBatches.push({ items: [file], kind: mode });
           }
         }
-        for (const [index, entry] of batches.entries()) {
+      } else {
+        for (const file of savedAttachments) {
+          rawBatches.push({ items: [file], kind: mediaKinds.get(file) });
+        }
+      }
+      const uploadBatches = rawBatches.map((entry, index) => {
+        const requestId = generateRequestId();
+        const first = entry.items[0]!;
+        const optKind =
+          entry.kind === "voice"
+            ? "voice"
+            : entry.kind === "round-video"
+              ? "round"
+              : entry.kind !== "file" && first.type.startsWith("image/")
+                ? "image"
+                : entry.kind !== "file" && first.type.startsWith("video/")
+                  ? "video"
+                  : "file";
+        let blobUrl: string | undefined;
+        if (
+          (optKind === "image" || optKind === "video" || optKind === "round") &&
+          typeof URL !== "undefined" &&
+          typeof URL.createObjectURL === "function"
+        ) {
+          try {
+            blobUrl = URL.createObjectURL(first);
+          } catch {}
+        }
+        const optMessage: Message = {
+          id: "upload:" + requestId,
+          requestId,
+          chatId: cid,
+          text: index === 0 ? text : "",
+          author: "You",
+          mine: true,
+          timestamp: uploadStartedAt + index,
+          kind: optKind,
+          fileName:
+            entry.items.length > 1 ? `${first.name} (+${entry.items.length - 1})` : first.name,
+          ...(blobUrl ? { attachment: blobUrl } : {}),
+          media: {
+            kind: optKind,
+            name: first.name,
+            mimeType: first.type || undefined,
+            size: first.size || undefined,
+          },
+          delivery: "sending",
+          parent,
+          ...(index === 0 && replyQuote ? { replyQuote } : {}),
+          ...(index === 0 && entities.length
+            ? {
+                formats: entities.map((e) => ({
+                  kind: "mentionName" as const,
+                  offset: e.offset,
+                  length: e.length,
+                  userId: String(e.peerId),
+                })),
+              }
+            : {}),
+          ...(index === 0 && quotedMessage
+            ? {
+                raw: {
+                  attachments: [
+                    {
+                      author_name: quotedMessage.author,
+                      text: messagePreview(quotedMessage),
+                      ts: new Date(quotedMessage.timestamp).toISOString(),
+                    },
+                  ],
+                },
+              }
+            : {}),
+        };
+        sends.enqueueLocal(
+          requestId,
+          optMessage,
+          {},
+          existingConfirmed.map((m) => m.id),
+        );
+        return { ...entry, requestId, blobUrl };
+      });
+      const revokeBatchBlob = (blobUrl?: string) => {
+        if (blobUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+          try {
+            URL.revokeObjectURL(blobUrl);
+          } catch {}
+        }
+      };
+
+      // Clear composer synchronously so user can immediately type/send the next message.
+      files.delete(key);
+      clearActiveComposer();
+      replying = "";
+      nearEnd = true;
+      promoteChatToTop(
+        cid,
+        isRocketThreadUpload ? undefined : uploadPreview,
+        isRocketThreadUpload
+          ? undefined
+          : {
+              id: "upload:" + uploadBatches[0]!.requestId,
+              mine: true,
+              timestamp: uploadStartedAt,
+              delivery: "sending",
+            },
+        uploadStartedAt,
+        { follow: true },
+      );
+      draw();
+      scrollEnd(cid, expectedThread);
+      if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
+
+      const job = (sendingChats.get(cid) ?? Promise.resolve()).then(async () => {
+        let completedBatches = 0;
+        let failedAt = -1;
+        let failureError: unknown;
+        let abortedByUser = false;
+        for (const [index, entry] of uploadBatches.entries()) {
+          if (signal.aborted) {
+            failedAt = index;
+            abortedByUser = true;
+            break;
+          }
           const batch = entry.items;
           const data = new FormData();
           for (const file of batch) data.append("file", file, file.name);
@@ -3839,10 +4281,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (parent) data.set("threadId", parent);
           if (index === 0 && quoteMessageId) data.set("quoteMessageId", quoteMessageId);
           if (entry.kind) data.set("mediaKind", entry.kind);
-          const uploadId =
-            typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-              ? crypto.randomUUID()
-              : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const uploadId = entry.requestId;
           data.set("uploadId", uploadId);
           const current = {
             key,
@@ -3868,8 +4307,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               current.controller.signal,
               (localPercent) => {
                 if (current.remoteStarted) return;
-                // Browser -> local server is only the staging phase (0..5%); real
-                // upstream upload progress to Telegram/Rocket.Chat arrives via SSE.
                 const stagedPercent = Math.min(5, Math.max(0, Math.floor(localPercent * 0.05)));
                 const nextLabel = localPercent >= 100 ? "Uploading…" : "Preparing…";
                 if (current.percent !== stagedPercent || current.label !== nextLabel) {
@@ -3879,19 +4316,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                 }
               },
             );
-          } catch (error) {
-            if (current.controller.signal.aborted) return;
-            throw error;
+          } catch (err) {
+            failedAt = index;
+            failureError = err;
+            abortedByUser = current.controller.signal.aborted;
+            break;
           } finally {
             if (transfer === current) transfer = undefined;
-            draw();
+          }
+          sends.cancelLocal(entry.requestId);
+          revokeBatchBlob(entry.blobUrl);
+          for (const file of batch) {
+            revokeFilePreviewUrl(file);
+            mediaKinds.delete(file);
           }
           const uploadedMessages: Message[] = Array.isArray(
             (uploadedPayload as { messages?: unknown })?.messages,
           )
-            ? ((uploadedPayload as { messages: Message[] }).messages.filter(
+            ? (uploadedPayload as { messages: Message[] }).messages.filter(
                 (m): m is Message => Boolean(m && typeof m.id === "string"),
-              ))
+              )
             : uploadedPayload && typeof (uploadedPayload as Message).id === "string"
               ? [uploadedPayload as Message]
               : [];
@@ -3921,124 +4365,194 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               );
             }
           }
-          for (const file of batch) revokeFilePreviewUrl(file);
-          const remaining = (files.get(key) ?? []).filter((file) => !batch.includes(file));
-          if (remaining.length) files.set(key, remaining);
-          else files.delete(key);
-          if (index === 0 && text && (drafts.get(key) || "") === draftText) drafts.delete(key);
-        }
-      } else if (id && attachments && attachments.length > 0) {
-        const file = attachments[0]!;
-        const data = new FormData();
-        data.append("file", file, file.name);
-        data.set("text", text);
-        if (entities.length) data.set("mentions", JSON.stringify(entities));
-        if (selected()?.source === "Telegram") {
-          data.set("mediaKind", effectiveFileMode(file));
-        }
-        const uploadId =
-          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        data.set("uploadId", uploadId);
-        const current = {
-          key,
-          chatId: cid,
-          parent: parent || undefined,
-          preview: text || file.name || "Attachment",
-          startedAt: Date.now(),
-          uploadId,
-          controller: new AbortController(),
-          percent: 0,
-          label: "Preparing…",
-          indeterminate: false,
-          remoteStarted: false,
-          files: new Set([file]),
-        };
-        transfer = current;
-        draw();
-        let editedPayload: unknown;
-        try {
-          editedPayload = await uploadForm(
-            "/api/" + chatPath(cid, "/messages/" + encodeURIComponent(id)),
-            data,
-            current.controller.signal,
-            (localPercent) => {
-              if (current.remoteStarted) return;
-              const stagedPercent = Math.min(5, Math.max(0, Math.floor(localPercent * 0.05)));
-              const nextLabel = localPercent >= 100 ? "Uploading…" : "Preparing…";
-              if (current.percent !== stagedPercent || current.label !== nextLabel) {
-                current.percent = stagedPercent;
-                current.label = nextLabel;
-                draw();
-              }
-            },
-            "PATCH",
-          );
-        } catch (error) {
-          if (current.controller.signal.aborted) return;
-          throw error;
-        } finally {
-          if (transfer === current) transfer = undefined;
+          completedBatches++;
           draw();
         }
-        const edited = editedPayload as Message | undefined;
-        if (edited?.id) {
-          const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
-          history.applyDelivered(cid, normalized);
-          applyThreadMessage(cid, normalized);
-          updateChatLastMessageSummary(cid, normalized);
+        if (failedAt >= 0) {
+          const unsentFiles: File[] = [];
+          for (let i = failedAt; i < uploadBatches.length; i++) {
+            const pending = uploadBatches[i]!;
+            sends.cancelLocal(pending.requestId);
+            revokeBatchBlob(pending.blobUrl);
+            unsentFiles.push(...pending.items);
+          }
+          if (!signal.aborted) {
+            if (unsentFiles.length > 0) {
+              restoreFileMeta(unsentFiles);
+              const existingStaged = files.get(key) ?? [];
+              files.set(key, [...unsentFiles, ...existingStaged]);
+            }
+            if (failedAt === 0 && draftText && !(drafts.get(key) || "").trim()) {
+              drafts.set(key, draftText, entities);
+              if (history.id === cid && !replying && savedReplying) replying = savedReplying;
+              syncComposerField(key);
+            }
+            if (completedBatches === 0) {
+              liveChatUpdates.delete(cid);
+              void refresh(targetAccountId);
+            }
+            if (!abortedByUser && failureError) report(failureError);
+            draw();
+          }
+          return;
         }
-        clearStagedFiles(key);
-      } else if (id) {
-        const edited = await api<Message>(
-          chatPath(cid, "/messages/" + encodeURIComponent(id)),
-          "PATCH",
-          { text, ...rich },
-        );
-        if (edited?.id) {
-          const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
-          history.applyDelivered(cid, normalized);
-          applyThreadMessage(cid, normalized);
-          updateChatLastMessageSummary(cid, normalized);
+        if (signal.aborted) return;
+        queueReads.invalidate(cid);
+        if (history.id === cid) {
+          void Promise.all([
+            history.reload(),
+            topics.active ? topics.select(topics.active) : Promise.resolve(),
+            expectedThread ? loadThread() : Promise.resolve(),
+            refresh(targetAccountId),
+            loadQueue(),
+          ]).catch(() => {});
+        } else {
+          void refresh(targetAccountId);
         }
+      });
+      sendingChats.set(cid, job);
+      void job.finally(() => {
+        if (sendingChats.get(cid) === job) sendingChats.delete(cid);
+        maybeReloadForUpdate();
+      });
+      return;
+    }
+
+    if (id) {
+      const originalMessage = getMessage(id);
+      const isTelegram = selected()?.source === "Telegram";
+      const optimisticEdited: Message | undefined = originalMessage
+        ? {
+            ...originalMessage,
+            text,
+            editedAt: Date.now(),
+            formats: entities.length
+              ? entities.map((e) => ({
+                  kind: "mentionName" as const,
+                  offset: e.offset,
+                  length: e.length,
+                  userId: String(e.peerId),
+                }))
+              : undefined,
+          }
+        : undefined;
+      if (optimisticEdited) {
+        history.applyDelivered(cid, optimisticEdited);
+        applyThreadMessage(cid, optimisticEdited);
+        updateChatLastMessageSummary(cid, optimisticEdited);
       }
-      if ((drafts.get(key) || "") === draftText) drafts.delete(key);
-      if (!drafts.get(key)) mentions.clear();
-      if (history.id === cid) {
-        if (editing === id) editing = "";
-        if (replying === parent || replying === quoteMessageId) replying = "";
-        const textarea = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
-        if (textarea && draftKey() === key) {
-          textarea.value = drafts.get(key) || "";
-          resizeComposer(textarea);
+      // Clear edit mode and composer synchronously; roll back if PATCH fails.
+      editing = "";
+      if (savedAttachments) files.delete(key);
+      clearActiveComposer();
+      draw();
+
+      const job = (sendingChats.get(cid) ?? Promise.resolve()).then(async () => {
+        let edited: Message | undefined;
+        let abortedByUser = false;
+        try {
+          if (savedAttachments && savedAttachments.length > 0) {
+            const file = savedAttachments[0]!;
+            const data = new FormData();
+            data.append("file", file, file.name);
+            data.set("text", text);
+            if (entities.length) data.set("mentions", JSON.stringify(entities));
+            if (isTelegram) {
+              data.set("mediaKind", effectiveFileMode(file));
+            }
+            const uploadId = generateRequestId();
+            data.set("uploadId", uploadId);
+            const current = {
+              key,
+              chatId: cid,
+              parent: parent || undefined,
+              preview: text || file.name || "Attachment",
+              startedAt: Date.now(),
+              uploadId,
+              controller: new AbortController(),
+              percent: 0,
+              label: "Preparing…",
+              indeterminate: false,
+              remoteStarted: false,
+              files: new Set([file]),
+            };
+            transfer = current;
+            draw();
+            try {
+              edited = (await uploadForm(
+                "/api/" + chatPath(cid, "/messages/" + encodeURIComponent(id)),
+                data,
+                current.controller.signal,
+                (localPercent) => {
+                  if (current.remoteStarted) return;
+                  const stagedPercent = Math.min(5, Math.max(0, Math.floor(localPercent * 0.05)));
+                  const nextLabel = localPercent >= 100 ? "Uploading…" : "Preparing…";
+                  if (current.percent !== stagedPercent || current.label !== nextLabel) {
+                    current.percent = stagedPercent;
+                    current.label = nextLabel;
+                    draw();
+                  }
+                },
+                "PATCH",
+              )) as Message | undefined;
+            } catch (err) {
+              abortedByUser = current.controller.signal.aborted;
+              throw err;
+            } finally {
+              if (transfer === current) transfer = undefined;
+            }
+          } else {
+            edited = await api<Message>(
+              chatPath(cid, "/messages/" + encodeURIComponent(id)),
+              "PATCH",
+              { text, ...rich },
+            );
+          }
+          if (savedAttachments) {
+            for (const file of savedAttachments) {
+              revokeFilePreviewUrl(file);
+              mediaKinds.delete(file);
+            }
+          }
+          if (edited?.id) {
+            const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
+            history.applyDelivered(cid, normalized);
+            applyThreadMessage(cid, normalized);
+            updateChatLastMessageSummary(cid, normalized);
+          }
+          draw();
+          if (!signal.aborted) {
+            void refresh(targetAccountId);
+            if (history.id === cid && expectedThread) void loadThread();
+          }
+        } catch (err) {
+          if (originalMessage) {
+            history.revertMessage(cid, originalMessage);
+            applyThreadMessage(cid, originalMessage);
+            updateChatLastMessageSummary(cid, originalMessage);
+          }
+          if (!signal.aborted) {
+            if (savedAttachments?.length) {
+              restoreFileMeta(savedAttachments);
+              files.set(key, savedAttachments);
+            }
+            if (draftText) drafts.set(key, draftText, entities);
+            const activeEmpty =
+              !(drafts.get(draftKey()) || "").trim() && !(files.get(draftKey())?.length);
+            if (history.id === cid && !editing && activeEmpty) {
+              editing = id;
+              syncComposerField(key);
+            }
+            if (!abortedByUser) report(err);
+            draw();
+          }
         }
-      }
-      completed = true;
-    });
-    if (!completed || signal.aborted) return;
-    queueReads.invalidate(cid);
-    const targetAccountId = snapshot.chats.find((chat) => chat.id === cid)?.accountId;
-    if (history.id === cid) {
-      const expectedThread = panel === "thread" ? thread : "";
-      scrollEnd(cid, expectedThread);
-      if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
-      focus(".composer textarea");
-      void Promise.all([
-        history.reload(),
-        topics.active ? topics.select(topics.active) : Promise.resolve(),
-        expectedThread ? loadThread() : Promise.resolve(),
-        refresh(targetAccountId),
-        loadQueue(),
-      ])
-        .then(() => {
-          if (signal.aborted || history.id !== cid) return;
-          scrollEnd(cid, expectedThread);
-          if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
-        })
-        .catch(() => {});
-    } else {
-      void refresh(targetAccountId);
+      });
+      sendingChats.set(cid, job);
+      void job.finally(() => {
+        if (sendingChats.get(cid) === job) sendingChats.delete(cid);
+        maybeReloadForUpdate();
+      });
     }
   }
   function beginEdit(message: Message) {
@@ -4164,7 +4678,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (targetChat.source === "Telegram" && !targetChat.username) {
         await ensureTelegramUsername(targetChat);
       }
-      const share = chatShareLink(targetChat);
+      const share = chatShareLink(targetChat, accountUrlFor(targetChat));
       if (!share) return;
       try {
         await host.copyText(share.url);
@@ -4173,6 +4687,30 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         copiedChatLinkTimer = setTimeout(() => {
           if (copiedChatLinkId === targetChat.id) {
             copiedChatLinkId = "";
+            if (!signal.aborted) draw();
+          }
+        }, 1800);
+        draw();
+      } catch (err) {
+        report(err);
+      }
+      return;
+    }
+    if (action === "copy-thread-link") {
+      const targetChat = selected();
+      const targetThreadId = v || thread;
+      const url =
+        targetChat && targetThreadId
+          ? buildRocketLink(accountUrlFor(targetChat), targetChat, { threadId: targetThreadId })
+          : undefined;
+      if (!url) return;
+      try {
+        await host.copyText(url);
+        copiedThreadLinkId = targetThreadId;
+        clearTimeout(copiedThreadLinkTimer);
+        copiedThreadLinkTimer = setTimeout(() => {
+          if (copiedThreadLinkId === targetThreadId) {
+            copiedThreadLinkId = "";
             if (!signal.aborted) draw();
           }
         }, 1800);
@@ -4688,6 +5226,43 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }));
         return;
       }
+      case "copy-message-link": {
+        const targetChat = selected();
+        const message = getMessage(v);
+        menu = "";
+        draw();
+        if (!targetChat || !message) return;
+        const isThreadRoot =
+          (panel === "thread" && thread === message.id) ||
+          Boolean(!message.parent && (message.comments?.count || message.raw?.tcount));
+        const url = buildRocketLink(
+          accountUrlFor(targetChat),
+          targetChat,
+          message.parent
+            ? { threadId: message.parent, messageId: message.id }
+            : isThreadRoot
+              ? { threadId: message.id }
+              : { messageId: message.id },
+        );
+        if (!url) return;
+        try {
+          await host.copyText(url);
+          const noticeText = isThreadRoot ? "Thread link copied" : "Message link copied";
+          botNotice = noticeText;
+          botUrl = "";
+          clearTimeout(copyNoticeTimer);
+          copyNoticeTimer = setTimeout(() => {
+            if (botNotice === noticeText && !botUrl) {
+              botNotice = "";
+              if (!signal.aborted) draw();
+            }
+          }, 2000);
+          draw();
+        } catch (err) {
+          report(err);
+        }
+        return;
+      }
       case "copy-invite":
         await host.copyText(v);
         botNotice = "Copied";
@@ -5156,6 +5731,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         return;
       }
+      case "jump-forwarded": {
+        const msg = getMessage(v);
+        if (msg) await openForwardedSource(msg);
+        return;
+      }
       case "threads-filter":
         threadsFilter = (["all", "following", "unread", "mentions"].includes(v) ? v : "all") as ThreadsFilter;
         void loadThreads(false);
@@ -5375,12 +5955,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       case "image":
         image = v;
+        imagePreview = null;
         break;
+      case "image-url": {
+        try {
+          const parsed = JSON.parse(v) as { url?: string; name?: string };
+          const safe = safeLink(parsed?.url);
+          if (safe) {
+            image = "";
+            imagePreview = { url: safe, name: parsed?.name || "Image" };
+          }
+        } catch {}
+        break;
+      }
       case "step-image":
         stepImage(Number(v));
         return;
       case "close-image":
         image = "";
+        imagePreview = null;
         break;
       case "attachment": {
         const m = getMessage(v);
@@ -5721,13 +6314,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (
           anchor &&
           !anchor.hasAttribute("download") &&
-          !anchor.closest(".workspace-notice") &&
-          parseTelegramLink(anchor.href)
+          !anchor.closest(".workspace-notice")
         ) {
-          const parsed = parseTelegramLink(anchor.href);
-          if (parsed && (parsed.peerId || parsed.username || parsed.chatInvite)) {
+          const parsedTg = parseTelegramLink(anchor.href);
+          if (parsedTg && (parsedTg.peerId || parsedTg.username || parsedTg.chatInvite)) {
             e.preventDefault();
             void openTelegramLink(anchor.href).catch(report);
+            return;
+          }
+          if (parseRocketLink(anchor.href, snapshot.accounts)) {
+            e.preventDefault();
+            void openRocketLink(anchor.href).catch(report);
             return;
           }
         }
@@ -5813,8 +6410,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const editingHasMedia = Boolean(editing && editingMediaFor(getMessage(editing), selected()));
         if (send) {
           send.disabled =
-            ((files.has(draftKey()) || Boolean(editing)) && busy) ||
-            (!el.value.trim() && !files.has(draftKey()) && !editingHasMedia);
+            !el.value.trim() && !files.has(draftKey()) && !editingHasMedia;
         }
         if (el instanceof HTMLTextAreaElement) resizeComposer(el);
       }
@@ -6002,7 +6598,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (form.dataset.form === "message") {
-        void submitMessage().catch(report);
+        void submitMessage(form).catch(report);
         return;
       }
       if (form.dataset.form === "bot-consent" && botDialogs.pointer) {
@@ -6111,6 +6707,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         botDialogs.clear();
         topics.managing = topics.deleting = false;
         moreReactions = widgetMessage = image = "";
+        imagePreview = null;
         inlineSwitch = undefined;
         confirmDelete = confirmDisconnect = forwarding = creatingRoom = "";
         draw();
@@ -6208,7 +6805,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         e.target.name === "message"
       ) {
         e.preventDefault();
-        if (e.target.value.trim() || files.get(draftKey())?.length) e.target.form?.requestSubmit();
+        const editingHasMedia = Boolean(editing && editingMediaFor(getMessage(editing), selected()));
+        if (e.target.value.trim() || files.get(draftKey())?.length || editingHasMedia) {
+          e.target.form?.requestSubmit();
+        }
         return;
       }
       if (e.key === "Escape" && !root.querySelector("dialog[open]")) {

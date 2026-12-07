@@ -119,15 +119,9 @@
 @media (min-width: 941px) {
   .workspace .sidebar {
     width: var(--sidebar-width, clamp(248px, 26vw, 320px));
-  }
-  .workspace .inspector {
-    width: var(--inspector-width, clamp(250px, 26vw, 360px));
-    @apply flex-none;
-  }
-  .workspace :is(.sidebar, .inspector) {
     @apply relative;
   }
-  .workspace .pane-separator {
+  .workspace .sidebar .pane-separator {
     @apply block absolute;
     inset-block: 0;
     z-index: 5;
@@ -136,9 +130,6 @@
   }
   .sidebar .pane-separator {
     right: -4px;
-  }
-  .inspector .pane-separator {
-    left: -4px;
   }
   .pane-separator::after {
     content: "";
@@ -169,6 +160,20 @@
   }
   .resizing-pane iframe {
     @apply pointer-events-none;
+  }
+}
+@media (min-width: 1141px) {
+  .workspace .inspector {
+    width: var(--inspector-width, clamp(280px, 28vw, 400px));
+    @apply flex-none relative;
+  }
+  .workspace .inspector .pane-separator {
+    @apply block absolute;
+    inset-block: 0;
+    z-index: 5;
+    @apply w-2 cursor-col-resize;
+    touch-action: none;
+    left: -4px;
   }
 }
 .searching .sidebar > :not(.workspace-search):not([role="separator"]) {
@@ -497,6 +502,10 @@
 }
 .inspector .chat-identity .identity-link-btn.copied {
   border-color: color-mix(in srgb, var(--pref-focus, var(--focus)) 45%, transparent);
+  background: color-mix(in srgb, var(--pref-focus, var(--focus)) 14%, transparent);
+}
+.inspector .top .tool.copied {
+  color: var(--pref-focus, var(--focus));
   background: color-mix(in srgb, var(--pref-focus, var(--focus)) 14%, transparent);
 }
 @media (hover: hover) and (pointer: fine) {

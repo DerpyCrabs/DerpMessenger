@@ -3482,4 +3482,527 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     const copied = await mountInspector(botChat.id);
     expect(copied.text).toContain("Link copied");
   });
+
+  it("detects when open conversation timeline lags behind chat list head for both Telegram and Rocket.Chat", async () => {
+    const { isTimelineBehindChatHead } = await import("../messages");
+
+    const tgChat = {
+      source: "Telegram" as const,
+      lastMessage: { id: "1331039", mine: false, timestamp: 1796632300000 },
+    };
+    const staleTgTimeline = [
+      { id: "1331037", timestamp: 1796632200000 },
+      { id: "1331038", timestamp: 1796632245000 },
+    ];
+    expect(isTimelineBehindChatHead(tgChat, staleTgTimeline)).toBe(true);
+    expect(
+      isTimelineBehindChatHead(tgChat, [
+        ...staleTgTimeline,
+        { id: "1331039", timestamp: 1796632300000 },
+      ]),
+    ).toBe(false);
+    // Timeline already ahead of sidebar must not report behind
+    expect(
+      isTimelineBehindChatHead(tgChat, [
+        ...staleTgTimeline,
+        { id: "1331040", timestamp: 1796632350000 },
+      ]),
+    ).toBe(false);
+    // Pending/synthetic sidebar lastMessage must not trigger false reload
+    expect(
+      isTimelineBehindChatHead(
+        { source: "Telegram", lastMessage: { id: "outbox:abc", delivery: "sending", timestamp: 1796632400000 } },
+        staleTgTimeline,
+      ),
+    ).toBe(false);
+
+    const rcChat = {
+      source: "Rocket.Chat" as const,
+      lastMessage: { id: "rc-msg-2", mine: false, timestamp: 1796632300000 },
+    };
+    expect(
+      isTimelineBehindChatHead(rcChat, [{ id: "rc-msg-1", timestamp: 1796632200000 }]),
+    ).toBe(true);
+    expect(
+      isTimelineBehindChatHead(rcChat, [{ id: "rc-msg-2", timestamp: 1796632300000 }]),
+    ).toBe(false);
+  });
+
+  it("renders optimistic uploading image blob and pending file bubbles immediately", async () => {
+    const chat: Chat = {
+      id: "tg-1:u:1",
+      accountId: "tg-1",
+      source: "Telegram",
+      name: "Alice",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const optimisticPhoto: Message = {
+      id: "upload:req-img",
+      requestId: "req-img",
+      chatId: chat.id,
+      author: "You",
+      mine: true,
+      timestamp: 1796632400000,
+      kind: "image",
+      text: "look at this",
+      fileName: "screenshot.png",
+      attachment: "blob:http://127.0.0.1:4288/test-preview",
+      media: { kind: "image", name: "screenshot.png", mimeType: "image/png", size: 42000 },
+      delivery: "sending",
+    };
+    const optimisticFile: Message = {
+      id: "upload:req-doc",
+      requestId: "req-doc",
+      chatId: chat.id,
+      author: "You",
+      mine: true,
+      timestamp: 1796632401000,
+      kind: "file",
+      text: "",
+      fileName: "report.pdf",
+      media: { kind: "file", name: "report.pdf", mimeType: "application/pdf", size: 102400 },
+      delivery: "sending",
+    };
+    const Host = Html.component({
+      name: "OptimisticUploadPreviewHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [optimisticPhoto, optimisticFile],
+            scope: "chat",
+            chat,
+            allChats: [chat],
+            activeMenuId: "",
+          }),
+        ),
+    });
+    const result = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const imgs = root.all(Locator.tag("img")).map((n) => n.attrs?.src);
+      return { text: root.text(), imgs };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(result.imgs).toContain("blob:http://127.0.0.1:4288/test-preview");
+    expect(result.text).toContain("look at this");
+    expect(result.text).toContain("report.pdf");
+    expect(result.text).toContain("Uploading…");
+  });
+
+  it("builds, parses, and resolves Rocket.Chat room, thread, and reply links across channels, groups, DMs, and subpaths", async () => {
+    const { buildRocketLink, findRocketChatForLink, parseRocketLink } = await import(
+      "../rocket-links"
+    );
+    const accounts = [
+      { id: "rc-1", source: "Rocket.Chat" as const, url: "https://chat.bcs.ru/" },
+      { id: "rc-sub", source: "Rocket.Chat" as const, url: "https://corp.example.com/rocketchat/" },
+      { id: "tg-1", source: "Telegram" as const },
+    ];
+    const channel: Chat = {
+      id: "rc-1:rid-chan",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "Общий канал",
+      slug: "general",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const privateRoom: Chat = {
+      id: "rc-1:rid-priv",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "Команда СП Продукт",
+      slug: "team-sp-product",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const dm: Chat = {
+      id: "rc-1:rid-dm-123",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "Иван Иванов",
+      slug: "i.ivanov",
+      avatar: "/api/accounts/rc-1/rocket-avatar?u=i.ivanov",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const subRoom: Chat = {
+      id: "rc-sub:rid-sub",
+      accountId: "rc-sub",
+      source: "Rocket.Chat",
+      name: "Ops",
+      slug: "ops-team",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const chats = [channel, privateRoom, dm, subRoom];
+
+    const threadUrl = buildRocketLink(accounts[0]!.url, privateRoom, { threadId: "tRoot1" });
+    expect(threadUrl).toBe("https://chat.bcs.ru/group/team-sp-product/thread/tRoot1");
+    const parsedThread = parseRocketLink(threadUrl!, accounts);
+    expect(parsedThread).toEqual({
+      accountId: "rc-1",
+      kind: "group",
+      target: "team-sp-product",
+      threadId: "tRoot1",
+    });
+    expect(findRocketChatForLink(parsedThread!, chats)?.id).toBe(privateRoom.id);
+
+    const replyUrl = buildRocketLink(accounts[0]!.url, channel, {
+      threadId: "tRoot2",
+      messageId: "rep99",
+    });
+    expect(replyUrl).toBe("https://chat.bcs.ru/channel/general/thread/tRoot2/rep99");
+    const parsedReply = parseRocketLink(replyUrl!, accounts);
+    expect(parsedReply).toEqual({
+      accountId: "rc-1",
+      kind: "channel",
+      target: "general",
+      threadId: "tRoot2",
+      messageId: "rep99",
+    });
+    expect(findRocketChatForLink(parsedReply!, chats)?.id).toBe(channel.id);
+
+    const dmThreadUrl = buildRocketLink(accounts[0]!.url, dm, { threadId: "tDm1" });
+    expect(dmThreadUrl).toBe("https://chat.bcs.ru/direct/rid-dm-123/thread/tDm1");
+    expect(findRocketChatForLink(parseRocketLink(dmThreadUrl!, accounts)!, chats)?.id).toBe(dm.id);
+
+    // Incoming DM link using peer username instead of rid also resolves cleanly
+    const dmByUsername = parseRocketLink(
+      "https://chat.bcs.ru/direct/i.ivanov/thread/tDm1?msg=rep2",
+      accounts,
+    );
+    expect(dmByUsername).toEqual({
+      accountId: "rc-1",
+      kind: "direct",
+      target: "i.ivanov",
+      threadId: "tDm1",
+      messageId: "rep2",
+    });
+    expect(findRocketChatForLink(dmByUsername!, chats)?.id).toBe(dm.id);
+
+    // Subpath-hosted Rocket.Chat server
+    const subUrl = buildRocketLink(accounts[1]!.url, subRoom, { messageId: "m42" });
+    expect(subUrl).toBe("https://corp.example.com/rocketchat/group/ops-team?msg=m42");
+    const parsedSub = parseRocketLink(subUrl!, accounts);
+    expect(parsedSub).toEqual({
+      accountId: "rc-sub",
+      kind: "group",
+      target: "ops-team",
+      messageId: "m42",
+    });
+    expect(findRocketChatForLink(parsedSub!, chats)?.id).toBe(subRoom.id);
+
+    // Unknown hosts & non-room routes are ignored
+    expect(parseRocketLink("https://other.example.com/group/team-sp-product/thread/t1", accounts)).toBeUndefined();
+    expect(parseRocketLink("https://chat.bcs.ru/admin/settings", accounts)).toBeUndefined();
+    expect(parseRocketLink("https://chat.bcs.ru/group/team-sp-product/files/f1", accounts)).toBeUndefined();
+
+    // chatShareLink works for Rocket.Chat when accountUrl is provided, and stays undefined without it
+    expect(chatShareLink(privateRoom)).toBeUndefined();
+    expect(chatShareLink(privateRoom, accounts[0]!.url)).toEqual({
+      url: "https://chat.bcs.ru/group/team-sp-product",
+      label: "chat.bcs.ru/group/team-sp-product",
+    });
+  });
+
+  it("renders Copy thread link button in Thread header and Copy link actions in Rocket.Chat message menu", async () => {
+    const Msg = UiSchema.TaggedEnum({ Noop: {} });
+    const rcChat: Chat = {
+      id: "rc-1:rid-priv",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "Команда СП Продукт",
+      slug: "team-sp-product",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const mountThreadHeader = (threadShareUrl: string | undefined, threadLinkCopied: boolean) => {
+      const Host = Html.component({
+        name: "ThreadHeaderCopyHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Msg,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.children(
+            renderInspectorPanel(h, {
+              panel: "thread",
+              chat: rcChat,
+              accountUrl: "https://chat.bcs.ru",
+              threadId: "tRoot1",
+              threadShareUrl,
+              threadLinkCopied,
+              telegramDetailsTitle: "",
+              telegramDetailsView: false,
+              threadTypingStatus: "",
+              historyMessages: [],
+              memberNames: [],
+              collection: [],
+              loadingCollection: false,
+              threadCursor: null,
+              threadLoading: false,
+              collectionTimeline: [],
+              threadTimeline: [],
+              threadComposer: false,
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        const btns = root.all(Locator.attr("data-action", "copy-thread-link"));
+        const iconPaths = root
+          .all(Locator.tag("svg"))
+          .filter((svg) => (svg.attrs?.class ?? "").includes("icon"))
+          .map((svg) => svg.children?.length ?? 0);
+        return {
+          count: btns.length,
+          value: btns[0]?.attrs?.["data-value"],
+          label: btns[0]?.attrs?.["aria-label"],
+          cls: btns[0]?.attrs?.class ?? "",
+          iconPaths,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const idle = await mountThreadHeader(
+      "https://chat.bcs.ru/group/team-sp-product/thread/tRoot1",
+      false,
+    );
+    expect(idle.count).toBe(1);
+    expect(idle.value).toBe("tRoot1");
+    expect(idle.label).toBe("Copy thread link");
+    expect(idle.cls).not.toContain("copied");
+    expect(idle.iconPaths.every((n) => n > 0)).toBe(true);
+
+    const copied = await mountThreadHeader(
+      "https://chat.bcs.ru/group/team-sp-product/thread/tRoot1",
+      true,
+    );
+    expect(copied.count).toBe(1);
+    expect(copied.label).toBe("Thread link copied");
+    expect(copied.cls).toContain("copied");
+
+    const hidden = await mountThreadHeader(undefined, false);
+    expect(hidden.count).toBe(0);
+
+    // Rocket.Chat message menu exposes Copy thread link on thread roots and Copy link on plain messages
+    const rootMsg: Message = {
+      id: "tRoot1",
+      chatId: rcChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1796632400000,
+      kind: "text",
+      text: "Thread root",
+      raw: { tcount: 3 },
+    };
+    const MenuHost = Html.component({
+      name: "RocketMenuCopyLinkHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [rootMsg],
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "tRoot1",
+          }),
+        ),
+    });
+    const menuRes = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(MenuHost, {});
+      yield* TestHost.settle;
+      const btn = root.all(Locator.attr("data-action", "copy-message-link"));
+      return {
+        count: btn.length,
+        value: btn[0]?.attrs?.["data-value"],
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(menuRes.count).toBe(1);
+    expect(menuRes.value).toBe("tRoot1");
+    expect(menuRes.text).toContain("Copy thread link");
+  });
+
+  it("renders Forwarded from as a clickable jump button when source peer/username is known and plain text when hidden", async () => {
+    const tgChat: Chat = {
+      id: "tg-1:c:555",
+      accountId: "tg-1",
+      source: "Telegram",
+      name: "WoW veterans",
+      type: "Group",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const channelForward: Message = {
+      id: "100",
+      chatId: tgChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1796632400000,
+      kind: "text",
+      text: "RTX 5090",
+      forwardedFrom: {
+        name: "Абу",
+        peerId: "c:9001",
+        messageId: 4231,
+        username: "abu_channel",
+      },
+    };
+    const hiddenForward: Message = {
+      id: "101",
+      chatId: tgChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1796632410000,
+      kind: "text",
+      text: "secret forward",
+      forwardedFrom: {
+        name: "Hidden Sender",
+      },
+    };
+    const Host = Html.component({
+      name: "ForwardedLabelHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [channelForward, hiddenForward],
+            scope: "chat",
+            chat: tgChat,
+            allChats: [tgChat],
+            activeMenuId: "",
+          }),
+        ),
+    });
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const btns = root.all(Locator.attr("data-action", "jump-forwarded"));
+      return {
+        btnCount: btns.length,
+        btnValue: btns[0]?.attrs?.["data-value"],
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.btnCount).toBe(1);
+    expect(res.btnValue).toBe("100");
+    expect(res.text).toContain("Forwarded from Абу");
+    expect(res.text).toContain("Forwarded from Hidden Sender");
+  });
+
+  it("renders nested screenshot images inside Rocket.Chat quote cards with lightbox trigger", async () => {
+    const rcChat: Chat = {
+      id: "rc-1:r1",
+      accountId: "rc-1",
+      source: "Rocket.Chat",
+      name: "Team",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const imgSrc = "/api/chats/rc-1%3Ar1/messages/m-quote/attachment?fileId=f-quoted-1";
+    const quotedScreenshotMsg: Message = {
+      id: "m-quote",
+      chatId: rcChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1796632400000,
+      kind: "text",
+      text: "",
+      raw: {
+        attachments: [
+          {
+            author_name: "Клинов Павел Геннадьевич",
+            text: "Сейчас так",
+            message_link: "https://rc.bcs.ru/group/team?msg=m-orig",
+            attachments: [
+              {
+                title: "Clipboard - 7 декабря 2026 г. 16:23.png",
+                title_link: imgSrc,
+                image_url: imgSrc,
+                image_dimensions: { width: 1200, height: 700 },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const Host = Html.component({
+      name: "RocketNestedQuoteImageHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [quotedScreenshotMsg],
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+          }),
+        ),
+    });
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const imgs = root.all(Locator.tag("img")).map((n) => n.attrs?.src);
+      const btns = root.all(Locator.attr("data-action", "image-url"));
+      return { imgs, btnCount: btns.length, text: root.text() };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.imgs.some((src) => src?.endsWith(imgSrc))).toBe(true);
+    expect(res.btnCount).toBe(1);
+    expect(res.text).toContain("Сейчас так");
+  });
 });

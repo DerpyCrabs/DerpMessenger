@@ -407,9 +407,7 @@ export function renderComposer<Msg>(
   const showOrder = p.stagedFiles.length > 1;
   const editingHasMedia = Boolean(p.editing && p.editingMedia);
   const canReplaceEditMedia = Boolean(p.editing && p.editingMedia?.replaceable);
-  const sendDisabled =
-    ((hasFiles || Boolean(p.editing)) && p.busy) ||
-    (!p.text.trim() && !hasFiles && !editingHasMedia);
+  const sendDisabled = !p.text.trim() && !hasFiles && !editingHasMedia;
   const singleKindWord =
     p.stagedFiles.length === 1
       ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"

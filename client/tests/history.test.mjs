@@ -153,3 +153,23 @@ test("mid-flight invalidation triggers a follow-up reload instead of dropping th
   await tick();
   assert.deepEqual(history.messages.map(m => m.id), ["fresh"]);
 });
+
+test("revertMessage restores original message and clears optimistic edit from liveRecent", async t => {
+  const original = { id: "m1", chatId: "a:room", author: "You", mine: true, text: "before", timestamp: 100 };
+  t.mock.method(globalThis, "fetch", async () => response([original]));
+  const history = new Conversation(() => {});
+  history.select("a:room");
+  await tick();
+  assert.equal(history.messages[0].text, "before");
+
+  // Optimistic edit applies immediately
+  history.applyDelivered("a:room", { ...original, text: "optimistic edit", editedAt: 200 });
+  assert.equal(history.messages[0].text, "optimistic edit");
+
+  // Backend error rolls back cleanly and reload does not resurrect optimistic edit
+  history.revertMessage("a:room", original);
+  assert.equal(history.messages[0].text, "before");
+  await history.reload();
+  assert.equal(history.messages[0].text, "before");
+  await history.close();
+});

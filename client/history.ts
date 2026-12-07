@@ -122,6 +122,26 @@ export class Conversation {
       this.render();
     }
   }
+  revertMessage(chatId: string, message: Message) {
+    const recent = (this.liveRecent.get(chatId) ?? []).filter(
+      (entry) => entry.message.id !== message.id,
+    );
+    if (recent.length) this.liveRecent.set(chatId, recent);
+    else this.liveRecent.delete(chatId);
+    const existing = this.cache.peek(chatId);
+    if (existing) {
+      this.cache.remember({
+        ...existing,
+        messages: mergeMessages([...existing.messages, message]),
+        savedAt: Date.now(),
+      });
+    }
+    if (this.id === chatId && !this.anchor) {
+      this.messages = mergeMessages([...this.messages, message]);
+      this.rememberView();
+      this.render();
+    }
+  }
   select(id: string) {
     if (id === this.id) return;
     this.abortActive();
