@@ -3578,3 +3578,99 @@ it('hydrates unresolved forwardedFrom peer IDs from UpdateShortMessage via messa
     });
   }
 });
+
+it('downloads high-resolution sizeType y for link preview photos and exposes forwarded channel username', async () => {
+  const downloadedOpts: unknown[] = [];
+  const channel = createTl('channel', {
+    id: 9001n,
+    accessHash: 555n,
+    title: 'Абу',
+    username: 'abu_channel',
+    photo: Api.ChatPhotoEmpty({}),
+    date: 1,
+    broadcast: true,
+  });
+  const photo = createTl('photo', {
+    id: 777n,
+    accessHash: 888n,
+    fileReference: new Uint8Array([1]),
+    date: 1,
+    dcId: 2,
+    sizes: [
+      createTl('photoSize', { type: 'm', w: 320, h: 160, size: 12000 }),
+      createTl('photoSize', { type: 'x', w: 800, h: 420, size: 42000 }),
+      createTl('photoSize', { type: 'y', w: 1200, h: 630, size: 88000 }),
+    ],
+  });
+  const invoke = (request: { _: string }) => {
+    if (request._ === 'messages.getHistory') {
+      return Effect.succeed(
+        createTl('messages.channelMessages', {
+          pts: 1,
+          count: 1,
+          messages: [
+            createTl('message', {
+              id: 50,
+              peerId: Api.PeerChannel({ channelId: 9001n }),
+              date: 1_700_000_100,
+              message: 'https://x.com/example/status/1',
+              fwdFrom: createTl('messageFwdHeader', {
+                fromId: Api.PeerChannel({ channelId: 9001n }),
+                channelPost: 4231,
+                date: 1_700_000_000,
+              }),
+              media: createTl('messageMediaWebPage', {
+                webpage: createTl('webPage', {
+                  id: 123n,
+                  url: 'https://x.com/example/status/1',
+                  displayUrl: 'x.com/example/status/1',
+                  hash: 0,
+                  siteName: 'X (formerly Twitter)',
+                  title: 'Example post',
+                  photo,
+                }),
+              }),
+            }),
+          ],
+          chats: [channel],
+          users: [],
+        }),
+      );
+    }
+    return Effect.succeed(createTl('messages.messages', { messages: [], chats: [], users: [] }));
+  };
+
+  const page = await Effect.runPromise(
+    withTransport(
+      (target) =>
+        Effect.gen(function* () {
+          yield* target.connect({ apiId: 1, apiHash: 'test' });
+          const history = yield* target.getHistory(
+            { id: 'c:9001', kind: 'channel', accessHash: '555' },
+            20,
+          );
+          const msg = history.messages[0]!;
+          yield* target.downloadMedia(msg, { preview: true });
+          return msg;
+        }),
+      () =>
+        Effect.succeed(
+          clientDouble({
+            invoke: invoke as unknown as MtprotoClient['invoke'],
+            downloadMedia: ((_media: unknown, opts?: unknown) => {
+              downloadedOpts.push(opts);
+              return Effect.succeed(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+            }) as unknown as MtprotoClient['downloadMedia'],
+          }),
+        ),
+    ),
+  );
+
+  expect(page.forwardedFrom).toMatchObject({
+    name: 'Абу',
+    peerId: 'c:9001',
+    messageId: 4231,
+    username: 'abu_channel',
+  });
+  expect(downloadedOpts[0]).toMatchObject({ sizeType: 'y' });
+});

@@ -55,7 +55,9 @@ export interface ChatMessage {
     | {
         name: string;
         peerId?: string | undefined;
+        savedPeerId?: string | undefined;
         messageId?: number | undefined;
+        username?: string | undefined;
         hasAvatar?: boolean | undefined;
         avatarId?: string | undefined;
         color?: string | undefined;

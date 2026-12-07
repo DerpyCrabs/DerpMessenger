@@ -103,11 +103,12 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
       ? `${message.editedAt}-${mediaFingerprint}`
       : String(message.editedAt)
     : undefined;
-  const assetUrl = (fileId?: string) => {
+  const assetUrl = (fileId?: string, extra?: string) => {
     if (!asset) return undefined;
     const params: string[] = [];
     if (fileId) params.push("fileId=" + encodeURIComponent(fileId));
     if (mediaVersion) params.push("v=" + encodeURIComponent(mediaVersion));
+    if (extra) params.push(extra);
     return params.length ? asset + "?" + params.join("&") : asset;
   };
   const rich = richControls(message);
@@ -188,7 +189,7 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
     linkPreview: message.linkPreview
       ? {
           ...(publicContent(message.linkPreview) as object),
-          ...(message.linkPreview.hasPhoto && asset ? { poster: assetUrl("poster") } : {}),
+          ...(message.linkPreview.hasPhoto && asset ? { poster: assetUrl("poster", "q=hd") } : {}),
         }
       : undefined,
     mediaUnread: message.mediaUnread,

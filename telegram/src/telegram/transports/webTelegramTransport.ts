@@ -2055,9 +2055,11 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
           'Media data is no longer in memory. Reopen the chat and retry.',
         ),
       );
+    const previewSizeType =
+      options?.preview && !richMedia && state.linkPreviewPhotos.has(key) ? 'y' : 'x';
     const bytes = yield* (yield* getClient).downloadMedia(media, {
       workers: options?.preview ? 1 : 4,
-      ...(options?.preview ? { sizeType: 'm' } : {}),
+      ...(options?.preview ? { sizeType: previewSizeType } : {}),
       ...options?.range,
       progress: options?.progress
         ? (progress) => Effect.sync(() => options.progress!(progress))
@@ -4171,6 +4173,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     if (!header) return undefined;
     const source = header.fromId ?? header.savedFromId ?? header.savedFromPeer;
     const peerId = toPeerId(source);
+    const savedPeerId = toPeerId(header.savedFromPeer);
     const name =
       header.fromName ||
       (peerId ? entityTitle(state.entities.get(peerId)) : '') ||
@@ -4180,11 +4183,15 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     if (!name) return undefined;
     const messageId = header.channelPost ?? header.savedFromMsgId;
     const entity = peerId ? state.entities.get(peerId) : undefined;
+    const jumpPeerId = header.channelPost !== undefined ? peerId : (savedPeerId ?? peerId);
+    const username = entityUsername(jumpPeerId ? state.entities.get(jumpPeerId) : undefined);
     const avatar = peerId ? peerAvatar(peerId, entity) : undefined;
     return {
       name,
       ...(peerId ? { peerId } : {}),
+      ...(savedPeerId && savedPeerId !== peerId ? { savedPeerId } : {}),
       ...(messageId !== undefined ? { messageId } : {}),
+      ...(username ? { username } : {}),
       ...avatar,
     };
   }

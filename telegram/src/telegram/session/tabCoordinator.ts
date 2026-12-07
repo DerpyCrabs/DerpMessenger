@@ -591,7 +591,9 @@ const UserDetailsSchema = Schema.Struct({
 const ForwardedFromSchema = Schema.Struct({
   name: Schema.String,
   peerId: Schema.optional(Schema.String),
+  savedPeerId: Schema.optional(Schema.String),
   messageId: Schema.optional(Schema.Number),
+  username: Schema.optional(Schema.String),
   hasAvatar: Schema.optional(Schema.Boolean),
   avatarId: Schema.optional(Schema.String),
   color: Schema.optional(Schema.String),
