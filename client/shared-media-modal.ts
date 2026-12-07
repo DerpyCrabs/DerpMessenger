@@ -206,11 +206,23 @@ export function formatCompactCount(count: number): string {
   return Math.round(count / 1000) + "k";
 }
 
-function thumbUrl(m: Message, source?: Chat["source"]): string | undefined {
+export function thumbUrl(m: Message, source?: Chat["source"]): string | undefined {
   const src = safeLink(m.attachment);
   if (!src) return undefined;
   if (source === "Telegram" && (isImageMessage(m) || isVideoMessage(m))) {
-    return src + (src.includes("?") ? "&" : "?") + "fileId=thumb";
+    if (/[?&]fileId=story(?=&|$)/.test(src)) {
+      return src.replace(/([?&])fileId=story(?=&|$)/, "$1fileId=story-thumb");
+    }
+    if (/[?&]fileId=preview(?=&|$)/.test(src)) {
+      if (m.linkPreview?.hasPhoto) {
+        return src.replace(/([?&])fileId=preview(?=&|$)/, "$1fileId=poster");
+      }
+      return isImageMessage(m) ? src : undefined;
+    }
+    if (!/[?&]fileId=/.test(src)) {
+      return src + (src.includes("?") ? "&" : "?") + "fileId=thumb";
+    }
+    return isImageMessage(m) ? src : undefined;
   }
   if (isImageMessage(m)) return src;
   return undefined;
@@ -751,15 +763,17 @@ export class SharedMediaExplorer {
   handleKeydown(event: KeyboardEvent, root: HTMLElement): boolean {
     if (!this.isOpen) return false;
     if (this.previewId) {
-      if (event.key === "ArrowLeft") {
-        event.preventDefault();
-        this.stepPreview(-1);
-        return true;
-      }
-      if (event.key === "ArrowRight") {
-        event.preventDefault();
-        this.stepPreview(1);
-        return true;
+      if (!(event.target instanceof HTMLVideoElement)) {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          this.stepPreview(-1);
+          return true;
+        }
+        if (event.key === "ArrowRight") {
+          event.preventDefault();
+          this.stepPreview(1);
+          return true;
+        }
       }
       if (event.key === "+" || event.key === "=") {
         const current = this.rows.find((m) => m.id === this.previewId);
@@ -1106,7 +1120,7 @@ export class SharedMediaExplorer {
     const dl = downloadHref(current.attachment);
     const poster =
       video && this.chat?.source === "Telegram"
-        ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
+        ? thumbUrl(current, this.chat.source)
         : undefined;
     const dims =
       current.media?.width && current.media?.height

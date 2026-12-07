@@ -2531,6 +2531,22 @@
   flex: none;
   font-variant-numeric: tabular-nums;
 }
+.live-app .message .body .rc-quote-link {
+  display: inline-flex;
+  align-items: center;
+  color: var(--pref-muted);
+  text-decoration: none;
+  flex: none;
+}
+.live-app .message .body .rc-quote-link:hover,
+.live-app .message .body .rc-quote-link:focus-visible {
+  color: var(--pref-focus);
+  text-decoration: underline;
+}
+.live-app .message .body .rc-quote-link:hover .rc-quote-time,
+.live-app .message .body .rc-quote-link:focus-visible .rc-quote-time {
+  color: inherit;
+}
 .live-app .message .body .rc-quote-body p {
   font-size: 13.5px;
   line-height: 1.45;
@@ -2560,9 +2576,16 @@
   color: color-mix(in srgb, var(--pref-focus) 82%, #fff);
 }
 .live-app .message .body a.md-mention:hover,
-.live-app .message .body a.md-mention:focus-visible {
+.live-app .message .body a.md-mention:focus-visible,
+.live-app .message .body button.md-mention.tg-command:hover,
+.live-app .message .body button.md-mention.tg-command:focus-visible {
   background: color-mix(in srgb, var(--pref-focus) 24%, transparent);
   text-decoration: none;
+}
+.live-app .message .body button.md-mention.tg-command {
+  border: 0;
+  font: inherit;
+  cursor: pointer;
 }
 .live-app .message .body .md-mention-special {
   display: inline;

@@ -468,7 +468,7 @@ export function renderNotificationEditor<Msg>(
                 .attr("type", "time")
                 .class("notif-time-input")
                 .attr("name", act("sched-start"))
-                .attr("value", firstWindow.start),
+                .prop("value", firstWindow.start),
             ),
             h.label.children(
               h.span.children("To"),
@@ -476,7 +476,7 @@ export function renderNotificationEditor<Msg>(
                 .attr("type", "time")
                 .class("notif-time-input")
                 .attr("name", act("sched-end"))
-                .attr("value", firstWindow.end),
+                .prop("value", firstWindow.end),
             ),
           ),
           toggleSwitch(

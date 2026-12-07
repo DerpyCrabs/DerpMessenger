@@ -13,9 +13,15 @@ import { WorkspaceEventSource, workspaceEventsSubscription } from "./events";
 import { ConfirmDialog, ConnectionBanner, NoticeBanner, PinnedBar } from "./components";
 import { CreateRoomDialog, ForwardDialog, ReactionPickerDialog, RoomContextMenu } from "./modals";
 import { ConversationHeader, renderComposer, renderTimeline } from "./conversation";
-import { buildHighlightedSnippet, WorkspaceSearchPanel } from "./sidebar";
+import { buildHighlightedSnippet, chatImportantUnreadCount, renderSidebar, WorkspaceSearchPanel } from "./sidebar";
 import { ChatNotificationsCard, chatShareLink, renderInspectorPanel, SettingsDialog } from "./inspector";
-import type { Chat, Message } from "../types";
+import { SendLifecycle } from "./send-lifecycle";
+import { isRocketThreadOnly, reconcileChatWithTimelineHead } from "../messages";
+import { renderMarkdown } from "../markdown";
+import { formatted } from "../rich";
+import { galleryItems } from "../telegram-media/albums";
+import { SharedMediaExplorer, thumbUrl } from "../shared-media-modal";
+import type { Chat, Folder, Message } from "../types";
 
 describe("@effect/ui Workspace architecture (headless TestHost)", () => {
   it("drives WorkspaceModel transitions via Subscription and pure reducer without DOM globals", async () => {
@@ -2749,8 +2755,12 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     const res = await Effect.gen(function* () {
       const root = yield* TestHost.mount(Host, {});
       yield* TestHost.settle;
+      const allLinks = root.all(Locator.tag("a"));
       return {
-        links: root.all(Locator.tag("a")).length,
+        nonQuoteLinks: allLinks.filter((a) => !a.attrs?.class?.includes("rc-quote-link")).length,
+        quoteLinks: allLinks
+          .filter((a) => a.attrs?.class?.includes("rc-quote-link"))
+          .map((a) => a.attrs?.href),
         quoteAvatars: root
           .all(Locator.tag("img"))
           .map((img) => img.attrs?.["src"])
@@ -2760,7 +2770,8 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       };
     }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
 
-    expect(res.links).toBe(0);
+    expect(res.nonQuoteLinks).toBe(0);
+    expect(res.quoteLinks).toEqual(["https://chat.example.com/group/ops?msg=orig123"]);
     expect(res.quoteAvatars).toEqual(["/api/accounts/rc-q/rocket-avatar?u=mogutovev"]);
     expect(res.times).toBeGreaterThanOrEqual(2); // hover time + quote time
     expect(res.text).toContain("Могутов Евгений");
@@ -4004,5 +4015,478 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(res.imgs.some((src) => src?.endsWith(imgSrc))).toBe(true);
     expect(res.btnCount).toBe(1);
     expect(res.text).toContain("Сейчас так");
+  });
+
+  it("keeps thread root message in composeTimeline and treats Rocket.Chat tshow:true replies as main-room messages", () => {
+    const sends = new SendLifecycle();
+    const rcChat: Chat = {
+      id: "rc:r1",
+      accountId: "rc",
+      source: "Rocket.Chat",
+      name: "Eng",
+      type: "Private room",
+      summary: "old",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const rootMsg: Message = {
+      id: "root1",
+      chatId: rcChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1000,
+      kind: "text",
+      text: "Thread root",
+    };
+    const threadReply: Message = {
+      id: "rep1",
+      chatId: rcChat.id,
+      author: "Bob",
+      mine: false,
+      timestamp: 2000,
+      kind: "text",
+      text: "Hidden thread reply",
+      parent: "root1",
+    };
+    const broadcastReply: Message = {
+      id: "rep2",
+      chatId: rcChat.id,
+      author: "Carol",
+      mine: false,
+      timestamp: 3000,
+      kind: "text",
+      text: "Broadcast reply",
+      parent: "root1",
+      raw: { tshow: true },
+    };
+
+    const threadComposed = sends.composeTimeline(
+      rcChat.id,
+      [rootMsg, threadReply, broadcastReply],
+      (m) => m.parent === "root1" || m.id === "root1",
+    );
+    expect(threadComposed.map((m) => m.id)).toEqual(["root1", "rep1", "rep2"]);
+
+    expect(isRocketThreadOnly(rcChat, threadReply)).toBe(true);
+    expect(isRocketThreadOnly(rcChat, broadcastReply)).toBe(false);
+    expect(reconcileChatWithTimelineHead(rcChat, threadReply).summary).toBe("old");
+    expect(reconcileChatWithTimelineHead(rcChat, broadcastReply).summary).toBe("Broadcast reply");
+  });
+
+  it("unifies folder rail unread badges with importance rules and filters Archived chats row by accountFilter", async () => {
+    const chats: Chat[] = [
+      {
+        id: "rc:room1",
+        accountId: "rc",
+        source: "Rocket.Chat",
+        name: "General",
+        type: "Channel",
+        summary: "",
+        unread: 7,
+        userMentions: 1,
+        groupMentions: 2,
+        muteGroupMentions: true,
+        unreadThreads: ["t1"],
+        muted: false,
+        archived: false,
+      },
+      {
+        id: "rc:dm1",
+        accountId: "rc",
+        source: "Rocket.Chat",
+        name: "DM",
+        type: "Direct message",
+        summary: "",
+        unread: 0,
+        unreadMark: true,
+        muted: false,
+        archived: false,
+      },
+      {
+        id: "tg:u1",
+        accountId: "tg",
+        source: "Telegram",
+        name: "TgUser",
+        type: "Direct message",
+        summary: "",
+        unread: 0,
+        unreadMark: true,
+        muted: false,
+        archived: false,
+      },
+      {
+        id: "tg:arch1",
+        accountId: "tg",
+        source: "Telegram",
+        name: "ArchivedTg",
+        type: "Direct message",
+        summary: "",
+        unread: 0,
+        muted: false,
+        archived: true,
+      },
+    ];
+    const folder: Folder = {
+      id: "work",
+      name: "Work",
+      include: { types: [], chats: ["rc:room1", "rc:dm1", "tg:u1"] },
+      exclude: { types: [], chats: [] },
+    };
+
+    expect(chatImportantUnreadCount(chats[0]!)).toBe(2); // 1 userMention + 1 unreadThread (groupMentions muted)
+    expect(chatImportantUnreadCount(chats[1]!)).toBe(1); // DM unreadMark fallback
+    expect(chatImportantUnreadCount(chats[2]!)).toBe(1); // Telegram unreadMark fallback
+
+    const renderWithFilter = async (accountFilter: string) => {
+      const Host = Html.component({
+        name: "SidebarFilterHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Schema.Never,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          renderSidebar(h, {
+            chats,
+            accounts: [
+              { id: "rc", source: "Rocket.Chat", name: "Work RC" },
+              { id: "tg", source: "Telegram", name: "Personal TG" },
+            ],
+            availableFolders: [folder],
+            activeChatId: "",
+            accountFilter,
+            folderFilter: "",
+            archiveView: false,
+            query: "hello",
+            initialized: true,
+            pendingPreviews: new Map(),
+            windowRange: { start: 0, end: 20, before: 0, after: 0 },
+            topicsEnabled: false,
+            topicsView: false,
+            searchOpen: false,
+            searchPanelView: false,
+          }),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        const archiveBtn = root.all(Locator.attr("data-action", "archive-list"));
+        const railBadges = root
+          .all(Locator.tag("span"))
+          .filter((n) => n.attrs?.class?.split(/\s+/).includes("rail-badge"))
+          .map((n) => (n.children ?? []).map((c) => ("text" in c ? c.text : "")).join(""));
+        const searchInputs = root.all(Locator.attr("name", "search"));
+        return {
+          hasArchiveRow: archiveBtn.length > 0,
+          railBadges,
+          searchPropValue: searchInputs[0]?.props?.value,
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const rcFiltered = await renderWithFilter("rc");
+    expect(rcFiltered.hasArchiveRow).toBe(false);
+    expect(rcFiltered.railBadges).toEqual(["3", "3"]); // All + Work: 2 + 1
+    expect(rcFiltered.searchPropValue).toBe("hello");
+
+    const tgFiltered = await renderWithFilter("tg");
+    expect(tgFiltered.hasArchiveRow).toBe(true);
+    expect(tgFiltered.railBadges).toEqual(["1", "1"]);
+  });
+
+  it("shows reply quote banner inside Rocket.Chat Thread panel", async () => {
+    const Host = Html.component({
+      name: "ThreadReplyBannerHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        renderComposer(h, {
+          draftKey: "rc:r1:t1",
+          text: "",
+          panel: "thread",
+          historyMessages: [],
+          hiddenKeyboard: "",
+          replying: "m-reply-1",
+          replyPreview: "Quoted thread reply",
+          editing: "",
+          emojiOpen: false,
+          emojiView: false,
+          stagedFiles: [],
+          recordMenu: false,
+          recordingActive: false,
+          mentionsView: false,
+          busy: false,
+          canRecord: false,
+        }),
+    });
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      return {
+        cancelBtns: root.all(Locator.attr("data-action", "cancel-reply")).length,
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.cancelBtns).toBe(1);
+    expect(res.text).toContain("Quoted thread reply");
+  });
+
+  it("renders Rocket.Chat quoted proxy files as download cards and does not hide nested same-filename attachments", async () => {
+    const rcChat: Chat = {
+      id: "rc:r1",
+      accountId: "rc",
+      source: "Rocket.Chat",
+      name: "Team",
+      type: "Private room",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const msg: Message = {
+      id: "m1",
+      chatId: rcChat.id,
+      author: "Alice",
+      mine: false,
+      timestamp: 1700000000000,
+      kind: "photo",
+      text: "",
+      attachment: "/api/chats/rc%3Ar1/messages/m1/attachment?fileId=top-img",
+      fileName: "image.png",
+      raw: {
+        attachments: [
+          {
+            author_name: "Bob",
+            message_link: "https://rc.example.com/group/team?msg=orig1",
+            attachments: [
+              {
+                title: "image.png",
+                image_url: "/api/chats/rc%3Ar1/messages/m1/attachment?fileId=nested-img",
+              },
+              {
+                title: "report.pdf",
+                title_link: "/api/chats/rc%3Ar1/messages/m1/attachment?fileId=quoted-pdf",
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const Host = Html.component({
+      name: "RocketQuotedFileHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [msg],
+            scope: "chat",
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+          }),
+        ),
+    });
+
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const allAnchors = root.all(Locator.tag("a"));
+      const quoteLinks = allAnchors
+        .filter((n) => n.attrs?.class?.split(/\s+/).includes("rc-quote-link"))
+        .map((n) => n.attrs?.href);
+      const fileLinks = allAnchors
+        .filter((n) => n.attrs?.class?.split(/\s+/).includes("file"))
+        .map((n) => ({ href: n.attrs?.href, download: n.attrs?.download, target: n.attrs?.target }));
+      const nestedImgs = root
+        .all(Locator.tag("img"))
+        .filter((n) => n.attrs?.class?.split(/\s+/).includes("rc-attachment-img"))
+        .map((n) => n.attrs?.src);
+      return { quoteLinks, fileLinks, nestedImgs };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.quoteLinks).toEqual(["https://rc.example.com/group/team?msg=orig1"]);
+    expect(res.nestedImgs.some((s) => s?.includes("fileId=nested-img"))).toBe(true);
+    expect(res.fileLinks).toHaveLength(1);
+    expect(res.fileLinks[0]?.href).toContain("fileId=quoted-pdf&download=1");
+    expect(res.fileLinks[0]?.download).toBe("report.pdf");
+    expect(res.fileLinks[0]?.target).toBeUndefined();
+  });
+
+  it("renders Telegram m.links, tg:// links, mentionName, botCommand, story.forwardedFrom, and ignores u:2666000", async () => {
+    const tgChat: Chat = {
+      id: "tg:c1",
+      accountId: "tg",
+      source: "Telegram",
+      name: "News",
+      type: "Channel",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const linkedMsg: Message = {
+      id: "201",
+      chatId: tgChat.id,
+      author: "Channel",
+      mine: false,
+      timestamp: 1700000000000,
+      kind: "text",
+      text: "Check example.com and /start with Alice",
+      links: [{ offset: 6, length: 11, url: "https://example.com" }],
+      formats: [
+        { kind: "botCommand", offset: 22, length: 6 },
+        { kind: "mentionName", offset: 34, length: 5, userId: "u:405" },
+      ],
+    };
+    const storyMsg: Message = {
+      id: "202",
+      chatId: tgChat.id,
+      author: "Bob",
+      mine: false,
+      timestamp: 1700000010000,
+      kind: "story",
+      text: "",
+      story: {
+        peerId: "u:10",
+        id: 5,
+        authorName: "Bob",
+        forwardedFrom: { name: "Origin", peerId: "c:777", username: "origin_ch" },
+      },
+    };
+    const anonForwardMsg: Message = {
+      id: "203",
+      chatId: tgChat.id,
+      author: "Bob",
+      mine: false,
+      timestamp: 1700000020000,
+      kind: "text",
+      text: "Anonymous forward",
+      forwardedFrom: { name: "Anonymous", peerId: "u:2666000" },
+    };
+
+    const Host = Html.component({
+      name: "TelegramRichLinksHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderTimeline(h, {
+            rows: [linkedMsg, storyMsg, anonForwardMsg],
+            scope: "chat",
+            chat: tgChat,
+            allChats: [tgChat],
+            activeMenuId: "",
+          }),
+          formatted(h, "Open tg link", [
+            { kind: "textUrl", offset: 0, length: 12, url: "tg://resolve?domain=telegram" },
+          ]) as never,
+          ...renderMarkdown(h, "[Valid](tg://resolve?domain=telegram) [Bad](tg://evil/path)"),
+        ),
+    });
+
+    const res = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const anchors = root.all(Locator.tag("a")).map((a) => ({
+        href: a.attrs?.href,
+        cls: a.attrs?.class,
+      }));
+      const cmdBtns = root.all(Locator.attr("data-action", "insert-command")).map((b) => ({
+        val: b.attrs?.["data-value"],
+        cls: b.attrs?.class,
+      }));
+      const fwdBtns = root.all(Locator.attr("data-action", "jump-forwarded")).map((b) => b.attrs?.["data-value"]);
+      return { anchors, cmdBtns, fwdBtns };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(res.anchors.some((a) => a.href === "https://example.com/")).toBe(true);
+    expect(res.anchors.some((a) => a.href === "tg://user?id=405" && a.cls?.includes("md-mention"))).toBe(true);
+    expect(res.anchors.filter((a) => a.href === "tg://resolve?domain=telegram")).toHaveLength(2);
+    expect(res.anchors.some((a) => a.href === "tg://evil/path")).toBe(false);
+    expect(res.cmdBtns).toEqual([{ val: "/start", cls: "md-mention tg-command" }]);
+    // Story forward is clickable (id 202), while u:2666000 (id 203) is NOT clickable
+    expect(res.fwdBtns).toEqual(["202"]);
+  });
+
+  it("derives Telegram shared-media thumbnails without duplicate fileId params and supports standalone GIF stepping", () => {
+    const baseMsg = (id: string, kind: string, attachment: string, extra: Partial<Message> = {}): Message => ({
+      id,
+      chatId: "tg:1",
+      author: "A",
+      mine: false,
+      timestamp: Number(id) * 1000,
+      kind,
+      text: "",
+      attachment,
+      ...extra,
+    });
+
+    const plainPhoto = baseMsg("1", "photo", "/api/chats/tg%3A1/messages/1/attachment");
+    const storyVid = baseMsg("2", "video", "/api/chats/tg%3A1/messages/2/attachment?fileId=story");
+    const previewVid = baseMsg("3", "video", "/api/chats/tg%3A1/messages/3/attachment?fileId=preview", {
+      linkPreview: { url: "https://example.com", hasPhoto: true },
+    });
+    const customFileIdVid = baseMsg("4", "video", "/api/chats/tg%3A1/messages/4/attachment?fileId=doc1");
+
+    expect(thumbUrl(plainPhoto, "Telegram")).toContain("?fileId=thumb");
+    expect(thumbUrl(storyVid, "Telegram")).toContain("?fileId=story-thumb");
+    expect(thumbUrl(storyVid, "Telegram")).not.toContain("fileId=thumb");
+    expect(thumbUrl(previewVid, "Telegram")).toContain("?fileId=poster");
+    expect(thumbUrl(customFileIdVid, "Telegram")).toBeUndefined();
+
+    // SharedMediaExplorer ignores ArrowLeft/ArrowRight when focused on HTMLVideoElement
+    const explorer = new SharedMediaExplorer(() => {}, async () => {});
+    explorer.chat = {
+      id: "tg:1",
+      accountId: "tg",
+      source: "Telegram",
+      name: "Chat",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    explorer.rows = [plainPhoto, baseMsg("5", "photo", "/api/chats/tg%3A1/messages/5/attachment")];
+    explorer.previewId = "1";
+    const fakeVideoCtor = class FakeVideo {};
+    const prevVideo = globalThis.HTMLVideoElement;
+    (globalThis as any).HTMLVideoElement = fakeVideoCtor;
+    try {
+      const handled = explorer.handleKeydown(
+        { key: "ArrowRight", target: new fakeVideoCtor(), preventDefault() {} } as unknown as KeyboardEvent,
+        {} as HTMLElement,
+      );
+      expect(handled).toBe(false);
+      expect(explorer.previewId).toBe("1");
+    } finally {
+      (globalThis as any).HTMLVideoElement = prevVideo;
+    }
+
+    // Standalone GIF stepping is symmetric alongside photos and excludes regular inline videos
+    const p1 = baseMsg("10", "photo", "/api/chats/tg%3A1/messages/10/attachment");
+    const g1 = baseMsg("11", "animation", "/api/chats/tg%3A1/messages/11/attachment");
+    const v1 = baseMsg("12", "video", "/api/chats/tg%3A1/messages/12/attachment");
+    const p2 = baseMsg("13", "photo", "/api/chats/tg%3A1/messages/13/attachment");
+    const source = [p1, g1, v1, p2];
+    expect(galleryItems(g1, source).map((m) => m.id)).toEqual(["10", "11", "13"]);
+    expect(galleryItems(p2, source).map((m) => m.id)).toEqual(["10", "11", "13"]);
   });
 });

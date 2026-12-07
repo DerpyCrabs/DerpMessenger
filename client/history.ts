@@ -37,6 +37,7 @@ export class Conversation {
   messages: Message[] = [];
   cursor: string | null = null;
   anchor = "";
+  anchorParent: string | null = null;
   loading = false;
   error = "";
   private revision = 0;
@@ -142,12 +143,47 @@ export class Conversation {
       this.render();
     }
   }
+  removeMessages(chatId: string, ids: Iterable<string>) {
+    const idSet = new Set(Array.from(ids, (id) => String(id)).filter(Boolean));
+    if (!chatId || !idSet.size) return;
+    const recent = this.liveRecent.get(chatId);
+    if (recent) {
+      const nextRecent = recent.filter((entry) => !idSet.has(String(entry.message.id)));
+      if (nextRecent.length) this.liveRecent.set(chatId, nextRecent);
+      else this.liveRecent.delete(chatId);
+    }
+    const existing = this.cache.peek(chatId);
+    if (existing) {
+      const filtered = existing.messages.filter((m) => !idSet.has(String(m.id)));
+      if (filtered.length !== existing.messages.length) {
+        const updated: CachedPage = {
+          ...existing,
+          messages: filtered,
+          savedAt: Date.now(),
+        };
+        void this.cache.write(chatId, {
+          messages: filtered,
+          cursor: existing.cursor,
+        });
+        this.cache.remember(updated);
+      }
+    }
+    if (this.id === chatId) {
+      const filtered = this.messages.filter((m) => !idSet.has(String(m.id)));
+      if (filtered.length !== this.messages.length) {
+        this.messages = filtered;
+        this.rememberView();
+        this.render();
+      }
+    }
+  }
   select(id: string) {
     if (id === this.id) return;
     this.abortActive();
     this.revision++;
     this.id = id;
     this.anchor = "";
+    this.anchorParent = null;
     clearTimeout(this.loadingTimer);
     this.showLoading = false;
     const cached = this.cache.peek(id);
@@ -203,11 +239,14 @@ export class Conversation {
   }
   async around(mid: string) {
     this.anchor = mid;
+    this.anchorParent = null;
     this.pages = 1;
     await this.reload();
+    return { anchorParent: this.anchorParent };
   }
   async latest() {
     this.anchor = "";
+    this.anchorParent = null;
     this.pages = 1;
     await this.reload();
   }
@@ -217,11 +256,15 @@ export class Conversation {
     const controller = new AbortController();
     this.controller = controller;
     const version = ++this.revision;
-    if (!this.anchor) this.fresh.delete(this.id);
+    if (!this.anchor) {
+      this.fresh.delete(this.id);
+      this.anchorParent = null;
+    }
     const changeVersion = this.changeVersion;
     let offline = false;
     let newest: History | undefined;
     let cursor: string | null = null;
+    let anchorParent: string | null = null;
     let staleInvalidation = false;
     const all: Message[] = [];
     try {
@@ -239,6 +282,7 @@ export class Conversation {
         );
         if (version !== this.revision) return;
         if (i === 0 && !this.anchor) newest = page;
+        if (i === 0 && this.anchor) anchorParent = page.anchorParent ?? null;
         offline ||= !!page.offline;
         all.push(...page.messages);
         if (!page.cursor || page.cursor === cursor) {
@@ -269,6 +313,7 @@ export class Conversation {
       else this.liveRecent.delete(this.id);
       this.messages = mergeMessages([...all, ...pendingRecent.map((e) => e.message)]);
       this.cursor = cursor;
+      this.anchorParent = anchorParent;
       if (this.anchor && !offline) {
         const cachedTailId = this.cache.peek(this.id)?.messages.at(-1)?.id;
         if (cachedTailId && this.messages.some((m) => m.id === cachedTailId)) {

@@ -36,11 +36,14 @@ export function albumRows(rows: Message[]) {
   return groups;
 }
 export function galleryItems(current: Message, source: Message[]) {
+  const isGif = (m: Message) => m.kind === "animation" || m.story?.media?.kind === "animation";
   const rooms = source.filter(
     (m) =>
       m.chatId === current.chatId &&
       viewable(m) &&
-      (current.groupedId ? m.groupedId === current.groupedId : !m.groupedId && !movie(m)),
+      (current.groupedId
+        ? m.groupedId === current.groupedId
+        : !m.groupedId && (!movie(m) || isGif(m))),
   );
   const unique = new Map(rooms.map((m) => [m.id, m]));
   unique.set(current.id, current);

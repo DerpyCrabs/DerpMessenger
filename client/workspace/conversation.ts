@@ -440,7 +440,6 @@ export function renderComposer<Msg>(
       keys && keys.id !== p.hiddenKeyboard && keyboard(h, keys),
       p.replying &&
         !p.editing &&
-        p.panel !== "thread" &&
         h.div
           .class("reply")
           .children(

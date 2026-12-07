@@ -60,7 +60,7 @@ export function createTabIndicator(link: HTMLLinkElement | null, baseSvg: string
       if (chat.muted || chat.archived) continue;
       const base = Math.max(0, Math.trunc(chat.unread || 0));
       if (chat.source === "Telegram") {
-        telegram += base;
+        telegram += base + (!base && chat.unreadMark ? 1 : 0);
       } else if (chat.type && chat.type !== "Direct message") {
         const direct =
           chat.userMentions !== undefined

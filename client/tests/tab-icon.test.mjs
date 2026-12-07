@@ -27,6 +27,13 @@ test("tab counts follow every account, including reads and disconnects", () => {
     { source: "Rocket.Chat", type: "Direct message", unread: 2 },
   ]);
   assert.match(svg(), /Rocket.Chat: 4<\/title><rect x="8"[^>]*fill="#bd304a"/);
+  update([
+    { source: "Telegram", unread: 0, unreadMark: true },
+    { source: "Telegram", unread: 2, unreadMark: true },
+    { source: "Telegram", unread: 0, unreadMark: true, muted: true },
+    { source: "Telegram", unread: 0, unreadMark: true, archived: true },
+  ]);
+  assert.match(svg(), /Telegram: 3<\/title><rect x="0"[^>]*fill="#1679ae"/);
   update([]);
   assert.equal(link.href, "/favicon.svg");
 });

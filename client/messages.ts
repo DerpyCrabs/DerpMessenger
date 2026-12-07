@@ -71,10 +71,22 @@ function richText(
 function isRedundantMediaAttachment(a: any, m: Message) {
   if (!a || typeof a !== "object" || !m.attachment) return false;
   if (a.text || a.author_name || (Array.isArray(a.fields) && a.fields.length > 0)) return false;
-  const sameLink = Boolean(a.title_link && a.title_link === m.attachment);
-  const sameImage = Boolean(a.image_url && a.image_url === m.attachment);
-  const sameName = Boolean(a.title && m.fileName && a.title === m.fileName);
-  return sameLink || sameImage || sameName;
+  if (a.image_url || a.title_link) {
+    return a.image_url === m.attachment || a.title_link === m.attachment;
+  }
+  return Boolean(a.title && m.fileName && a.title === m.fileName);
+}
+function isProxyAttachmentUrl(raw: unknown, resolved?: string): boolean {
+  if (typeof raw === "string" && /^\/api\/chats\/[^?#]+\/attachment(?:\?|$)/.test(raw)) {
+    return true;
+  }
+  if (!resolved) return false;
+  try {
+    const parsed = new URL(resolved);
+    return /^\/api\/chats\/[^?#]+\/attachment$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
 }
 function hasVisibleProviderDocs(m: Message) {
   const raw = m.raw || {};
@@ -88,6 +100,7 @@ function hasVisibleProviderDocs(m: Message) {
     return Boolean(
       a?.text ||
         a?.title ||
+        a?.title_link ||
         a?.description ||
         a?.fields?.length ||
         a?.image_url ||
@@ -432,7 +445,7 @@ function providerDocument(
   const accountId = chat?.source === "Rocket.Chat" ? chat.accountId : undefined;
   const renderAttachment = (a: any, depth = 0): any => {
     if (!a || typeof a !== "object" || depth > 2) return false;
-    if (isRedundantMediaAttachment(a, m)) {
+    if (depth === 0 && isRedundantMediaAttachment(a, m)) {
       return a.description && a.description !== m.text
         ? h.div
             .class("bubble-caption")
@@ -443,9 +456,11 @@ function providerDocument(
     const imageUrl = safeLink(a.image_url);
     const videoUrl = safeLink(a.video_url);
     const audioUrl = safeLink(a.audio_url);
+    const titleLink = safeLink(a.title_link);
     const hasContent = Boolean(
       a.text ||
         a.title ||
+        titleLink ||
         a.description ||
         a.fields?.length ||
         imageUrl ||
@@ -454,7 +469,32 @@ function providerDocument(
         nested.length,
     );
     if (!hasContent) return false;
-    const url = safeLink(a.title_link || a.author_link);
+    const url = titleLink || safeLink(a.author_link);
+    const isQuotedProxyFile = Boolean(
+      titleLink && !imageUrl && !videoUrl && !audioUrl && isProxyAttachmentUrl(a.title_link, titleLink),
+    );
+    const quotedFileNode = isQuotedProxyFile
+      ? (() => {
+          const fileName =
+            (typeof a.title === "string" && a.title.trim()) || "Attachment";
+          const dlHref = titleLink! + (titleLink!.includes("?") ? "&" : "?") + "download=1";
+          const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(fileName);
+          const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
+          const subLabel = [ext, "Download"].filter(Boolean).join(" · ");
+          return h.a
+            .class("file")
+            .attr("href", dlHref)
+            .attr("download", fileName)
+            .children(
+              h.span.class("file-icon-badge").attr("aria-hidden", "true").children(icon(h, "file-text")),
+              h.span.class("file-meta").children(
+                h.span.class("file-name").children(fileName),
+                h.span.class("file-sub").children(subLabel),
+              ),
+              icon(h, "download").class("icon file-dl-icon").attr("aria-hidden", "true"),
+            );
+        })()
+      : false;
     const imageDims =
       a.image_dimensions &&
       Number(a.image_dimensions.width) > 0 &&
@@ -500,6 +540,7 @@ function providerDocument(
         : "";
     const quoteAvatar = rocketQuoteAvatarUrl(accountId, a.author_icon);
     const quoteTime = formatQuoteTime(a.ts);
+    const quoteLink = safeLink(a.message_link);
     const quoteTone = (quoteAuthor.charCodeAt(0) || 0) % 4;
     const isMessageQuote = Boolean(a.message_link || quoteAuthor || a.author_icon);
     const cleanAttachmentText =
@@ -507,7 +548,7 @@ function providerDocument(
         ? stripRocketQuotePrefix(a.text, nested.some((n: any) => Boolean(n?.message_link)))
         : "";
     return h.blockquote.class(isMessageQuote ? "rc-quote-card" : "rc-attachment-card").children(
-      (quoteAuthor || quoteAvatar || quoteTime) &&
+      (quoteAuthor || quoteAvatar || quoteTime || quoteLink) &&
         h.div.class("rc-quote-head").children(
           (quoteAvatar || quoteAuthor) &&
             h.span
@@ -523,9 +564,21 @@ function providerDocument(
                     .attr("fetchpriority", "low"),
               ),
           quoteAuthor && h.strong.class("rc-quote-author").children(quoteAuthor),
-          quoteTime && h.time.class("rc-quote-time").children(quoteTime),
+          quoteLink
+            ? h.a
+                .class("rc-quote-link")
+                .attr("href", quoteLink)
+                .attr("title", "Jump to quoted message")
+                .children(
+                  quoteTime
+                    ? h.time.class("rc-quote-time").children(quoteTime)
+                    : h.span.class("rc-quote-time").children("Jump"),
+                )
+            : quoteTime && h.time.class("rc-quote-time").children(quoteTime),
         ),
-      a.title &&
+      quotedFileNode,
+      !quotedFileNode &&
+        a.title &&
         (url
           ? h.a
               .class(imageUrl ? "rc-attachment-title" : undefined)
@@ -534,6 +587,17 @@ function providerDocument(
               .attr("rel", "noopener noreferrer")
               .children(a.title)
           : h.strong.class(imageUrl ? "rc-attachment-title" : undefined).children(a.title)),
+      !quotedFileNode &&
+        !a.title &&
+        titleLink &&
+        !imageUrl &&
+        !videoUrl &&
+        !audioUrl &&
+        h.a
+          .attr("href", titleLink)
+          .attr("target", "_blank")
+          .attr("rel", "noopener noreferrer")
+          .children(titleLink),
       imagePreviewNode,
       videoUrl &&
         h.video
@@ -626,12 +690,19 @@ export function isTimelineBehindChatHead(
   return isNewerMessageRef(head, latestConfirmed);
 }
 
+export function isRocketThreadOnly(
+  chat: Pick<Chat, "source"> | undefined,
+  m: Pick<Message, "parent" | "raw">,
+): boolean {
+  return chat?.source === "Rocket.Chat" && Boolean(m.parent) && !m.raw?.tshow;
+}
+
 export function reconcileChatWithTimelineHead(
   chat: Chat,
   head: Message | undefined,
 ): Chat {
   if (!head || head.delivery || isSyntheticMessageId(head.id)) return chat;
-  if (chat.source === "Rocket.Chat" && head.parent) return chat;
+  if (isRocketThreadOnly(chat, head)) return chat;
   const current = chat.lastMessage;
   const sameId = Boolean(current?.id && String(current.id) === String(head.id));
   const headIsNewer = !current || isNewerMessageRef(head, current);
@@ -749,6 +820,49 @@ function hasBlockFormat(formats?: Message["formats"]) {
   return Boolean(
     formats?.some((f) => f.kind === "pre" || f.kind === "blockquote" || f.kind === "expandableBlockquote"),
   );
+}
+function isNavigableForwardedPeer(peerId?: string): boolean {
+  return Boolean(peerId && peerId !== "u:2666000");
+}
+function mergeFormatsAndLinks(
+  text: string,
+  formats?: Message["formats"],
+  links?: Message["links"],
+): NonNullable<Message["formats"]> {
+  const merged: NonNullable<Message["formats"]> = formats ? [...formats] : [];
+  if (!links?.length) return merged;
+  for (const link of links) {
+    if (
+      !Number.isSafeInteger(link.offset) ||
+      !Number.isSafeInteger(link.length) ||
+      link.length <= 0 ||
+      link.offset < 0 ||
+      link.offset >= text.length
+    ) {
+      continue;
+    }
+    const alreadyCovered = merged.some(
+      (f) =>
+        (f.kind === "textUrl" || (f.kind as string) === "link") &&
+        f.offset === link.offset &&
+        f.length === link.length,
+    );
+    if (alreadyCovered) continue;
+    const rawUrl = (link.url || text.slice(link.offset, link.offset + link.length)).trim();
+    if (!rawUrl) continue;
+    const resolvedUrl = /^(?:https?|tg):\/\//i.test(rawUrl)
+      ? rawUrl
+      : /^[a-z0-9.-]+\.[a-z]{2,}(?:[/:?#]|$)/i.test(rawUrl)
+        ? "https://" + rawUrl
+        : rawUrl;
+    merged.push({
+      kind: "textUrl",
+      offset: link.offset,
+      length: link.length,
+      url: resolvedUrl,
+    });
+  }
+  return merged;
 }
 export function messageBody(
   h: any,
@@ -1099,7 +1213,20 @@ export function messageBody(
           ),
         h.div.class("story-meta").children(
           h.strong.children(author),
-          h.small.children(subtitle),
+          !story.viaMention &&
+            story.forwardedFrom?.name &&
+            chat?.source === "Telegram" &&
+            (isNavigableForwardedPeer(story.forwardedFrom.savedPeerId) ||
+              isNavigableForwardedPeer(story.forwardedFrom.peerId) ||
+              Boolean(story.forwardedFrom.username))
+            ? button(
+                h,
+                `Forwarded from ${story.forwardedFrom.name}`,
+                "jump-forwarded",
+                m.id,
+                "forwarded-label forwarded-link",
+              ).attr("title", `Open ${story.forwardedFrom.name}`)
+            : h.small.children(subtitle),
         ),
         !mediaEl && !story.caption && storyMeta,
       ),
@@ -1147,17 +1274,21 @@ export function messageBody(
     chat?.source === "Rocket.Chat"
       ? stripRocketQuotePrefix(rawDisplayText || "", hasRocketQuoteAttachment)
       : rawDisplayText;
+  const textFormats = mergeFormatsAndLinks(displayText || "", m.formats, m.links);
   const captionNode =
     displayText &&
-    (m.formats?.length
-      ? formatted(h, displayText, m.formats, trailingTextMeta)
+    (textFormats.length
+      ? formatted(h, displayText, textFormats, trailingTextMeta)
       : richText(h, displayText, trailingTextMeta, mentionRenderer, emojiRenderer));
   const fwdOwner = m.forwardedFrom ? m : album?.find((part) => part.forwardedFrom);
   const fwd = fwdOwner?.forwardedFrom;
   const canJumpForwarded = Boolean(
     chat?.source === "Telegram" &&
       fwd &&
-      (fwd.savedPeerId || fwd.peerId || fwd.username || m.savedPeerId),
+      (isNavigableForwardedPeer(fwd.savedPeerId) ||
+        isNavigableForwardedPeer(fwd.peerId) ||
+        Boolean(fwd.username) ||
+        isNavigableForwardedPeer(m.savedPeerId)),
   );
   return h.div.class("real-message-content").children(
     m.service?.text && m.service.text !== m.text && h.p.children(m.service.text),
@@ -1249,14 +1380,15 @@ export function messageBody(
     ...(album
       ?.slice(1)
       .filter((part) => part.text.trim())
-      .map((part) =>
-        h.div
+      .map((part) => {
+        const partFormats = mergeFormatsAndLinks(part.text, part.formats, part.links);
+        return h.div
           .key(part.id)
           .class("bubble-caption")
           .children(
-            part.formats?.length ? formatted(h, part.text, part.formats) : richText(h, part.text),
-          ),
-      ) || []),
+            partFormats.length ? formatted(h, part.text, partFormats) : richText(h, part.text),
+          );
+      }) || []),
     ...providerDocument(h, m, videoConfMeta, mentionRenderer, emojiRenderer, chat),
     !m.text &&
       !media &&

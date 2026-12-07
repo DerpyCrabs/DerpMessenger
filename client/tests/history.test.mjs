@@ -173,3 +173,53 @@ test("revertMessage restores original message and clears optimistic edit from li
   assert.equal(history.messages[0].text, "before");
   await history.close();
 });
+
+test("removeMessages evicts deleted recent messages from messages, liveRecent, and cache", async t => {
+  const m1 = { id: "m1", chatId: "a:room", author: "You", mine: true, text: "keep", timestamp: 100 };
+  const m2 = { id: "m2", chatId: "a:room", author: "You", mine: true, text: "delete me", timestamp: 200 };
+  let serverRows = [m1, m2];
+  t.mock.method(globalThis, "fetch", async () => response(serverRows));
+  const history = new Conversation(() => {});
+  history.select("a:room");
+  await tick();
+  history.applyDelivered("a:room", m2);
+  assert.deepEqual(history.messages.map((m) => m.id), ["m1", "m2"]);
+
+  // Delete m2 locally/remotely while it is still inside the 15s liveRecent window
+  serverRows = [m1];
+  history.removeMessages("a:room", ["m2"]);
+  assert.deepEqual(history.messages.map((m) => m.id), ["m1"]);
+
+  // Reloading must NOT resurrect m2 from liveRecent or cache
+  await history.reload();
+  assert.deepEqual(history.messages.map((m) => m.id), ["m1"]);
+
+  // Switching away and back restores cached view without m2
+  history.select("a:other");
+  history.select("a:room");
+  assert.deepEqual(history.messages.map((m) => m.id), ["m1"]);
+  await history.close();
+});
+
+test("around captures anchorParent from server and clears it on latest/select", async t => {
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url.includes("/around?")) {
+      return Response.json({
+        messages: [{ id: "root1", timestamp: 10, text: "root" }],
+        cursor: null,
+        anchorParent: "root1",
+      });
+    }
+    return response([{ id: "latest1", timestamp: 20, text: "latest" }]);
+  });
+  const history = new Conversation(() => {});
+  history.select("rc:room");
+  await tick();
+  const res = await history.around("reply1");
+  assert.equal(res.anchorParent, "root1");
+  assert.equal(history.anchorParent, "root1");
+
+  await history.latest();
+  assert.equal(history.anchorParent, null);
+  await history.close();
+});

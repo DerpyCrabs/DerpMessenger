@@ -1,7 +1,20 @@
 import type { RichBlock, RichText, RichMessage } from "../telegram/src/domain/richMessage";
 import type { TelegramTextFormat } from "../telegram/src/telegram/types";
-import { safeLink } from "./messages";
+import { parseTelegramLink } from "../telegram/src/ui/shared/telegramLink";
+import { safeLink } from "./ui/safe-link";
 import { button } from "./ui/controls";
+
+function safeRichLink(url: unknown): string | undefined {
+  const http = safeLink(url);
+  if (http) return http;
+  if (typeof url === "string") {
+    const trimmed = url.trim();
+    if (/^tg:\/\//i.test(trimmed) && parseTelegramLink(trimmed)) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
 
 const tags: Record<string, string> = {
   bold: "strong",
@@ -28,12 +41,14 @@ function decorate(
   rawSlice?: string,
   userId?: string,
 ) {
-  if ((kind === "link" || kind === "textUrl") && safeLink(url))
-    return h.a
-      .attr("href", safeLink(url))
-      .attr("target", "_blank")
-      .attr("rel", "noopener noreferrer")
-      .children(child);
+  const href = kind === "link" || kind === "textUrl" ? safeRichLink(url) : undefined;
+  if (href) {
+    const link = h.a.attr("href", href);
+    return (/^tg:\/\//i.test(href)
+      ? link
+      : link.attr("target", "_blank").attr("rel", "noopener noreferrer")
+    ).children(child);
+  }
   if (kind === "mention") {
     const uname = rawSlice ? /^@([A-Za-z0-9_]{3,64})$/.exec(rawSlice.trim())?.[1] : undefined;
     if (uname) {
@@ -47,12 +62,29 @@ function decorate(
     return h.span.class("md-mention tg-mention").children(child);
   }
   if (kind === "mentionName") {
+    const numericId = userId ? userId.replace(/^u:/i, "") : "";
+    if (/^[1-9]\d*$/.test(numericId)) {
+      return h.a
+        .class("md-mention tg-mention")
+        .attr("href", "tg://user?id=" + numericId)
+        .attr("data-peer-id", userId || undefined)
+        .children(child);
+    }
     return h.span
       .class("md-mention tg-mention")
       .attr("data-peer-id", userId || undefined)
       .children(child);
   }
   if (kind === "botCommand") {
+    const cmd = rawSlice?.trim();
+    if (cmd && cmd.startsWith("/")) {
+      return h.button
+        .attr("type", "button")
+        .class("md-mention tg-command")
+        .attr("data-action", "insert-command")
+        .attr("data-value", cmd)
+        .children(child);
+    }
     return h.span.class("md-mention tg-command").children(child);
   }
   if (kind === "spoiler")
@@ -84,7 +116,10 @@ function renderInlineRanges(
     const slice = text.slice(from, to);
     return active
       .filter((r) => r.offset <= from && r.offset + r.length >= to)
-      .reduce<any>((value, r) => decorate(h, r.kind, value, r.url, slice, r.userId), slice);
+      .reduce<any>(
+        (value, r) => decorate(h, r.kind, value, r.url, text.slice(r.offset, r.offset + r.length), r.userId),
+        slice,
+      );
   });
 }
 

@@ -106,6 +106,7 @@ import {
   hasFreshRocketCustomEmojis,
   hasFreshRocketUserProfile,
   isNewerMessageRef,
+  isRocketThreadOnly,
   isSyntheticMessageId,
   isTimelineBehindChatHead,
   messagePreview,
@@ -273,6 +274,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   const chatUnreadRevision = new Map<string, number>();
   const lastReadHead = new Map<string, { headId: string; at: number }>();
+  const lastReadThreads = new Map<string, number>();
+  const manuallyUnreadChats = new Set<string>();
   function bumpChatUnreadRevision(chatId: string) {
     lastReadHead.delete(chatId);
     chatUnreadRevision.set(chatId, (chatUnreadRevision.get(chatId) ?? 0) + 1);
@@ -503,7 +506,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   function updateChatLastMessageSummary(chatId: string, edited: Message) {
     const chat = snapshot.chats.find((c) => c.id === chatId);
     if (!chat) return;
-    if (chat.source === "Rocket.Chat" && edited.parent) return;
+    if (isRocketThreadOnly(chat, edited)) return;
     const existingPatch = liveChatUpdates.get(chatId);
     const currentLastId = String(chat.lastMessage?.id ?? existingPatch?.lastMessage?.id ?? "");
     if (!currentLastId || currentLastId !== String(edited.id)) return;
@@ -952,7 +955,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (outcome.kind === "confirmed") {
           const delivered = outcome.message;
           const liveChat = snapshot.chats.find((c) => c.id === cid);
-          if (liveChat && (!delivered.parent || liveChat.source === "Telegram")) {
+          const threadOnly = isRocketThreadOnly(liveChat, delivered);
+          if (liveChat && !threadOnly) {
             const deliveredPreview =
               messagePreview(delivered) || delivered.text || delivered.fileName || delivered.kind || "";
             promoteChatToTop(
@@ -970,7 +974,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               delivered.timestamp,
             );
           }
-          history.applyDelivered(cid, delivered, id);
+          if (!threadOnly) {
+            history.applyDelivered(cid, delivered, id);
+          }
           applyThreadMessage(cid, delivered);
           scheduleQueueReconcile();
           draw();
@@ -1100,6 +1106,27 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     refresh,
   );
+  function reconcileAroundWithActiveTopic(mid: string, activeTopic: string) {
+    if (!activeTopic || topics.active !== activeTopic) return;
+    const loaded = history.messages.find((m) => m.id === mid);
+    const belongsToTopic = Boolean(
+      loaded &&
+        (String(loaded.topicId || "") === activeTopic ||
+          loaded.id === activeTopic ||
+          String(loaded.parent || "") === activeTopic),
+    );
+    if (belongsToTopic) {
+      const topicMatches = history.messages.filter(
+        (m) =>
+          String(m.topicId || "") === activeTopic ||
+          m.id === activeTopic ||
+          String(m.parent || "") === activeTopic,
+      );
+      topics.rows = mergeMessages([...topics.rows, ...topicMatches]);
+    } else {
+      topics.active = "";
+    }
+  }
   const jumpToChatMessage = async (id: string, mid?: string, topicId?: string) => {
     const chat = snapshot.chats.find((c) => c.id === id);
     if (!chat) throw Error("This conversation is not available in your chat list.");
@@ -1108,20 +1135,38 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     list = false;
     if (topicId) {
       await topics.select(topicId);
+    } else if (!mid && topics.active) {
+      topics.active = "";
     }
     if (mid) {
       if (topicId) {
         if (history.id !== id) return;
+        if (!topics.rows.some((m) => m.id === mid)) {
+          await history.around(mid);
+          if (history.id !== id) return;
+          reconcileAroundWithActiveTopic(mid, topicId);
+        }
         draw();
         requestAnimationFrame(() =>
           highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
         );
         return;
       }
-      if (history.anchor || !history.messages.some((m) => m.id === mid)) {
+      if (topics.active && topics.rows.some((m) => m.id === mid)) {
+        draw();
+        requestAnimationFrame(() =>
+          highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
+        );
+        return;
+      }
+      const activeTopic = topics.active;
+      if (activeTopic || history.anchor || !history.messages.some((m) => m.id === mid)) {
         await history.around(mid);
       }
       if (history.id !== id) return;
+      if (activeTopic && topics.active === activeTopic) {
+        reconcileAroundWithActiveTopic(mid, activeTopic);
+      }
       draw();
       requestAnimationFrame(() =>
         highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
@@ -1138,9 +1183,38 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         : undefined) ?? snapshot.accounts.find((a) => a.source === "Telegram");
     if (!account) return false;
     const accountId = account.id;
-    const postId = target.messageId ? String(target.commentId ?? target.messageId) : undefined;
+    const postId = target.messageId ? String(target.messageId) : undefined;
+    const commentId = target.commentId ? String(target.commentId) : undefined;
     const topicId = target.topicId ? String(target.topicId) : undefined;
     if (sharedMedia.isOpen) sharedMedia.close();
+    const jumpAndOpenComment = async (chatId: string) => {
+      await jumpToChatMessage(chatId, postId, topicId);
+      if (!commentId || !postId || history.id !== chatId) return;
+      threadBackToList = false;
+      thread = postId;
+      editing = "";
+      threadRows = [];
+      openPanel("thread");
+      await loadThread();
+      if (history.id !== chatId || panel !== "thread" || thread !== postId) return;
+      for (
+        let extra = 0;
+        extra < 3 && threadCursor && !threadRows.some((m) => m.id === commentId);
+        extra++
+      ) {
+        await loadThread(true);
+        if (history.id !== chatId || panel !== "thread" || thread !== postId) return;
+      }
+      draw();
+      requestAnimationFrame(() => {
+        if (signal.aborted || history.id !== chatId || panel !== "thread" || thread !== postId) {
+          return;
+        }
+        const threadBody = root.querySelector<HTMLElement>(".thread-body");
+        const targetEl = threadBody ? findMessageElement(threadBody, commentId, false) : null;
+        if (targetEl) highlightMessageElement(targetEl, { highlight: true });
+      });
+    };
 
     if (target.peerId) {
       const chatId = `${accountId}:${target.peerId}`;
@@ -1148,7 +1222,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         await refresh(accountId);
       }
       if (snapshot.chats.some((c) => c.id === chatId)) {
-        await jumpToChatMessage(chatId, postId, topicId);
+        await jumpAndOpenComment(chatId);
         return true;
       }
       botNotice =
@@ -1164,7 +1238,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         (c) => c.accountId === accountId && c.username?.toLowerCase() === needle,
       );
       if (existing) {
-        await jumpToChatMessage(existing.id, postId, topicId);
+        await jumpAndOpenComment(existing.id);
         return true;
       }
       const resolved = await api<{
@@ -1211,7 +1285,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           ],
         };
       }
-      await jumpToChatMessage(chatId, postId, topicId);
+      await jumpAndOpenComment(chatId);
       return true;
     }
 
@@ -1241,6 +1315,71 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     return false;
   }
+  async function openRocketThreadAndHighlight(
+    targetChatId: string,
+    targetThreadId: string,
+    targetReplyId?: string,
+  ) {
+    if (history.id !== targetChatId) choose(targetChatId);
+    list = false;
+    threadBackToList = false;
+    thread = targetThreadId;
+    editing = "";
+    threadRows = [];
+    openPanel("thread");
+    const needsRoot = !history.messages.some((m) => m.id === targetThreadId);
+    const aroundTask = needsRoot
+      ? history.around(targetThreadId).catch(() => {})
+      : Promise.resolve();
+    await Promise.all([loadThread(), aroundTask]);
+    if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
+      return;
+    }
+    const rootMsg = history.messages.find((m) => m.id === targetThreadId);
+    if (rootMsg && !threadRows.some((m) => m.id === rootMsg.id)) {
+      threadRows = mergeMessages([rootMsg, ...threadRows]);
+    }
+    if (targetReplyId && targetReplyId !== targetThreadId) {
+      for (
+        let extra = 0;
+        extra < 3 && threadCursor && !threadRows.some((m) => m.id === targetReplyId);
+        extra++
+      ) {
+        await loadThread(true);
+        if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
+          return;
+        }
+      }
+      draw();
+      requestAnimationFrame(() => {
+        if (
+          signal.aborted ||
+          history.id !== targetChatId ||
+          panel !== "thread" ||
+          thread !== targetThreadId
+        )
+          return;
+        const threadBody = root.querySelector<HTMLElement>(".thread-body");
+        const targetEl = threadBody ? findMessageElement(threadBody, targetReplyId, false) : null;
+        if (targetEl) highlightMessageElement(targetEl, { highlight: true });
+        else scrollEnd(targetChatId, targetThreadId);
+      });
+    } else {
+      draw();
+      requestAnimationFrame(() => {
+        if (
+          signal.aborted ||
+          history.id !== targetChatId ||
+          panel !== "thread" ||
+          thread !== targetThreadId
+        )
+          return;
+        const mainEl = findMessageElement(root, targetThreadId, true);
+        if (mainEl) highlightMessageElement(mainEl, { highlight: true });
+      });
+      scrollEnd(targetChatId, targetThreadId);
+    }
+  }
   async function openRocketLink(href: string): Promise<boolean> {
     const parsed = parseRocketLink(href, snapshot.accounts);
     if (!parsed) return false;
@@ -1263,67 +1402,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     botUrl = "";
 
     if (parsed.threadId) {
-      const targetThreadId = parsed.threadId;
-      const targetReplyId = parsed.messageId;
-      if (history.id !== targetChatId) choose(targetChatId);
-      list = false;
-      threadBackToList = false;
-      thread = targetThreadId;
-      editing = "";
-      threadRows = [];
-      openPanel("thread");
-      const needsRoot = !history.messages.some((m) => m.id === targetThreadId);
-      const aroundTask = needsRoot
-        ? history.around(targetThreadId).catch(() => {})
-        : Promise.resolve();
-      await Promise.all([loadThread(), aroundTask]);
-      if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
-        return true;
-      }
-      const rootMsg = history.messages.find((m) => m.id === targetThreadId);
-      if (rootMsg && !threadRows.some((m) => m.id === rootMsg.id)) {
-        threadRows = mergeMessages([rootMsg, ...threadRows]);
-      }
-      if (targetReplyId && targetReplyId !== targetThreadId) {
-        for (
-          let extra = 0;
-          extra < 3 && threadCursor && !threadRows.some((m) => m.id === targetReplyId);
-          extra++
-        ) {
-          await loadThread(true);
-          if (history.id !== targetChatId || panel !== "thread" || thread !== targetThreadId) {
-            return true;
-          }
-        }
-        draw();
-        requestAnimationFrame(() => {
-          if (
-            signal.aborted ||
-            history.id !== targetChatId ||
-            panel !== "thread" ||
-            thread !== targetThreadId
-          )
-            return;
-          const threadBody = root.querySelector<HTMLElement>(".thread-body");
-          const targetEl = threadBody ? findMessageElement(threadBody, targetReplyId, false) : null;
-          if (targetEl) highlightMessageElement(targetEl, { highlight: true });
-          else scrollEnd(targetChatId, targetThreadId);
-        });
-      } else {
-        draw();
-        requestAnimationFrame(() => {
-          if (
-            signal.aborted ||
-            history.id !== targetChatId ||
-            panel !== "thread" ||
-            thread !== targetThreadId
-          )
-            return;
-          const mainEl = findMessageElement(root, targetThreadId, true);
-          if (mainEl) highlightMessageElement(mainEl, { highlight: true });
-        });
-        scrollEnd(targetChatId, targetThreadId);
-      }
+      await openRocketThreadAndHighlight(targetChatId, parsed.threadId, parsed.messageId);
       return true;
     }
 
@@ -1332,29 +1411,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       await jumpToChatMessage(targetChatId, targetMsgId);
       if (history.id !== targetChatId) return true;
       const loaded = history.messages.find((m) => m.id === targetMsgId);
-      if (loaded?.parent) {
-        const parentId = loaded.parent;
-        threadBackToList = false;
-        thread = parentId;
-        editing = "";
-        threadRows = [];
-        openPanel("thread");
-        await loadThread();
-        if (history.id === targetChatId && panel === "thread" && thread === parentId) {
-          draw();
-          requestAnimationFrame(() => {
-            if (
-              signal.aborted ||
-              history.id !== targetChatId ||
-              panel !== "thread" ||
-              thread !== parentId
-            )
-              return;
-            const threadBody = root.querySelector<HTMLElement>(".thread-body");
-            const targetEl = threadBody ? findMessageElement(threadBody, targetMsgId, false) : null;
-            if (targetEl) highlightMessageElement(targetEl, { highlight: true });
-          });
-        }
+      const parentId =
+        loaded?.parent ||
+        (history.anchor === targetMsgId || !loaded ? history.anchorParent : null);
+      if (parentId) {
+        await openRocketThreadAndHighlight(targetChatId, String(parentId), targetMsgId);
       }
       return true;
     }
@@ -1365,8 +1426,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   async function openForwardedSource(message: Message): Promise<boolean> {
     const currentChat = selected();
     if (!currentChat || currentChat.source !== "Telegram") return false;
-    const fwd = message.forwardedFrom;
-    const targetPeerId = fwd?.savedPeerId || fwd?.peerId || message.savedPeerId;
+    const fwd = message.forwardedFrom ?? message.story?.forwardedFrom;
+    const navigablePeer = (p?: string) => (p && p !== "u:2666000" ? p : undefined);
+    const targetPeerId =
+      navigablePeer(fwd?.savedPeerId) ||
+      navigablePeer(fwd?.peerId) ||
+      navigablePeer(message.savedPeerId);
     const targetMsgId = fwd?.messageId !== undefined ? String(fwd.messageId) : undefined;
     const username = fwd?.username?.trim().replace(/^@+/, "");
     if (!targetPeerId && !username) return false;
@@ -1626,6 +1691,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   function choose(id: string) {
     if (history.id && history.id !== id) {
+      manuallyUnreadChats.delete(history.id);
       const prevTimeline = root.querySelector<HTMLElement>(".timeline");
       if (prevTimeline) {
         savedScrolls.set(history.id, { nearEnd, scrollTop: prevTimeline.scrollTop });
@@ -1633,6 +1699,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           savedScrolls.delete(savedScrolls.keys().next().value!);
         }
       }
+    }
+    if (id && id !== history.id) {
+      manuallyUnreadChats.delete(id);
     }
     openController?.abort();
     openController = undefined;
@@ -1658,6 +1727,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     recording.cancel();
     menu = editing = thread = image = botNotice = botUrl = "";
     imagePreview = null;
+    threadRows = [];
+    loadedThread = "";
+    threadCursor = null;
     threadLoading = false;
     threadError = "";
     clearTimeout(threadRetryTimer);
@@ -1669,6 +1741,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     panel = "";
     list = false;
     error = "";
+    collection = [];
     collectionError = "";
     const restoredScroll = id ? savedScrolls.get(id) : undefined;
     nearEnd = restoredScroll ? restoredScroll.nearEnd : true;
@@ -1874,6 +1947,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         telegramDetails.appearance.reads.invalidate(chat.id);
         chatUnreadRevision.delete(chat.id);
         lastReadHead.delete(chat.id);
+        manuallyUnreadChats.delete(chat.id);
+        for (const key of [...lastReadThreads.keys()]) {
+          if (key.startsWith(chat.id + ":")) lastReadThreads.delete(key);
+        }
         for (const key of [...files.keys()]) {
           try {
             if (JSON.parse(key)[0] === chat.id) {
@@ -1921,9 +1998,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             nextChat.unreadMark = false;
             nextChat.unreadReactions = 0;
             nextChat.unreadMentions = 0;
+            nextChat.userMentions = 0;
+            nextChat.groupMentions = 0;
           } else {
             lastReadHead.delete(nextChat.id);
           }
+        }
+        if (nextChat.unreadThreads?.length && lastReadThreads.size) {
+          const now = Date.now();
+          nextChat.unreadThreads = nextChat.unreadThreads.filter((tid) => {
+            const key = `${nextChat.id}:${tid}`;
+            const readAt = lastReadThreads.get(key);
+            if (readAt === undefined) return true;
+            if (now - readAt < 10_000) return false;
+            lastReadThreads.delete(key);
+            return true;
+          });
         }
       }
       if (liveChatUpdates.size) {
@@ -1965,7 +2055,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             if (
               !patchSynthetic &&
               patchLast &&
-              (String(nextRealId) === String(patchLast.id) || isNewerMessageRef(nextChat.lastMessage, patchLast))
+              ((String(nextRealId) === String(patchLast.id) && livePatch.timestamp <= nextTime) ||
+                isNewerMessageRef(nextChat.lastMessage, patchLast))
             ) {
               liveChatUpdates.delete(nextChat.id);
               continue;
@@ -2072,14 +2163,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           void history.reload();
         }
       }
-      if (!signal.aborted && history.id && !topics.active && isUserActivelyViewing() && nearEnd) {
+      if (!signal.aborted && history.id && !topics.active && isUserActivelyViewing()) {
         const activeChat = selected();
+        if (activeChat && panel === "thread" && thread && activeChat.unreadThreads?.includes(thread)) {
+          markThreadReadIfFocused(activeChat.id, thread);
+        }
         if (
+          nearEnd &&
           activeChat &&
           (activeChat.unread ||
             activeChat.unreadMark ||
             activeChat.unreadReactions ||
-            activeChat.unreadMentions) &&
+            activeChat.unreadMentions ||
+            activeChat.userMentions ||
+            activeChat.groupMentions) &&
           !readRetryTimer
         ) {
           markVisibleHistoryRead();
@@ -2322,6 +2419,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         void history.reload();
         if (topics.active) void topics.select(topics.active);
         if (panel === "thread") void loadThread();
+        if (panel === "threads") void loadThreads(false);
       }
       dirty.clear();
     }, 80);
@@ -2419,32 +2517,53 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         Boolean(change.isUpdate) ||
         history.messages.some((m) => m.chatId === change.chatId && m.id === incoming.id) ||
         threadRows.some((m) => m.chatId === change.chatId && m.id === incoming.id);
-      history.applyDelivered(change.chatId, incoming, matchedRequestId);
-      applyThreadMessage(change.chatId, incoming);
       const isWindowFocused = () => isUserActivelyViewing();
       const chat = snapshot.chats.find((c) => c.id === change.chatId);
-      if (chat && isExisting) {
-        updateChatLastMessageSummary(change.chatId, incoming);
-      } else if (chat && !isExisting) {
+      const threadOnly = isRocketThreadOnly(chat, incoming);
+      if (!threadOnly) {
+        history.applyDelivered(change.chatId, incoming, matchedRequestId);
+      }
+      applyThreadMessage(change.chatId, incoming);
+      const viewingThread =
+        Boolean(incoming.parent) &&
+        panel === "thread" &&
+        thread === incoming.parent &&
+        history.id === change.chatId &&
+        isWindowFocused();
+      if (isExisting) {
+        if (chat) {
+          if (chat.lastMessage && String(chat.lastMessage.id) === String(incoming.id)) {
+            chat.lastMessage = {
+              ...chat.lastMessage,
+              raw:
+                typeof incoming.raw?.unread === "boolean"
+                  ? { unread: incoming.raw.unread }
+                  : undefined,
+            };
+          }
+          updateChatLastMessageSummary(change.chatId, incoming);
+        }
+        draw();
+      } else if (chat) {
         const preview = messagePreview(incoming) || incoming.text || incoming.fileName || incoming.kind || "";
         const activelyViewing =
-          history.id === change.chatId && isWindowFocused() && nearEnd && !topics.active;
-        const viewingThread =
-          Boolean(incoming.parent) &&
-          panel === "thread" &&
-          thread === incoming.parent &&
           history.id === change.chatId &&
-          isWindowFocused();
+          isWindowFocused() &&
+          nearEnd &&
+          !topics.active &&
+          !manuallyUnreadChats.has(change.chatId);
         if (!incoming.mine) {
           if (chat.source === "Rocket.Chat" && incoming.parent) {
             if (!viewingThread && change.threadRelevant !== false) {
+              lastReadThreads.delete(`${change.chatId}:${incoming.parent}`);
               const existing = chat.unreadThreads ?? [];
               if (!existing.includes(incoming.parent)) {
                 chat.unreadThreads = [...existing, incoming.parent];
                 bumpChatUnreadRevision(change.chatId);
               }
             }
-          } else if (!activelyViewing) {
+          }
+          if (!threadOnly && !activelyViewing) {
             if (chat.source === "Rocket.Chat" && chat.type !== "Direct message") {
               chat.unreadMark = true;
             } else {
@@ -2453,11 +2572,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             bumpChatUnreadRevision(change.chatId);
           }
         }
-        if (!(chat.source === "Rocket.Chat" && incoming.parent && change.threadRelevant === false)) {
+        if (!(threadOnly && change.threadRelevant === false)) {
           promoteChatToTop(
             change.chatId,
-            chat.source === "Rocket.Chat" && incoming.parent ? undefined : preview || undefined,
-            chat.source === "Rocket.Chat" && incoming.parent
+            threadOnly ? undefined : preview || undefined,
+            threadOnly
               ? undefined
               : {
                   id: incoming.id,
@@ -2473,21 +2592,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         updateTab(snapshot.chats);
         draw();
-      } else if (isExisting) {
-        if (chat?.lastMessage && chat.lastMessage.id === incoming.id) {
-          chat.lastMessage = {
-            ...chat.lastMessage,
-            raw:
-              typeof incoming.raw?.unread === "boolean"
-                ? { unread: incoming.raw.unread }
-                : undefined,
-          };
-        }
-        draw();
       }
-      if (!isExisting && history.id === change.chatId && !incoming.mine && isWindowFocused() && nearEnd && !topics.active) {
-        lastReadHead.set(change.chatId, { headId: incoming.id, at: Date.now() });
-        markVisibleHistoryRead(true);
+      if (!isExisting && history.id === change.chatId && !incoming.mine && isWindowFocused()) {
+        if (viewingThread && chat?.source === "Rocket.Chat" && incoming.parent) {
+          markThreadReadIfFocused(change.chatId, incoming.parent, true);
+        } else if (
+          !threadOnly &&
+          nearEnd &&
+          !topics.active &&
+          !manuallyUnreadChats.has(change.chatId)
+        ) {
+          lastReadHead.set(change.chatId, { headId: incoming.id, at: Date.now() });
+          markVisibleHistoryRead(true);
+        }
       }
       return;
     }
@@ -2504,8 +2621,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           retryOnReconnect.delete(resolvedReqId);
         }
         const liveChat = snapshot.chats.find((c) => c.id === change.chatId);
+        const isRocketThread = isRocketThreadOnly(liveChat, delivered);
         if (liveChat) {
-          const isRocketThread = liveChat.source === "Rocket.Chat" && Boolean(delivered.parent);
           const deliveredPreview = messagePreview(delivered) || delivered.text || delivered.fileName || delivered.kind || "";
           promoteChatToTop(
             change.chatId,
@@ -2522,7 +2639,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           );
         }
         queueReads.invalidate(change.chatId);
-        history.applyDelivered(change.chatId, delivered, resolvedReqId);
+        if (!isRocketThread) {
+          history.applyDelivered(change.chatId, delivered, resolvedReqId);
+        }
         applyThreadMessage(change.chatId, delivered);
         scheduleQueueReconcile();
         return;
@@ -2557,6 +2676,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (change.chatId === history.id && !composerDraftsReady) loadDrafts(history.id);
       }
       return;
+    }
+    if (change.kind === "messages" && change.chatId && change.deletedMessageIds?.length) {
+      const deletedSet = new Set(change.deletedMessageIds.map(String));
+      history.removeMessages(change.chatId, deletedSet);
+      if (change.chatId === history.id && threadRows.length) {
+        threadRows = threadRows.filter((m) => !deletedSet.has(String(m.id)));
+      }
+      liveChatUpdates.delete(change.chatId);
     }
     if (change.chatId) {
       history.invalidate(change.chatId);
@@ -2726,11 +2853,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       history.id && !history.anchor && !topics.active && history.messages.length > 0
         ? (() => {
             const activeChat = snapshot.chats.find((c) => c.id === history.id);
-            const isRocket = activeChat?.source === "Rocket.Chat";
             for (let i = history.messages.length - 1; i >= 0; i--) {
               const m = history.messages[i]!;
               if (m.delivery || isSyntheticMessageId(m.id)) continue;
-              if (isRocket && m.parent) continue;
+              if (isRocketThreadOnly(activeChat, m)) continue;
               return m;
             }
             return undefined;
@@ -3204,7 +3330,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         panel === "thread"
           ? timeline(
               h,
-              sends.composeTimeline(history.id, threadRows, (m) => m.parent === thread),
+              sends.composeTimeline(history.id, threadRows, (m) => m.parent === thread || m.id === thread),
               "thread",
             )
           : [],
@@ -3371,7 +3497,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                       : sends.composeTimeline(
                           history.id,
                           history.messages,
-                          (m) => c.source === "Telegram" || !m.parent,
+                          (m) => c.source === "Telegram" || !m.parent || Boolean(m.raw?.tshow),
                         ),
                     "chat",
                   ),
@@ -3852,6 +3978,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (wasThread) replying = "";
     emoji = false;
     thread = "";
+    threadRows = [];
+    loadedThread = "";
+    threadCursor = null;
     threadLoading = false;
     threadError = "";
     clearTimeout(threadRetryTimer);
@@ -3864,6 +3993,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (restoreDetailsFocus) focus('[data-action="panel"][data-value="details"]');
   }
   function openPanel(next: Panel) {
+    if (panel === "thread" && next !== "thread") {
+      editing = "";
+    }
     panel = next;
     const generation = ++collectionRevision;
     if (next === "notifications") {
@@ -3955,6 +4087,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     await history.reload();
     if (topics.active) await topics.select(topics.active);
     if (thread) await loadThread();
+    if (panel === "threads") await loadThreads(false);
     await refresh();
   };
   function generateRequestId(): string {
@@ -3973,30 +4106,41 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
   const resizeComposer = (field: HTMLTextAreaElement) => host.resizeComposer(field);
-  async function submitMessage(submittedForm?: HTMLFormElement) {
+  function setComposerDraft(value: string) {
+    const key = draftKey();
+    drafts.set(key, value);
+    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+    if (textarea) {
+      textarea.value = value;
+      resizeComposer(textarea);
+    }
+  }
+  async function submitMessage(submittedForm?: HTMLFormElement, explicitText?: string) {
     if (isSelectedReadOnly()) return;
     activity.stop();
+    const isExplicitSend = explicitText !== undefined;
     const key = draftKey();
     const activeField =
       submittedForm?.querySelector<HTMLTextAreaElement>("textarea[name=message]") ??
       root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
-    if (activeField && activeField.value !== (drafts.get(key) || "")) {
+    if (!isExplicitSend && activeField && activeField.value !== (drafts.get(key) || "")) {
       drafts.set(key, activeField.value);
     }
-    const attachments = files.get(key),
-      draftText = drafts.get(key) || "",
+    const attachments = isExplicitSend ? undefined : files.get(key),
+      draftText = isExplicitSend ? explicitText : drafts.get(key) || "",
       isRocket = selected()?.source === "Rocket.Chat",
-      entities = selected()?.source === "Telegram" ? drafts.mentions(key) : [],
+      entities = !isExplicitSend && selected()?.source === "Telegram" ? drafts.mentions(key) : [],
       text = entities.length ? draftText : draftText.trim(),
       cid = history.id,
       parent = panel === "thread" ? thread : isRocket ? "" : replying || topics.active,
-      quoteMessageId = isRocket && replying ? replying : undefined,
+      quoteMessageId = !isExplicitSend && isRocket && replying ? replying : undefined,
       quotedMessage = quoteMessageId ? getMessage(quoteMessageId) : undefined,
-      id = editing,
+      id = isExplicitSend ? "" : editing,
       editingMedia = id ? editingMediaFor(getMessage(id), selected()) : undefined,
       editingHasMedia = Boolean(editingMedia);
     if (!cid || (!text && !attachments && !editingHasMedia)) return;
     const clearActiveComposer = () => {
+      if (isExplicitSend) return;
       drafts.delete(key);
       void drafts.flush(key);
       mentions.clear();
@@ -4098,6 +4242,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       );
       draw();
       scrollEnd(cid, panel === "thread" ? thread : "");
+      manuallyUnreadChats.delete(cid);
       if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
       deliverLocal(requestId);
       return;
@@ -4260,6 +4405,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       );
       draw();
       scrollEnd(cid, expectedThread);
+      manuallyUnreadChats.delete(cid);
       if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
 
       const job = (sendingChats.get(cid) ?? Promise.resolve()).then(async () => {
@@ -4340,11 +4486,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               ? [uploadedPayload as Message]
               : [];
           if (uploadedMessages.length > 0) {
+            const uploadChat = snapshot.chats.find((c) => c.id === cid);
             for (const uploadedMsg of uploadedMessages) {
               const normalized: Message = uploadedMsg.chatId
                 ? uploadedMsg
                 : { ...uploadedMsg, chatId: cid };
-              history.applyDelivered(cid, normalized);
+              if (!isRocketThreadOnly(uploadChat, normalized)) {
+                history.applyDelivered(cid, normalized);
+              }
               applyThreadMessage(cid, normalized);
             }
             const tail = uploadedMessages[uploadedMessages.length - 1]!;
@@ -4436,8 +4585,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               : undefined,
           }
         : undefined;
+      const editChat = snapshot.chats.find((c) => c.id === cid);
       if (optimisticEdited) {
-        history.applyDelivered(cid, optimisticEdited);
+        if (!isRocketThreadOnly(editChat, optimisticEdited)) {
+          history.applyDelivered(cid, optimisticEdited);
+        }
         applyThreadMessage(cid, optimisticEdited);
         updateChatLastMessageSummary(cid, optimisticEdited);
       }
@@ -4516,7 +4668,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
           if (edited?.id) {
             const normalized: Message = edited.chatId ? edited : { ...edited, chatId: cid };
-            history.applyDelivered(cid, normalized);
+            if (!isRocketThreadOnly(editChat, normalized)) {
+              history.applyDelivered(cid, normalized);
+            }
             applyThreadMessage(cid, normalized);
             updateChatLastMessageSummary(cid, normalized);
           }
@@ -4527,7 +4681,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
         } catch (err) {
           if (originalMessage) {
-            history.revertMessage(cid, originalMessage);
+            if (!isRocketThreadOnly(editChat, originalMessage)) {
+              history.revertMessage(cid, originalMessage);
+            }
             applyThreadMessage(cid, originalMessage);
             updateChatLastMessageSummary(cid, originalMessage);
           }
@@ -5303,9 +5459,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       case "choose-command":
         botDialogs.clear();
-        drafts.set(draftKey(), "/" + v);
+        setComposerDraft("/" + v);
         panel = "";
-        focus(".composer textarea");
+        focus(".composer textarea", true);
         break;
       case "clear-bot":
         botNotice = botUrl = "";
@@ -5314,8 +5470,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         hiddenKeyboard = hiddenKeyboard === v ? "" : v;
         break;
       case "insert-command":
-        drafts.set(draftKey(), v);
-        focus(".composer textarea");
+        setComposerDraft(v);
+        focus(".composer textarea", true);
         break;
       case "bot-start":
         await run(async () => {
@@ -5383,8 +5539,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           return;
         }
         if (command.kind === "text") {
-          drafts.set(draftKey(), command.text);
-          await submitMessage();
+          await submitMessage(undefined, command.text);
           if (m?.botKeyboard?.singleUse) hiddenKeyboard = mid;
         }
         if (command.kind === "copy") {
@@ -5397,11 +5552,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               (command.botUsername ? "@" + command.botUsername + " " : "") + (command.query || "");
             break;
           }
-          drafts.set(
-            draftKey(),
+          setComposerDraft(
             (command.botUsername ? "@" + command.botUsername + " " : "") + (command.query || ""),
           );
-          focus(".composer textarea");
+          focus(".composer textarea", true);
         }
         if (command.kind === "url") {
           const url = safeLink(command.url);
@@ -5606,6 +5760,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (pendingActions.has(actionKey)) return;
         pendingActions.add(actionKey);
         const liveChat = snapshot.chats.find((c) => c.id === targetId);
+        const wasManuallyUnread = manuallyUnreadChats.has(targetId);
         const prevState = liveChat
           ? {
               unread: liveChat.unread,
@@ -5613,24 +5768,35 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               unreadThreads: liveChat.unreadThreads ? [...liveChat.unreadThreads] : undefined,
               unreadReactions: liveChat.unreadReactions,
               unreadMentions: liveChat.unreadMentions,
+              userMentions: liveChat.userMentions,
+              groupMentions: liveChat.groupMentions,
             }
           : undefined;
         const prevThreadsList = targetId === history.id ? threadsList : undefined;
         if (action === "read" && liveChat) {
+          manuallyUnreadChats.delete(targetId);
           if (liveChat.lastMessage?.id) {
             lastReadHead.set(targetId, { headId: String(liveChat.lastMessage.id), at: Date.now() });
+          }
+          const now = Date.now();
+          for (const tid of liveChat.unreadThreads ?? []) {
+            lastReadThreads.set(`${targetId}:${tid}`, now);
           }
           liveChat.unread = 0;
           liveChat.unreadMark = false;
           liveChat.unreadThreads = [];
           liveChat.unreadReactions = 0;
           liveChat.unreadMentions = 0;
+          liveChat.userMentions = 0;
+          liveChat.groupMentions = 0;
           if (targetId === history.id) {
             threadsList = threadsList.map((m) => ({ ...m, threadUnread: false }));
           }
           updateTab(snapshot.chats);
           draw();
         } else if (action === "unread") {
+          lastReadHead.delete(targetId);
+          manuallyUnreadChats.add(targetId);
           bumpChatUnreadRevision(targetId);
           if (liveChat) {
             liveChat.unreadMark = true;
@@ -5650,13 +5816,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             void loadThreads(false);
           }
         } catch (err) {
-          if (action === "read") lastReadHead.delete(targetId);
+          if (action === "read") {
+            lastReadHead.delete(targetId);
+            for (const tid of prevState?.unreadThreads ?? []) {
+              lastReadThreads.delete(`${targetId}:${tid}`);
+            }
+            if (wasManuallyUnread) manuallyUnreadChats.add(targetId);
+          } else if (action === "unread" && !wasManuallyUnread) {
+            manuallyUnreadChats.delete(targetId);
+          }
           if (liveChat && prevState) {
             liveChat.unread = prevState.unread;
             liveChat.unreadMark = prevState.unreadMark;
             liveChat.unreadThreads = prevState.unreadThreads;
             liveChat.unreadReactions = prevState.unreadReactions;
             liveChat.unreadMentions = prevState.unreadMentions;
+            liveChat.userMentions = prevState.userMentions;
+            liveChat.groupMentions = prevState.groupMentions;
           }
           if (prevThreadsList && targetId === history.id) {
             threadsList = prevThreadsList;
@@ -5686,8 +5862,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           draw();
           try {
             if (confirmDelete) {
-              await api(messageRoute(confirmDelete) + (v === "self" ? "?scope=self" : ""), "DELETE");
+              const deletedId = confirmDelete;
+              const cid = history.id;
+              await api(messageRoute(deletedId) + (v === "self" ? "?scope=self" : ""), "DELETE");
               confirmDelete = "";
+              if (cid) {
+                history.removeMessages(cid, [deletedId]);
+                threadRows = threadRows.filter((m) => m.id !== deletedId);
+                liveChatUpdates.delete(cid);
+              }
               await updateLists();
             } else if (confirmDisconnect) {
               await api("accounts/" + encodeURIComponent(confirmDisconnect), "DELETE");
@@ -5719,8 +5902,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           highlightMessageElement(target, { highlight: true, smooth: true });
         } else {
           const activeId = history.id;
+          const activeTopic = topics.active;
           await history.around(v);
           if (history.id !== activeId) return;
+          if (activeTopic && topics.active === activeTopic) {
+            reconcileAroundWithActiveTopic(v, activeTopic);
+          }
           draw();
           requestAnimationFrame(() =>
             highlightMessageElement(findMessageElement(root, v, true), {
@@ -6819,6 +7006,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         } else if (emoji) {
           emoji = false;
           focus("[data-action=emoji]");
+        } else if (folderMenu !== null) {
+          folderMenu = null;
         } else if (roomMenu || menu) {
           if (roomMenu) focus('.room[data-value="' + CSS.escape(roomMenu) + '"]');
           roomMenu = menu = "";
@@ -6863,6 +7052,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   const markReadPendingForce = new Set<string>();
   function markVisibleHistoryRead(force = false) {
     if (!isUserActivelyViewing() || !history.id || topics.active) return;
+    if (manuallyUnreadChats.has(history.id)) return;
     if (readRetryChatId && readRetryChatId !== history.id) clearReadRetry();
     if (panel === "thread" && thread) {
       markThreadReadIfFocused(history.id, thread);
@@ -6871,7 +7061,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!chat) return;
     const openingUnread = unreadOnOpen?.id === history.id ? unreadOnOpen : undefined;
     const hasUnread = Boolean(
-      openingUnread || chat.unread || chat.unreadMark || chat.unreadReactions || chat.unreadMentions,
+      openingUnread ||
+        chat.unread ||
+        chat.unreadMark ||
+        chat.unreadReactions ||
+        chat.unreadMentions ||
+        chat.userMentions ||
+        chat.groupMentions,
     );
     if (!hasUnread && !force) return;
     const timeline = root.querySelector<HTMLElement>(".timeline");
@@ -6908,8 +7104,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
       }
     }
-    if (!force && !openingUnread && !nearEnd) return;
-    const key = `${chat.id}:${headId}:${chat.unread ?? 0}:${chat.unreadMark ? 1 : 0}:${chat.unreadReactions ?? 0}:${chat.unreadMentions ?? 0}`;
+    if (!force && !nearEnd) return;
+    const key = `${chat.id}:${headId}:${chat.unread ?? 0}:${chat.unreadMark ? 1 : 0}:${chat.unreadReactions ?? 0}:${chat.unreadMentions ?? 0}:${chat.userMentions ?? 0}:${chat.groupMentions ?? 0}`;
     if (markReadInFlight.has(chat.id)) {
       if (force) markReadPendingForce.add(chat.id);
       return;
@@ -6939,12 +7135,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           const liveChat = snapshot.chats.find((c) => c.id === targetId);
           if (
             liveChat &&
-            (liveChat.unread || liveChat.unreadMark || liveChat.unreadReactions || liveChat.unreadMentions)
+            (liveChat.unread ||
+              liveChat.unreadMark ||
+              liveChat.unreadReactions ||
+              liveChat.unreadMentions ||
+              liveChat.userMentions ||
+              liveChat.groupMentions)
           ) {
             liveChat.unread = 0;
             liveChat.unreadMark = false;
             liveChat.unreadReactions = 0;
             liveChat.unreadMentions = 0;
+            liveChat.userMentions = 0;
+            liveChat.groupMentions = 0;
             updateTab(snapshot.chats);
             draw();
           }
@@ -6978,7 +7181,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               (liveChat.unread ||
                 liveChat.unreadMark ||
                 liveChat.unreadReactions ||
-                liveChat.unreadMentions),
+                liveChat.unreadMentions ||
+                liveChat.userMentions ||
+                liveChat.groupMentions),
           );
           if (needsForcedFollowUp || stillUnread || (currentHead && currentHead !== headId)) {
             queueMicrotask(() => {
@@ -6989,22 +7194,43 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       });
   }
   const threadReadInFlight = new Set<string>();
-  function markThreadReadIfFocused(chatId: string, threadId: string) {
+  function markThreadReadIfFocused(chatId: string, threadId: string, force = false) {
     if (!isUserActivelyViewing() || !chatId || !threadId) return;
     const liveChat = snapshot.chats.find((c) => c.id === chatId);
     if (!liveChat || liveChat.source !== "Rocket.Chat") return;
-    const wasUnread = Boolean(
-      liveChat.unreadThreads?.includes(threadId) ||
-        threadsList.some((m) => m.id === threadId && m.threadUnread),
-    );
+    const wasInChatUnread = Boolean(liveChat.unreadThreads?.includes(threadId));
+    const wasInThreadsList = threadsList.some((m) => m.id === threadId && m.threadUnread);
+    const wasUnread = wasInChatUnread || wasInThreadsList;
     const key = `${chatId}:${threadId}`;
-    if (!wasUnread || threadReadInFlight.has(key)) return;
+    if ((!wasUnread && !force) || threadReadInFlight.has(key)) return;
     threadReadInFlight.add(key);
-    liveChat.unreadThreads = (liveChat.unreadThreads ?? []).filter((tid) => tid !== threadId);
-    threadsList = threadsList.map((m) => (m.id === threadId ? { ...m, threadUnread: false } : m));
+    lastReadThreads.set(key, Date.now());
+    if (wasInChatUnread) {
+      liveChat.unreadThreads = (liveChat.unreadThreads ?? []).filter((tid) => tid !== threadId);
+    }
+    if (wasInThreadsList) {
+      threadsList = threadsList.map((m) => (m.id === threadId ? { ...m, threadUnread: false } : m));
+    }
     updateTab(snapshot.chats);
+    draw();
     void api(chatPath(chatId, "/read"), "POST", { threadId })
-      .catch(() => {})
+      .catch(() => {
+        lastReadThreads.delete(key);
+        const currentChat = snapshot.chats.find((c) => c.id === chatId);
+        if (currentChat && wasInChatUnread) {
+          const existing = currentChat.unreadThreads ?? [];
+          if (!existing.includes(threadId)) {
+            currentChat.unreadThreads = [...existing, threadId];
+          }
+        }
+        if (wasInThreadsList && history.id === chatId) {
+          threadsList = threadsList.map((m) =>
+            m.id === threadId ? { ...m, threadUnread: true } : m,
+          );
+        }
+        updateTab(snapshot.chats);
+        if (!signal.aborted) draw();
+      })
       .finally(() => {
         threadReadInFlight.delete(key);
       });
@@ -7222,6 +7448,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         e.metaKey ||
         e.altKey ||
         e.key.length !== 1 ||
+        e.key === " " ||
         e.isComposing
       )
         return;
@@ -7242,6 +7469,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         active instanceof HTMLTextAreaElement ||
         active instanceof HTMLSelectElement ||
         (active instanceof HTMLElement && active.isContentEditable) ||
+        active?.matches(
+          "button, a, video, audio, summary, [role=button], [role=menuitem], [role=switch], [role=checkbox], [role=option]",
+        ) ||
         active?.closest("dialog")
       )
         return;

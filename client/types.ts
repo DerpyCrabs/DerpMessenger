@@ -140,6 +140,7 @@ export type Message = {
   groupedId?: string;
   avatar?: string;
   formats?: import("../telegram/src/telegram/types").TelegramTextFormat[];
+  links?: readonly import("../telegram/src/telegram/types").TelegramLink[];
   richMessage?: import("../telegram/src/domain/richMessage").RichMessage;
   widget?: import("../telegram/src/telegram/types").TelegramWidget;
   text: string;
@@ -226,7 +227,7 @@ export type Message = {
   };
   linkPreview?: import("../telegram/src/telegram/types").TelegramLinkPreview & {poster?:string};
   media?: { kind: string; name?: string; mimeType?: string; size?: number; width?:number; height?:number; duration?:number; waveform?:readonly number[] };
-  raw?: Record<string, any>;
+  raw?: { tshow?: boolean; unread?: boolean; [key: string]: any };
 };
 export type Settings = {
   density: "compact" | "comfortable";
@@ -244,4 +245,9 @@ export type Workspace = {
   folders: Folder[];
   settings: Settings;
 };
-export type History = { messages: Message[]; cursor: string | null; offline?: boolean };
+export type History = {
+  messages: Message[];
+  cursor: string | null;
+  offline?: boolean;
+  anchorParent?: string | null;
+};

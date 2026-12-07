@@ -1,4 +1,5 @@
 import type { View } from "@effect/ui";
+import { parseTelegramLink } from "../telegram/src/ui/shared/telegramLink";
 import { displayReaction } from "./emoji-shortcodes";
 import { icon, type ViewHelper } from "./ui/controls";
 import { safeLink } from "./ui/safe-link";
@@ -7,8 +8,18 @@ type InlineNode<Msg> = string | View.Content<Msg, never>;
 export type MentionRenderer<Msg> = (username: string, raw: string) => InlineNode<Msg>;
 export type EmojiRenderer<Msg> = (shortcode: string) => InlineNode<Msg> | undefined;
 
+function safeMarkdownLink(url: string): string | undefined {
+  const http = safeLink(url);
+  if (http) return http;
+  const trimmed = url.trim();
+  if (/^tg:\/\//i.test(trimmed) && parseTelegramLink(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
 const INLINE_RE =
-  /`([^`\n]+)`|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|<(https?:\/\/[^>\s|]+)(?:\|([^>\n]+))?>|(https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*([^*\n](?:[^*\n]*?[^*\n])?)\*\*|~~([^~\n](?:[^~\n]*?[^~\n])?)~~|(?<![\w~])~([^~\n\s](?:[^~\n]*?[^~\n\s])?)~(?!~)|(?<![\w*])\*([^*\n]+?)\*(?!\*)|(?<![\w])_([^_\n]+?)_(?![\w])|(?<![\w.@])(@[A-Za-z0-9_.-]{2,32})\b|(:[a-z0-9_+-]+(?:::skin-tone-[2-6])?:)/gi;
+  /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:https?|tg):\/\/[^\s)]+)\)|<((?:https?|tg):\/\/[^>\s|]+)(?:\|([^>\n]+))?>|((?:https?|tg):\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*([^*\n](?:[^*\n]*?[^*\n])?)\*\*|~~([^~\n](?:[^~\n]*?[^~\n])?)~~|(?<![\w~])~([^~\n\s](?:[^~\n]*?[^~\n\s])?)~(?!~)|(?<![\w*])\*([^*\n]+?)\*(?!\*)|(?<![\w])_([^_\n]+?)_(?![\w])|(?<![\w.@])(@[A-Za-z0-9_.-]{2,32})\b|(:[a-z0-9_+-]+(?:::skin-tone-[2-6])?:)/gi;
 
 function trimTrailingPunctuation(raw: string): [string, string] {
   let url = raw;
@@ -54,45 +65,45 @@ export function renderInlineMarkdown<Msg>(
     if (code !== undefined) {
       out.push(h.code.class("md-inline-code").children(code));
     } else if (linkLabel !== undefined && linkHref !== undefined) {
-      const safe = safeLink(linkHref);
+      const safe = safeMarkdownLink(linkHref);
       if (safe) {
+        const anchor = h.a.attr("href", safe);
         out.push(
-          h.a
-            .attr("href", safe)
-            .attr("target", "_blank")
-            .attr("rel", "noopener noreferrer")
-            .children(...renderInlineMarkdown(h, linkLabel, depth + 1, renderMention, renderEmoji)),
+          (/^tg:\/\//i.test(safe)
+            ? anchor
+            : anchor.attr("target", "_blank").attr("rel", "noopener noreferrer")
+          ).children(...renderInlineMarkdown(h, linkLabel, depth + 1, renderMention, renderEmoji)),
         );
       } else {
         out.push(full);
       }
     } else if (angleUrl !== undefined) {
-      const safe = safeLink(angleUrl);
+      const safe = safeMarkdownLink(angleUrl);
       if (safe) {
+        const anchor = h.a.attr("href", safe);
         out.push(
-          h.a
-            .attr("href", safe)
-            .attr("target", "_blank")
-            .attr("rel", "noopener noreferrer")
-            .children(
-              ...(angleLabel
-                ? renderInlineMarkdown(h, angleLabel, depth + 1, renderMention, renderEmoji)
-                : [angleUrl]),
-            ),
+          (/^tg:\/\//i.test(safe)
+            ? anchor
+            : anchor.attr("target", "_blank").attr("rel", "noopener noreferrer")
+          ).children(
+            ...(angleLabel
+              ? renderInlineMarkdown(h, angleLabel, depth + 1, renderMention, renderEmoji)
+              : [angleUrl]),
+          ),
         );
       } else {
         out.push(full);
       }
     } else if (autoUrl !== undefined) {
       const [cleanUrl, tail] = trimTrailingPunctuation(autoUrl);
-      const safe = safeLink(cleanUrl);
+      const safe = safeMarkdownLink(cleanUrl);
       if (safe) {
+        const anchor = h.a.attr("href", safe);
         out.push(
-          h.a
-            .attr("href", safe)
-            .attr("target", "_blank")
-            .attr("rel", "noopener noreferrer")
-            .children(cleanUrl),
+          (/^tg:\/\//i.test(safe)
+            ? anchor
+            : anchor.attr("target", "_blank").attr("rel", "noopener noreferrer")
+          ).children(cleanUrl),
         );
         if (tail) out.push(tail);
       } else {

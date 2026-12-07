@@ -144,7 +144,7 @@ export class Expressions {
             .attr("name", "expression-search")
             .attr("placeholder", "Search " + this.tab)
             .attr("aria-label", "Search expressions")
-            .attr("value", this.query),
+            .prop("value", this.query),
         ),
       h.div.class("expression-assets").children(
         ...(this.tab === "emoji"

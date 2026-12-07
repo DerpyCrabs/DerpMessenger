@@ -372,6 +372,20 @@ export function isImportantUnread(c: Chat) {
   return isChatUnread(c);
 }
 
+export function chatImportantUnreadCount(c: Chat): number {
+  if (c.muted) return 0;
+  const base = Math.max(0, Math.trunc(c.unread || 0));
+  if (c.source === "Rocket.Chat") {
+    const threads = c.unreadThreads?.length ?? 0;
+    if (c.type && c.type !== "Direct message") {
+      return rocketRoomMentionCount(c) + threads;
+    }
+    const dmFallback = !base && !threads && c.unreadMark ? 1 : 0;
+    return base + threads + dmFallback;
+  }
+  return base + (!base && c.unreadMark ? 1 : 0);
+}
+
 export interface SidebarRenderParams<Msg> {
   readonly chats: readonly Chat[];
   readonly accounts: readonly Account[];
@@ -457,7 +471,7 @@ export function renderSidebar<Msg>(
                     !chat.muted &&
                     (f.id ? contains(f as Folder, chat) : !chat.archived),
                 )
-                .reduce((sum, chat) => sum + (chat.unread || 0), 0);
+                .reduce((sum, chat) => sum + chatImportantUnreadCount(chat), 0);
               return button(
                 h,
                 "",
@@ -489,7 +503,7 @@ export function renderSidebar<Msg>(
               .attr("name", "search")
               .attr("placeholder", p.archiveView ? "Search archived chats" : "Search chats")
               .attr("aria-label", "Search chats")
-              .attr("value", p.query),
+              .prop("value", p.query),
             p.query.length > 0 &&
               button(h, "", "clear-inbox-search", "", "search-clear")
                 .attr("aria-label", "Clear chat search")
@@ -543,7 +557,9 @@ export function renderSidebar<Msg>(
                     button(h, "Sign in", "reconnect-account", a.id, "account-status-action"),
                 ),
             ),
-          (p.archiveView || (!p.folderFilter && p.chats.some((c) => c.archived))) &&
+          (p.archiveView ||
+            (!p.folderFilter &&
+              p.chats.some((c) => c.archived && (!p.accountFilter || c.accountId === p.accountFilter)))) &&
             button(h, "", "archive-list", "", "archive-row")
               .attr("aria-label", p.archiveView ? "Back to chats" : "Archived chats")
               .attr("title", p.archiveView ? "Back to chats" : "Archived chats")
