@@ -364,3 +364,48 @@ test("outbox.waitFor resolves confirmed message on fast delivery and resolves nu
   await ws.outbox.resume();
   assert.deepEqual(ws.outbox.list("a:2"), []);
 });
+
+test("outbox treats Telegram transport disconnects as transient and delivers automatically once reconnected", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-outbox-tg-offline-"));
+  const store = createStore(dir);
+  store.saveAccount({ id: "a", source: "Telegram", name: "User", session: {} });
+  let connected = false;
+  let attempts = 0;
+  const delivered = [];
+  const ws = createWorkspace(store, {
+    directory: dir,
+    connect: () => ({
+      async send(_room, text, { id }) {
+        attempts += 1;
+        if (!connected) {
+          throw Object.assign(new Error("Telegram transport is not connected."), {
+            name: "MtprotoError",
+            kind: "transport",
+          });
+        }
+        delivered.push(text);
+        return { id, author: "User", text, timestamp: Date.now(), mine: true, kind: "text" };
+      },
+      async rooms() { return []; },
+      async history() { return { messages: [], cursor: null }; },
+    }),
+  });
+  t.after(async () => {
+    await ws.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  ws.queue("a:1", { text: "survives vpn drop", id: "vpn-1" });
+  for (let i = 0; i < 5; i += 1) {
+    await ws.outbox.resume();
+  }
+  assert.ok(attempts >= 5);
+  assert.equal(ws.outbox.list("a:1")[0]?.delivery, "queued");
+  assert.equal(ws.outbox.list("a:1")[0]?.error, undefined);
+
+  connected = true;
+  await ws.outbox.resume();
+  assert.deepEqual(delivered, ["survives vpn drop"]);
+  assert.deepEqual(ws.outbox.list("a:1"), []);
+});

@@ -201,3 +201,74 @@ it('rejects markRead when upstream readHistory fails instead of returning a fals
     await runtime.close();
   }
 });
+
+it('forwards recovered updates and engine-sync-recovered after disconnect/reconnect recovery', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-recover-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  let recoveredMsg: import('../src/telegram/types').TelegramMessage | undefined;
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const origGetDiff = transport.getDifference;
+    return {
+      ...transport,
+      getDifference: () =>
+        Effect.gen(function* () {
+          const base = yield* origGetDiff();
+          if (recoveredMsg && base.type === 'complete') {
+            const msg = recoveredMsg;
+            recoveredMsg = undefined;
+            return {
+              ...base,
+              cursor: { ...base.cursor, pts: base.cursor.pts + 1 },
+              updates: [
+                ...base.updates,
+                { type: 'new-message' as const, message: msg, pts: base.cursor.pts + 1, ptsCount: 1 },
+              ],
+            };
+          }
+          return base;
+        }),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  const controller = new AbortController();
+  const received: Array<{ type?: string; message?: { id?: number; text?: string } }> = [];
+  const sub = runtime
+    .updates((batch) => {
+      const updates = (batch as { updates?: Array<{ type?: string; message?: { id?: number; text?: string } }> })?.updates;
+      if (Array.isArray(updates)) received.push(...updates);
+    }, controller.signal)
+    .catch(() => {});
+  try {
+    const first = (await runtime.dialogs()).dialogs[0]!;
+    const before = await runtime.history(first.peer.id, 20);
+    const nextId = Math.max(first.topMessageId, ...before.messages.map((m) => m.id)) + 1;
+    recoveredMsg = {
+      id: nextId,
+      peerId: first.peer.id,
+      senderId: first.peer.id,
+      senderName: first.title,
+      outgoing: false,
+      date: Math.floor(Date.now() / 1000),
+      text: 'recovered after websocket drop',
+    };
+    // Simulate a gap/reconnect recovery that runs engine.reconcileStartup(false) -> getDifference()
+    window.__televechaFixture!.emit({ type: 'too-long' });
+    await vi.waitFor(
+      () => {
+        expect(received.some((u) => u.message?.id === nextId)).toBe(true);
+        expect(received.some((u) => u.type === 'engine-sync-recovered')).toBe(true);
+      },
+      { timeout: 4000 },
+    );
+    const after = await runtime.history(first.peer.id, 20);
+    expect(after.messages.some((m) => m.id === nextId && m.text === 'recovered after websocket drop')).toBe(
+      true,
+    );
+  } finally {
+    controller.abort();
+    await sub;
+    await runtime.close();
+  }
+});

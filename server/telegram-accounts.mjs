@@ -319,11 +319,11 @@ export function telegramAccounts(
             }
           };
           signal?.addEventListener?.("abort", clearResyncTimer, { once: true });
-          const emitResync = () => {
+          const emitResync = (immediate = false) => {
             if (signal?.aborted) return;
             const now = Date.now();
             const elapsed = now - lastResyncAt;
-            if (elapsed >= RESYNC_COOLDOWN_MS) {
+            if (immediate || elapsed >= RESYNC_COOLDOWN_MS) {
               clearResyncTimer();
               lastResyncAt = now;
               cb({ type: "resync" });
@@ -341,6 +341,7 @@ export function telegramAccounts(
           };
           return p.updates((batch) => {
             let resync = false;
+            let immediateResync = false;
             let roomsChanged = false;
             const changedPeers = new Set();
             const changedPins = new Set();
@@ -350,6 +351,11 @@ export function telegramAccounts(
             for (const update of batch.updates) {
               if (update.type === "presence-changed") continue;
               if (update.type === "connection-state" && !update.connected) continue;
+              if (update.type === "engine-sync-recovered") {
+                resync = true;
+                immediateResync = true;
+                continue;
+              }
               if (
                 update.type === "read-history" ||
                 update.type === "dialog-unread-mark" ||
@@ -434,7 +440,7 @@ export function telegramAccounts(
                 ...(isUpdate ? { isUpdate: true } : {}),
               });
             }
-            if (resync) emitResync();
+            if (resync) emitResync(immediateResync);
             else if (roomsChanged && !changedPeers.size) cb({ type: "rooms" });
           }, signal);
         },

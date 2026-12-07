@@ -594,6 +594,12 @@ export async function openTelegramAccount(
     const caps = messageCapabilities(dialog, message);
     return { target, message, caps };
   }
+  async function ensureConnected() {
+    requireAccount();
+    if (!engine.snapshot().online) {
+      await Effect.runPromise(engine.retrySync());
+    }
+  }
   async function replyDestination(id: string, mid?: number) {
     const target = await peer(id);
     if (!mid) return { target, reply: undefined };
@@ -733,20 +739,34 @@ export async function openTelegramAccount(
       // Only the engine's known dialogs have a conversation view. Linked discussions and
       // peers found in search can still be read directly before they appear in the inbox.
       const snapshot = engine.snapshot();
-      if (
-        snapshot.online &&
-        before === undefined &&
-        limit <= 50 &&
-        snapshot.dialogs.some((dialog) => dialog.peer.id === id)
-      ) {
+      const dialog = snapshot.dialogs.find((candidate) => candidate.peer.id === id);
+      let staleFallback:
+        | {
+            messages: TelegramMessage[];
+            hasOlder: boolean;
+            nextBeforeMessageId: number | undefined;
+          }
+        | undefined;
+      if (snapshot.online && before === undefined && limit <= 50 && dialog) {
         const view = await firstPage(id);
         if (view.historyError && view.messages.length === 0) throw new Error(view.historyError);
         const truncated = view.messages.length > limit;
-        const messages = await refreshStaleRichMessages(id, view.messages.slice(-limit));
-        return {
-          messages,
+        const missingTop =
+          dialog.topMessageId > 0 &&
+          !view.messages.some((message) => message.id === dialog.topMessageId);
+        if (!missingTop) {
+          const messages = await refreshStaleRichMessages(id, view.messages.slice(-limit));
+          return {
+            messages,
+            hasOlder: truncated || view.hasOlderMessages,
+            nextBeforeMessageId: truncated ? messages[0]?.id : view.nextBeforeMessageId,
+          };
+        }
+        const slice = view.messages.slice(-limit);
+        staleFallback = {
+          messages: slice,
           hasOlder: truncated || view.hasOlderMessages,
-          nextBeforeMessageId: truncated ? messages[0]?.id : view.nextBeforeMessageId,
+          nextBeforeMessageId: truncated ? slice[0]?.id : view.nextBeforeMessageId,
         };
       }
       const target = await peer(id);
@@ -761,13 +781,20 @@ export async function openTelegramAccount(
         return { messages, hasOlder: rows.length > limit, nextBeforeMessageId: messages[0]?.id };
       }
       const epoch = cacheStore.currentEpoch();
-      const page = await Effect.runPromise(transport.getHistory(target, limit, before));
+      let page;
+      try {
+        page = await Effect.runPromise(transport.getHistory(target, limit, before));
+      } catch (error) {
+        if (staleFallback && staleFallback.messages.length > 0) return staleFallback;
+        throw error;
+      }
       rememberVerifiedMedia(page.messages);
       if (!closed && cacheStore.currentEpoch() === epoch)
         await Effect.runPromise(
           cacheStore.putMessages(page.messages.map((m) => ({ ...m, cacheEpoch: epoch }))),
         );
-      return page;
+      const messages = await refreshStaleRichMessages(id, page.messages);
+      return { ...page, messages };
     },
     async send(
       id: string,
@@ -776,6 +803,7 @@ export async function openTelegramAccount(
       mid?: number,
       mentions?: Parameters<typeof mentionFormats>[1],
     ) {
+      await ensureConnected();
       const { target, reply } = await replyDestination(id, mid);
       return Effect.runPromise(
         transport.sendText(target, text, randomId, reply, await mentionFormats(text, mentions)),
@@ -874,8 +902,10 @@ export async function openTelegramAccount(
         await Effect.runPromise(transport.readAllNotifications(target, 'mention')).catch(() => {});
       }
     },
-    react: async (id: string, mid: number, emoji?: string) =>
-      Effect.runPromise(transport.setReaction(await peer(id), mid, emoji)),
+    react: async (id: string, mid: number, emoji?: string) => {
+      await ensureConnected();
+      return Effect.runPromise(transport.setReaction(await peer(id), mid, emoji));
+    },
     async edit(
       id: string,
       mid: number,
@@ -887,6 +917,7 @@ export async function openTelegramAccount(
         onProgress?: (progress: number) => void;
       },
     ) {
+      await ensureConnected();
       const { target, message, caps } = await messageRights(id, mid);
       if (!caps.canEdit) throw new Error("Editing is unavailable for this message");
       if (replacement && !message.media) {
@@ -918,6 +949,7 @@ export async function openTelegramAccount(
       return edited;
     },
     async remove(id: string, mid: number, revoke = true) {
+      await ensureConnected();
       const {target, caps} = await messageRights(id, mid);
       if (!caps.canDelete || !(revoke ? caps.canDeleteForEveryone : caps.canDeleteForMe))
         throw new Error("This deletion option is unavailable for this message");
@@ -1136,6 +1168,7 @@ export async function openTelegramAccount(
       mentions?: Parameters<typeof mentionFormats>[1],
       onProgress?: (progress: number) => void,
     ) {
+      await ensureConnected();
       const { target, reply } = await replyDestination(id, replyId);
       const formats = await mentionFormats(caption, mentions);
       const prepared =
@@ -1169,6 +1202,7 @@ export async function openTelegramAccount(
     ) {
       if (files.length < 2 || files.length > 10)
         throw new RangeError('An album contains 2–10 items');
+      await ensureConnected();
       const { target, reply } = await replyDestination(id, replyId);
       return Effect.runPromise(
         transport.sendAlbum(
@@ -1201,6 +1235,7 @@ export async function openTelegramAccount(
       return Effect.runPromise(transport.getForumTopic(await peer(id), topicId));
     },
     async forward(id: string, mid: number, dest: string) {
+      await ensureConnected();
       const { target } = await verifiedMessage(id, mid);
       return Effect.runPromise(
         transport.forwardMessage(
@@ -1265,6 +1300,7 @@ export async function openTelegramAccount(
       return messages;
     },
     async pin(id: string, mid: number, selected: boolean) {
+      await ensureConnected();
       const { target, caps } = await messageRights(id, mid);
       if (!caps.canPin) throw new Error("Pinning is unavailable for this message");
       await Effect.runPromise(transport.setPinnedMessage(target, mid, selected));
@@ -1338,28 +1374,149 @@ export async function openTelegramAccount(
       Effect.runPromise(transport.getDifference(cursor, limit)),
     channelSync: async (id: string, pts: number, limit = 100) =>
       Effect.runPromise(transport.getChannelDifference(await peer(id), pts, limit)),
-    updates: (onUpdate: (batch: unknown) => void, signal: AbortSignal) =>
-      Effect.runPromise(
-        transport.updates.pipe(
-          Stream.runForEach((batch) =>
-            Effect.sync(() => {
-              const updates = (batch as { updates?: readonly { type?: string; message?: TelegramMessage }[] })?.updates;
-              if (Array.isArray(updates)) {
-                for (const update of updates) {
-                  if (update?.type === 'new-message' && update.message?.peerId && update.message.id) {
-                    noteLatestPeerMessage(update.message.peerId, update.message.id);
-                  } else if (update?.type === 'edit-message' && update.message?.peerId && update.message.id) {
-                    invalidateMessageMediaCaches(update.message.peerId, update.message.id);
-                    rememberVerifiedMedia([update.message]);
+    updates: async (onUpdate: (batch: unknown) => void, signal: AbortSignal) => {
+      const DEDUP_TTL_MS = 10_000;
+      const MAX_DEDUP = 500;
+      const recentForwarded = new Map<string, number>();
+      const markForwarded = (key: string) => {
+        const now = Date.now();
+        recentForwarded.delete(key);
+        recentForwarded.set(key, now);
+        if (recentForwarded.size > MAX_DEDUP) {
+          for (const [entryKey, ts] of recentForwarded) {
+            if (now - ts > DEDUP_TTL_MS || recentForwarded.size > MAX_DEDUP) {
+              recentForwarded.delete(entryKey);
+            } else {
+              break;
+            }
+          }
+        }
+      };
+      const wasRecentlyForwarded = (key: string) => {
+        const ts = recentForwarded.get(key);
+        if (ts === undefined) return false;
+        if (Date.now() - ts > DEDUP_TTL_MS) {
+          recentForwarded.delete(key);
+          return false;
+        }
+        return true;
+      };
+      const unsubscribeConv = Effect.runSync(
+        engine.subscribeConversationEvents((event) => {
+          if (signal.aborted) return;
+          if (event.type === 'message-upsert') {
+            const msg = event.message;
+            const key = `msg:${msg.peerId}:${msg.id}:${msg.editedAt ?? 0}`;
+            if (wasRecentlyForwarded(key)) return;
+            markForwarded(key);
+            noteLatestPeerMessage(msg.peerId, msg.id);
+            rememberVerifiedMedia([msg]);
+            const isRecentNew =
+              !msg.editedAt && Date.now() / 1000 - msg.date < 180;
+            onUpdate({
+              updates: [{ type: isRecentNew ? 'new-message' : 'edit-message', message: msg }],
+            });
+            return;
+          }
+          if (event.type === 'messages-delete') {
+            const key = `del:${event.peerId ?? ''}:${event.messageIds.join(',')}`;
+            if (wasRecentlyForwarded(key)) return;
+            markForwarded(key);
+            onUpdate({
+              updates: [
+                { type: 'delete-messages', peerId: event.peerId, messageIds: event.messageIds },
+              ],
+            });
+            return;
+          }
+          if (event.type === 'pinned-messages') {
+            const key = `pin:${event.peerId}`;
+            if (wasRecentlyForwarded(key)) return;
+            markForwarded(key);
+            onUpdate({
+              updates: [{ type: 'pinned-messages', peerId: event.peerId }],
+            });
+            return;
+          }
+          if (event.type === 'history-reset') {
+            onUpdate({
+              updates: [
+                event.peerId
+                  ? { type: 'channel-too-long', peerId: event.peerId }
+                  : { type: 'too-long' },
+              ],
+            });
+          }
+        }),
+      );
+      let prevSync = engine.snapshot().sync;
+      let prevOnline = engine.snapshot().online;
+      const unsubscribeSnap = Effect.runSync(
+        engine.subscribe(() => {
+          if (signal.aborted) return;
+          const snap = engine.snapshot();
+          const recovered =
+            (prevSync === 'recovering' && snap.sync === 'current') ||
+            (!prevOnline && snap.online && snap.sync === 'current');
+          prevSync = snap.sync;
+          prevOnline = snap.online;
+          if (recovered) {
+            onUpdate({ updates: [{ type: 'engine-sync-recovered' }] });
+          }
+        }),
+      );
+      try {
+        await Effect.runPromise(
+          transport.updates.pipe(
+            Stream.runForEach((batch) =>
+              Effect.sync(() => {
+                const updates = (
+                  batch as {
+                    updates?: readonly {
+                      type?: string;
+                      peerId?: string;
+                      messageIds?: readonly number[];
+                      message?: TelegramMessage;
+                    }[];
+                  }
+                )?.updates;
+                if (Array.isArray(updates)) {
+                  for (const update of updates) {
+                    if (update?.type === 'new-message' && update.message?.peerId && update.message.id) {
+                      noteLatestPeerMessage(update.message.peerId, update.message.id);
+                      markForwarded(
+                        `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
+                      );
+                    } else if (
+                      update?.type === 'edit-message' &&
+                      update.message?.peerId &&
+                      update.message.id
+                    ) {
+                      invalidateMessageMediaCaches(update.message.peerId, update.message.id);
+                      rememberVerifiedMedia([update.message]);
+                      markForwarded(
+                        `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
+                      );
+                    } else if (update?.type === 'delete-messages') {
+                      markForwarded(
+                        `del:${update.peerId ?? ''}:${(update.messageIds ?? []).join(',')}`,
+                      );
+                    } else if (update?.type === 'pinned-messages' && update.peerId) {
+                      markForwarded(`pin:${update.peerId}`);
+                    }
                   }
                 }
-              }
-              onUpdate(batch);
-            }),
+                onUpdate(batch);
+              }),
+            ),
           ),
-        ),
-        { signal },
-      ),
+          { signal },
+        );
+      } finally {
+        Effect.runSync(unsubscribeConv);
+        Effect.runSync(unsubscribeSnap);
+      }
+    },
     async logout() {
       await Effect.runPromise(transport.logOut());
       try {

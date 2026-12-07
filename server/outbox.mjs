@@ -6,6 +6,8 @@ const TRANSIENT_CODES = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND", "EPIPE", "EHOSTUNREACH",
   "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
 ]);
+const TRANSIENT_MESSAGE_RE =
+  /transport is not connected|websocket (?:failed|closed)|timed out|connection (?:lost|timed out|closed)|network|offline/i;
 const PERMANENT_PROVIDER_RE = /\b(PEER_ID_INVALID|CHAT_WRITE_FORBIDDEN|USER_IS_BLOCKED|MESSAGE_TOO_LONG|CHANNEL_PRIVATE|INPUT_USER_DEACTIVATED|CHAT_SEND_PLAIN_FORBIDDEN|USER_BANNED_IN_CHANNEL|MSG_ID_INVALID)\b/;
 
 function parseFloodWaitRetryAt(message) {
@@ -49,7 +51,13 @@ function classifyError(error) {
     return { kind: "permanent", reason: "Delivery failed (" + message.match(PERMANENT_PROVIDER_RE)[1] + ")" };
   }
   const code = error?.code || error?.cause?.code;
-  if (TRANSIENT_CODES.has(code) || error?.name === "TimeoutError" || error?.name === "AbortError") {
+  if (
+    TRANSIENT_CODES.has(code) ||
+    error?.name === "TimeoutError" ||
+    error?.name === "AbortError" ||
+    error?.kind === "transport" ||
+    TRANSIENT_MESSAGE_RE.test(message)
+  ) {
     return { kind: "transient" };
   }
   return { kind: "unknown", reason: message ? "Delivery failed: " + message.slice(0, 160) : "Delivery failed" };
