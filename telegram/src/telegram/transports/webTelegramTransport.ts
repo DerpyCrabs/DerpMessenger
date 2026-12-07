@@ -4189,7 +4189,9 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     return {
       name,
       ...(peerId ? { peerId } : {}),
-      ...(savedPeerId && savedPeerId !== peerId ? { savedPeerId } : {}),
+      ...(header.channelPost === undefined && savedPeerId && savedPeerId !== peerId
+        ? { savedPeerId }
+        : {}),
       ...(messageId !== undefined ? { messageId } : {}),
       ...(username ? { username } : {}),
       ...avatar,
@@ -5559,12 +5561,14 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     const fwdEntity = fwdPeerId ? state.entities.get(fwdPeerId) : undefined;
     const fwdName =
       fwd?.fromName || (fwdPeerId ? entityTitle(fwdEntity) : '') || fwdPeerId || undefined;
+    const fwdUsername = entityUsername(fwdEntity);
     const fwdAvatar = fwdPeerId ? peerAvatar(fwdPeerId, fwdEntity) : undefined;
     const forwardedFrom = fwdName
       ? {
           name: fwdName,
           ...(fwdPeerId ? { peerId: fwdPeerId } : {}),
           ...(fwd?.storyId !== undefined ? { messageId: fwd.storyId } : {}),
+          ...(fwdUsername ? { username: fwdUsername } : {}),
           ...fwdAvatar,
         }
       : undefined;

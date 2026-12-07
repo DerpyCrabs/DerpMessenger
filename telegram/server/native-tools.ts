@@ -271,26 +271,47 @@ export function nativeTools(
           remember(result.peer);
           return { peerId: result.peer.id, title: result.title };
         }
-        case 'mute':
-          await run(transport.setMuted(target, a.selected));
+        case 'mute': {
+          const eng = expressions();
+          const changed = await run(eng.setMuted(target, a.selected));
+          if (!changed) {
+            const snap = eng.snapshot();
+            throw new Error(snap.operationError || snap.error || 'Could not update notification settings');
+          }
           return ok;
-        case 'archive':
-          await run(transport.setArchived(target, a.selected));
+        }
+        case 'archive': {
+          const eng = expressions();
+          const changed = await run(eng.setArchived(target, a.selected));
+          if (!changed) {
+            const snap = eng.snapshot();
+            throw new Error(snap.operationError || snap.error || 'Could not update archive status');
+          }
           return ok;
+        }
         case 'pin-dialog': {
           const eng = expressions();
           const changed = await run(eng.setPinnedDialog(target, a.selected));
-          if (!changed) throw new Error(eng.snapshot().error || 'Could not update pinned chat');
+          if (!changed) {
+            const snap = eng.snapshot();
+            throw new Error(snap.operationError || snap.error || 'Could not update pinned chat');
+          }
           return ok;
         }
         case 'unread-notifications':
           return transport.getUnreadNotifications
             ? run(transport.getUnreadNotifications(target, a.kind))
             : unavailable();
-        case 'read-notifications':
+        case 'read-notifications': {
           if (!transport.readAllNotifications) return unavailable();
-          await run(transport.readAllNotifications(target, a.kind));
+          const eng = expressions();
+          await run(
+            eng.markAllNotificationsRead
+              ? eng.markAllNotificationsRead(target, a.kind)
+              : transport.readAllNotifications(target, a.kind),
+          );
           return ok;
+        }
         case 'read-contents':
           await run(transport.readMessageContents(target, [...a.messageIds]));
           return ok;

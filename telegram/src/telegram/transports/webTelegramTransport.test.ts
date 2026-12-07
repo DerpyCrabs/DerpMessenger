@@ -3674,3 +3674,142 @@ it('downloads high-resolution sizeType y for link preview photos and exposes for
   });
   expect(downloadedOpts[0]).toMatchObject({ sizeType: 'y' });
 });
+
+it('preserves story.forwardedFrom username and keeps Saved Messages channelPost pairing intact', async () => {
+  const sourceChannel = createTl('channel', {
+    id: 9010n,
+    accessHash: 111n,
+    title: 'Origin Channel',
+    username: 'origin_chan',
+    photo: createTl('chatPhotoEmpty', {}),
+    date: 1_700_000_000,
+  });
+  const forwardingGroup = createTl('channel', {
+    id: 9020n,
+    accessHash: 222n,
+    title: 'Discussion Group',
+    username: 'discuss_grp',
+    megagroup: true,
+    photo: createTl('chatPhotoEmpty', {}),
+    date: 1_700_000_000,
+  });
+  const storyAuthor = createTl('user', {
+    id: 777n,
+    accessHash: 333n,
+    firstName: 'Story Author',
+    username: 'story_author',
+  });
+  const storyOrigin = createTl('user', {
+    id: 888n,
+    accessHash: 444n,
+    firstName: 'Original Storyteller',
+    username: 'orig_storyteller',
+  });
+
+  const invoke = (request: { _?: string }) => {
+    if (request._ === 'messages.getHistory') {
+      return Effect.succeed(
+        createTl('messages.messages', {
+          messages: [
+            // Saved Message of a channel post forwarded from a group: must pair peerId + channelPost, NOT expose savedPeerId
+            createTl('message', {
+              id: 301,
+              peerId: createTl('peerUser', { userId: 1n }),
+              fromId: createTl('peerUser', { userId: 1n }),
+              date: 1_700_000_100,
+              message: 'channel post saved via group',
+              fwdFrom: createTl('messageFwdHeader', {
+                fromId: createTl('peerChannel', { channelId: 9010n }),
+                channelPost: 42,
+                savedFromPeer: createTl('peerChannel', { channelId: 9020n }),
+                savedFromMsgId: 999,
+                date: 1_700_000_000,
+              }),
+            }),
+            // Saved Message without channelPost: must expose savedPeerId paired with savedFromMsgId
+            createTl('message', {
+              id: 302,
+              peerId: createTl('peerUser', { userId: 1n }),
+              fromId: createTl('peerUser', { userId: 1n }),
+              date: 1_700_000_101,
+              message: 'group message saved',
+              fwdFrom: createTl('messageFwdHeader', {
+                fromId: createTl('peerUser', { userId: 777n }),
+                savedFromPeer: createTl('peerChannel', { channelId: 9020n }),
+                savedFromMsgId: 888,
+                date: 1_700_000_001,
+              }),
+            }),
+            // Story forwarded from another user: must include username on story.forwardedFrom
+            createTl('message', {
+              id: 303,
+              peerId: createTl('peerUser', { userId: 1n }),
+              fromId: createTl('peerUser', { userId: 777n }),
+              date: 1_700_000_102,
+              message: '',
+              media: createTl('messageMediaStory', {
+                peer: createTl('peerUser', { userId: 777n }),
+                id: 55,
+                story: createTl('storyItem', {
+                  id: 55,
+                  date: 1_700_000_050,
+                  expireDate: 1_700_086_450,
+                  caption: 'reposted story',
+                  fwdFrom: createTl('storyFwdHeader', {
+                    from: createTl('peerUser', { userId: 888n }),
+                    storyId: 19,
+                  }),
+                  media: createTl('messageMediaEmpty', {}),
+                }),
+              }),
+            }),
+          ],
+          chats: [sourceChannel, forwardingGroup],
+          users: [storyAuthor, storyOrigin],
+        }),
+      );
+    }
+    return Effect.succeed(createTl('messages.messages', { messages: [], chats: [], users: [] }));
+  };
+
+  const messages = await Effect.runPromise(
+    withTransport(
+      (target) =>
+        Effect.gen(function* () {
+          yield* target.connect({ apiId: 1, apiHash: 'test' });
+          const history = yield* target.getHistory(
+            { id: 'u:1', kind: 'user', accessHash: '1' },
+            20,
+          );
+          return history.messages;
+        }),
+      () => Effect.succeed(clientDouble({ invoke: invoke as unknown as MtprotoClient['invoke'] })),
+    ),
+  );
+
+  const channelPostSaved = messages.find((m) => m.id === 301)!;
+  expect(channelPostSaved.forwardedFrom).toMatchObject({
+    name: 'Origin Channel',
+    peerId: 'c:9010',
+    messageId: 42,
+    username: 'origin_chan',
+  });
+  expect(channelPostSaved.forwardedFrom?.savedPeerId).toBeUndefined();
+
+  const groupSaved = messages.find((m) => m.id === 302)!;
+  expect(groupSaved.forwardedFrom).toMatchObject({
+    name: 'Story Author',
+    peerId: 'u:777',
+    savedPeerId: 'c:9020',
+    messageId: 888,
+    username: 'discuss_grp',
+  });
+
+  const storyMsg = messages.find((m) => m.id === 303)!;
+  expect(storyMsg.story?.forwardedFrom).toMatchObject({
+    name: 'Original Storyteller',
+    peerId: 'u:888',
+    messageId: 19,
+    username: 'orig_storyteller',
+  });
+});

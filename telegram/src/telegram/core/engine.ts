@@ -2167,7 +2167,11 @@ function makeMessagingEngineModule(
     const dialog = currentSnapshot().dialogs.find(
       ({ peer: candidate }) => candidate.id === peer.id,
     );
-    if (dialog && !deleteDialogOptions(dialog).some((option) => option.action === action)) {
+    if (
+      dialog &&
+      !(action === 'leave' && permissionsForDialog(dialog).canLeave) &&
+      !deleteDialogOptions(dialog).some((option) => option.action === action)
+    ) {
       return yield* Effect.fail(new Error('This Telegram chat does not allow that action.'));
     }
     const operationKey = `delete-dialog:${peer.id}`;
@@ -2916,7 +2920,7 @@ function makeMessagingEngineModule(
     const session = sessionScope;
     const accountId = activeAccountId;
     const assetKey = mediaAssetKey(message);
-    const cacheKey = options?.preview ? `preview:${assetKey}` : assetKey;
+    const cacheKey = options?.preview ? `preview:v2:${assetKey}` : assetKey;
     const range = options?.range;
     if (
       range &&
@@ -7617,7 +7621,7 @@ function makeMessagingEngineModule(
     const key = mediaAssetKey(message);
     yield* Effect.all([
       cacheStore.saveBlob(key, blob),
-      ...(preview ? [cacheStore.saveBlob(`preview:${key}`, preview)] : []),
+      ...(preview ? [cacheStore.saveBlob(`preview:v2:${key}`, preview)] : []),
     ]).pipe(
       Effect.catch((error) => reportFailure('cache', 'Could not cache the uploaded media.', error)),
     );
@@ -7635,14 +7639,20 @@ function makeMessagingEngineModule(
     yield* resourceCache.invalidate(mediaSlot, `media:${previousKey}`, `media:${legacyKey}`);
     yield* resourceCache.invalidate(
       previewSlot,
-      `media:preview:${previousKey}`,
-      `media:preview:${legacyKey}`,
+      `media:preview:v2:${previousKey}`,
+      `media:preview:v2:${legacyKey}`,
     );
     yield* Effect.all([
       cacheStore.deleteBlob(previousKey),
+      cacheStore.deleteBlob(`preview:v2:${previousKey}`),
       cacheStore.deleteBlob(`preview:${previousKey}`),
       ...(previousKey === legacyKey ? [] : [cacheStore.deleteBlob(legacyKey)]),
-      ...(previousKey === legacyKey ? [] : [cacheStore.deleteBlob(`preview:${legacyKey}`)]),
+      ...(previousKey === legacyKey
+        ? []
+        : [
+            cacheStore.deleteBlob(`preview:v2:${legacyKey}`),
+            cacheStore.deleteBlob(`preview:${legacyKey}`),
+          ]),
     ]);
   });
   const connectWithDeadline = Effect.fn('MessagingEngine.connectWithDeadline')(function* (

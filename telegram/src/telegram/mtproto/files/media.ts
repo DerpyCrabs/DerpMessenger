@@ -25,7 +25,9 @@ function numberValue(value: unknown) {
 
 function selectSize(sizes: unknown, requested?: string) {
   if (!Array.isArray(sizes)) return undefined;
-  const usable = sizes.filter(tagged).filter((size) => typeof size.type === 'string');
+  const usable = sizes
+    .filter(tagged)
+    .filter((size) => typeof size.type === 'string' && isDownloadableSize(size));
   if (!requested) {
     return usable.reduce<TlObject | undefined>((largest, size) => {
       const width = numberValue(size.w) ?? numberValue(size.size) ?? 0;
@@ -62,6 +64,7 @@ function isDownloadableSize(size: TlObject | undefined): size is TlObject {
   return Boolean(
     size &&
     size._ !== 'photoSizeEmpty' &&
+    size._ !== 'photoPathSize' &&
     size._ !== 'videoSizeEmojiMarkup' &&
     size._ !== 'videoSizeStickerMarkup',
   );
@@ -143,7 +146,9 @@ export const downloadMedia = Effect.fn('mtproto.files.downloadMedia')(function* 
   if (document._ !== 'document') return undefined;
   let selected = options.sizeType
     ? selectSize(
-        [...((document.thumbs as unknown[]) ?? []), ...((document.videoThumbs as unknown[]) ?? [])],
+        options.sizeType === 'u' || options.sizeType === 'v'
+          ? [...((document.videoThumbs as unknown[]) ?? []), ...((document.thumbs as unknown[]) ?? [])]
+          : document.thumbs,
         options.sizeType,
       )
     : undefined;

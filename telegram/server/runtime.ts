@@ -876,13 +876,31 @@ export async function openTelegramAccount(
       const knownMax = Math.max(dialog?.topMessageId ?? 0, latestPeerMessageId.get(id) ?? 0, requestedMax);
       if (snapDialog) {
         if (knownMax > snapDialog.topMessageId) {
-          await Effect.runPromise(transport.readHistory(target, knownMax));
-        }
-        if (snapDialog.unreadCount > 0 || knownMax <= snapDialog.topMessageId) {
+          const result = await Effect.runPromise(transport.readHistory(target, knownMax));
+          await Effect.runPromise(
+            engine.reconcileMessageMutation(result.updateBatches, [
+              {
+                type: 'read-history',
+                peerId: id,
+                maxMessageId: knownMax,
+                direction: 'inbox',
+                pts: 0,
+                ptsCount: 0,
+              },
+            ]),
+          );
+          if (engine.snapshot().operationError?.startsWith('Could not mark ')) {
+            await Effect.runPromise(engine.clearOperationError());
+          }
+        } else if (snapDialog.unreadCount > 0 || knownMax > snapDialog.readInboxMaxId) {
           await Effect.runPromise(engine.retryMarkRead(id));
           const after = engine.snapshot().dialogs.find((d) => d.peer.id === id);
           const markedUpToKnown =
-            !after || (knownMax > 0 ? after.readInboxMaxId >= knownMax : after.unreadCount === 0);
+            !after ||
+            (knownMax > 0
+              ? after.readInboxMaxId >= knownMax &&
+                (after.unreadCount === 0 || after.topMessageId > knownMax)
+              : after.unreadCount === 0);
           if (!markedUpToKnown) {
             const errMsg = engine.snapshot().operationError;
             throw new Error(
@@ -893,13 +911,22 @@ export async function openTelegramAccount(
           }
         }
       } else if (knownMax > 0) {
-        await Effect.runPromise(transport.readHistory(target, knownMax));
+        const result = await Effect.runPromise(transport.readHistory(target, knownMax));
+        await Effect.runPromise(engine.reconcileMessageMutation(result.updateBatches, []));
       }
       if (dialog?.unreadReactionsCount && transport.readAllNotifications) {
-        await Effect.runPromise(transport.readAllNotifications(target, 'reaction')).catch(() => {});
+        await Effect.runPromise(
+          engine.markAllNotificationsRead
+            ? engine.markAllNotificationsRead(target, 'reaction')
+            : transport.readAllNotifications(target, 'reaction'),
+        ).catch(() => {});
       }
       if (dialog?.unreadMentionsCount && transport.readAllNotifications) {
-        await Effect.runPromise(transport.readAllNotifications(target, 'mention')).catch(() => {});
+        await Effect.runPromise(
+          engine.markAllNotificationsRead
+            ? engine.markAllNotificationsRead(target, 'mention')
+            : transport.readAllNotifications(target, 'mention'),
+        ).catch(() => {});
       }
     },
     react: async (id: string, mid: number, emoji?: string) => {
@@ -1273,7 +1300,12 @@ export async function openTelegramAccount(
       );
     },
     async leave(id: string) {
-      await Effect.runPromise(transport.deleteDialog(await peer(id), 'leave'));
+      const target = await peer(id);
+      const changed = await Effect.runPromise(engine.deleteDialog(target, 'leave'));
+      if (!changed) {
+        const snap = engine.snapshot();
+        throw new Error(snap.operationError || snap.error || 'Could not leave Telegram chat');
+      }
     },
     isStarred: (id: string, mid: number) => !!read<{ savedId?: number }>(starKey(id, mid))?.savedId,
     async star(id: string, mid: number, selected: boolean) {

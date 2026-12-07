@@ -85,6 +85,11 @@ export function parseTelegramLink(value: string): TelegramLinkTarget | undefined
     if (!channel || !/^[1-9]\d*$/.test(channel)) return undefined;
     peerId = `c:${channel}`;
     post = url.searchParams.get('post');
+  } else if (url.protocol === 'tg:' && url.hostname === 'user') {
+    if ([...url.searchParams.keys()].some((key) => key !== 'id')) return undefined;
+    const id = url.searchParams.get('id');
+    if (!id || !/^[1-9]\d*$/.test(id)) return undefined;
+    peerId = `u:${id}`;
   } else {
     if (
       !['http:', 'https:'].includes(url.protocol) ||
@@ -128,7 +133,7 @@ export function parseTelegramLink(value: string): TelegramLinkTarget | undefined
   if (!username && !peerId) return undefined;
   const messageId = positiveId(post);
   const topicId = positiveId(thread);
-  if (peerId && !messageId) return undefined;
+  if (peerId && !peerId.startsWith('u:') && !messageId) return undefined;
   if (thread !== null && thread !== undefined && (!topicId || !messageId)) return undefined;
   for (const key of url.searchParams.keys())
     if (url.searchParams.getAll(key).length !== 1) return undefined;

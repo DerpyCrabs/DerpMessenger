@@ -272,3 +272,178 @@ it('forwards recovered updates and engine-sync-recovered after disconnect/reconn
     await runtime.close();
   }
 });
+
+it('markRead handles maxMessageId beyond snapDialog.topMessageId and clears mention/reaction badges via engine', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-read-max-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const origGetDialogs = transport.getDialogs;
+    return {
+      ...transport,
+      getDialogs: (...args: Parameters<typeof origGetDialogs>) =>
+        origGetDialogs(...args).pipe(
+          Effect.map((page) => ({
+            ...page,
+            dialogs: page.dialogs.map((d) =>
+              d.peer.id === 'u:101'
+                ? { ...d, unreadCount: 3, unreadMentionsCount: 2, unreadReactionsCount: 1 }
+                : d,
+            ),
+          })),
+        ),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  try {
+    const before = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'u:101')!;
+    expect(before.unreadCount).toBeGreaterThan(0);
+    expect(before.unreadMentionsCount).toBe(2);
+    expect(before.unreadReactionsCount).toBe(1);
+
+    // Passing maxMessageId strictly greater than snapDialog.topMessageId must NOT throw a false error
+    const higherMax = before.topMessageId + 50;
+    await runtime.markRead('u:101', { maxMessageId: higherMax });
+    const after = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'u:101')!;
+    expect(after.unreadCount).toBe(0);
+    expect(after.readInboxMaxId).toBeGreaterThanOrEqual(higherMax);
+    expect(after.unreadMentionsCount).toBe(0);
+    expect(after.unreadReactionsCount).toBe(0);
+  } finally {
+    await runtime.close();
+  }
+});
+
+it('routes read-notifications, mute, archive, and leave through engine so dialogs reflect state immediately', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-dialog-mut-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const origGetDialogs = transport.getDialogs;
+    return {
+      ...transport,
+      getDialogs: (...args: Parameters<typeof origGetDialogs>) =>
+        origGetDialogs(...args).pipe(
+          Effect.map((page) => ({
+            ...page,
+            dialogs: page.dialogs.map((d) =>
+              d.peer.id === 'u:101'
+                ? { ...d, unreadMentionsCount: 4, unreadReactionsCount: 2 }
+                : d,
+            ),
+          })),
+        ),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  try {
+    await runtime.chatTools('u:101', { action: 'read-notifications', kind: 'mention' });
+    await runtime.chatTools('u:101', { action: 'read-notifications', kind: 'reaction' });
+    let dm = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'u:101')!;
+    expect(dm.unreadMentionsCount).toBe(0);
+    expect(dm.unreadReactionsCount).toBe(0);
+
+    await runtime.chatTools('u:101', { action: 'mute', selected: true });
+    dm = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'u:101')!;
+    expect(dm.muted).toBe(true);
+
+    await runtime.chatTools('u:101', { action: 'archive', selected: true });
+    dm = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'u:101')!;
+    expect(dm.archived).toBe(true);
+
+    const groupBefore = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'g:303');
+    expect(groupBefore).toBeDefined();
+    await runtime.leave('g:303');
+    const groupAfter = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === 'g:303');
+    expect(groupAfter).toBeUndefined();
+  } finally {
+    await runtime.close();
+  }
+});
+
+it('preserves story.forwardedFrom peerId, messageId, and username in telegramProvider', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-story-fwd-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    const origGetHistory = transport.getHistory;
+    return {
+      ...transport,
+      getHistory: (peer, limit, before) =>
+        origGetHistory(peer, limit, before).pipe(
+          Effect.map((page) =>
+            peer.id === 'u:101' && !before
+              ? {
+                  ...page,
+                  messages: [
+                    ...page.messages,
+                    {
+                      id: 9999,
+                      peerId: 'u:101',
+                      senderId: 'u:101',
+                      outgoing: false,
+                      date: 1_700_000_200,
+                      text: '',
+                      story: {
+                        peerId: 'u:101',
+                        id: 55,
+                        caption: 'story caption',
+                        forwardedFrom: {
+                          name: 'Original Author',
+                          peerId: 'u:888',
+                          messageId: 19,
+                          username: 'orig_author',
+                        },
+                      },
+                    },
+                  ],
+                }
+              : page,
+          ),
+        ),
+    } satisfies import('../src/telegram/types').TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  const provider = telegramProvider(runtime);
+  try {
+    const history = await provider.history('u:101', { count: 20 });
+    const storyMsg = history.messages.find((m) => m.id === '9999');
+    expect(storyMsg?.story?.forwardedFrom).toEqual({
+      name: 'Original Author',
+      peerId: 'u:888',
+      messageId: 19,
+      username: 'orig_author',
+    });
+  } finally {
+    await provider.close();
+  }
+});
+
+it('forwards deletedMessageIds on peer-scoped Telegram delete-messages updates', async () => {
+  const { telegramAccounts } = await import('../../server/telegram-accounts.mjs');
+  let emit: ((batch: unknown) => void) | undefined;
+  const manager = telegramAccounts(
+    {},
+    '',
+    () => {},
+    (async () => ({
+      updates: (listener: (batch: unknown) => void) => {
+        emit = listener;
+      },
+    })) as unknown as Parameters<typeof telegramAccounts>[3],
+  );
+  const client = await manager.connect({ id: 'tg:1' });
+  const events: unknown[] = [];
+  const ac = new AbortController();
+  client.updates([], (ev: unknown) => events.push(ev), { signal: ac.signal });
+  emit!({
+    updates: [{ type: 'delete-messages', peerId: 'c:202', messageIds: [11, 12] }],
+  });
+  expect(events).toEqual([
+    { type: 'message', roomId: 'c:202', deletedMessageIds: ['11', '12'] },
+  ]);
+  ac.abort();
+});

@@ -221,7 +221,18 @@ function mapMessage(message: TelegramMessage, accountId?: string) {
                   ),
                 }
               : {}),
-            ...(message.story.forwardedFrom ? { forwardedFrom: { name: message.story.forwardedFrom.name } } : {}),
+            ...(message.story.forwardedFrom
+              ? {
+                  forwardedFrom: {
+                    name: message.story.forwardedFrom.name,
+                    ...(message.story.forwardedFrom.peerId ? { peerId: message.story.forwardedFrom.peerId } : {}),
+                    ...(message.story.forwardedFrom.messageId !== undefined
+                      ? { messageId: message.story.forwardedFrom.messageId }
+                      : {}),
+                    ...(message.story.forwardedFrom.username ? { username: message.story.forwardedFrom.username } : {}),
+                  },
+                }
+              : {}),
             ...(message.story.caption ? { caption: message.story.caption } : {}),
             ...(message.story.formats?.length ? { formats: publicContent(message.story.formats) } : {}),
             ...(message.story.date ? { date: message.story.date * 1000 } : {}),

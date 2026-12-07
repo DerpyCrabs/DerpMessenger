@@ -347,6 +347,7 @@ export function telegramAccounts(
             const changedPins = new Set();
             const incomingByPeer = new Map();
             const liveByPeer = new Map();
+            const deletedByPeer = new Map();
             const hasNewByPeer = new Set();
             for (const update of batch.updates) {
               if (update.type === "presence-changed") continue;
@@ -368,6 +369,20 @@ export function telegramAccounts(
               }
               const peerId = update.message?.peerId ?? update.peerId;
               if (peerId && update.type === "pinned-messages") changedPins.add(peerId);
+              if (
+                peerId &&
+                update.type === "delete-messages" &&
+                Array.isArray(update.messageIds) &&
+                update.messageIds.length
+              ) {
+                const deleted = deletedByPeer.get(peerId) ?? new Set();
+                for (const id of update.messageIds) {
+                  const sid = String(id);
+                  evictMessageBlocks(peerId, sid);
+                  deleted.add(sid);
+                }
+                deletedByPeer.set(peerId, deleted);
+              }
               if (
                 peerId &&
                 (update.type === "new-message" || update.type === "edit-message") &&
@@ -431,12 +446,14 @@ export function telegramAccounts(
             for (const roomId of changedPeers) {
               const incoming = incomingByPeer.get(roomId);
               const liveMessages = liveByPeer.get(roomId);
+              const deletedMessageIds = deletedByPeer.has(roomId) ? [...deletedByPeer.get(roomId)] : undefined;
               const isUpdate = Boolean(liveMessages?.length && !hasNewByPeer.has(roomId));
               cb({
                 type: "message",
                 roomId,
                 ...(incoming ? { incoming } : {}),
                 ...(liveMessages?.length ? { liveMessages } : {}),
+                ...(deletedMessageIds?.length ? { deletedMessageIds } : {}),
                 ...(isUpdate ? { isUpdate: true } : {}),
               });
             }

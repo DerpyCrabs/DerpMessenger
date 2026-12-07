@@ -15,6 +15,8 @@ describe('Telegram chat and post links', () => {
       { username: 'Fourier_series', messageId: 965, commentId: 42 },
     ],
     ['https://t.me/c/1234567890/965', { peerId: 'c:1234567890', messageId: 965 }],
+    ['tg://user?id=123456789', { peerId: 'u:123456789' }],
+    ['tg://user?id=5000000000', { peerId: 'u:5000000000' }],
   ])('recognizes %s', (url, target) => expect(parseTelegramLink(url as string)).toEqual(target));
   it.each([
     'https://t.me.evil.test/name/1',
@@ -28,6 +30,13 @@ describe('Telegram chat and post links', () => {
     'https://t.me/name/1?comment=invalid',
     'https://t.me/name?comment=42',
     'tg://resolve?domain=some_bot&start=payload',
+    'tg://user',
+    'tg://user?id=0',
+    'tg://user?id=-5',
+    'tg://user?id=abc',
+    'tg://user?id=123&id=456',
+    'tg://user?id=123&post=1',
+    'tg://user/extra?id=123',
     'https://t.me/name/1/2/3',
     'https://t.me/login',
     'https://t.me:8443/name',

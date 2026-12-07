@@ -118,7 +118,7 @@ describe('MessagingEngine lifecycle regressions', () => {
               const key = telegramMediaAssetKey(event.message);
               publishedWithCache.push(
                 cachedKeys.has(key) &&
-                  (mimeType.startsWith('image/') || cachedKeys.has(`preview:${key}`)),
+                  (mimeType.startsWith('image/') || cachedKeys.has(`preview:v2:${key}`)),
               );
             }
           });
@@ -748,6 +748,47 @@ describe('MessagingEngine lifecycle regressions', () => {
         yield* Fiber.join(logout);
         expect((yield* store.loadWorkspace()).drafts).toEqual({});
         expect(engine.snapshot().phase).toBe('unauthorized');
+      }),
+    ));
+
+  it('ignores legacy unversioned preview blobs and caches re-downloaded previews under preview:v2', () =>
+    run(
+      Effect.gen(function* () {
+        const original = yield* createFixtureTelegramTransport();
+        const store = makeMemoryCacheStore();
+        const downloadMedia = vi.fn(() =>
+          Effect.succeed(new Blob(['fresh high-res preview'], { type: 'image/jpeg' })),
+        );
+        const engine = yield* makeMessagingEngine(
+          { ...original, downloadMedia },
+          store,
+          { manageTabLease: false },
+        );
+        yield* engine.start(credentials);
+        const message = {
+          id: 901,
+          peerId: 'u:101',
+          senderId: 'u:101',
+          outgoing: false,
+          date: 1_700_000_000,
+          text: 'https://example.com',
+          linkPreview: {
+            url: 'https://example.com',
+            siteName: 'Example',
+            title: 'Example',
+            hasPhoto: true,
+          },
+        };
+        const assetKey = telegramMediaAssetKey(message);
+        // Pre-populate stale low-res cache under old unversioned key
+        yield* store.saveBlob(`preview:${assetKey}`, new Blob(['stale 320px preview'], { type: 'image/jpeg' }));
+        const blob = yield* engine.downloadMedia(message, { preview: true });
+        expect(yield* Effect.promise(() => blob.text())).toBe('fresh high-res preview');
+        expect(downloadMedia).toHaveBeenCalledTimes(1);
+        const v2Cached = yield* store.loadBlob(`preview:v2:${assetKey}`);
+        expect(v2Cached).toBeDefined();
+        expect(yield* Effect.promise(() => v2Cached!.text())).toBe('fresh high-res preview');
+        yield* engine.stop();
       }),
     ));
 });

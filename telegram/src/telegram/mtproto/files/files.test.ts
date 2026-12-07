@@ -184,4 +184,93 @@ describe('Telegram file transfers', () => {
         expect(interrupted).toBe(true);
       }),
     ));
+
+  it('does not pick document videoThumbs for still-image preview sizeTypes', () =>
+    run(
+      Effect.gen(function* () {
+        const requests: TlObject[] = [];
+        const rpc = rpcDouble((_dcId, request) =>
+          Effect.sync(() => {
+            requests.push(request);
+            return { _: 'upload.file', bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) };
+          }),
+        );
+        const videoOnlyThumbsDoc = {
+          _: 'document',
+          id: 10n,
+          accessHash: 20n,
+          fileReference: new Uint8Array(),
+          dcId: 2,
+          mimeType: 'video/mp4',
+          size: 50_000n,
+          thumbs: [],
+          videoThumbs: [{ _: 'videoSize', type: 'v', w: 320, h: 320, size: 4 }],
+        };
+        expect(yield* downloadMedia(rpc, videoOnlyThumbsDoc, { sizeType: 'y' })).toBeUndefined();
+        expect(requests).toHaveLength(0);
+
+        const docWithBoth = {
+          ...videoOnlyThumbsDoc,
+          thumbs: [{ _: 'photoSize', type: 'm', w: 320, h: 180, size: 4 }],
+        };
+        const stillThumb = yield* downloadMedia(rpc, docWithBoth, { sizeType: 'y' });
+        expect(stillThumb).toBeInstanceOf(Uint8Array);
+        expect((requests[0]?.location as TlObject)?.thumbSize).toBe('m');
+
+        const videoThumb = yield* downloadMedia(rpc, docWithBoth, { sizeType: 'v' });
+        expect(videoThumb).toBeInstanceOf(Uint8Array);
+        expect((requests[1]?.location as TlObject)?.thumbSize).toBe('v');
+      }),
+    ));
+
+  it('filters photoSizeEmpty and photoPathSize before ranking thumbnails', () =>
+    run(
+      Effect.gen(function* () {
+        const requests: TlObject[] = [];
+        const rpc = rpcDouble((_dcId, request) =>
+          Effect.sync(() => {
+            requests.push(request);
+            return { _: 'upload.file', bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) };
+          }),
+        );
+        const photoResult = yield* downloadMedia(
+          rpc,
+          {
+            _: 'photo',
+            id: 11n,
+            accessHash: 21n,
+            fileReference: new Uint8Array(),
+            dcId: 2,
+            sizes: [
+              { _: 'photoSizeEmpty', type: 'y' },
+              { _: 'photoPathSize', type: 'j', bytes: new Uint8Array([1, 2, 3]) },
+              { _: 'photoSize', type: 'm', w: 320, h: 240, size: 4 },
+            ],
+          },
+          { sizeType: 'y' },
+        );
+        expect(photoResult).toBeInstanceOf(Uint8Array);
+        expect((requests[0]?.location as TlObject)?.thumbSize).toBe('m');
+
+        const pathOnlyResult = yield* downloadMedia(
+          rpc,
+          {
+            _: 'document',
+            id: 12n,
+            accessHash: 22n,
+            fileReference: new Uint8Array(),
+            dcId: 2,
+            mimeType: 'video/mp4',
+            size: 10_000n,
+            thumbs: [
+              { _: 'photoSizeEmpty', type: 'y' },
+              { _: 'photoPathSize', type: 'j', bytes: new Uint8Array([4, 5, 6]) },
+            ],
+          },
+          { sizeType: 'y' },
+        );
+        expect(pathOnlyResult).toBeUndefined();
+        expect(requests).toHaveLength(1);
+      }),
+    ));
 });
