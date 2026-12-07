@@ -5,11 +5,48 @@ import { filterRocket, rocketSearchText } from "./search.mjs";
 import { ApiError, publicChatId } from "./store.mjs";
 import { formatMessagePreview } from "../shared/message-preview.mjs";
 
+function collectQuotedAttachmentFiles(attachments, depth = 0, insideQuote = false, out = []) {
+  if (!Array.isArray(attachments) || depth > 3) return out;
+  for (const a of attachments) {
+    if (!a || typeof a !== "object") continue;
+    const isQuote = insideQuote || Boolean(a.message_link || a.author_name || a.author_icon);
+    if (insideQuote) {
+      for (const rawUrl of [a.image_url, a.video_url, a.audio_url, a.title_link]) {
+        if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
+        try {
+          const parsed = new URL(rawUrl, "http://localhost");
+          const match = /^\/file-upload\/([^/]+)(?:\/([^/]+))?\/?$/.exec(parsed.pathname);
+          if (!match) continue;
+          const id = decodeURIComponent(match[1]);
+          const name = match[2]
+            ? decodeURIComponent(match[2])
+            : typeof a.title === "string"
+              ? a.title
+              : "";
+          if (id && name && !out.some((entry) => entry._id === id)) {
+            out.push({ _id: id, name });
+          }
+        } catch {}
+      }
+    }
+    if (Array.isArray(a.attachments) && a.attachments.length) {
+      collectQuotedAttachmentFiles(a.attachments, depth + 1, isQuote, out);
+    }
+  }
+  return out;
+}
+
 export function rocketMessage(message, userId, accountId) {
   const isRemoved = message.t === "rm";
   const file = isRemoved ? undefined : (message.file ?? message.files?.[0]);
   const attach = isRemoved ? undefined : message.attachments?.[0];
-  const files = isRemoved ? [] : [...(message.files ?? []), ...(message.file ? [message.file] : [])];
+  const files = isRemoved
+    ? []
+    : [
+        ...(message.files ?? []),
+        ...(message.file ? [message.file] : []),
+        ...collectQuotedAttachmentFiles(message.attachments),
+      ];
   const fileUrl = (entry) => entry && accountId ?
     "/api/chats/" + encodeURIComponent(publicChatId(accountId, message.rid)) +
     "/messages/" + encodeURIComponent(message._id) + "/attachment?fileId=" + encodeURIComponent(entry._id) : undefined;
@@ -60,6 +97,13 @@ export function rocketMessage(message, userId, accountId) {
     ...(a.ts !== undefined ? { ts: a.ts } : {}),
     title_link: attachmentUrl(a.title_link, a.title),
     author_link: attachmentUrl(a.author_link),
+    ...(a.image_url ? { image_url: attachmentUrl(a.image_url, a.title) } : {}),
+    ...(typeof a.image_type === "string" ? { image_type: a.image_type } : {}),
+    ...(a.image_dimensions && typeof a.image_dimensions === "object"
+      ? { image_dimensions: a.image_dimensions }
+      : {}),
+    ...(a.video_url ? { video_url: attachmentUrl(a.video_url, a.title) } : {}),
+    ...(a.audio_url ? { audio_url: attachmentUrl(a.audio_url, a.title) } : {}),
     fields: a.fields,
     ...(depth < 3 && Array.isArray(a.attachments) && a.attachments.length
       ? { attachments: a.attachments.map((child) => mapAttachment(child, depth + 1)) }
@@ -495,9 +539,11 @@ export async function connectRocket(account, { logger, store } = {}) {
         const mappedLastMsg = rawLastMsg
           ? rocketMessage(rawLastMsg, account.session.userId, account.id)
           : undefined;
+        const slug = r.type === "d" ? dmPeer : (r.raw?.name || r.subscription?.name);
         return {
           id: r.id,
           name: r.name,
+          ...(slug ? { slug } : {}),
           avatar,
           type: { c: "Channel", d: "Direct message", p: "Private room" }[r.type] ?? "Room",
           summary: formatMessagePreview(mappedLastMsg),

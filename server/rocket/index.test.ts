@@ -496,3 +496,76 @@ test("DDP streamUpdates sends active ping heartbeat and reconnects when pong is 
     (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = originalWebSocket;
   }
 });
+
+test("rocketMessage maps nested quote screenshot attachments and RocketClient.download proxies them securely", async (t) => {
+  const { rocketMessage } = await import("../rocket-provider.mjs");
+  const quotedFileId = "f-quoted-1";
+  const quotedFileName = "Clipboard - 7 декабря 2026 г. 16:23.png";
+  const encodedPath = `/file-upload/${quotedFileId}/${encodeURIComponent(quotedFileName)}`;
+  const rawMessage = {
+    _id: "m-quote",
+    rid: "r1",
+    msg: "[ ](https://rc.example.test/group/ops?msg=m-orig) ",
+    ts: "2026-12-07T13:25:00.000Z",
+    u: { _id: "u2", username: "alice", name: "Alice" },
+    attachments: [
+      {
+        author_name: "p.klinov",
+        text: "Сейчас так",
+        message_link: "https://rc.example.test/group/ops?msg=m-orig",
+        attachments: [
+          {
+            title: quotedFileName,
+            title_link: encodedPath,
+            image_url: encodedPath,
+            image_type: "image/png",
+            image_dimensions: { width: 1200, height: 700 },
+          },
+        ],
+      },
+    ],
+  };
+
+  const dto = rocketMessage(rawMessage, "u1", "rc-1");
+  const nested = dto.raw?.attachments?.[0]?.attachments?.[0];
+  const expectedUrl =
+    "/api/chats/" +
+    encodeURIComponent("rc-1:r1") +
+    "/messages/" +
+    encodeURIComponent("m-quote") +
+    "/attachment?fileId=" +
+    encodeURIComponent(quotedFileId);
+  assert.equal(nested?.image_url, expectedUrl);
+  assert.equal(nested?.title_link, expectedUrl);
+  assert.deepEqual(nested?.image_dimensions, { width: 1200, height: 700 });
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname === "/api/v1/chat.getMessage") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, message: rawMessage }));
+      return;
+    }
+    if (reqUrl.pathname === encodedPath) {
+      res.writeHead(200, { "content-type": "image/png" });
+      res.end(pngBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address() as { port: number };
+  const client = new RocketClient(`http://127.0.0.1:${addr.port}`, {
+    userId: "u1",
+    authToken: "tok",
+  });
+
+  const downloaded = await client.download("r1", "m-quote", quotedFileId);
+  assert.equal(downloaded.status, 200);
+  assert.equal(downloaded.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), pngBytes);
+  await assert.rejects(() => client.download("r1", "m-quote", "unknown-file"), { status: 404 });
+});

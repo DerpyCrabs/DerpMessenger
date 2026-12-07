@@ -19,6 +19,43 @@ function family(type: ChannelType) {
   if (type === "p") return "groups";
   throw new RocketError(400, "invalid-room-type", "Expected a channel or private group");
 }
+function collectQuotedAttachmentFiles(
+  attachments: unknown,
+  depth = 0,
+  insideQuote = false,
+  out: RocketFile[] = [],
+): RocketFile[] {
+  if (!Array.isArray(attachments) || depth > 3) return out;
+  for (const item of attachments) {
+    if (!item || typeof item !== "object") continue;
+    const a = item as Record<string, unknown>;
+    const isQuote = insideQuote || Boolean(a.message_link || a.author_name || a.author_icon);
+    if (insideQuote) {
+      for (const rawUrl of [a.image_url, a.video_url, a.audio_url, a.title_link]) {
+        if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
+        try {
+          const parsed = new URL(rawUrl, "http://localhost");
+          const match = /^\/file-upload\/([^/]+)(?:\/([^/]+))?\/?$/.exec(parsed.pathname);
+          if (!match) continue;
+          const id = decodeURIComponent(match[1]!);
+          const name = match[2]
+            ? decodeURIComponent(match[2])
+            : typeof a.title === "string"
+              ? a.title
+              : "";
+          if (id && name && !out.some((entry) => entry._id === id)) {
+            out.push({ _id: id, name });
+          }
+        } catch {}
+      }
+    }
+    if (Array.isArray(a.attachments) && a.attachments.length) {
+      collectQuotedAttachmentFiles(a.attachments, depth + 1, isQuote, out);
+    }
+  }
+  return out;
+}
+
 function segment(value: string) {
   if (!value || value === "." || value === ".." || /[/\\\u0000-\u001f]/.test(value)) {
     throw new RocketError(400, "invalid-file-path", "Invalid file path segment");
@@ -687,7 +724,11 @@ export class RocketClient {
   ): Promise<Response> {
     // Ask Rocket.Chat for the message using the current user's credentials before touching a file.
     const message = await this.message(messageId);
-    const files = [...(message.files ?? []), ...(message.file ? [message.file] : [])];
+    const files = [
+      ...(message.files ?? []),
+      ...(message.file ? [message.file] : []),
+      ...collectQuotedAttachmentFiles(message.attachments),
+    ];
     const file = fileId ? files.find((item) => item._id === fileId) : files[0];
     if (message.rid !== roomId || !file?.name)
       throw new RocketError(404, "file-not-found", "File is not in this message");
