@@ -569,3 +569,367 @@ test("rocketMessage maps nested quote screenshot attachments and RocketClient.do
   assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), pngBytes);
   await assert.rejects(() => client.download("r1", "m-quote", "unknown-file"), { status: 404 });
 });
+
+test("rocketMessage resolves relative message_link, collects top-level quote files, preserves rich attachments, and maps DTO parity fields", async (t) => {
+  const { rocketMessage } = await import("../rocket-provider.mjs");
+  const topFileId = "f-top-quote-1";
+  const topFilePath = `/file-upload/${topFileId}/report.pdf`;
+  const rawQuote = {
+    _id: "m-top-quote",
+    rid: "r1",
+    msg: "[ ](https://rc.example.test/group/ops?msg=m-orig) see attached",
+    ts: "2026-12-07T13:30:00.000Z",
+    editedAt: "2026-12-07T13:35:00.000Z",
+    tmid: "t-parent",
+    tshow: true,
+    unread: true,
+    u: { _id: "u2", username: "bob", name: "Bob" },
+    reactions: {
+      ":thumbsup:": { usernames: ["alice", "bob"] },
+      ":eyes:": { usernames: ["bob"] },
+    },
+    attachments: [
+      {
+        author_name: "carol",
+        message_link: "/group/ops?msg=m-orig",
+        title: "report.pdf",
+        title_link: topFilePath,
+        title_link_download: true,
+        type: "file",
+        image_url: topFilePath,
+      },
+    ],
+  };
+
+  const dto = rocketMessage(rawQuote, "u1", "rc-1", "https://rc.example.test", "alice");
+  const expectedFileUrl =
+    "/api/chats/" +
+    encodeURIComponent("rc-1:r1") +
+    "/messages/" +
+    encodeURIComponent("m-top-quote") +
+    "/attachment?fileId=" +
+    encodeURIComponent(topFileId);
+  assert.equal(dto.kind, "text");
+  assert.equal(dto.attachment, undefined);
+  assert.equal(dto.editedAt, Date.parse("2026-12-07T13:35:00.000Z"));
+  assert.deepEqual(dto.myEmoji, [":thumbsup:"]);
+  assert.equal(dto.raw.tshow, true);
+  assert.equal(dto.raw.unread, true);
+  assert.equal(dto.raw.attachments?.[0]?.message_link, "https://rc.example.test/group/ops?msg=m-orig");
+  assert.equal(dto.raw.attachments?.[0]?.title_link, expectedFileUrl);
+  assert.equal(dto.raw.attachments?.[0]?.image_url, expectedFileUrl);
+  assert.equal(dto.raw.attachments?.[0]?.title_link_download, true);
+  assert.equal(dto.raw.attachments?.[0]?.type, "file");
+
+  // 3-arg backwards compatibility
+  const dto3 = rocketMessage(rawQuote, "u1", "rc-1");
+  assert.deepEqual(dto3.myEmoji, []);
+  assert.equal(dto3.raw.attachments?.[0]?.message_link, "/group/ops?msg=m-orig");
+
+  // Rich webhook attachment with fields/text is NOT promoted to top-level preview; bare preview IS promoted.
+  const richDto = rocketMessage(
+    {
+      _id: "m-rich",
+      rid: "r1",
+      msg: "",
+      ts: "2026-12-07T13:30:00.000Z",
+      u: { _id: "u2", username: "bot" },
+      attachments: [
+        {
+          title: "CI Build",
+          title_link: "https://ci.example.test/1",
+          text: "Passed",
+          fields: [{ title: "Branch", value: "main" }],
+        },
+      ],
+    },
+    "u1",
+    "rc-1",
+  );
+  assert.equal(richDto.kind, "text");
+  assert.equal(richDto.attachment, undefined);
+
+  const barePreviewDto = rocketMessage(
+    {
+      _id: "m-bare",
+      rid: "r1",
+      msg: "",
+      ts: "2026-12-07T13:30:00.000Z",
+      u: { _id: "u2", username: "bob" },
+      attachments: [{ title: "Docs", title_link: "https://docs.example.test" }],
+    },
+    "u1",
+    "rc-1",
+  );
+  assert.equal(barePreviewDto.kind, "preview");
+  assert.equal(barePreviewDto.attachment, "https://docs.example.test");
+
+  // Top-level quote file is downloadable via RocketClient.download
+  const pdfBytes = Buffer.from("%PDF-1.4");
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (reqUrl.pathname === "/api/v1/chat.getMessage") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ success: true, message: rawQuote }));
+      return;
+    }
+    if (reqUrl.pathname === topFilePath) {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(pdfBytes);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address() as { port: number };
+  const client = new RocketClient(`http://127.0.0.1:${addr.port}`, { userId: "u1", authToken: "tok" });
+  const downloaded = await client.download("r1", "m-top-quote", topFileId);
+  assert.equal(downloaded.status, 200);
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), pdfBytes);
+});
+
+test("connectRocket awaits readThread on send/upload, surfaces anchorParent on around(), sets lastMessage.timestamp, and enriches video_conf in pinned/starred/updates", async (t) => {
+  let readThreadCompleted = 0;
+  let getMessageCalls = 0;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    res.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/api/v1/subscriptions.get") {
+      res.end(JSON.stringify({ success: true, update: [{ rid: "r1", t: "c", name: "general", unread: 0 }] }));
+    } else if (url.pathname === "/api/v1/rooms.get") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          update: [
+            {
+              _id: "r1",
+              t: "c",
+              name: "general",
+              lastMessage: {
+                _id: "lm-1",
+                rid: "r1",
+                msg: "hi",
+                ts: "2026-12-07T14:00:00.000Z",
+                u: { _id: "u1", username: "alice" },
+              },
+            },
+          ],
+        }),
+      );
+    } else if (url.pathname === "/api/v1/chat.getMessage") {
+      getMessageCalls++;
+      const msgId = url.searchParams.get("msgId");
+      if (msgId === "t1") {
+        res.end(
+          JSON.stringify({
+            success: true,
+            message: { _id: "t1", rid: "r1", msg: "root", ts: "2026-12-07T13:00:00.000Z", u: { _id: "u2", username: "bob" } },
+          }),
+        );
+      } else if (msgId === "reply-1") {
+        res.end(
+          JSON.stringify({
+            success: true,
+            message: {
+              _id: "reply-1",
+              rid: "r1",
+              tmid: "t1",
+              msg: "thread reply",
+              ts: "2026-12-07T13:05:00.000Z",
+              u: { _id: "u2", username: "bob" },
+            },
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            success: true,
+            message: { _id: msgId, rid: "r1", msg: "main", ts: "2026-12-07T13:01:00.000Z", u: { _id: "u2", username: "bob" } },
+          }),
+        );
+      }
+    } else if (url.pathname === "/api/v1/chat.sendMessage") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          message: { _id: "sent-tr", rid: "r1", tmid: "t1", msg: "reply", ts: "2026-12-07T14:01:00.000Z", u: { _id: "u1", username: "alice" } },
+        }),
+      );
+    } else if (url.pathname.startsWith("/api/v1/rooms.media/")) {
+      res.end(JSON.stringify({ success: true, file: { _id: "f-up-1" } }));
+    } else if (url.pathname.startsWith("/api/v1/rooms.mediaConfirm/")) {
+      res.end(
+        JSON.stringify({
+          success: true,
+          message: { _id: "up-tr", rid: "r1", tmid: "t1", msg: "cap", ts: "2026-12-07T14:02:00.000Z", u: { _id: "u1", username: "alice" } },
+        }),
+      );
+    } else if (url.pathname === "/api/v1/chat.readThread") {
+      setTimeout(() => {
+        readThreadCompleted++;
+        res.end(JSON.stringify({ success: true }));
+      }, 25);
+    } else if (url.pathname === "/api/v1/rooms.history") {
+      const aroundId = url.searchParams.get("aroundId");
+      if (aroundId === "reply-1") {
+        // Thread-only reply is excluded from rooms.history
+        res.end(
+          JSON.stringify({
+            success: true,
+            messages: [{ _id: "t1", rid: "r1", msg: "root", ts: "2026-12-07T13:00:00.000Z", u: { _id: "u2", username: "bob" } }],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            success: true,
+            messages: [{ _id: aroundId || "main-1", rid: "r1", msg: "main", ts: "2026-12-07T13:01:00.000Z", u: { _id: "u2", username: "bob" } }],
+          }),
+        );
+      }
+    } else if (url.pathname === "/api/v1/chat.getPinnedMessages" || url.pathname === "/api/v1/chat.getStarredMessages") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          messages: [
+            {
+              _id: "vc-msg",
+              rid: "r1",
+              msg: "Conference call",
+              ts: "2026-12-07T13:10:00.000Z",
+              u: { _id: "u2", username: "bob" },
+              blocks: [{ type: "video_conf", callId: "call-42" }],
+            },
+          ],
+          count: 1,
+          offset: 0,
+          total: 1,
+        }),
+      );
+    } else if (url.pathname === "/api/v1/video-conference.info") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          _id: "call-42",
+          rid: "r1",
+          providerName: "jitsi",
+          title: "Sync",
+          status: 1,
+          url: "https://jitsi.example.test/Sync42",
+          users: [],
+        }),
+      );
+    } else {
+      res.writeHead(404).end(JSON.stringify({ success: false }));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address() as { port: number };
+  const provider = await connectRocket({
+    id: "rc-1",
+    source: "Rocket.Chat",
+    name: "alice",
+    url: `http://127.0.0.1:${addr.port}`,
+    session: { userId: "u1", authToken: "tok" },
+  });
+
+  // 1. rooms() includes lastMessage.timestamp
+  const rooms = await provider.rooms();
+  assert.equal(rooms[0]?.lastMessage?.timestamp, Date.parse("2026-12-07T14:00:00.000Z"));
+
+  // 2. send() and upload() await readThread before resolving
+  await provider.send("r1", "reply", { threadId: "t1" });
+  assert.equal(readThreadCompleted, 1);
+  await provider.upload("r1", new File(["hello"], "note.txt"), "cap", "t1");
+  assert.equal(readThreadCompleted, 2);
+
+  // 3. around() surfaces anchorParent for thread replies and omits it for main messages
+  const aroundThread = await provider.around("r1", "reply-1", { count: 20 });
+  assert.equal(aroundThread.anchorParent, "t1");
+  const aroundMain = await provider.around("r1", "main-1", { count: 20 });
+  assert.equal(aroundMain.anchorParent, undefined);
+  const callsAfterFirstMain = getMessageCalls;
+  const aroundMainCached = await provider.around("r1", "main-1", { count: 20 });
+  assert.equal(aroundMainCached.anchorParent, undefined);
+  assert.equal(getMessageCalls, callsAfterFirstMain);
+
+  // 4. pinned() and starred() enrich video_conf blocks
+  const pinned = await provider.pinned("r1", {});
+  assert.equal(pinned.messages[0]?.raw?.blocks?.[0]?.info?.url, "https://jitsi.example.test/Sync42");
+  const starred = await provider.starred("r1", {});
+  assert.equal(starred.messages[0]?.raw?.blocks?.[0]?.info?.url, "https://jitsi.example.test/Sync42");
+
+  // 5. updates() enriches live video_conf messages asynchronously before calling cb
+  class FakeVcSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    readyState = FakeVcSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor() {
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw: string) {
+      const frame = JSON.parse(raw) as Record<string, unknown>;
+      if (frame.msg === "connect") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "connected" }) }));
+      } else if (frame.msg === "method" && frame.method === "login") {
+        queueMicrotask(() =>
+          this.onmessage?.({ data: JSON.stringify({ msg: "result", id: "auth", result: { id: "u1" } }) }),
+        );
+      } else if (frame.msg === "sub") {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ msg: "ready", subs: [frame.id] }) });
+          if (frame.name === "stream-room-messages") {
+            queueMicrotask(() =>
+              this.onmessage?.({
+                data: JSON.stringify({
+                  msg: "changed",
+                  collection: "stream-room-messages",
+                  fields: {
+                    eventName: "r1",
+                    args: [
+                      {
+                        _id: "vc-live-1",
+                        rid: "r1",
+                        msg: "Conference call",
+                        ts: "2026-12-07T14:05:00.000Z",
+                        u: { _id: "u2", username: "bob" },
+                        blocks: [{ type: "video_conf", callId: "call-42" }],
+                      },
+                    ],
+                  },
+                }),
+              }),
+            );
+          }
+        });
+      }
+    }
+    close() {
+      this.readyState = FakeVcSocket.CLOSED;
+    }
+  }
+  t.mock.property(globalThis, "WebSocket", FakeVcSocket as unknown as typeof WebSocket);
+  const controller = new AbortController();
+  const liveEvent = Promise.withResolvers<any>();
+  const running = provider.updates(
+    ["r1"],
+    (ev: any) => {
+      if (ev.type === "message") {
+        liveEvent.resolve(ev);
+        controller.abort();
+      }
+    },
+    { signal: controller.signal },
+  );
+  const received = await liveEvent.promise;
+  await running;
+  assert.equal(received.liveMessages?.[0]?.raw?.blocks?.[0]?.info?.url, "https://jitsi.example.test/Sync42");
+});

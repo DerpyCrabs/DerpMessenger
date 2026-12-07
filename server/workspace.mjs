@@ -34,6 +34,47 @@ const decodeLogin = Schema.decodeUnknownSync(Schema.Struct({
   username: Schema.Trim.check(Schema.isMinLength(1)),
   password: Schema.String.check(Schema.isMinLength(1)),
 }), { onExcessProperty: "error" });
+const roomTime = (room) => new Date(room?.timestamp ?? 0).getTime() || 0;
+
+export function preserveRocketThreadActivity(previousRooms, freshRooms) {
+  if (!Array.isArray(freshRooms)) return freshRooms;
+  const prevById = new Map(
+    (Array.isArray(previousRooms) ? previousRooms : []).map((r) => [r.id, r]),
+  );
+  return freshRooms.map((raw) => {
+    const { subscriptionUpdatedAt, ...room } = raw;
+    const prev = prevById.get(room.id);
+    const freshTs = roomTime(room);
+    const prevThreadAt = Number(prev?.threadActivityAt) || 0;
+    const freshUnreadThreads = Array.isArray(room.unreadThreads) ? room.unreadThreads : [];
+    const prevUnreadThreads = Array.isArray(prev?.unreadThreads) ? prev.unreadThreads : [];
+    const hasNewUnreadThread = freshUnreadThreads.some((tid) => !prevUnreadThreads.includes(tid));
+    let threadActivityAt = prevThreadAt;
+    if (freshUnreadThreads.length > 0) {
+      const prevTs = prev ? roomTime(prev) : 0;
+      if (prevThreadAt === 0 && !hasNewUnreadThread && prevTs > freshTs) {
+        threadActivityAt = prevTs;
+      } else if (prevThreadAt === 0 || hasNewUnreadThread) {
+        const hintTs = Number(subscriptionUpdatedAt) || 0;
+        if (hintTs > freshTs) {
+          threadActivityAt = Math.max(threadActivityAt, hintTs);
+        }
+        if (prevTs > freshTs) {
+          threadActivityAt = Math.max(threadActivityAt, prevTs);
+        }
+      }
+    }
+    if (threadActivityAt > freshTs) {
+      return {
+        ...room,
+        timestamp: threadActivityAt,
+        threadActivityAt,
+      };
+    }
+    return room;
+  });
+}
+
 export function createWorkspace(
   store,
   {
@@ -115,7 +156,7 @@ export function createWorkspace(
     const existing = store.cached(accountId, scope, pageKey);
     if (!existing || !Array.isArray(existing.messages)) {
       const affectsMain = incomingMessages.some(
-        (msg) => msg?.id && !(source === "Rocket.Chat" && msg.parent),
+        (msg) => msg?.id && !(source === "Rocket.Chat" && msg.parent && !msg.raw?.tshow),
       );
       if (affectsMain) bumpScope(accountId, scope);
       return;
@@ -126,7 +167,7 @@ export function createWorkspace(
       if (!msg?.id) continue;
       // In Rocket.Chat, thread-only replies (parent set, no tshow) don't belong in the main room timeline
       // unless they match an existing message already in the cached page.
-      if (source === "Rocket.Chat" && msg.parent && !byId.has(String(msg.id))) continue;
+      if (source === "Rocket.Chat" && msg.parent && !msg.raw?.tshow && !byId.has(String(msg.id))) continue;
       byId.set(String(msg.id), msg);
       changed = true;
     }
@@ -136,6 +177,17 @@ export function createWorkspace(
       .slice(-50);
     bumpScope(accountId, scope);
     store.cache(accountId, scope, pageKey, { ...existing, messages: merged });
+  };
+  const removeCachedHistoryMessages = (accountId, rid, ids) => {
+    if (closed || !Array.isArray(ids) || !ids.length) return;
+    const scope = "history:" + rid;
+    const pageKey = JSON.stringify([50, null]);
+    const existing = store.cached(accountId, scope, pageKey);
+    dropCache(accountId, scope);
+    if (!existing || !Array.isArray(existing.messages)) return;
+    const idSet = new Set(ids.map((id) => String(id)));
+    const filtered = existing.messages.filter((m) => !idSet.has(String(m?.id ?? "")));
+    store.cache(accountId, scope, pageKey, { ...existing, messages: filtered });
   };
   const events = new EventEmitter();
   events.setMaxListeners(0);
@@ -147,8 +199,7 @@ export function createWorkspace(
   const pendingRooms = new Map();
   const roomRateLimits = new Map();
   const authFailed = new Map();
-  const liveRoomPatches = new Map(); // accountId -> Map<rid, { timestamp, summary?, lastMessage?, expiresAt }>
-  const roomTime = (room) => new Date(room.timestamp ?? 0).getTime() || 0;
+  const liveRoomPatches = new Map(); // accountId -> Map<rid, { timestamp, summary?, lastMessage?, threadActivityAt?, expiresAt }>
   const isNewerMsg = (candId, candTs, curId, curTs) => {
     const a = Number(candId);
     const b = Number(curId);
@@ -220,10 +271,14 @@ export function createWorkspace(
           ...(typeof liveMsg.raw?.unread === "boolean" ? { raw: { unread: liveMsg.raw.unread } } : {}),
         }
       : undefined;
+    const nextPatchThreadActivityAt = isThreadReply
+      ? Math.max(Number(existing?.threadActivityAt) || 0, ts)
+      : existing?.threadActivityAt;
     perAccount.set(rid, {
       timestamp: ts,
       summary: summary ?? existing?.summary,
       lastMessage: lastMessage ?? existing?.lastMessage,
+      ...(nextPatchThreadActivityAt ? { threadActivityAt: nextPatchThreadActivityAt } : {}),
       isEdit: false,
       expiresAt: Date.now() + 30_000,
     });
@@ -234,9 +289,20 @@ export function createWorkspace(
         if (r.id !== rid) return r;
         if (!isNewerMsg(msgId, ts, r.lastMessage?.id, roomTime(r)) && String(r.lastMessage?.id ?? "") !== msgId) return r;
         updated = true;
+        const nextThreadActivityAt = isThreadReply
+          ? Math.max(Number(r.threadActivityAt) || 0, ts)
+          : r.threadActivityAt;
+        const nextUnreadThreads =
+          isThreadReply && !liveMsg.mine && liveMsg.parent
+            ? Array.isArray(r.unreadThreads) && r.unreadThreads.includes(liveMsg.parent)
+              ? r.unreadThreads
+              : [...(Array.isArray(r.unreadThreads) ? r.unreadThreads : []), liveMsg.parent]
+            : r.unreadThreads;
         return {
           ...r,
           timestamp: Math.max(roomTime(r), ts),
+          ...(nextThreadActivityAt ? { threadActivityAt: nextThreadActivityAt } : {}),
+          ...(nextUnreadThreads?.length ? { unreadThreads: nextUnreadThreads } : {}),
           ...(summary !== undefined ? { summary } : {}),
           ...(lastMessage !== undefined ? { lastMessage } : {}),
         };
@@ -274,17 +340,24 @@ export function createWorkspace(
       }
       const patchId = patch.lastMessage?.id;
       const roomId = r.lastMessage?.id;
+      const patchThreadAt = Number(patch.threadActivityAt) || 0;
+      const hasNewerTimestamp = patch.timestamp > rTime || patchThreadAt > rTime;
       const roomHasSameOrNewer =
-        (patchId && roomId && String(roomId) === String(patchId)) ||
-        !isNewerMsg(patchId, patch.timestamp, roomId, rTime);
+        (patchId && roomId && String(roomId) === String(patchId) && !hasNewerTimestamp) ||
+        (!isNewerMsg(patchId, patch.timestamp, roomId, rTime) && !(patchThreadAt > rTime));
       if (roomHasSameOrNewer) {
         if (consume) perAccount.delete(r.id);
         return r;
       }
+      const nextThreadActivityAt = Math.max(
+        Number(r.threadActivityAt) || 0,
+        Number(patch.threadActivityAt) || 0,
+      );
       changed = true;
       return {
         ...r,
         timestamp: Math.max(rTime, patch.timestamp),
+        ...(nextThreadActivityAt ? { threadActivityAt: nextThreadActivityAt } : {}),
         ...(patch.summary !== undefined ? { summary: patch.summary } : {}),
         ...(patch.lastMessage !== undefined ? { lastMessage: patch.lastMessage } : {}),
       };
@@ -488,9 +561,23 @@ export function createWorkspace(
                 event.type === "message"
                   ? store.cached(account.id, "history:" + rid, JSON.stringify([50, null]))
                   : null;
+              const deletedIds =
+                event.type === "delete"
+                  ? Array.isArray(event.deletedMessageIds) && event.deletedMessageIds.length
+                    ? event.deletedMessageIds.map((mid) => String(mid))
+                    : event.messageId
+                      ? [String(event.messageId)]
+                      : []
+                  : [];
               if (event.type === "delete") {
-                dropCache(account.id, "history:" + rid);
+                if (deletedIds.length) {
+                  removeCachedHistoryMessages(account.id, rid, deletedIds);
+                } else {
+                  dropCache(account.id, "history:" + rid);
+                }
                 dropCachedValues(account.id, "pinned:" + rid);
+                dropCachedValues(account.id, "threads:" + rid);
+                liveRoomPatches.get(account.id)?.delete(rid);
               } else if (event.type === "message") {
                 if (Array.isArray(event.liveMessages) && event.liveMessages.length) {
                   upsertCachedHistory(account.id, rid, event.liveMessages, account.source);
@@ -672,7 +759,9 @@ export function createWorkspace(
                 for (const liveMsg of event.liveMessages) {
                   if (!(account.source === "Rocket.Chat" && liveMsg.parent && rocketThreadRelevant === false)) {
                     recordLiveRoomPatch(account.id, rid, liveMsg, {
-                      isThreadReply: Boolean(account.source === "Rocket.Chat" && liveMsg.parent),
+                      isThreadReply: Boolean(
+                        account.source === "Rocket.Chat" && liveMsg.parent && !liveMsg.raw?.tshow,
+                      ),
                       isEdit: isEventUpdate,
                     });
                   }
@@ -704,10 +793,14 @@ export function createWorkspace(
                   isUpdate: isRocketUpdate || undefined,
                 });
               }
-              publish("messages", chatId);
+              publish(
+                "messages",
+                chatId,
+                deletedIds.length ? { deletedMessageIds: deletedIds } : undefined,
+              );
             }
             const eventType = event.type ?? event.kind;
-            if (!rid || ["message", "rooms", "resync"].includes(eventType)) {
+            if (!rid || ["message", "delete", "rooms", "resync"].includes(eventType)) {
               const hasLiveMessages = Array.isArray(event.liveMessages) && event.liveMessages.length > 0;
               const isKnownRocketRoom =
                 account.source === "Rocket.Chat" &&
@@ -832,7 +925,12 @@ export function createWorkspace(
         pending = (async () => {
           const client = await provider(account.id);
           const rawRooms = await client.rooms();
-          const rooms = mergeLiveRoomPatches(account.id, rawRooms, { consume: true });
+          const previous = store.cached(account.id, "rooms") ?? [];
+          const preserved =
+            account.source === "Rocket.Chat"
+              ? preserveRocketThreadActivity(previous, rawRooms)
+              : rawRooms;
+          const rooms = mergeLiveRoomPatches(account.id, preserved, { consume: true });
           log.debug("rooms.sync", {
             accountId: account.id,
             source: account.source,
@@ -840,7 +938,6 @@ export function createWorkspace(
             ms: Date.now() - startedAt,
           });
           if (pendingRooms.get(account.id) === entry && !closed) {
-            const previous = store.cached(account.id, "rooms") ?? [];
             const visible = new Set(rooms.map((r) => r.id));
             for (const room of previous)
               if (!visible.has(room.id)) dropCache(account.id, "history:" + room.id);
@@ -1328,13 +1425,14 @@ export function createWorkspace(
       ) {
         if (["remove", "react", "star", "pin"].includes(action)) {
           dropCache(account, scope);
+          if (action === "remove") liveRoomPatches.get(account)?.delete(peer);
         } else if (["send", "upload", "edit"].includes(action)) {
           if (value?.id) {
             const source = store.account(account).source;
             upsertCachedHistory(account, peer, [value], source);
             if (action === "send" || action === "upload" || action === "edit") {
               recordLiveRoomPatch(account, peer, value, {
-                isThreadReply: Boolean(source === "Rocket.Chat" && value.parent),
+                isThreadReply: Boolean(source === "Rocket.Chat" && value.parent && !value.raw?.tshow),
                 isEdit: action === "edit",
               });
             }
@@ -1345,7 +1443,9 @@ export function createWorkspace(
           const source = store.account(account).source;
           upsertCachedHistory(account, peer, value.messages, source);
           recordLiveRoomPatch(account, peer, value.messages[value.messages.length - 1], {
-            isThreadReply: Boolean(source === "Rocket.Chat" && value.messages[0]?.parent),
+            isThreadReply: Boolean(
+              source === "Rocket.Chat" && value.messages[0]?.parent && !value.messages[0]?.raw?.tshow,
+            ),
           });
         } else if (action === "forward") {
           const toPeer = args[1]?.toPeerId;
@@ -1368,6 +1468,7 @@ export function createWorkspace(
         if (
           action === "read" ||
           action === "unread" ||
+          action === "remove" ||
           (action === "send" && args[1]?.threadId) ||
           (action === "upload" && args[2])
         ) {
@@ -1399,6 +1500,8 @@ export function createWorkspace(
                         unreadMark: false,
                         unreadReactions: 0,
                         unreadMentions: 0,
+                        userMentions: 0,
+                        groupMentions: 0,
                         ...(args[0]?.readThreads === false ? {} : { unreadThreads: undefined }),
                       }
                     : { unreadMark: true };
@@ -1412,7 +1515,11 @@ export function createWorkspace(
           const toPeer = args[1]?.toPeerId;
           if (toPeer) publish("messages", publicChatId(account, toPeer));
         } else if (action !== "read" && action !== "unread") {
-          publish("messages", id);
+          publish(
+            "messages",
+            id,
+            action === "remove" && args[0] ? { deletedMessageIds: [String(args[0])] } : undefined,
+          );
         }
         publish("workspace", undefined, { accountId: account });
       }

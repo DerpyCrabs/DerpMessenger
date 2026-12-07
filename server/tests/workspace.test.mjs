@@ -1426,3 +1426,343 @@ test("telegramAccounts evicts cached media blocks when edit-message update arriv
   assert.equal(b2[0], 0x22);
   assert.equal(reads, 2);
 });
+
+test("preserveRocketThreadActivity keeps Rocket.Chat room with unread threads at thread timestamp when main room is read", async () => {
+  const { preserveRocketThreadActivity } = await import("../workspace.mjs");
+  const mainTs = Date.parse("2026-12-07T13:33:03.529Z");
+  const threadTs = Date.parse("2026-12-07T13:56:44.339Z");
+  const readAtTs = Date.parse("2026-12-07T13:58:10.000Z");
+
+  // 1. Live thread reply set threadActivityAt=threadTs; user then enters the room (readThreads: false),
+  //    Rocket.Chat returns stale main-channel timestamp=mainTs + subscriptionUpdatedAt=readAtTs + unreadThreads=['t1'].
+  const prevWithLiveThread = [
+    {
+      id: "r-ukdev",
+      name: "UKDEV",
+      timestamp: threadTs,
+      threadActivityAt: threadTs,
+      unread: 0,
+      unreadMark: false,
+      unreadThreads: ["t1"],
+    },
+  ];
+  const freshAfterEnter = [
+    {
+      id: "r-ukdev",
+      name: "UKDEV",
+      timestamp: "2026-12-07T13:33:03.529Z",
+      subscriptionUpdatedAt: readAtTs,
+      unread: 0,
+      unreadMark: false,
+      unreadThreads: ["t1"],
+    },
+  ];
+  const afterEnter = preserveRocketThreadActivity(prevWithLiveThread, freshAfterEnter);
+  assert.equal(afterEnter[0].timestamp, threadTs);
+  assert.equal(afterEnter[0].threadActivityAt, threadTs);
+  assert.equal("subscriptionUpdatedAt" in afterEnter[0], false);
+
+  // 2. Cold start / off-socket unread thread: seeds threadActivityAt from subscriptionUpdatedAt once,
+  //    then holds steady across subsequent reads.
+  const coldSeeded = preserveRocketThreadActivity(
+    [{ id: "r-ukdev", name: "UKDEV", timestamp: "2026-12-07T13:33:03.529Z" }],
+    [
+      {
+        id: "r-ukdev",
+        name: "UKDEV",
+        timestamp: "2026-12-07T13:33:03.529Z",
+        subscriptionUpdatedAt: threadTs,
+        unreadThreads: ["t2"],
+      },
+    ],
+  );
+  assert.equal(coldSeeded[0].timestamp, threadTs);
+  assert.equal(coldSeeded[0].threadActivityAt, threadTs);
+
+  // Subsequent room open bumps subscriptionUpdatedAt to readAtTs, must NOT drift from threadTs
+  const afterColdEnter = preserveRocketThreadActivity(coldSeeded, [
+    {
+      id: "r-ukdev",
+      name: "UKDEV",
+      timestamp: "2026-12-07T13:33:03.529Z",
+      subscriptionUpdatedAt: readAtTs,
+      unreadThreads: ["t2"],
+    },
+  ]);
+  assert.equal(afterColdEnter[0].timestamp, threadTs);
+
+  // 3. A genuinely newer main-channel message supersedes threadActivityAt cleanly.
+  const newerMainTs = Date.parse("2026-12-07T14:10:00.000Z");
+  const afterNewMain = preserveRocketThreadActivity(afterEnter, [
+    {
+      id: "r-ukdev",
+      name: "UKDEV",
+      timestamp: new Date(newerMainTs).toISOString(),
+      unreadThreads: ["t1"],
+    },
+  ]);
+  assert.equal(Date.parse(afterNewMain[0].timestamp), newerMainTs);
+  assert.equal(afterNewMain[0].threadActivityAt, undefined);
+});
+
+test("marking a room read clears userMentions and groupMentions in cached rooms", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "rc-m", source: "Rocket.Chat", name: "Me", session: { userId: "u1" } });
+  store.cache("rc-m", "rooms", "", [
+    {
+      id: "r1",
+      name: "Alerts",
+      unread: 3,
+      unreadMark: true,
+      unreadMentions: 2,
+      userMentions: 1,
+      groupMentions: 1,
+    },
+  ]);
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => [],
+      read: async () => {},
+    }),
+  });
+  t.after(() => ws.close());
+
+  await ws.chat("rc-m:r1", "read");
+  const snap = await ws.snapshot({ cachedOnly: true });
+  const room = snap.chats.find((c) => c.id === "rc-m:r1");
+  assert.equal(room.unread, 0);
+  assert.equal(room.unreadMentions, 0);
+  assert.equal(room.userMentions, 0);
+  assert.equal(room.groupMentions, 0);
+});
+
+test("Rocket.Chat tshow broadcast thread replies update main cached history and sidebar summary while thread-only replies stay out", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  const baseTs = Date.now() - 10_000;
+  store.saveAccount({ id: "rc-tshow", source: "Rocket.Chat", name: "Me", session: { userId: "u1" } });
+  store.cache("rc-tshow", "rooms", "", [
+    {
+      id: "r1",
+      name: "General",
+      summary: "root msg",
+      timestamp: baseTs,
+      lastMessage: { id: "m1", mine: false, timestamp: baseTs },
+    },
+  ]);
+  store.cache("rc-tshow", "history:r1", JSON.stringify([50, null]), {
+    messages: [{ id: "m1", author: "Bob", text: "root msg", timestamp: baseTs, parent: null }],
+    cursor: null,
+  });
+
+  let emitUpdate;
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => store.cached("rc-tshow", "rooms") ?? [],
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const unsub = ws.subscribe(() => {});
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof emitUpdate, "function");
+
+  // 1. Thread-only reply (parent set, no tshow): excluded from main history and keeps summary unchanged
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    message: { _id: "r-only", rid: "r1", tmid: "m1", msg: "quiet reply", ts: new Date(baseTs + 1000).toISOString(), u: { _id: "u1", username: "Me" } },
+    liveMessages: [
+      { id: "r-only", author: "Me", mine: true, text: "quiet reply", kind: "text", timestamp: baseTs + 1000, parent: "m1", raw: {} },
+    ],
+  });
+  const afterQuiet = ws.openChat("rc-tshow:r1");
+  assert.equal(afterQuiet.history.messages.some((m) => m.id === "r-only"), false);
+  const snapQuiet = await ws.snapshot({ cachedOnly: true });
+  assert.equal(snapQuiet.chats[0].summary, "root msg");
+  assert.equal(snapQuiet.chats[0].lastMessage.id, "m1");
+
+  // 2. Broadcast thread reply (tshow: true): included in main history AND updates summary & lastMessage
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    message: { _id: "r-show", rid: "r1", tmid: "m1", tshow: true, msg: "also sent to channel", ts: new Date(baseTs + 2000).toISOString(), u: { _id: "u2", username: "bob" } },
+    liveMessages: [
+      { id: "r-show", author: "Bob", mine: false, text: "also sent to channel", kind: "text", timestamp: baseTs + 2000, parent: "m1", raw: { tshow: true } },
+    ],
+  });
+  const afterShow = ws.openChat("rc-tshow:r1");
+  assert.equal(afterShow.history.messages.some((m) => m.id === "r-show"), true);
+  const snapShow = await ws.snapshot({ cachedOnly: true });
+  assert.equal(snapShow.chats[0].summary, "also sent to channel");
+  assert.equal(snapShow.chats[0].lastMessage.id, "r-show");
+});
+
+test("mergeLiveRoomPatches preserves thread-activity timestamp when upstream rooms() has the same lastMessage.id", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  const baseTs = Date.now() - 10_000;
+  store.saveAccount({ id: "rc-tp", source: "Rocket.Chat", name: "Me", session: { userId: "u1" } });
+
+  let emitUpdate;
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => [
+        { id: "r1", name: "ThreadRoom", timestamp: baseTs, summary: "main msg", lastMessage: { id: "m1", mine: false, timestamp: baseTs } },
+        { id: "r2", name: "OtherRoom", timestamp: baseTs + 1000, summary: "other", lastMessage: { id: "m2", mine: false, timestamp: baseTs + 1000 } },
+      ],
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const unsub = ws.subscribe(() => {});
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+
+  await ws.snapshot();
+  assert.equal(typeof emitUpdate, "function");
+
+  // Main message m1 recorded in liveRoomPatches, then a thread reply bumps timestamp & threadActivityAt to baseTs + 3000
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m1", author: "Bob", mine: false, text: "main msg", kind: "text", timestamp: baseTs, parent: null }],
+  });
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    message: { _id: "tr1", rid: "r1", tmid: "m1", msg: "thread ping", ts: new Date(baseTs + 3000).toISOString(), u: { _id: "u1", username: "Me" } },
+    liveMessages: [{ id: "tr1", author: "Me", mine: true, text: "thread ping", kind: "text", timestamp: baseTs + 3000, parent: "m1", raw: {} }],
+  });
+
+  // Subsequent rooms() returns r1 with same lastMessage.id="m1" at stale timestamp=baseTs;
+  // mergeLiveRoomPatches must NOT drop the thread-activity patch.
+  const snap = await ws.snapshot();
+  assert.deepEqual(
+    snap.chats.map((c) => c.id),
+    ["rc-tp:r1", "rc-tp:r2"],
+  );
+  assert.equal(snap.chats[0].timestamp, baseTs + 3000);
+  assert.equal(snap.chats[0].threadActivityAt, baseTs + 3000);
+});
+
+test("remote delete and local remove purge threads cache, clear liveRoomPatches, filter deleted IDs from history, and publish SSE events", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "rc-del", source: "Rocket.Chat", name: "Me", session: { userId: "u1" } });
+  store.cache("rc-del", "rooms", "", [
+    { id: "r1", name: "General", timestamp: 1000, summary: "keep", lastMessage: { id: "m1", mine: false, timestamp: 1000 } },
+  ]);
+  store.cache("rc-del", "history:r1", JSON.stringify([50, null]), {
+    messages: [
+      { id: "m1", author: "Bob", text: "keep", timestamp: 1000 },
+      { id: "m2", author: "Bob", text: "to delete remotely", timestamp: 5000 },
+    ],
+    cursor: null,
+  });
+
+  let emitUpdate;
+  let threadsCalls = 0;
+  let removedMid = null;
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => [
+        { id: "r1", name: "General", timestamp: 1000, summary: "keep", lastMessage: { id: "m1", mine: false, timestamp: 1000 } },
+      ],
+      threads: async () => {
+        threadsCalls++;
+        return { messages: [], total: 0, cursor: null };
+      },
+      remove: async (_peer, mid) => {
+        removedMid = mid;
+      },
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const events = [];
+  const unsub = ws.subscribe((ev) => events.push(ev));
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(typeof emitUpdate, "function");
+
+  // Prime threads cache and liveRoomPatches with m2
+  await ws.chat("rc-del:r1", "threads", {});
+  assert.equal(threadsCalls, 1);
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m2", author: "Bob", mine: false, text: "to delete remotely", kind: "text", timestamp: 5000 }],
+  });
+  events.length = 0;
+
+  // Remote delete with deletedMessageIds removes m2 from cached history, drops threads cache, clears liveRoomPatches,
+  // and publishes both messages (with deletedMessageIds) and workspace events.
+  emitUpdate({ type: "delete", roomId: "r1", deletedMessageIds: ["m2"] });
+
+  const openedAfterRemote = ws.openChat("rc-del:r1");
+  assert.deepEqual(
+    openedAfterRemote.history.messages.map((m) => m.id),
+    ["m1"],
+  );
+  assert.ok(
+    events.some(
+      (e) =>
+        e.kind === "messages" &&
+        e.chatId === "rc-del:r1" &&
+        Array.isArray(e.deletedMessageIds) &&
+        e.deletedMessageIds[0] === "m2",
+    ),
+  );
+  assert.ok(events.some((e) => e.kind === "workspace" && e.accountId === "rc-del"));
+
+  // Fresh rooms() must NOT resurrect deleted m2 from stale liveRoomPatches
+  const snapAfterRemote = await ws.snapshot();
+  assert.equal(snapAfterRemote.chats[0].summary, "keep");
+  assert.equal(snapAfterRemote.chats[0].timestamp, 1000);
+
+  // threads cache was dropped so next read fetches upstream again
+  await ws.chat("rc-del:r1", "threads", {});
+  assert.equal(threadsCalls, 2);
+
+  // Now test local remove: record a live patch for m3, then call remove("m3")
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m3", author: "Me", mine: true, text: "delete locally", kind: "text", timestamp: 6000 }],
+  });
+  events.length = 0;
+  await ws.chat("rc-del:r1", "remove", "m3");
+  assert.equal(removedMid, "m3");
+  const snapAfterLocal = await ws.snapshot();
+  assert.equal(snapAfterLocal.chats[0].summary, "keep");
+  assert.equal(snapAfterLocal.chats[0].timestamp, 1000);
+  await ws.chat("rc-del:r1", "threads", {});
+  assert.equal(threadsCalls, 3);
+  assert.ok(
+    events.some(
+      (e) =>
+        e.kind === "messages" &&
+        e.chatId === "rc-del:r1" &&
+        Array.isArray(e.deletedMessageIds) &&
+        e.deletedMessageIds[0] === "m3",
+    ),
+  );
+});

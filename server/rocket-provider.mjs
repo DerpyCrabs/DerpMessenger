@@ -10,7 +10,7 @@ function collectQuotedAttachmentFiles(attachments, depth = 0, insideQuote = fals
   for (const a of attachments) {
     if (!a || typeof a !== "object") continue;
     const isQuote = insideQuote || Boolean(a.message_link || a.author_name || a.author_icon);
-    if (insideQuote) {
+    if (isQuote) {
       for (const rawUrl of [a.image_url, a.video_url, a.audio_url, a.title_link]) {
         if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
         try {
@@ -36,10 +36,25 @@ function collectQuotedAttachmentFiles(attachments, depth = 0, insideQuote = fals
   return out;
 }
 
-export function rocketMessage(message, userId, accountId) {
+export function rocketMessage(message, userId, accountId, accountUrl, accountName) {
+  const baseUrl = typeof accountUrl === "string" ? accountUrl : accountUrl?.url;
+  const username =
+    typeof accountName === "string"
+      ? accountName
+      : typeof accountUrl === "object" && accountUrl
+        ? accountUrl.name
+        : undefined;
   const isRemoved = message.t === "rm";
   const file = isRemoved ? undefined : (message.file ?? message.files?.[0]);
   const attach = isRemoved ? undefined : message.attachments?.[0];
+  const isRichAttach = Boolean(
+    attach &&
+      (attach.message_link ||
+        attach.author_name ||
+        attach.text ||
+        (Array.isArray(attach.fields) && attach.fields.length > 0)),
+  );
+  const bareAttach = attach && !isRichAttach ? attach : undefined;
   const files = isRemoved
     ? []
     : [
@@ -62,6 +77,21 @@ export function rocketMessage(message, userId, accountId) {
       if (url.protocol === "https:" || url.protocol === "http:") return value;
     } catch {}
   }
+  function resolveMessageLink(value) {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (baseUrl) {
+      try {
+        const resolved = new URL(trimmed, baseUrl.endsWith("/") ? baseUrl : baseUrl + "/");
+        if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+          return resolved.href;
+        }
+      } catch {}
+    }
+    return trimmed;
+  }
   const type = file?.type?.split("/")[0];
   const kind = isRemoved
     ? "removed"
@@ -71,12 +101,17 @@ export function rocketMessage(message, userId, accountId) {
         ? "system"
         : message.blocks?.length
           ? "blocks"
-          : attach?.image_url
+          : bareAttach?.image_url
             ? "photo"
-            : attach?.title_link
+            : bareAttach?.title_link
               ? "preview"
               : "text";
   const entries = Object.entries(message.reactions ?? {});
+  const myEmoji = username
+    ? entries
+        .filter(([, r]) => Array.isArray(r?.usernames) && r.usernames.includes(username))
+        .map(([emoji]) => emoji)
+    : [];
   const avatar =
     accountId && message.u?.username
       ? "/api/accounts/" +
@@ -84,31 +119,37 @@ export function rocketMessage(message, userId, accountId) {
         "/rocket-avatar?u=" +
         encodeURIComponent(message.u.username)
       : undefined;
-  const dims = attach?.image_dimensions;
+  const dims = (file ? attach : bareAttach)?.image_dimensions;
   const mediaWidth = Number(dims?.width);
   const mediaHeight = Number(dims?.height);
-  const mapAttachment = (a, depth = 0) => ({
-    title: a.title,
-    text: a.text,
-    description: a.description,
-    author_name: a.author_name,
-    ...(typeof a.author_icon === "string" ? { author_icon: a.author_icon } : {}),
-    ...(typeof a.message_link === "string" ? { message_link: a.message_link } : {}),
-    ...(a.ts !== undefined ? { ts: a.ts } : {}),
-    title_link: attachmentUrl(a.title_link, a.title),
-    author_link: attachmentUrl(a.author_link),
-    ...(a.image_url ? { image_url: attachmentUrl(a.image_url, a.title) } : {}),
-    ...(typeof a.image_type === "string" ? { image_type: a.image_type } : {}),
-    ...(a.image_dimensions && typeof a.image_dimensions === "object"
-      ? { image_dimensions: a.image_dimensions }
-      : {}),
-    ...(a.video_url ? { video_url: attachmentUrl(a.video_url, a.title) } : {}),
-    ...(a.audio_url ? { audio_url: attachmentUrl(a.audio_url, a.title) } : {}),
-    fields: a.fields,
-    ...(depth < 3 && Array.isArray(a.attachments) && a.attachments.length
-      ? { attachments: a.attachments.map((child) => mapAttachment(child, depth + 1)) }
-      : {}),
-  });
+  const editedAtMs = message.editedAt ? new Date(message.editedAt).getTime() : NaN;
+  const mapAttachment = (a, depth = 0) => {
+    const messageLink = resolveMessageLink(a.message_link);
+    return {
+      title: a.title,
+      text: a.text,
+      description: a.description,
+      author_name: a.author_name,
+      ...(typeof a.author_icon === "string" ? { author_icon: a.author_icon } : {}),
+      ...(messageLink ? { message_link: messageLink } : {}),
+      ...(a.ts !== undefined ? { ts: a.ts } : {}),
+      title_link: attachmentUrl(a.title_link, a.title),
+      ...(a.title_link_download ? { title_link_download: true } : {}),
+      ...(typeof a.type === "string" ? { type: a.type } : {}),
+      author_link: attachmentUrl(a.author_link),
+      ...(a.image_url ? { image_url: attachmentUrl(a.image_url, a.title) } : {}),
+      ...(typeof a.image_type === "string" ? { image_type: a.image_type } : {}),
+      ...(a.image_dimensions && typeof a.image_dimensions === "object"
+        ? { image_dimensions: a.image_dimensions }
+        : {}),
+      ...(a.video_url ? { video_url: attachmentUrl(a.video_url, a.title) } : {}),
+      ...(a.audio_url ? { audio_url: attachmentUrl(a.audio_url, a.title) } : {}),
+      fields: a.fields,
+      ...(depth < 3 && Array.isArray(a.attachments) && a.attachments.length
+        ? { attachments: a.attachments.map((child) => mapAttachment(child, depth + 1)) }
+        : {}),
+    };
+  };
   return {
     id: message._id,
     senderId: message.u?._id,
@@ -116,11 +157,12 @@ export function rocketMessage(message, userId, accountId) {
     ...(avatar ? { avatar } : {}),
     text: isRemoved ? "" : (message.msg ?? ""),
     timestamp: new Date(message.ts ?? message._updatedAt).getTime(),
+    ...(Number.isFinite(editedAtMs) && editedAtMs > 0 ? { editedAt: editedAtMs } : {}),
     kind,
     mine: message.u?._id === userId,
     parent: message.tmid ?? null,
     fileName: file?.name,
-    attachment: asset ?? attachmentUrl(attach?.image_url ?? attach?.title_link, attach?.title),
+    attachment: asset ?? attachmentUrl(bareAttach?.image_url ?? bareAttach?.title_link, bareAttach?.title),
     ...(Number.isFinite(mediaWidth) && mediaWidth > 0 && Number.isFinite(mediaHeight) && mediaHeight > 0
       ? {
           media: {
@@ -135,10 +177,13 @@ export function rocketMessage(message, userId, accountId) {
     pinned: !!message.pinned,
     starred: message.starred?.some((s) => s._id === userId) ?? false,
     emojiCounts: Object.fromEntries(entries.map(([emoji, r]) => [emoji, r.usernames?.length ?? 0])),
+    myEmoji,
     raw: {
       t: message.t,
       tcount: message.tcount,
       tlm: message.tlm,
+      ...(message.tshow ? { tshow: true } : {}),
+      ...(typeof message.unread === "boolean" ? { unread: message.unread } : {}),
       replies: message.replies,
       mentions: message.mentions,
       pinned: message.pinned,
@@ -158,6 +203,7 @@ export async function connectRocket(account, { logger, store } = {}) {
   const roomSlugs = new Map();
   const roomUnreadThreads = new Map();
   const messageRooms = new Map();
+  const messageParents = new Map();
   const videoConfCache = new Map();
   const userInfoCache = new Map();
   const customEmojiIndex = new Map();
@@ -295,10 +341,15 @@ export async function connectRocket(account, { logger, store } = {}) {
     messageRooms.delete(doc._id);
     messageRooms.set(doc._id, doc.rid);
     if (messageRooms.size > 2000) messageRooms.delete(messageRooms.keys().next().value);
+    if (doc.tmid) {
+      messageParents.delete(doc._id);
+      messageParents.set(doc._id, doc.tmid);
+      if (messageParents.size > 2000) messageParents.delete(messageParents.keys().next().value);
+    }
   };
   const message = (value) => {
     rememberMessage(value);
-    return rocketMessage(value, account.session.userId, account.id);
+    return rocketMessage(value, account.session.userId, account.id, account.url, account.name);
   };
   return {
     blockAction:(rid,mid,input)=>interact(client,rid,mid,input),
@@ -482,11 +533,11 @@ export async function connectRocket(account, { logger, store } = {}) {
     },
     async starred(id, opts) {
       const page = await client.starred(id, opts);
-      return { ...page, messages: page.messages.map(message) };
+      return { ...page, messages: await enrichVideoConfs(page.messages.map(message), id) };
     },
     async pinned(id, opts) {
       const page = await client.pinned(id, opts);
-      return { ...page, messages: page.messages.map(message) };
+      return { ...page, messages: await enrichVideoConfs(page.messages.map(message), id) };
     },
     async rooms() {
       const list = await client.rooms();
@@ -527,6 +578,9 @@ export async function connectRocket(account, { logger, store } = {}) {
         const desktopNotif = r.subscription?.desktopNotifications;
         const lmTs = r.raw?.lm ? new Date(r.raw.lm).getTime() : 0;
         const lastMsgTs = r.raw?.lastMessage?.ts ? new Date(r.raw.lastMessage.ts).getTime() : 0;
+        const subUpdatedTs = r.subscription?._updatedAt
+          ? new Date(r.subscription._updatedAt).getTime()
+          : 0;
         const bestTs =
           tunread.length > 0
             ? Math.max(Number.isFinite(lmTs) ? lmTs : 0, Number.isFinite(lastMsgTs) ? lastMsgTs : 0)
@@ -537,7 +591,7 @@ export async function connectRocket(account, { logger, store } = {}) {
                 : 0;
         const rawLastMsg = r.raw?.lastMessage;
         const mappedLastMsg = rawLastMsg
-          ? rocketMessage(rawLastMsg, account.session.userId, account.id)
+          ? rocketMessage(rawLastMsg, account.session.userId, account.id, account.url, account.name)
           : undefined;
         const slug = r.type === "d" ? dmPeer : (r.raw?.name || r.subscription?.name);
         return {
@@ -564,6 +618,7 @@ export async function connectRocket(account, { logger, store } = {}) {
                 lastMessage: {
                   id: r.raw.lastMessage._id,
                   mine: r.raw.lastMessage.u?._id === account.session.userId,
+                  ...(Number.isFinite(lastMsgTs) && lastMsgTs > 0 ? { timestamp: lastMsgTs } : {}),
                   ...(typeof r.raw.lastMessage.unread === "boolean"
                     ? { raw: { unread: r.raw.lastMessage.unread } }
                     : {}),
@@ -571,6 +626,9 @@ export async function connectRocket(account, { logger, store } = {}) {
               }
             : {}),
           ...(tunread.length ? { unreadThreads: tunread } : {}),
+          ...(tunread.length && Number.isFinite(subUpdatedTs) && subUpdatedTs > 0
+            ? { subscriptionUpdatedAt: subUpdatedTs }
+            : {}),
         };
       });
     },
@@ -673,7 +731,7 @@ export async function connectRocket(account, { logger, store } = {}) {
           unreadSet.delete(options.threadId);
           if (!unreadSet.size) roomUnreadThreads.delete(id);
         }
-        void client.readThread(options.threadId).catch(() => {});
+        await client.readThread(options.threadId).catch(() => {});
       }
       return sent;
     },
@@ -693,7 +751,7 @@ export async function connectRocket(account, { logger, store } = {}) {
           unreadSet.delete(threadId);
           if (!unreadSet.size) roomUnreadThreads.delete(id);
         }
-        void client.readThread(threadId).catch(() => {});
+        await client.readThread(threadId).catch(() => {});
       }
       return sent;
     },
@@ -799,14 +857,24 @@ export async function connectRocket(account, { logger, store } = {}) {
       };
     },
     async around(id, mid, opts) {
-      await verifyRoom(id, mid);
+      const verifiedDoc = await verifyRoom(id, mid);
       const page = await client.history(id, { aroundId: mid, count: opts.count });
+      const anchorInPage = page.messages.find((m) => m._id === mid);
+      let anchorParent = anchorInPage?.tmid || verifiedDoc?.tmid || messageParents.get(mid);
+      if (!anchorInPage && !anchorParent && !verifiedDoc) {
+        const target = await client.message(mid).catch(() => undefined);
+        if (target) {
+          rememberMessage(target);
+          if (target.rid === id && target.tmid) anchorParent = target.tmid;
+        }
+      }
       return {
         messages: await enrichVideoConfs(
           page.messages.map(message).sort((a, b) => a.timestamp - b.timestamp),
           id,
         ),
         cursor: page.cursor?.previous ?? null,
+        ...(anchorParent ? { anchorParent } : {}),
       };
     },
     async search(id, query, opts = {}) {
@@ -855,7 +923,23 @@ export async function connectRocket(account, { logger, store } = {}) {
             ids,
             (event) => {
               if (event.type === "message" && event.message) {
-                cb({ ...event, liveMessages: [message(event.message)] });
+                const liveMsg = message(event.message);
+                const hasVideoConf =
+                  Array.isArray(liveMsg.raw?.blocks) &&
+                  liveMsg.raw.blocks.some(
+                    (b) => b?.type === "video_conf" && typeof b.callId === "string" && b.callId,
+                  );
+                if (hasVideoConf) {
+                  void enrichVideoConfs([liveMsg], event.roomId ?? event.message.rid)
+                    .then((enriched) => {
+                      if (!options?.signal?.aborted) cb({ ...event, liveMessages: enriched });
+                    })
+                    .catch(() => {
+                      if (!options?.signal?.aborted) cb({ ...event, liveMessages: [liveMsg] });
+                    });
+                  return;
+                }
+                cb({ ...event, liveMessages: [liveMsg] });
                 return;
               }
               cb(event);
@@ -899,10 +983,11 @@ export async function connectRocket(account, { logger, store } = {}) {
     const cachedRoom = messageRooms.get(messageId);
     if (cachedRoom !== undefined) {
       if (cachedRoom !== roomId) throw new ApiError(404, "Message not found in chat");
-      return;
+      return undefined;
     }
     const target = await client.message(messageId);
     rememberMessage(target);
     if (target.rid !== roomId) throw new ApiError(404, "Message not found in chat");
+    return target;
   }
 }

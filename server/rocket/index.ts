@@ -30,7 +30,7 @@ function collectQuotedAttachmentFiles(
     if (!item || typeof item !== "object") continue;
     const a = item as Record<string, unknown>;
     const isQuote = insideQuote || Boolean(a.message_link || a.author_name || a.author_icon);
-    if (insideQuote) {
+    if (isQuote) {
       for (const rawUrl of [a.image_url, a.video_url, a.audio_url, a.title_link]) {
         if (typeof rawUrl !== "string" || !rawUrl.trim()) continue;
         try {
