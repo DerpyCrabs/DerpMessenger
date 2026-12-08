@@ -3,6 +3,81 @@ import { ApiRequestError, api, chatPath } from "./api.ts";
 import type { Message, History } from "./types";
 import { compareMessages } from "./workspace/send-lifecycle.ts";
 
+function sameOptionalJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+export function sameMessage(a: Message, b: Message): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.chatId !== b.chatId ||
+    a.author !== b.author ||
+    a.senderId !== b.senderId ||
+    a.avatar !== b.avatar ||
+    a.text !== b.text ||
+    a.timestamp !== b.timestamp ||
+    Boolean(a.mine) !== Boolean(b.mine) ||
+    a.kind !== b.kind ||
+    a.attachment !== b.attachment ||
+    a.fileName !== b.fileName ||
+    a.parent !== b.parent ||
+    a.replyQuote !== b.replyQuote ||
+    a.topicId !== b.topicId ||
+    a.groupedId !== b.groupedId ||
+    a.editedAt !== b.editedAt ||
+    Boolean(a.pinned) !== Boolean(b.pinned) ||
+    Boolean(a.starred) !== Boolean(b.starred) ||
+    a.delivery !== b.delivery ||
+    a.error !== b.error ||
+    a.requestId !== b.requestId
+  ) {
+    return false;
+  }
+  return (
+    sameOptionalJson(a.emojiCounts, b.emojiCounts) &&
+    sameOptionalJson(a.myEmoji, b.myEmoji) &&
+    sameOptionalJson(a.comments, b.comments) &&
+    sameOptionalJson(a.media, b.media) &&
+    sameOptionalJson(a.linkPreview, b.linkPreview) &&
+    sameOptionalJson(a.poll, b.poll) &&
+    sameOptionalJson(a.story, b.story) &&
+    sameOptionalJson(a.forwardedFrom, b.forwardedFrom) &&
+    sameOptionalJson(a.formats, b.formats) &&
+    sameOptionalJson(a.botKeyboard, b.botKeyboard) &&
+    sameOptionalJson(a.raw, b.raw)
+  );
+}
+
+export function reconcileMessages(
+  prev: readonly Message[],
+  next: Message[],
+): { messages: Message[]; changed: boolean } {
+  if (!prev.length && !next.length) return { messages: prev as Message[], changed: false };
+  const prevById = new Map<string, Message>();
+  for (const m of prev) prevById.set(m.id, m);
+  let changed = prev.length !== next.length;
+  const out = new Array<Message>(next.length);
+  for (let i = 0; i < next.length; i++) {
+    const incoming = next[i]!;
+    const existing = prevById.get(incoming.id);
+    if (existing && sameMessage(existing, incoming)) {
+      out[i] = existing;
+    } else {
+      out[i] = incoming;
+      changed = true;
+    }
+    if (!changed && prev[i] !== out[i]) changed = true;
+  }
+  return { messages: changed ? out : (prev as Message[]), changed };
+}
+
 export function mergeMessages(messages: Message[]) {
   const byId = new Map<string, Message>();
   const indexMap = new Map<Message, number>();
@@ -118,9 +193,49 @@ export class Conversation {
       });
     }
     if (this.id === chatId && !this.anchor) {
-      this.messages = mergeMessages([...this.messages, message]);
-      this.rememberView();
-      this.render();
+      const merged = mergeMessages([...this.messages, message]);
+      const reconciled = reconcileMessages(this.messages, merged);
+      if (reconciled.changed) {
+        this.messages = reconciled.messages;
+        this.rememberView();
+        this.render();
+      }
+    }
+  }
+  bumpThreadCount(chatId: string, parentId: string, replyTimestamp?: number) {
+    if (!chatId || !parentId) return;
+    const patchList = (list: Message[]) => {
+      const idx = list.findIndex((m) => m.id === parentId);
+      if (idx < 0) return null;
+      const target = list[idx]!;
+      const raw = target.raw && typeof target.raw === "object" ? target.raw : {};
+      const nextCount = (typeof raw.tcount === "number" ? raw.tcount : 0) + 1;
+      const updated: Message = {
+        ...target,
+        raw: {
+          ...raw,
+          tcount: nextCount,
+          ...(replyTimestamp ? { tlm: new Date(replyTimestamp).toISOString() } : {}),
+        },
+      };
+      const copy = [...list];
+      copy[idx] = updated;
+      return copy;
+    };
+    const existing = this.cache.peek(chatId);
+    if (existing) {
+      const patched = patchList(existing.messages);
+      if (patched) {
+        this.cache.remember({ ...existing, messages: patched, savedAt: Date.now() });
+      }
+    }
+    if (this.id === chatId) {
+      const patched = patchList(this.messages);
+      if (patched) {
+        this.messages = patched;
+        this.rememberView();
+        this.render();
+      }
     }
   }
   revertMessage(chatId: string, message: Message) {
@@ -138,9 +253,13 @@ export class Conversation {
       });
     }
     if (this.id === chatId && !this.anchor) {
-      this.messages = mergeMessages([...this.messages, message]);
-      this.rememberView();
-      this.render();
+      const merged = mergeMessages([...this.messages, message]);
+      const reconciled = reconcileMessages(this.messages, merged);
+      if (reconciled.changed) {
+        this.messages = reconciled.messages;
+        this.rememberView();
+        this.render();
+      }
     }
   }
   removeMessages(chatId: string, ids: Iterable<string>) {
@@ -256,6 +375,7 @@ export class Conversation {
     const controller = new AbortController();
     this.controller = controller;
     const version = ++this.revision;
+    const wasFresh = this.fresh.has(this.id);
     if (!this.anchor) {
       this.fresh.delete(this.id);
       this.anchorParent = null;
@@ -266,6 +386,9 @@ export class Conversation {
     let cursor: string | null = null;
     let anchorParent: string | null = null;
     let staleInvalidation = false;
+    let shouldRender = false;
+    const hadError = Boolean(this.error);
+    const wasLoading = this.loading || this.showLoading;
     const all: Message[] = [];
     try {
       for (let i = 0; i < this.pages; i++) {
@@ -297,7 +420,10 @@ export class Conversation {
       }
       if (offline) {
         this.fresh.delete(this.id);
-        if (!this.anchor && this.cache.peek(this.id)) return;
+        if (!this.anchor && this.cache.peek(this.id)) {
+          shouldRender = true;
+          return;
+        }
       }
       const now = Date.now();
       const loadedById = new Map(all.map((m) => [m.id, m]));
@@ -311,7 +437,12 @@ export class Conversation {
         : [];
       if (pendingRecent.length) this.liveRecent.set(this.id, pendingRecent);
       else this.liveRecent.delete(this.id);
-      this.messages = mergeMessages([...all, ...pendingRecent.map((e) => e.message)]);
+      const merged = mergeMessages([...all, ...pendingRecent.map((e) => e.message)]);
+      const reconciled = reconcileMessages(this.messages, merged);
+      const prevCursor = this.cursor;
+      const prevAnchor = this.anchor;
+      const prevAnchorParent = this.anchorParent;
+      this.messages = reconciled.messages;
       this.cursor = cursor;
       this.anchorParent = anchorParent;
       if (this.anchor && !offline) {
@@ -330,14 +461,25 @@ export class Conversation {
         this.rememberView();
       }
       this.error = "";
+      shouldRender =
+        reconciled.changed ||
+        prevCursor !== this.cursor ||
+        prevAnchor !== this.anchor ||
+        prevAnchorParent !== this.anchorParent ||
+        wasFresh !== this.fresh.has(this.id) ||
+        hadError ||
+        wasLoading;
     } catch (e) {
-      if (version === this.revision) this.failed(e);
+      if (version === this.revision) {
+        this.failed(e);
+        shouldRender = true;
+      }
     } finally {
       if (this.controller === controller) this.controller = undefined;
       if (version === this.revision) {
         clearTimeout(this.loadingTimer);
         this.showLoading = this.loading = false;
-        this.render();
+        if (shouldRender) this.render();
         if (staleInvalidation) void this.reload();
       }
     }

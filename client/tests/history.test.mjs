@@ -223,3 +223,33 @@ test("around captures anchorParent from server and clears it on latest/select", 
   assert.equal(history.anchorParent, null);
   await history.close();
 });
+
+test("reload preserves unchanged message references and skips no-op renders; bumpThreadCount updates parent in place", async t => {
+  const payload = [
+    { id: "m1", chatId: "rc:r1", author: "Alice", text: "root", timestamp: 100, raw: { tcount: 1 } },
+    { id: "m2", chatId: "rc:r1", author: "Bob", text: "second", timestamp: 200 },
+  ];
+  t.mock.method(globalThis, "fetch", async () => response(structuredClone(payload)));
+  let renders = 0;
+  const history = new Conversation(() => {
+    renders++;
+  });
+  history.select("rc:r1");
+  await tick();
+  assert.equal(renders, 1);
+  const firstRef = history.messages[0];
+  const secondRef = history.messages[1];
+
+  // Reloading identical messages keeps exact object references and does NOT trigger a redundant render.
+  await history.reload();
+  assert.equal(renders, 1);
+  assert.equal(history.messages[0], firstRef);
+  assert.equal(history.messages[1], secondRef);
+
+  // bumpThreadCount increments parent tcount in place while preserving unrelated message reference.
+  history.bumpThreadCount("rc:r1", "m1", 300);
+  assert.equal(renders, 2);
+  assert.equal(history.messages[0].raw.tcount, 2);
+  assert.equal(history.messages[1], secondRef);
+  await history.close();
+});

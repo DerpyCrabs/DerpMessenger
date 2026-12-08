@@ -126,6 +126,7 @@ export type RocketUserProfile = {
   avatar?: string;
 };
 
+let messageRenderCacheEpoch = 0;
 const rocketNamesByUser = new Map<string, string>();
 const cachedReactionPeople = new Map<string, { people: ReactionPerson[]; fetchedAt: number }>();
 const cachedRocketUsers = new Map<string, { profile: RocketUserProfile; fetchedAt: number }>();
@@ -155,6 +156,7 @@ export function rememberRocketCustomEmojis(accountId: string, emojis: readonly R
     }
   }
   cachedRocketCustomEmojis.set(accountId, { byName, fetchedAt: Date.now() });
+  messageRenderCacheEpoch++;
 }
 
 export function hasFreshRocketCustomEmojis(accountId: string, maxAgeMs = 6 * 3600_000): boolean {
@@ -182,11 +184,13 @@ export function rememberRocketName(username: string, displayName: string) {
   const key = username.trim().toLowerCase();
   const cleanName = displayName.trim();
   if (!key || !cleanName) return;
+  const prev = rocketNamesByUser.get(key);
   rocketNamesByUser.delete(key);
   rocketNamesByUser.set(key, cleanName);
   if (rocketNamesByUser.size > 1000) {
     rocketNamesByUser.delete(rocketNamesByUser.keys().next().value!);
   }
+  if (prev !== cleanName) messageRenderCacheEpoch++;
 }
 
 export function rememberRocketUserProfile(accountId: string, profile: RocketUserProfile) {
@@ -198,6 +202,7 @@ export function rememberRocketUserProfile(accountId: string, profile: RocketUser
   if (cachedRocketUsers.size > 400) {
     cachedRocketUsers.delete(cachedRocketUsers.keys().next().value!);
   }
+  messageRenderCacheEpoch++;
 }
 
 export function hasFreshRocketUserProfile(accountId: string, username: string) {
@@ -331,6 +336,7 @@ export function rememberReactionPeople(key: string, people: ReactionPerson[]) {
   if (cachedReactionPeople.size > 300) {
     cachedReactionPeople.delete(cachedReactionPeople.keys().next().value!);
   }
+  messageRenderCacheEpoch++;
 }
 
 export function hasFreshReactionPeople(key: string) {
@@ -760,12 +766,19 @@ function metaBadge(h: any, m: Message, chat?: Chat, cls = "bubble-meta") {
   );
 }
 const observedMediaDims = new Map<string, { width: number; height: number }>();
+export function hasObservedMediaDims(url?: string): boolean {
+  return Boolean(url && observedMediaDims.has(url));
+}
 export function rememberMediaDims(url: string, width: number, height: number) {
   if (!url || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+  const prev = observedMediaDims.get(url);
   observedMediaDims.delete(url);
   observedMediaDims.set(url, { width, height });
   if (observedMediaDims.size > 1000) {
     observedMediaDims.delete(observedMediaDims.keys().next().value!);
+  }
+  if (!prev || prev.width !== width || prev.height !== height) {
+    messageRenderCacheEpoch++;
   }
 }
 export function fitMediaBox(
@@ -885,7 +898,11 @@ export function messageBody(
     m.fileName || (typeof m.raw?.file?.name === "string" ? m.raw.file.name : "Attachment");
   const kind = m.kind.toLowerCase();
   const photo = kind === "sticker" || isVisualPhoto(m);
-  let media = album ? albumGrid(h, album) : localBlobUrl ? undefined : telegramMedia?.body(h, m, scope);
+  let media = album
+    ? albumGrid(h, album, hasObservedMediaDims)
+    : localBlobUrl
+      ? undefined
+      : telegramMedia?.body(h, m, scope);
   if (!url && !media && !m.story && m.id.startsWith("upload:") && m.delivery === "sending") {
     const sizeBytes =
       typeof m.media?.size === "number" && m.media.size > 0 ? m.media.size : undefined;
@@ -970,7 +987,9 @@ export function messageBody(
       if (dims) {
         img = img.attr("width", String(dims.width)).attr("height", String(dims.height));
       }
-      let btn = button(h, "", "image", m.id, pictureCls).attr("aria-label", "Open " + name);
+      let btn = button(h, "", "image", m.id, pictureCls)
+        .attr("aria-label", "Open " + name)
+        .attr("data-loaded", observedMediaDims.has(url) ? "true" : undefined);
       if (picStyle) btn = btn.attr("style", picStyle);
       media = btn.children(img);
     } else if (["audio", "voice"].includes(kind))
@@ -1428,6 +1447,22 @@ function sameGroup(a: Message | undefined, b: Message | undefined) {
     new Date(b.timestamp).toDateString() === new Date(a.timestamp).toDateString()
   );
 }
+type MessageRowCacheEntry = {
+  grouped: boolean;
+  groupedNext: boolean;
+  scope: string;
+  telegram: boolean;
+  parent: Message | undefined;
+  parentAlbum: Message[] | undefined;
+  renderKey: string | undefined;
+  outgoingRead: boolean;
+  canSend: boolean;
+  accountId: string | undefined;
+  epoch: number;
+  view: any;
+};
+const messageRowCache = new WeakMap<Message, MessageRowCacheEntry>();
+
 export function messageRow(
   h: any,
   m: Message,
@@ -1454,6 +1489,34 @@ export function messageRow(
   const menuItem = menu === m.id ? m : album?.find((part) => part.id === menu);
   const grouped = sameGroup(previous, m);
   const groupedNext = sameGroup(m, next);
+  const outgoingRead = Boolean(m.mine && !m.delivery && isOutgoingMessageRead(m, chat));
+  const canSend = chat?.permissions?.canSendMessages !== false;
+  const accountId = chat?.accountId;
+  const cacheable =
+    !album &&
+    !menuItem &&
+    !m.poll &&
+    !(m.kind === "voice" || m.kind === "audio" || m.kind === "round" || m.kind === "round-video") &&
+    !(m.kind === "sticker" && /\.tgs$/i.test(m.fileName || ""));
+  if (cacheable) {
+    const cached = messageRowCache.get(m);
+    if (
+      cached &&
+      cached.grouped === grouped &&
+      cached.groupedNext === groupedNext &&
+      cached.scope === scope &&
+      cached.telegram === telegram &&
+      cached.parent === parent &&
+      cached.parentAlbum === parentAlbum &&
+      cached.renderKey === renderKey &&
+      cached.outgoingRead === outgoingRead &&
+      cached.canSend === canSend &&
+      cached.accountId === accountId &&
+      cached.epoch === messageRenderCacheEpoch
+    ) {
+      return cached.view;
+    }
+  }
   const tone = (m.author.charCodeAt(0) || 0) % 4;
   const reactions = Object.entries(m.emojiCounts || {});
   const threadCount = scope === "chat" ? m.comments?.count || m.raw?.tcount || 0 : 0;
@@ -1488,7 +1551,7 @@ export function messageRow(
   const quoteThumb = parent ? replyQuoteThumb(parent, parentAlbum) : undefined;
   const quoteText =
     m.replyQuote || (parent ? messagePreview(parent, parentAlbum) : "") || "Replied message";
-  return h.article
+  const view = h.article
     .key(renderKey ?? m.id)
     .attr("data-message", m.id)
     .attr("data-album-ids", album && album.length > 1 ? album.map((part) => part.id).join(" ") : undefined)
@@ -1672,6 +1735,23 @@ export function messageRow(
           );
       })(),
     );
+  if (cacheable) {
+    messageRowCache.set(m, {
+      grouped,
+      groupedNext,
+      scope,
+      telegram,
+      parent,
+      parentAlbum,
+      renderKey,
+      outgoingRead,
+      canSend,
+      accountId,
+      epoch: messageRenderCacheEpoch,
+      view,
+    });
+  }
+  return view;
 }
 
 function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){

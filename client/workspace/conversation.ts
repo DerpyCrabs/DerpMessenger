@@ -243,7 +243,7 @@ export function renderTimeline<Msg>(
     const showDate = !previous || dateLabel !== prevDateLabel;
     prevDateLabel = dateLabel;
     return [
-      showDate && h.div.class("date").children(h.span.children(dateLabel)),
+      showDate && h.div.key("date:" + dateLabel).class("date").children(h.span.children(dateLabel)),
       messageRow(
         h,
         m,

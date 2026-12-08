@@ -400,6 +400,8 @@ export interface SidebarRenderParams<Msg> {
   readonly initialized: boolean;
   readonly pendingPreviews: ReadonlyMap<string, Message>;
   readonly windowRange: { start: number; end: number; before: number; after: number };
+  readonly tgWindowRange?: { start: number; end: number; before: number; after: number };
+  readonly rcWindowRange?: { start: number; end: number; before: number; after: number };
   readonly topicsEnabled: boolean;
   readonly topicsView: unknown;
   readonly searchOpen: boolean;
@@ -487,12 +489,65 @@ function renderAccountErrorBanners<Msg>(
     );
 }
 
+type RoomRowCacheEntry<Msg> = {
+  name: string;
+  avatar: string | undefined;
+  summary: string;
+  unread: number;
+  unreadMark: boolean;
+  unreadMentions: number;
+  unreadReactions: number;
+  unreadThreadsLen: number;
+  muted: boolean;
+  pinned: boolean;
+  archived: boolean;
+  lastMessage: Chat["lastMessage"];
+  lastMessageRawUnread: unknown;
+  readOutboxMaxId: number | undefined;
+  isCurrent: boolean;
+  pendingPreview: Message | undefined;
+  roomIndex: number | undefined;
+  showSourceMark: boolean;
+  stacked: boolean;
+  view: View.Content<Msg, never>;
+};
+const roomRowCache = new WeakMap<Chat, RoomRowCacheEntry<any>>();
+
 function renderRoomRow<Msg>(
   h: ViewHelper<Msg>,
   c: Chat,
   p: SidebarRenderParams<Msg>,
   opts: { roomIndex?: number; showSourceMark: boolean; stacked: boolean },
 ): View.Content<Msg, never> {
+  const isCurrent = p.activeChatId === c.id;
+  const pendingPreview = p.pendingPreviews.get(c.id);
+  const unreadThreadsLen = c.unreadThreads?.length ?? 0;
+  const lastMessageRawUnread = c.lastMessage?.raw?.unread;
+  const cached = roomRowCache.get(c);
+  if (
+    cached &&
+    cached.name === c.name &&
+    cached.avatar === c.avatar &&
+    cached.summary === (c.summary ?? "") &&
+    cached.unread === (c.unread || 0) &&
+    cached.unreadMark === Boolean(c.unreadMark) &&
+    cached.unreadMentions === (c.unreadMentions || 0) &&
+    cached.unreadReactions === (c.unreadReactions || 0) &&
+    cached.unreadThreadsLen === unreadThreadsLen &&
+    cached.muted === Boolean(c.muted) &&
+    cached.pinned === Boolean(c.pinned) &&
+    cached.archived === Boolean(c.archived) &&
+    cached.lastMessage === c.lastMessage &&
+    cached.lastMessageRawUnread === lastMessageRawUnread &&
+    cached.readOutboxMaxId === c.readOutboxMaxId &&
+    cached.isCurrent === isCurrent &&
+    cached.pendingPreview === pendingPreview &&
+    cached.roomIndex === opts.roomIndex &&
+    cached.showSourceMark === opts.showSourceMark &&
+    cached.stacked === opts.stacked
+  ) {
+    return cached.view as View.Content<Msg, never>;
+  }
   const mentions = c.unreadMentions
     ? c.unreadMentions === 1
       ? "1 unread reply or mention"
@@ -508,7 +563,6 @@ function renderRoomRow<Msg>(
       ? "1 unread thread"
       : c.unreadThreads.length + " unread threads"
     : "";
-  const pendingPreview = p.pendingPreviews.get(c.id);
   const lastOutgoing = pendingPreview?.mine
     ? pendingPreview
     : c.lastMessage?.mine && !c.unread
@@ -545,7 +599,7 @@ function renderRoomRow<Msg>(
   if (opts.roomIndex !== undefined) {
     btn.attr("data-room-index", String(opts.roomIndex));
   }
-  return btn
+  const view = btn
     .attr("aria-label", c.name + ", " + c.source)
     .attr("aria-current", String(p.activeChatId === c.id))
     .attr(
@@ -635,6 +689,29 @@ function renderRoomRow<Msg>(
           )
         : false,
     );
+  roomRowCache.set(c, {
+    name: c.name,
+    avatar: c.avatar,
+    summary: c.summary ?? "",
+    unread: c.unread || 0,
+    unreadMark: Boolean(c.unreadMark),
+    unreadMentions: c.unreadMentions || 0,
+    unreadReactions: c.unreadReactions || 0,
+    unreadThreadsLen,
+    muted: Boolean(c.muted),
+    pinned: Boolean(c.pinned),
+    archived: Boolean(c.archived),
+    lastMessage: c.lastMessage,
+    lastMessageRawUnread,
+    readOutboxMaxId: c.readOutboxMaxId,
+    isCurrent,
+    pendingPreview,
+    roomIndex: opts.roomIndex,
+    showSourceMark: opts.showSourceMark,
+    stacked: opts.stacked,
+    view,
+  });
+  return view;
 }
 
 export function renderSidebar<Msg>(
@@ -720,9 +797,16 @@ export function renderSidebar<Msg>(
       hasArchived: boolean;
       badge: { count: number; important: boolean };
       visible: readonly Chat[];
+      windowRange?: { start: number; end: number; before: number; after: number };
       flex: string;
     }) => {
       const sectionAccounts = p.accounts.filter((a) => a.source === opts.source);
+      const secRange = opts.windowRange ?? {
+        start: 0,
+        end: opts.visible.length,
+        before: 0,
+        after: 0,
+      };
       return h.section
         .key(opts.key)
         .class(
@@ -769,20 +853,28 @@ export function renderSidebar<Msg>(
           !opts.zeroHeight &&
             h.nav
               .class("stacked-list")
+              .attr("data-stacked-section", opts.key)
               .attr("aria-label", `${opts.label} chats`)
               .children(
                 ...renderAccountErrorBanners(h, sectionAccounts),
                 opts.archive &&
-                  h.div.class("stacked-archive-banner").children(
+                  h.div.key("archive-banner").class("stacked-archive-banner").children(
                     icon(h, "folder-open"),
                     h.span.children("Archived"),
                   ),
-                ...opts.visible.map((c) =>
-                  renderRoomRow(h, c, p, { showSourceMark: false, stacked: true }),
+                spacer(secRange.before, `${opts.key}-before`),
+                ...opts.visible.slice(secRange.start, secRange.end).map((c, idx) =>
+                  renderRoomRow(h, c, p, {
+                    roomIndex: secRange.start + idx,
+                    showSourceMark: false,
+                    stacked: true,
+                  }),
                 ),
+                spacer(secRange.after, `${opts.key}-after`),
                 p.initialized &&
                   opts.visible.length === 0 &&
                   h.p
+                    .key(`${opts.key}-empty`)
                     .class("inbox-empty stacked-empty")
                     .children(
                       p.unreadOnly
@@ -808,6 +900,7 @@ export function renderSidebar<Msg>(
         hasArchived: tgHasArchived,
         badge: tgBadge,
         visible: tgVisible,
+        windowRange: p.tgWindowRange,
         flex: tgFlex,
       }),
       bothExpanded &&
@@ -831,6 +924,7 @@ export function renderSidebar<Msg>(
         hasArchived: rcHasArchived,
         badge: rcBadge,
         visible: rcVisible,
+        windowRange: p.rcWindowRange,
         flex: rcFlex,
       }),
     );

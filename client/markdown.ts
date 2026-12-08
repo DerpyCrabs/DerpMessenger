@@ -346,6 +346,19 @@ function parsePlainBlocks(chunk: string, blocks: Block[]) {
   }
 }
 
+const parsedBlocksCache = new Map<string, Block[]>();
+
+function parseBlocksCached(input: string): Block[] {
+  const hit = parsedBlocksCache.get(input);
+  if (hit) return hit;
+  const blocks = parseBlocks(input);
+  if (parsedBlocksCache.size >= 500) {
+    parsedBlocksCache.delete(parsedBlocksCache.keys().next().value!);
+  }
+  parsedBlocksCache.set(input, blocks);
+  return blocks;
+}
+
 export function renderMarkdown<Msg>(
   h: ViewHelper<Msg>,
   text: string,
@@ -354,7 +367,7 @@ export function renderMarkdown<Msg>(
   renderEmoji?: EmojiRenderer<Msg>,
   blockDepth = 0,
 ): View.Content<Msg, never>[] {
-  const blocks = parseBlocks(text);
+  const blocks = parseBlocksCached(text);
   if (!blocks.length) {
     return [h.p.class(trailing ? "has-inline-meta" : "").children(text, trailing || false)];
   }

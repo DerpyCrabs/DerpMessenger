@@ -806,10 +806,16 @@ export function createWorkspace(
                   isUpdate: isRocketUpdate || undefined,
                 });
               }
+              const hasLivePayload =
+                Array.isArray(event.liveMessages) && event.liveMessages.length > 0;
               publish(
                 "messages",
                 chatId,
-                deletedIds.length ? { deletedMessageIds: deletedIds } : undefined,
+                deletedIds.length
+                  ? { deletedMessageIds: deletedIds }
+                  : hasLivePayload
+                    ? { fromLive: true }
+                    : undefined,
               );
             }
             const eventType = event.type ?? event.kind;

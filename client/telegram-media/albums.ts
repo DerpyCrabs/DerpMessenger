@@ -67,7 +67,11 @@ const ratio = (m: Message) =>
   m.media?.width && m.media.height
     ? Math.max(0.67, Math.min(2, m.media.width / m.media.height))
     : 1;
-export function albumGrid(h: any, album: Message[]) {
+export function albumGrid(
+  h: any,
+  album: Message[],
+  isLoaded?: (url?: string) => boolean,
+) {
   const files = album.every((m) => m.kind === "file");
   return h.div
     .class("message-album" + (files ? " file-album" : ""))
@@ -127,7 +131,10 @@ export function albumGrid(h: any, album: Message[]) {
                 .attr("data-message", m === album[0] ? undefined : m.id)
                 .style({ flexGrow: String(ratio(m)) })
                 .children(
-                  open.attr("aria-label", "Open " + label).children(...content),
+                  open
+                    .attr("aria-label", "Open " + label)
+                    .attr("data-loaded", isLoaded?.(src) ? "true" : undefined)
+                    .children(...content),
                   m !== album[0] &&
                     tool(
                       h,

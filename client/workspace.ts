@@ -416,7 +416,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   const layout = installPaneSizing(root, signal);
   watchHistoryEdges(root, signal);
   const inboxWindow = new RoomWindow(() => draw());
-  signal.addEventListener("abort", () => inboxWindow.close(), { once: true });
+  const tgWindow = new RoomWindow(() => draw());
+  const rcWindow = new RoomWindow(() => draw());
+  signal.addEventListener(
+    "abort",
+    () => {
+      inboxWindow.close();
+      tgWindow.close();
+      rcWindow.close();
+    },
+    { once: true },
+  );
   let roomMenu = "";
   let folderMenu: string | null = null;
   let notifModal:
@@ -657,7 +667,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       pendingThreadAnchor = undefined;
     }
   };
-  const draw = () => {
+  let drawScheduled = false;
+  const flushDraw = () => {
     const composer = host.captureComposerSelection(draftKey());
     const timelineEl = root.querySelector<HTMLElement>(".timeline");
     if (
@@ -727,6 +738,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       menuAnchor,
       measureInbox: (nav) => {
         inboxWindow.measure(nav);
+        tgWindow.measure(root.querySelector<HTMLElement>('.stacked-list[data-stacked-section="tg"]'));
+        rcWindow.measure(root.querySelector<HTMLElement>('.stacked-list[data-stacked-section="rc"]'));
         const revealId = pendingSidebarRevealChatId;
         pendingSidebarRevealChatId = "";
         if (nav && revealId) {
@@ -763,6 +776,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           nav ?? root.querySelector<HTMLElement>(".sidebar .stacked-sections");
         if (flipContainer) playSidebarFlip(flipContainer);
       },
+    });
+  };
+  const draw = () => {
+    if (drawScheduled || signal.aborted) return;
+    drawScheduled = true;
+    queueMicrotask(() => {
+      drawScheduled = false;
+      if (!signal.aborted) flushDraw();
     });
   };
   const activity = new TypingActivity(draw);
@@ -1799,6 +1820,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const restoredScroll = id ? savedScrolls.get(id) : undefined;
     nearEnd = restoredScroll ? restoredScroll.nearEnd : true;
     threadsList = [];
+    loadedThreadsKey = "";
     threadsCursor = null;
     threadsQuery = "";
     threadsFilter = "all";
@@ -2136,7 +2158,71 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (needsResort) sortChatsInPlace(next.chats, next.accounts);
       }
       const prevChatsById = new Map(snapshot.chats.map((chat) => [chat.id, chat]));
-      if (initialized) captureSidebarFlip();
+      const sameLastMsg = (a: Chat["lastMessage"], b: Chat["lastMessage"]) =>
+        a === b ||
+        (Boolean(a) === Boolean(b) &&
+          (!a ||
+            (String(a.id) === String(b!.id) &&
+              Boolean(a.mine) === Boolean(b!.mine) &&
+              a.timestamp === b!.timestamp &&
+              a.delivery === b!.delivery &&
+              a.raw?.unread === b!.raw?.unread)));
+      const sameStrArr = (a?: readonly string[], b?: readonly string[]) =>
+        a === b ||
+        ((a?.length ?? 0) === (b?.length ?? 0) &&
+          (a ?? []).every((v, idx) => v === b?.[idx]));
+      const sameChat = (a: Chat, b: Chat) =>
+        a === b ||
+        (a.id === b.id &&
+          a.accountId === b.accountId &&
+          a.source === b.source &&
+          a.name === b.name &&
+          a.type === b.type &&
+          a.avatar === b.avatar &&
+          a.slug === b.slug &&
+          a.username === b.username &&
+          (a.summary ?? "") === (b.summary ?? "") &&
+          (a.timestamp ?? 0) === (b.timestamp ?? 0) &&
+          (a.unread ?? 0) === (b.unread ?? 0) &&
+          Boolean(a.unreadMark) === Boolean(b.unreadMark) &&
+          (a.unreadMentions ?? 0) === (b.unreadMentions ?? 0) &&
+          (a.userMentions ?? 0) === (b.userMentions ?? 0) &&
+          (a.groupMentions ?? 0) === (b.groupMentions ?? 0) &&
+          (a.unreadReactions ?? 0) === (b.unreadReactions ?? 0) &&
+          sameStrArr(a.unreadThreads, b.unreadThreads) &&
+          Boolean(a.muted) === Boolean(b.muted) &&
+          (a.muteUntil ?? null) === (b.muteUntil ?? null) &&
+          a.notifications === b.notifications &&
+          a.showPreviews === b.showPreviews &&
+          Boolean(a.pinned) === Boolean(b.pinned) &&
+          Boolean(a.archived) === Boolean(b.archived) &&
+          a.readOutboxMaxId === b.readOutboxMaxId &&
+          a.readInboxMaxId === b.readInboxMaxId &&
+          sameLastMsg(a.lastMessage, b.lastMessage));
+      let chatsChanged = snapshot.chats.length !== next.chats.length;
+      for (let i = 0; i < next.chats.length; i++) {
+        const incomingChat = next.chats[i]!;
+        const existingChat = prevChatsById.get(incomingChat.id);
+        if (existingChat && sameChat(existingChat, incomingChat)) {
+          next.chats[i] = existingChat;
+        } else {
+          chatsChanged = true;
+        }
+        if (!chatsChanged && snapshot.chats[i] !== next.chats[i]) {
+          chatsChanged = true;
+        }
+      }
+      const orderChanged =
+        snapshot.chats.length !== next.chats.length ||
+        next.chats.some((c, i) => snapshot.chats[i]?.id !== c.id);
+      const snapshotChanged =
+        !initialized ||
+        chatsChanged ||
+        lostSelection ||
+        JSON.stringify(snapshot.accounts) !== JSON.stringify(next.accounts) ||
+        JSON.stringify(snapshot.folders) !== JSON.stringify(next.folders) ||
+        JSON.stringify(snapshot.settings) !== JSON.stringify(next.settings);
+      if (initialized && orderChanged) captureSidebarFlip();
       snapshot = next;
       for (const nextChat of next.chats) {
         if (nextChat.id === history.id || !history.hasCached(nextChat.id)) continue;
@@ -2145,7 +2231,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           (Boolean(nextChat.lastMessage?.id) &&
             !nextChat.lastMessage?.delivery &&
             nextChat.lastMessage?.id !== prevChat?.lastMessage?.id) ||
-          (nextChat.timestamp ?? 0) > (prevChat?.timestamp ?? 0) ||
+          (!nextChat.lastMessage?.id && (nextChat.timestamp ?? 0) > (prevChat?.timestamp ?? 0)) ||
           (nextChat.unread ?? 0) > (prevChat?.unread ?? 0);
         if (headMoved) {
           history.invalidate(nextChat.id);
@@ -2199,7 +2285,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         thread = "";
         panel = "";
       }
-      draw();
+      if (snapshotChanged) draw();
       if (!signal.aborted && history.id && !topics.active) {
         const activeChat = selected();
         const headId = activeChat?.lastMessage?.id ?? "";
@@ -2396,19 +2482,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     }
   }
+  let loadedThreadsKey = "";
   async function loadThreads(more = false) {
     const id = history.id;
     if (!id) return;
     const cursor = more ? threadsCursor : null;
     if (more && !cursor) return;
     const version = ++threadsRevision;
-    threadsLoading = true;
+    const nextKey = JSON.stringify([id, threadsFilter, threadsQuery.trim()]);
+    const silentRefresh = !more && loadedThreadsKey === nextKey && threadsList.length > 0 && !threadsError;
     threadsError = "";
-    if (!more) {
+    if (!more && !silentRefresh) {
+      loadedThreadsKey = nextKey;
       threadsList = [];
       threadsCursor = null;
+      threadsLoading = true;
+      draw();
+    } else if (more) {
+      threadsLoading = true;
+      draw();
     }
-    draw();
     try {
       const apiType = threadsFilter === "mentions" ? "all" : threadsFilter;
       const query = new URLSearchParams({ count: "50", type: apiType });
@@ -2418,6 +2511,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         chatPath(id, "/threads?" + query),
       );
       if (version !== threadsRevision || id !== history.id) return;
+      loadedThreadsKey = nextKey;
       const incoming = result.messages || [];
       threadsList = more
         ? [...new Map([...threadsList, ...incoming].map((m) => [m.id, m])).values()]
@@ -2425,7 +2519,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       threadsCursor = result.cursor ?? null;
       threadsError = "";
     } catch (e) {
-      if (version === threadsRevision && id === history.id) {
+      if (version === threadsRevision && id === history.id && !silentRefresh) {
         threadsError = e instanceof Error ? e.message : String(e);
         report(e);
       }
@@ -2575,6 +2669,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const threadOnly = isRocketThreadOnly(chat, incoming);
       if (!threadOnly) {
         history.applyDelivered(change.chatId, incoming, matchedRequestId);
+      }
+      if (!isExisting && chat?.source === "Rocket.Chat" && incoming.parent) {
+        history.bumpThreadCount(change.chatId, incoming.parent, incoming.timestamp);
       }
       applyThreadMessage(change.chatId, incoming);
       const viewingThread =
@@ -2754,6 +2851,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         threadRows = threadRows.filter((m) => !deletedSet.has(String(m.id)));
       }
       liveChatUpdates.delete(change.chatId);
+    }
+    if (change.kind === "messages" && change.fromLive && !change.deletedMessageIds?.length) {
+      // Live message payload was already applied via `message-live` — avoid nuking/reloading
+      // the active chat history from the backend (which caused visible reload flicker).
+      if (change.chatId === history.id) {
+        if (topics.active) void topics.select(topics.active);
+        if (panel === "threads") void loadThreads(false);
+        if (!history.hasConfirmedHead) {
+          history.invalidate(change.chatId);
+          scheduleSync(false, change.chatId, change.accountId);
+        }
+      } else if (change.chatId && !history.hasCached(change.chatId)) {
+        history.invalidate(change.chatId);
+      }
+      return;
     }
     if (change.chatId) {
       history.invalidate(change.chatId);
@@ -2939,12 +3051,31 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       : snapshot.chats;
     const availableFolders = railFolders();
     const selectedFolder = availableFolders.find((f) => f.id === folder);
+    const needle = query.trim().toLowerCase();
     const visibleCount = sidebarChats.filter(
       (c) =>
         (!account || c.accountId === account) &&
         (selectedFolder ? contains(selectedFolder, c) : !!c.archived === archive) &&
         (!unreadOnly || isChatUnread(c) || c.id === history.id) &&
-        c.name.toLowerCase().includes(query.trim().toLowerCase()),
+        c.name.toLowerCase().includes(needle),
+    ).length;
+    const tgVisibleCount = sidebarChats.filter(
+      (c) =>
+        c.source === "Telegram" &&
+        Boolean(c.archived) === tgArchive &&
+        (!unreadOnly || isChatUnread(c) || c.id === history.id) &&
+        (!needle ||
+          c.name.toLowerCase().includes(needle) ||
+          (c.summary ?? "").toLowerCase().includes(needle)),
+    ).length;
+    const rcVisibleCount = sidebarChats.filter(
+      (c) =>
+        c.source === "Rocket.Chat" &&
+        Boolean(c.archived) === rcArchive &&
+        (!unreadOnly || isChatUnread(c) || c.id === history.id) &&
+        (!needle ||
+          c.name.toLowerCase().includes(needle) ||
+          (c.summary ?? "").toLowerCase().includes(needle)),
     ).length;
     const senders = Array.from(
       new Map(history.messages.filter((m) => m.senderId).map((m) => [m.senderId!, m.author])),
@@ -2973,6 +3104,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       windowRange: inboxWindow.range(
         visibleCount,
         JSON.stringify([account, folder, archive, query, unreadOnly]),
+      ),
+      tgWindowRange: tgWindow.range(
+        tgVisibleCount,
+        JSON.stringify(["tg", tgArchive, query, unreadOnly]),
+      ),
+      rcWindowRange: rcWindow.range(
+        rcVisibleCount,
+        JSON.stringify(["rc", rcArchive, query, unreadOnly]),
       ),
       topicsEnabled: topics.enabled,
       topicsView: topics.enabled ? topics.view(h, selected()?.name || "Topics") : false,
@@ -3538,9 +3677,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                       topics.active ? "topic-older" : "older",
                       "",
                       "load-earlier",
-                    ),
+                    ).key("load-earlier"),
                   history.error &&
                     h.p
+                      .key("history-error")
                       .class("empty")
                       .attr("role", "alert")
                       .children(
@@ -3552,11 +3692,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                     !history.error &&
                     history.showLoading &&
                     !displayedQueue().length &&
-                    h.p.class("empty").children("Loading messages…"),
+                    h.p.key("history-loading").class("empty").children("Loading messages…"),
                   !history.messages.length &&
                     !history.error && !history.loading &&
                     !displayedQueue().length &&
                     h.p
+                      .key("history-empty")
                       .class("empty")
                       .children(
                         c.type === "Bot"
@@ -7532,11 +7673,28 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       let isDragging = true;
       let isSnapped = true;
       let rafId = 0;
+      let lastZeroKey = `${displayRatio <= 0.001}:${displayRatio >= 0.999}`;
 
-      splitRatio = displayRatio;
-      splitDragging = true;
-      splitSnapped = true;
-      draw();
+      const applyDragFrame = () => {
+        splitRatio = displayRatio;
+        splitDragging = isDragging;
+        splitSnapped = isDragging && isSnapped;
+        const nextZeroKey = `${displayRatio <= 0.001}:${displayRatio >= 0.999}`;
+        const tgSec = container.querySelector<HTMLElement>(".stacked-tg");
+        const rcSec = container.querySelector<HTMLElement>(".stacked-rc");
+        if (tgSec && rcSec) {
+          tgSec.style.flex = `${displayRatio.toFixed(4)} 1 32px`;
+          rcSec.style.flex = `${(1 - displayRatio).toFixed(4)} 1 32px`;
+          splitter.classList.toggle("is-dragging", isDragging);
+          splitter.dataset.snapped = isDragging && isSnapped ? "true" : "false";
+        }
+        if (nextZeroKey !== lastZeroKey || !isDragging) {
+          lastZeroKey = nextZeroKey;
+          draw();
+        }
+      };
+
+      applyDragFrame();
 
       const tick = () => {
         if (signal.aborted) {
@@ -7546,19 +7704,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const diff = targetRatio - displayRatio;
         if (Math.abs(diff) < 0.0005) {
           displayRatio = targetRatio;
-          splitRatio = displayRatio;
-          splitDragging = isDragging;
-          splitSnapped = isDragging && isSnapped;
           if (!isDragging) persistSidebarSplit();
-          draw();
+          applyDragFrame();
           rafId = 0;
           return;
         }
         displayRatio += diff * 0.24;
-        splitRatio = displayRatio;
-        splitDragging = isDragging;
-        splitSnapped = isDragging && isSnapped;
-        draw();
+        applyDragFrame();
         rafId = requestAnimationFrame(tick);
       };
 
@@ -7881,6 +8033,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     (e) => {
       const el = e.target as HTMLElement;
       if (el.matches?.('nav[aria-label="Chat list"]')) inboxWindow.measure(el);
+      else if (el.matches?.('.stacked-list[data-stacked-section="tg"]')) tgWindow.measure(el);
+      else if (el.matches?.('.stacked-list[data-stacked-section="rc"]')) rcWindow.measure(el);
       if (el.matches?.(".timeline")) {
         const isProgrammatic = timelinePin.isProgrammaticScroll(el);
         if (pendingTimelineAnchor && pendingTimelineAnchor.container === el && !isProgrammatic) {
@@ -8028,42 +8182,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
+  let lastObservedComposerEl: HTMLTextAreaElement | null = null;
+  let lastObservedComposerValue = "";
   const observer = new MutationObserver((records) => {
     const composer = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
     if (composer && loadedComposerKey !== draftKey()) {
       composerDraftsReady = false;
       loadDrafts(history.id);
     }
-    if (composer) host.syncComposerSize(composer);
+    if (composer && (composer !== lastObservedComposerEl || composer.value !== lastObservedComposerValue)) {
+      lastObservedComposerEl = composer;
+      lastObservedComposerValue = composer.value;
+      host.syncComposerSize(composer);
+    } else if (!composer) {
+      lastObservedComposerEl = null;
+      lastObservedComposerValue = "";
+    }
     const el = root.querySelector<HTMLElement>(".timeline");
     const threadBody = root.querySelector<HTMLElement>(".thread-body");
-    // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
-    // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
-    root
-      .querySelectorAll<HTMLImageElement>(
-        ".timeline .picture:not([data-loaded='true']) img, .timeline .album-item-trigger:not([data-loaded='true']) img, .thread-body .picture:not([data-loaded='true']) img, .thread-body .album-item-trigger:not([data-loaded='true']) img",
-      )
-      .forEach((img) => {
-        if (img.complete && img.naturalWidth > 0) {
-          const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
-          if (pic) {
-            pic.dataset.loaded = "true";
-            if (pic.classList.contains("picture-pending")) {
-              const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
-              if (box) {
-                pic.style.width = box.width + "px";
-                pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
-              }
-              pic.classList.remove("picture-pending");
-            }
-          }
-          rememberMediaDims(
-            img.getAttribute("src") || img.currentSrc,
-            img.naturalWidth,
-            img.naturalHeight,
-          );
-        }
-      });
     const recordTouches = (container: HTMLElement | null) =>
       Boolean(
         container &&
@@ -8076,16 +8212,47 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               ),
           ),
       );
+    const touchedTimeline = recordTouches(el);
+    const touchedThread = recordTouches(threadBody);
+    const hasAddedElements = records.some((r) => r.addedNodes.length > 0);
+    // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
+    // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
+    if (hasAddedElements && (touchedTimeline || touchedThread)) {
+      root
+        .querySelectorAll<HTMLImageElement>(
+          ".timeline .picture:not([data-loaded='true']) img, .timeline .album-item-trigger:not([data-loaded='true']) img, .thread-body .picture:not([data-loaded='true']) img, .thread-body .album-item-trigger:not([data-loaded='true']) img",
+        )
+        .forEach((img) => {
+          if (img.complete && img.naturalWidth > 0) {
+            const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
+            if (pic) {
+              pic.dataset.loaded = "true";
+              if (pic.classList.contains("picture-pending")) {
+                const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
+                if (box) {
+                  pic.style.width = box.width + "px";
+                  pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
+                }
+                pic.classList.remove("picture-pending");
+              }
+            }
+            rememberMediaDims(
+              img.getAttribute("src") || img.currentSrc,
+              img.naturalWidth,
+              img.naturalHeight,
+            );
+          }
+        });
+    }
     const shouldFlushTimeline = Boolean(
       pendingTimelineAnchor &&
         el &&
-        (recordTouches(el) || el.scrollHeight !== pendingTimelineAnchor.prevScrollHeight),
+        (touchedTimeline || el.scrollHeight !== pendingTimelineAnchor.prevScrollHeight),
     );
     const shouldFlushThread = Boolean(
       pendingThreadAnchor &&
         threadBody &&
-        (recordTouches(threadBody) ||
-          threadBody.scrollHeight !== pendingThreadAnchor.prevScrollHeight),
+        (touchedThread || threadBody.scrollHeight !== pendingThreadAnchor.prevScrollHeight),
     );
     if (shouldFlushTimeline || shouldFlushThread) {
       flushPendingScrollAnchors(el, {
@@ -8093,15 +8260,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         thread: shouldFlushThread,
       });
     }
-    timelinePin.sync(el, {
-      chatId: history.id,
-      anchored: Boolean(history.anchor),
-      nearEnd,
-    });
-    root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => {
-      if (d.isConnected) d.showModal();
-    });
-    markVisibleHistoryRead();
+    if (touchedTimeline || !el) {
+      timelinePin.sync(el, {
+        chatId: history.id,
+        anchored: Boolean(history.anchor),
+        nearEnd,
+      });
+    }
+    if (hasAddedElements) {
+      root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => {
+        if (d.isConnected) d.showModal();
+      });
+    }
+    if (touchedTimeline) {
+      markVisibleHistoryRead();
+    }
   });
   observer.observe(root, {
     subtree: true,

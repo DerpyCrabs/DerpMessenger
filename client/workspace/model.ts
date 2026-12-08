@@ -119,6 +119,7 @@ export const StreamChangePayload = Schema.Struct({
   pendingCount: Schema.optionalKey(Schema.Number),
   message: Schema.optionalKey(Schema.Unknown),
   deletedMessageIds: Schema.optionalKey(Schema.Array(Schema.String)),
+  fromLive: Schema.optionalKey(Schema.Boolean),
   isUpdate: Schema.optionalKey(Schema.Boolean),
   threadRelevant: Schema.optionalKey(Schema.Boolean),
   senderId: Schema.optionalKey(Schema.String),

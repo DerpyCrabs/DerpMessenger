@@ -271,6 +271,7 @@ export interface WorkspaceHostAdapter {
 
 export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapter {
   const measuredDrafts = new WeakMap<HTMLTextAreaElement, string>();
+  let afterRenderRaf = 0;
 
   function resizeComposer(field: HTMLTextAreaElement) {
     measuredDrafts.set(field, field.value);
@@ -366,7 +367,9 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
       return undefined;
     },
     scheduleAfterRender(params) {
-      requestAnimationFrame(() => {
+      if (afterRenderRaf) cancelAnimationFrame(afterRenderRaf);
+      afterRenderRaf = requestAnimationFrame(() => {
+        afterRenderRaf = 0;
         const { composer } = params;
         if (
           composer &&
