@@ -83,8 +83,10 @@ import {
 } from "./workspace/conversation";
 import {
   buildSearchHits,
+  computeSplitIntervals,
   isChatUnread,
   renderSidebar,
+  snapSplitRatio,
   WorkspaceSearchPanel,
 } from "./workspace/sidebar";
 import {
@@ -176,6 +178,41 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     unreadOnly = savedView.unreadOnly;
   const persistViewState = (chatId = history.id) =>
     host.saveViewState({ chatId, account, folder, archive, unreadOnly });
+  const SPLIT_STORAGE_KEY = "derpmessenger:sidebar-split";
+  let splitRatio = 0.5,
+    splitDragging = false,
+    splitSnapped = false,
+    tgCollapsed = false,
+    rcCollapsed = false,
+    tgArchive = false,
+    rcArchive = false;
+  try {
+    const rawSplit = localStorage.getItem(SPLIT_STORAGE_KEY);
+    if (rawSplit) {
+      const parsed = JSON.parse(rawSplit) as {
+        splitRatio?: unknown;
+        tgCollapsed?: unknown;
+        rcCollapsed?: unknown;
+      };
+      if (typeof parsed.splitRatio === "number" && Number.isFinite(parsed.splitRatio)) {
+        splitRatio = Math.max(0, Math.min(1, parsed.splitRatio));
+      }
+      if (typeof parsed.tgCollapsed === "boolean") tgCollapsed = parsed.tgCollapsed;
+      if (typeof parsed.rcCollapsed === "boolean") rcCollapsed = parsed.rcCollapsed;
+    }
+  } catch {
+    // Ignore storage read errors in restricted environments.
+  }
+  const persistSidebarSplit = () => {
+    try {
+      localStorage.setItem(
+        SPLIT_STORAGE_KEY,
+        JSON.stringify({ splitRatio, tgCollapsed, rcCollapsed }),
+      );
+    } catch {
+      // Ignore storage write errors.
+    }
+  };
   let query = "",
     panel: Panel = "",
     login: Login = "",
@@ -407,14 +444,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       el.style.willChange = "";
     }
   };
-  const sidebarViewKey = () => JSON.stringify([account, folder, archive, query, unreadOnly]);
+  const sidebarViewKey = () =>
+    JSON.stringify([account, folder, archive, query, unreadOnly, tgCollapsed, rcCollapsed, tgArchive, rcArchive]);
   function captureSidebarFlip(promotedId?: string) {
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const nav = root.querySelector<HTMLElement>(".sidebar nav");
-    if (!nav) return;
+    const container =
+      root.querySelector<HTMLElement>(".sidebar .stacked-sections") ??
+      root.querySelector<HTMLElement>(".sidebar nav");
+    if (!container) return;
     const positions = new Map<string, number>();
     const visibleOrder: string[] = [];
-    for (const el of nav.querySelectorAll<HTMLElement>('.room[data-action="room"]')) {
+    for (const el of container.querySelectorAll<HTMLElement>('.room[data-action="room"]')) {
       clearElementFlip(el);
       const id = el.dataset.value;
       if (id) {
@@ -425,20 +465,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!positions.size) return;
     pendingRoomFlip = {
       viewKey: sidebarViewKey(),
-      scrollTop: nav.scrollTop,
+      scrollTop: container.scrollTop,
       positions,
       visibleOrder,
       promotedId,
     };
   }
-  function playSidebarFlip(nav: HTMLElement) {
+  function playSidebarFlip(container: HTMLElement) {
     const flip = pendingRoomFlip;
     pendingRoomFlip = null;
     if (!flip || flip.viewKey !== sidebarViewKey()) return;
-    if (Math.abs(nav.scrollTop - flip.scrollTop) > 4) return;
+    if (Math.abs(container.scrollTop - flip.scrollTop) > 4) return;
     const nextOrder: string[] = [];
     const moving: { el: HTMLElement; delta: number }[] = [];
-    for (const el of nav.querySelectorAll<HTMLElement>('.room[data-action="room"]')) {
+    for (const el of container.querySelectorAll<HTMLElement>('.room[data-action="room"]')) {
       clearElementFlip(el);
       const id = el.dataset.value;
       if (!id) continue;
@@ -466,7 +506,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       el.style.transform = `translateY(${delta}px)`;
       el.style.willChange = "transform";
     }
-    void nav.offsetHeight;
+    void container.offsetHeight;
     for (const { el } of moving) {
       el.style.transition = "transform 240ms cubic-bezier(0.22, 1, 0.36, 1)";
       el.style.transform = "";
@@ -707,8 +747,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             });
             if (scrolled) pendingRoomFlip = null;
           }
+        } else if (!nav && revealId) {
+          const row = root.querySelector<HTMLElement>(
+            `.sidebar .stacked-list .room[data-action="room"][data-value="${CSS.escape(revealId)}"]`,
+          );
+          if (row) {
+            row.scrollIntoView({
+              block: "nearest",
+              behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+            });
+            pendingRoomFlip = null;
+          }
         }
-        if (nav) playSidebarFlip(nav);
+        const flipContainer =
+          nav ?? root.querySelector<HTMLElement>(".sidebar .stacked-sections");
+        if (flipContainer) playSidebarFlip(flipContainer);
       },
     });
   };
@@ -2910,6 +2963,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       query,
       initialized,
       pendingPreviews,
+      splitRatio,
+      splitDragging,
+      splitSnapped,
+      tgCollapsed,
+      rcCollapsed,
+      tgArchive,
+      rcArchive,
       windowRange: inboxWindow.range(
         visibleCount,
         JSON.stringify([account, folder, archive, query, unreadOnly]),
@@ -5253,6 +5313,36 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         unreadOnly = !unreadOnly;
         persistViewState();
         break;
+      case "toggle-tg":
+        if (!tgCollapsed && !rcCollapsed && splitRatio <= 0.001) {
+          splitRatio = 0.5;
+        } else {
+          tgCollapsed = !tgCollapsed;
+        }
+        persistSidebarSplit();
+        break;
+      case "toggle-rc":
+        if (!tgCollapsed && !rcCollapsed && splitRatio >= 0.999) {
+          splitRatio = 0.5;
+        } else {
+          rcCollapsed = !rcCollapsed;
+        }
+        persistSidebarSplit();
+        break;
+      case "archive-tg":
+        tgArchive = !tgArchive;
+        if (tgCollapsed) {
+          tgCollapsed = false;
+          persistSidebarSplit();
+        }
+        break;
+      case "archive-rc":
+        rcArchive = !rcArchive;
+        if (rcCollapsed) {
+          rcCollapsed = false;
+          persistSidebarSplit();
+        }
+        break;
       case "account-filter":
         nativeRail.close();
         topics.reset();
@@ -7414,6 +7504,125 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         clearTimeout(hoverPrefetchTimer);
         prefetchChat(room.dataset.value);
       }
+      const splitter = (e.target as Element | null)?.closest<HTMLElement>(
+        '[data-action="resize-split"]',
+      );
+      if (!splitter) return;
+      const container = splitter.closest<HTMLElement>(".stacked-sections");
+      if (!container) return;
+      e.preventDefault();
+      splitter.setPointerCapture(e.pointerId);
+      const rect = container.getBoundingClientRect();
+      const headH = 32;
+      const splitterH = 7;
+      const available = Math.max(1, rect.height - headH * 2 - splitterH);
+      const sampleRoom = container.querySelector<HTMLElement>(".stacked-room");
+      const rowPitch = (sampleRoom?.getBoundingClientRect().height || 50) + 2;
+      const intervals = computeSplitIntervals(available, rowPitch);
+      const step = 1 / intervals;
+      const snapToStep = (r: number) => snapSplitRatio(r, intervals);
+
+      const startRaw = Math.max(
+        0,
+        Math.min(1, (e.clientY - rect.top - headH - splitterH / 2) / available),
+      );
+      let currentDetent = snapToStep(startRaw);
+      let targetRatio = currentDetent;
+      let displayRatio = startRaw;
+      let isDragging = true;
+      let isSnapped = true;
+      let rafId = 0;
+
+      splitRatio = displayRatio;
+      splitDragging = true;
+      splitSnapped = true;
+      draw();
+
+      const tick = () => {
+        if (signal.aborted) {
+          rafId = 0;
+          return;
+        }
+        const diff = targetRatio - displayRatio;
+        if (Math.abs(diff) < 0.0005) {
+          displayRatio = targetRatio;
+          splitRatio = displayRatio;
+          splitDragging = isDragging;
+          splitSnapped = isDragging && isSnapped;
+          if (!isDragging) persistSidebarSplit();
+          draw();
+          rafId = 0;
+          return;
+        }
+        displayRatio += diff * 0.24;
+        splitRatio = displayRatio;
+        splitDragging = isDragging;
+        splitSnapped = isDragging && isSnapped;
+        draw();
+        rafId = requestAnimationFrame(tick);
+      };
+
+      const schedule = () => {
+        if (!rafId) rafId = requestAnimationFrame(tick);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        const raw = (ev.clientY - rect.top - headH - splitterH / 2) / available;
+        const clamped = Math.max(0, Math.min(1, raw));
+
+        if (ev.altKey) {
+          currentDetent = clamped;
+          targetRatio = clamped;
+          isSnapped = false;
+          schedule();
+          return;
+        }
+
+        const delta = clamped - currentDetent;
+        const switchThreshold = step * 0.58;
+
+        if (Math.abs(delta) >= switchThreshold) {
+          currentDetent = snapToStep(clamped);
+          targetRatio = currentDetent;
+          isSnapped = true;
+        } else {
+          const progress = delta / switchThreshold;
+          const maxElastic = Math.min(step * 0.14, 10 / available);
+          const elastic = Math.sign(delta) * Math.pow(Math.abs(progress), 1.5) * maxElastic;
+          targetRatio = Math.max(0, Math.min(1, currentDetent + elastic));
+          isSnapped = true;
+        }
+        schedule();
+      };
+
+      const onUp = () => {
+        isDragging = false;
+        isSnapped = false;
+        targetRatio = currentDetent;
+        schedule();
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+      };
+
+      window.addEventListener("pointermove", onMove, { signal });
+      window.addEventListener("pointerup", onUp, { signal });
+      window.addEventListener("pointercancel", onUp, { signal });
+    },
+    { signal },
+  );
+  root.addEventListener(
+    "dblclick",
+    (e) => {
+      const splitter = (e.target as Element | null)?.closest<HTMLElement>(
+        '[data-action="resize-split"]',
+      );
+      if (!splitter) return;
+      splitRatio = 0.5;
+      splitDragging = false;
+      splitSnapped = false;
+      persistSidebarSplit();
+      draw();
     },
     { signal },
   );

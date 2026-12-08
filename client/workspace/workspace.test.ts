@@ -13,7 +13,14 @@ import { WorkspaceEventSource, workspaceEventsSubscription } from "./events";
 import { ConfirmDialog, ConnectionBanner, NoticeBanner, PinnedBar } from "./components";
 import { CreateRoomDialog, ForwardDialog, ReactionPickerDialog, RoomContextMenu } from "./modals";
 import { ConversationHeader, renderComposer, renderTimeline } from "./conversation";
-import { buildHighlightedSnippet, chatImportantUnreadCount, renderSidebar, WorkspaceSearchPanel } from "./sidebar";
+import {
+  buildHighlightedSnippet,
+  chatImportantUnreadCount,
+  computeSplitIntervals,
+  renderSidebar,
+  snapSplitRatio,
+  WorkspaceSearchPanel,
+} from "./sidebar";
 import { ChatNotificationsCard, chatShareLink, renderInspectorPanel, SettingsDialog } from "./inspector";
 import { SendLifecycle } from "./send-lifecycle";
 import { isRocketThreadOnly, reconcileChatWithTimelineHead } from "../messages";
@@ -4488,5 +4495,134 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     const source = [p1, g1, v1, p2];
     expect(galleryItems(g1, source).map((m) => m.id)).toEqual(["10", "11", "13"]);
     expect(galleryItems(p2, source).map((m) => m.id)).toEqual(["10", "11", "13"]);
+  });
+
+  it("renders stacked Telegram-over-Rocket.Chat sidebar with splitter, topbar Settings, zero-height collapse, and no bottom footer", async () => {
+    const chats: Chat[] = [
+      {
+        id: "tg:1",
+        accountId: "tg",
+        source: "Telegram",
+        name: "Mission notebook",
+        type: "Group",
+        summary: "Latest note",
+        unread: 3,
+        muted: false,
+        archived: false,
+      },
+      {
+        id: "tg:arch",
+        accountId: "tg",
+        source: "Telegram",
+        name: "Old Telegram",
+        type: "Direct message",
+        summary: "Archived",
+        unread: 0,
+        muted: false,
+        archived: true,
+      },
+      {
+        id: "rc:1",
+        accountId: "rc",
+        source: "Rocket.Chat",
+        name: "product-team",
+        type: "Channel",
+        summary: "Standup",
+        unread: 5,
+        unreadMentions: 1,
+        muted: false,
+        archived: false,
+      },
+    ];
+
+    const renderStacked = (opts?: { splitRatio?: number; tgArchive?: boolean }) => {
+      const Host = Html.component({
+        name: "StackedSidebarHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Schema.Never,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          renderSidebar(h, {
+            chats,
+            accounts: [
+              { id: "tg", source: "Telegram", name: "Personal TG" },
+              { id: "rc", source: "Rocket.Chat", name: "Work RC" },
+            ],
+            availableFolders: [],
+            activeChatId: "tg:1",
+            accountFilter: "",
+            folderFilter: "",
+            archiveView: false,
+            query: "",
+            initialized: true,
+            pendingPreviews: new Map(),
+            windowRange: { start: 0, end: 20, before: 0, after: 0 },
+            topicsEnabled: false,
+            topicsView: false,
+            searchOpen: false,
+            searchPanelView: false,
+            splitRatio: opts?.splitRatio ?? 0.5,
+            tgArchive: opts?.tgArchive ?? false,
+          }),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        return {
+          sections: root
+            .all(Locator.tag("section"))
+            .filter((n) => n.attrs?.class?.includes("stacked-section"))
+            .map((n) => n.attrs?.class ?? ""),
+          splitters: root.all(Locator.attr("data-action", "resize-split")).length,
+          settingsBtns: root.all(Locator.attr("data-action", "panel")).length,
+          footers: root.all(Locator.tag("footer")).length,
+          sourceMarks: root
+            .all(Locator.tag("span"))
+            .filter((n) => n.attrs?.class?.includes("source-mark")).length,
+          archiveTgBtns: root.all(Locator.attr("data-action", "archive-tg")).length,
+          archiveRcBtns: root.all(Locator.attr("data-action", "archive-rc")).length,
+          rooms: root
+            .all(Locator.attr("data-action", "room"))
+            .map((n) => n.attrs?.["data-value"] ?? ""),
+        };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const normal = await renderStacked({ splitRatio: 0.5 });
+    expect(normal.sections.length).toBe(2);
+    expect(normal.sections[0]).toContain("stacked-tg");
+    expect(normal.sections[1]).toContain("stacked-rc");
+    expect(normal.splitters).toBe(1);
+    expect(normal.settingsBtns).toBe(1);
+    expect(normal.footers).toBe(0);
+    expect(normal.sourceMarks).toBe(0);
+    expect(normal.archiveTgBtns).toBe(1);
+    expect(normal.archiveRcBtns).toBe(0);
+    expect(normal.rooms).toEqual(["tg:1", "rc:1"]);
+
+    const tgZero = await renderStacked({ splitRatio: 0 });
+    expect(tgZero.sections[0]).toContain("is-zero");
+    expect(tgZero.sections[1]).not.toContain("is-zero");
+    expect(tgZero.rooms).toEqual(["rc:1"]);
+
+    const tgArchived = await renderStacked({ splitRatio: 0.5, tgArchive: true });
+    expect(tgArchived.rooms).toEqual(["tg:arch", "rc:1"]);
+
+    // Splitter intervals are always even (so 50/50 is reachable at EVERY window height)
+    // and scale with dialog row height (~1 row per step on short windows, 10% max resolution).
+    for (const h of [100, 180, 240, 320, 400, 480, 560, 640, 800, 1200]) {
+      const intervals = computeSplitIntervals(h, 52);
+      expect(intervals % 2).toBe(0);
+      expect(snapSplitRatio(0.5, intervals)).toBe(0.5);
+      expect(snapSplitRatio(0, intervals)).toBe(0);
+      expect(snapSplitRatio(1, intervals)).toBe(1);
+    }
+    expect(computeSplitIntervals(560, 52)).toBe(10); // ~56px (~1 dialog) per detent
+    expect(computeSplitIntervals(400, 52)).toBe(8);  // 50px (~1 dialog) per detent
+    expect(computeSplitIntervals(300, 52)).toBe(6);  // 50px (~1 dialog) per detent
+    expect(computeSplitIntervals(200, 52)).toBe(4);  // 50px (~1 dialog) per detent
   });
 });

@@ -1323,13 +1323,12 @@
   }
 }
 .live-app .room.current {
-  margin-right: -6px;
-  width: calc(100% + 6px);
-  padding-right: 15px;
-  border-radius: 10px 0 0 10px;
+  margin-right: 0;
+  width: 100%;
+  padding-right: 9px;
+  border-radius: 10px;
   background: color-mix(in srgb, var(--pref-focus) 14%, var(--pref-raised));
   border-color: color-mix(in srgb, var(--pref-focus) 38%, transparent);
-  border-right-color: transparent;
 }
 .live-app .room.current .room-label strong {
   font-weight: 700;
@@ -1340,7 +1339,6 @@
 .live-app[data-theme="light"] .room.current {
   background: color-mix(in srgb, var(--pref-focus) 11%, var(--pref-raised));
   border-color: color-mix(in srgb, var(--pref-focus) 34%, transparent);
-  border-right-color: transparent;
 }
 @media (max-width: 640px) {
   .live-app .room.current {
@@ -4045,6 +4043,1094 @@
   }
 }
 
+/* ==========================================================================
+   Stacked Dual-Source Sidebar (Telegram top / Rocket.Chat bottom)
+   ========================================================================== */
+
+.live-app .sidebar .list-controls .inbox-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.live-app .sidebar .list-controls .inbox-search input {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  background: var(--pref-raised);
+  border: 1px solid transparent;
+  box-sizing: border-box;
+}
+
+.live-app .sidebar .list-controls .unread-filter-btn,
+.live-app .sidebar .list-controls .sidebar-settings-btn {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  background: var(--pref-raised);
+  border: 1px solid transparent;
+  color: var(--pref-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  transition:
+    background-color 120ms var(--ease-ui),
+    color 120ms var(--ease-ui),
+    border-color 120ms var(--ease-ui);
+}
+
+.live-app .sidebar .list-controls .sidebar-settings-btn {
+  width: 32px;
+  min-width: 32px;
+  padding: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .live-app .sidebar .list-controls .unread-filter-btn:hover,
+  .live-app .sidebar .list-controls .sidebar-settings-btn:hover {
+    background: var(--pref-hover);
+    color: var(--pref-text);
+  }
+}
+
+.live-app .sidebar .list-controls .unread-filter-btn.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--pref-focus) 45%, transparent);
+  color: var(--pref-focus);
+}
+
+.live-app .stacked-sections {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.live-app .stacked-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 32px;
+  overflow: hidden;
+}
+
+.live-app .stacked-section.is-collapsed,
+.live-app .stacked-section.is-zero {
+  flex: 0 0 32px !important;
+}
+
+.live-app .stacked-section.is-zero .stacked-section-head {
+  border-bottom: 0;
+}
+
+.live-app .stacked-section-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  background: color-mix(in srgb, var(--pref-bg) 72%, var(--pref-panel));
+  border-bottom: 1px solid var(--hairline);
+}
+
+.live-app .stacked-section-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pref-muted);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.live-app .stacked-section-toggle:hover {
+  background: color-mix(in srgb, var(--pref-text) 6%, transparent);
+  color: var(--pref-text);
+}
+
+.live-app .stacked-brand-icon {
+  width: 15px;
+  height: 15px;
+  border-radius: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  background: transparent !important;
+}
+
+.live-app .stacked-brand-icon .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.live-app .stacked-brand-icon.telegram {
+  color: var(--derp-accent);
+}
+
+.live-app .stacked-brand-icon.rocket {
+  color: var(--rc-accent);
+}
+
+.live-app .stacked-section-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--pref-muted);
+}
+
+.live-app .stacked-section-toggle:hover .stacked-section-title {
+  color: var(--pref-text);
+}
+
+.live-app .stacked-section-badge {
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--pref-text) 10%, transparent);
+  color: var(--pref-muted);
+}
+
+.live-app .stacked-section-badge.telegram.is-important {
+  background: color-mix(in srgb, var(--derp-accent) 22%, transparent);
+  color: var(--derp-accent);
+}
+
+.live-app .stacked-section-badge.rocket.is-important {
+  background: color-mix(in srgb, var(--rc-accent) 22%, transparent);
+  color: var(--rc-accent);
+}
+
+.live-app .stacked-chevron {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--derp-subtle);
+  transition: transform 140ms var(--ease-ui), color 120ms ease;
+}
+
+.live-app .stacked-chevron.is-expanded {
+  transform: rotate(90deg);
+}
+
+.live-app .stacked-section-toggle:hover .stacked-chevron {
+  color: var(--pref-text);
+}
+
+.live-app .stacked-chevron .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.live-app .stacked-archive-btn {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--derp-subtle);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.live-app .stacked-archive-btn:hover {
+  background: color-mix(in srgb, var(--pref-text) 7%, transparent);
+  color: var(--pref-text);
+}
+
+.live-app .stacked-archive-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--pref-focus);
+}
+
+.live-app .stacked-archive-btn .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.live-app .stacked-list {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 6px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.live-app .stacked-archive-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--derp-subtle);
+}
+
+.live-app .stacked-archive-banner .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.live-app .sidebar .stacked-room {
+  min-height: 50px;
+  height: auto;
+  padding: 6px 9px;
+  border-radius: 10px;
+  gap: 10px;
+  width: 100%;
+  margin: 0;
+  box-sizing: border-box;
+}
+
+.live-app .sidebar .stacked-room.current {
+  margin-right: 0;
+  width: 100%;
+  padding-right: 9px;
+  border-radius: 10px;
+  border-right-color: color-mix(in srgb, var(--pref-focus) 38%, transparent);
+}
+
+.live-app .sidebar .stacked-room .room-identity {
+  width: 36px;
+  height: 36px;
+  font-size: 12.5px;
+}
+
+.live-app[data-density="compact"] .sidebar .stacked-room .room-identity {
+  width: 30px;
+  height: 30px;
+  font-size: 11px;
+}
+
+.live-app .sidebar .stacked-room .room-head {
+  align-items: center;
+  gap: 6px;
+}
+
+.live-app .sidebar .stacked-room .room-badges {
+  align-items: center;
+  gap: 4px;
+}
+
+.live-app .sidebar .room .attention-thread,
+.live-app .room-attention > .attention-thread {
+  width: auto;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  gap: 3px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.live-app .stacked-splitter {
+  flex: 0 0 7px;
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  user-select: none;
+  touch-action: none;
+  background: var(--canvas-chat);
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.live-app .stacked-splitter-pill {
+  position: relative;
+  z-index: 1;
+  width: 30px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pref-text) 18%, transparent);
+  transition: background 120ms ease, width 120ms ease;
+}
+
+.live-app .stacked-splitter:hover .stacked-splitter-pill,
+.live-app .stacked-splitter.is-dragging .stacked-splitter-pill {
+  width: 48px;
+  background: color-mix(in srgb, var(--pref-text) 45%, transparent);
+}
+
+.live-app .stacked-splitter.is-dragging[data-snapped="true"] .stacked-splitter-pill {
+  width: 56px;
+  background: var(--pref-focus);
+}
+
+.live-app .stacked-empty {
+  margin: 14px 8px;
+  font-size: 12.5px;
+  text-align: center;
+}
+
+@media (min-width: 941px) {
+  .live-app .avatar-list .stacked-section-title,
+  .live-app .avatar-list .stacked-chevron,
+  .live-app .avatar-list .stacked-archive-btn {
+    display: none;
+  }
+  .live-app .avatar-list .stacked-section-head {
+    padding: 0 4px;
+    justify-content: center;
+  }
+  .live-app .avatar-list .stacked-section-toggle {
+    justify-content: center;
+    padding: 0;
+  }
+}
+
+/* ==========================================================================
+   Unified Concentric Message Spacing System (R_outer = 16px)
+   --------------------------------------------------------------------------
+   - Bubble radius:          16px (preserving native grouped 16 / 6 / 5px corners)
+   - Media inset + radius:   4px + 12px = 16px (exact concentric)
+   - Control/card inset + r: 8px + 8px  = 16px (exact concentric: left/right/bottom = 8px)
+   - Text horizontal inset:  10px everywhere (8px body + 2px text, or 4px media + 6px caption)
+   - Vertical block gap:     6px everywhere
+   - Status ticks:           exact (right: 6px, bottom: 6px) corner inset everywhere
+   ========================================================================== */
+
+.live-app {
+  --b-r: 16px;
+  --b-pad: 8px;
+  --b-text-inset: 2px;
+  --b-media-pad: 4px;
+  --b-gap: 6px;
+}
+
+.live-app :is(.timeline, .thread-body) .message > .body {
+  padding: var(--b-pad);
+}
+
+.live-app :is(.timeline, .thread-body) .message.incoming.group-start > .body > header,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > p,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h1,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h2,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h3,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > ul,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > ol,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > small:only-child,
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .forwarded-label {
+  padding-inline: var(--b-text-inset);
+}
+
+.live-app :is(.timeline, .thread-body) .message.incoming.group-start > .body > header {
+  margin-bottom: 4px;
+}
+
+.live-app :is(.timeline, .thread-body) .message:not(.media-message) .forwarded-label {
+  margin: 0 0 4px;
+}
+
+.live-app :is(.timeline, .thread-body) .message > .body > .actions.bubble-bottom-row {
+  margin: var(--b-gap) 0 0;
+  padding: 0;
+  gap: 5px;
+  align-items: center;
+}
+
+/* Status ticks: EXACT same (right: 6px, bottom: 6px) corner inset across EVERY bubble type */
+.live-app :is(.timeline, .thread-body) .message .bubble-meta,
+.live-app :is(.timeline, .thread-body) .message .poll-foot .bubble-meta,
+.live-app :is(.timeline, .thread-body) .message .rocket-videoconf-meta {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-end;
+  gap: 3px;
+  line-height: 1;
+  margin: 0 -2px -2px auto;
+}
+
+.live-app :is(.timeline, .thread-body) .message .rocket-videoconf-meta .bubble-meta {
+  margin: 0;
+  align-self: center;
+}
+
+.live-app :is(.timeline, .thread-body) .message > .body > .actions.bubble-bottom-row:has(> .bubble-meta:only-child) {
+  margin: 3px 0 0;
+  min-height: 12px;
+  justify-content: flex-end;
+}
+
+.live-app :is(.timeline, .thread-body) .message .inline-meta {
+  margin: 9px -4px -2px 8px;
+  line-height: 1;
+}
+
+.live-app :is(.timeline, .thread-body) .message .body .md-trailing-meta .inline-meta {
+  float: none;
+  margin: 0 -2px -2px auto;
+}
+
+/* Failed delivery bubble — warm error surface + separated footer bar */
+.live-app :is(.timeline, .thread-body) .message:has(.delivery-error) > .body {
+  background: color-mix(in srgb, var(--derp-error) 9%, var(--pref-panel));
+  border-color: color-mix(in srgb, var(--derp-error) 30%, transparent);
+}
+
+.live-app :is(.timeline, .thread-body) .message:has(.delivery-error) > .body > .actions.bubble-bottom-row {
+  margin-top: var(--b-gap);
+  padding-top: var(--b-gap);
+  border-top: 1px solid color-mix(in srgb, var(--derp-error) 20%, transparent);
+  gap: 5px;
+}
+
+.live-app :is(.timeline, .thread-body) .message .delivery-error {
+  margin-right: auto;
+  padding-left: var(--b-text-inset);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--derp-error);
+}
+
+.live-app :is(.timeline, .thread-body) .message button[data-action="retry-queued"] {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--derp-error) 20%, transparent);
+  border: 1px solid color-mix(in srgb, var(--derp-error) 38%, transparent);
+  color: var(--pref-text);
+}
+
+.live-app :is(.timeline, .thread-body) .message button[data-action="retry-queued"]:hover {
+  background: color-mix(in srgb, var(--derp-error) 30%, transparent);
+}
+
+.live-app :is(.timeline, .thread-body) .message button[data-action="cancel-queued"] {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--pref-text) 7%, transparent);
+  border: 1px solid var(--hairline-subtle);
+  color: var(--pref-muted);
+}
+
+.live-app :is(.timeline, .thread-body) .message button[data-action="cancel-queued"]:hover {
+  background: color-mix(in srgb, var(--pref-text) 12%, transparent);
+  color: var(--pref-text);
+}
+
+/* Inline Telegram spoiler — true inline-block in Blink so trailing punctuation never wraps */
+.live-app details.inline-spoiler {
+  display: inline-block;
+  vertical-align: baseline;
+}
+
+.live-app details.inline-spoiler > summary {
+  display: inline-flex;
+  align-items: center;
+  list-style: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--pref-text) 14%, transparent);
+  color: var(--pref-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+}
+
+.live-app details.inline-spoiler > summary::-webkit-details-marker {
+  display: none;
+}
+
+/* Telegram reply quote — 8px inset, 8px concentric radius, dark recessed high contrast */
+.live-app :is(.timeline, .thread-body) .message > .body .reply-quote,
+.live-app :is(.timeline, .thread-body) .message.outgoing > .body .reply-quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 var(--b-gap);
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: rgb(0 0 0 / 0.2);
+}
+
+.live-app[data-theme="light"] :is(.timeline, .thread-body) .message > .body .reply-quote,
+.live-app[data-theme="light"] :is(.timeline, .thread-body) .message.outgoing > .body .reply-quote {
+  background: rgb(15 23 42 / 0.055);
+}
+
+.live-app :is(.timeline, .thread-body) .message > .body .reply-quote .quote-bar {
+  display: block;
+  width: 2px;
+  align-self: stretch;
+  min-height: 26px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--pref-focus) 80%, transparent);
+  flex: 0 0 auto;
+}
+
+.live-app :is(.timeline, .thread-body) .message > .body .reply-quote .quote-thumb {
+  width: 32px;
+  height: 32px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: 0 0 auto;
+}
+
+/* Telegram Link Preview — 8px inset, 8px concentric radius, high contrast, NO left border */
+.live-app .timeline .body:has(.link-preview) {
+  max-width: min(100%, 420px);
+}
+
+.live-app .link-preview {
+  display: grid;
+  width: 100%;
+  max-width: 100%;
+  margin-top: var(--b-gap);
+  padding: 0;
+  border: 1px solid rgb(255 255 255 / 0.06);
+  border-radius: 8px;
+  background: rgb(0 0 0 / 0.22);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.live-app .message.outgoing .link-preview {
+  background: rgb(0 0 0 / 0.24);
+  border-color: rgb(255 255 255 / 0.07);
+}
+
+.live-app[data-theme="light"] .link-preview,
+.live-app[data-theme="light"] .message.outgoing .link-preview {
+  background: rgb(15 23 42 / 0.05);
+  border-color: rgb(15 23 42 / 0.08);
+}
+
+.live-app .link-preview-copy {
+  padding: 8px 10px;
+  gap: 2px;
+  contain: none;
+}
+
+.live-app .link-preview small {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--pref-focus);
+  line-height: 1.2;
+}
+
+.live-app .link-preview strong {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.28;
+  color: var(--pref-text);
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.live-app .link-preview-copy > span {
+  font-size: 12px;
+  line-height: 1.32;
+  color: var(--pref-muted);
+  -webkit-line-clamp: 2;
+}
+
+.live-app .link-preview.link-preview-large {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.live-app .link-preview.link-preview-large .link-preview-copy {
+  order: 1;
+  padding: 8px 8px 6px;
+}
+
+.live-app .link-preview.link-preview-large .link-preview-photo {
+  order: 2;
+  width: calc(100% - 16px);
+  height: auto;
+  margin: 0 8px 8px;
+  aspect-ratio: 1200 / 630;
+  max-height: 196px;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.live-app .link-preview:not(.link-preview-large):has(.link-preview-photo) {
+  grid-template-columns: minmax(0, 1fr) 56px;
+  grid-template-rows: auto;
+  align-items: center;
+  padding: 8px;
+  gap: 10px;
+}
+
+.live-app .link-preview:not(.link-preview-large):has(.link-preview-photo) .link-preview-copy {
+  padding: 0 0 0 2px;
+}
+
+.live-app .link-preview:not(.link-preview-large) .link-preview-photo {
+  width: 56px;
+  height: 56px;
+  justify-self: end;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+/* Media Bubbles — exact concentric 4px inset + 12px corners, flush reply quote, tight width */
+.live-app .timeline .message.media-message > .body,
+.live-app .timeline .message.outgoing.media-message > .body {
+  padding: var(--b-media-pad);
+  width: min-content;
+  min-width: 236px;
+  max-width: min(100%, 408px);
+}
+
+.live-app .thread-body .message.media-message > .body,
+.live-app .thread-body .message.outgoing.media-message > .body {
+  padding: var(--b-media-pad);
+  width: min-content;
+}
+
+.live-app .timeline .message.media-message > .body:has(.message-album),
+.live-app .timeline .message.outgoing.media-message > .body:has(.message-album) {
+  width: min(100%, 400px);
+}
+
+.live-app :is(.timeline, .thread-body) .message.incoming.group-start.media-message > .body > header {
+  padding: 4px 6px 4px;
+  margin-bottom: 0;
+}
+
+.live-app :is(.timeline, .thread-body) .message.media-message > .body > .reply-quote {
+  width: 100%;
+  margin: 0 0 4px;
+  border-radius: 12px 12px 6px 6px;
+}
+
+.live-app :is(.timeline, .thread-body) .message.media-message .picture,
+.live-app :is(.timeline, .thread-body) .message.media-message .message-album {
+  border-radius: 12px;
+  overflow: hidden;
+  margin-inline: auto;
+}
+
+.live-app :is(.timeline, .thread-body) .message.incoming.group-start.media-message .picture,
+.live-app :is(.timeline, .thread-body) .message.incoming.group-start.media-message .message-album,
+.live-app :is(.timeline, .thread-body) .message.media-message:has(> .body > .reply-quote) .picture,
+.live-app :is(.timeline, .thread-body) .message.media-message:has(> .body > .reply-quote) .message-album {
+  border-top-left-radius: 6px;
+  border-top-right-radius: 6px;
+}
+
+.live-app :is(.timeline, .thread-body) .message.incoming.group-end.media-message.media-only .picture,
+.live-app :is(.timeline, .thread-body) .message.incoming.group-end.media-message.media-only .message-album {
+  border-bottom-left-radius: 4px;
+}
+
+.live-app :is(.timeline, .thread-body) .message.outgoing.group-end.media-message.media-only .picture,
+.live-app :is(.timeline, .thread-body) .message.outgoing.group-end.media-message.media-only .message-album {
+  border-bottom-right-radius: 4px;
+}
+
+.live-app .message.media-message .bubble-caption {
+  padding: var(--b-gap) 6px 4px;
+}
+
+.live-app .message.media-message:has(> .body > .actions.bubble-bottom-row) .bubble-caption {
+  padding-bottom: 0;
+}
+
+.live-app .message.media-message > .body > .actions.bubble-bottom-row {
+  margin: var(--b-gap) 0 0;
+  padding: 0 4px 4px;
+}
+
+/* Transparent Sticker — borderless native floating presentation */
+.live-app :is(.timeline, .thread-body) .message:has(.sticker-picture) > .body {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  padding: 2px 0;
+}
+
+.live-app :is(.timeline, .thread-body) .message:has(.sticker-picture) .sticker-picture {
+  background: transparent;
+  border-radius: 0;
+}
+
+.live-app :is(.timeline, .thread-body) .message:has(.sticker-picture) .bubble-bottom-row {
+  justify-content: flex-end;
+  margin-top: 2px;
+  padding: 0;
+}
+
+.live-app :is(.timeline, .thread-body) .message:has(.sticker-picture) .bubble-meta {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgb(15 20 30 / 0.68);
+}
+
+.live-app[data-theme="light"] :is(.timeline, .thread-body) .message:has(.sticker-picture) .bubble-meta {
+  background: rgb(15 23 42 / 0.14);
+}
+
+/* Voice Player — centered cleanly, tight width */
+.live-app .voice-player {
+  display: grid;
+  grid-template-columns: 36px 182px;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px;
+  width: fit-content;
+}
+
+.live-app .voice-play {
+  width: 36px;
+  height: 36px;
+  transform: none !important;
+  align-self: center;
+  margin: 0;
+}
+
+.live-app .voice-seek {
+  width: 100%;
+}
+
+/* File Card — compact, borderless inside bubble, exact 8px concentric badge */
+.live-app .message .body .file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: fit-content;
+  min-width: 220px;
+  max-width: 340px;
+  padding: 0 2px 0 0;
+  margin: 0;
+  border-radius: 8px;
+  background: transparent;
+  border: 0;
+}
+
+.live-app .message .body .file-icon-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+}
+
+.live-app .message .body .file .file-dl-icon {
+  align-self: center;
+  margin: 0 2px 0 auto;
+}
+
+/* Contact Card — centered 36px avatar, compact width */
+.live-app .message .body .contact-block {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 210px;
+  padding: 0;
+}
+
+.live-app .message .body .contact-block .avatar {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 auto;
+}
+
+/* Polls — exact 8px concentric inset & radius, 6px uniform gap */
+.live-app .message .body .live-poll {
+  min-width: 264px;
+  max-width: 360px;
+  gap: var(--b-gap);
+  padding: 0;
+}
+
+.live-app .message .body .live-poll > strong {
+  padding-inline: var(--b-text-inset);
+}
+
+.live-app .message .body .live-poll .poll-choice {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline-subtle);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--pref-focus) 14%, transparent) var(--vote, 0%),
+    color-mix(in srgb, var(--pref-text) 3.5%, transparent) var(--vote, 0%)
+  );
+}
+
+.live-app .message .body .live-poll .poll-choice.chosen {
+  border-color: color-mix(in srgb, var(--pref-focus) 46%, transparent);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--pref-focus) 20%, transparent) var(--vote, 0%),
+    color-mix(in srgb, var(--pref-text) 4%, transparent) var(--vote, 0%)
+  );
+}
+
+.live-app .message .body .live-poll .poll-choice input {
+  margin: 0;
+}
+
+.live-app .message .body .poll-foot {
+  margin: 0;
+  padding: 0;
+  gap: 8px;
+  align-items: center;
+}
+
+.live-app .message .body .poll-foot .poll-submit {
+  border-radius: 8px;
+}
+
+/* Story Card — fill exact 244px width (zero dead right column beside portrait) */
+.live-app .message .body .story-card {
+  width: 244px;
+  max-width: 100%;
+  gap: var(--b-gap);
+  padding: 0;
+}
+
+.live-app .message .body .story-media {
+  width: 100% !important;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.live-app .message .body .story-caption {
+  padding-inline: var(--b-text-inset);
+}
+
+/* Rocket.Chat Quote Cards — 8px concentric radius, dark recessed high contrast, NO left bar */
+.live-app .message .body blockquote.rc-quote-card {
+  margin: var(--b-gap) 0 0;
+  padding: 8px 10px;
+  min-width: 224px;
+  border: 1px solid rgb(255 255 255 / 0.06);
+  border-radius: 8px;
+  background: rgb(0 0 0 / 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--b-gap);
+}
+
+.live-app[data-theme="light"] .message .body blockquote.rc-quote-card {
+  background: rgb(15 23 42 / 0.05);
+  border-color: rgb(15 23 42 / 0.08);
+}
+
+.live-app .message .body .real-message-content > blockquote.rc-quote-card:first-child {
+  margin-top: 0;
+}
+
+.live-app .message .body blockquote.rc-quote-card + p {
+  margin-top: var(--b-gap);
+}
+
+.live-app .message .body .rc-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.live-app .message .body .rc-quote-link,
+.live-app .message .body .rc-quote-time {
+  margin-left: auto;
+}
+
+/* Nested attachment inside a quote drops the redundant outer box & 2nd accent bar */
+.live-app .message .body blockquote.rc-quote-card blockquote.rc-attachment-card {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-left: 0;
+  border-radius: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.live-app .message .body blockquote.rc-quote-card .rc-attachment-title {
+  margin: 0;
+}
+
+.live-app .message .body blockquote.rc-quote-card .rc-attachment-picture {
+  margin: 0;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.live-app .message .body blockquote.rc-quote-card blockquote.rc-attachment-card > a:not(.rc-attachment-title):not(.file) {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pref-focus) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pref-focus) 25%, transparent);
+  color: var(--derp-accent-text);
+  font-size: 12px;
+  font-weight: 550;
+  text-decoration: none;
+}
+
+/* Jitsi VideoConf — borderless inner layout, exact 8px concentric buttons & 6px gap */
+.live-app .message .body .rocket-videoconf-card {
+  min-width: 264px;
+  max-width: 344px;
+  padding: 0;
+  margin: 0;
+  gap: var(--b-gap);
+  border: 0;
+  background: transparent;
+}
+
+.live-app .message .body .rocket-videoconf-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+}
+
+.live-app .message .body .rocket-videoconf-title-row {
+  justify-content: space-between;
+}
+
+.live-app .message .body .rocket-videoconf-join,
+.live-app .message .body .rocket-videoconf-link {
+  border-radius: 8px;
+}
+
+/* Markdown blocks — calm neutral blockquote, uniform 6px vertical rhythm & 8px radius */
+.live-app .real-message-content > blockquote:not(.rc-quote-card):not(.rc-attachment-card) {
+  margin: var(--b-gap) 0;
+  padding: 6px 10px;
+  border: 0;
+  border-left: 2px solid color-mix(in srgb, var(--pref-text) 28%, transparent);
+  border-radius: 2px 8px 8px 2px;
+  background: rgb(0 0 0 / 0.16);
+}
+
+.live-app[data-theme="light"] .real-message-content > blockquote:not(.rc-quote-card):not(.rc-attachment-card) {
+  background: rgb(15 23 42 / 0.045);
+}
+
+.live-app .real-message-content .md-table-wrap,
+.live-app .real-message-content .md-code-block {
+  margin: var(--b-gap) 0;
+  border-radius: 8px;
+}
+
+.live-app .real-message-content .md-task-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.live-app .real-message-content .md-task-box {
+  margin: 0;
+}
+
+.live-app .real-message-content pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Removed Message — uniform 8px bubble pad, calm muted italic */
+.live-app .message:has(.real-message-content > small:only-child) > .body {
+  background: color-mix(in srgb, var(--pref-panel) 55%, transparent);
+  border: 1px dashed var(--hairline-subtle);
+  padding: var(--b-pad);
+}
+
+.live-app .real-message-content > small:only-child {
+  font-style: italic;
+  color: var(--derp-subtle);
+}
+
+/* Inline Bot Keyboard — full-width balanced compact grid, exact 8px concentric radius */
+.live-app :is(.timeline, .thread-body) .body .live-bot-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  margin: var(--b-gap) 0 0;
+}
+
+.live-app :is(.timeline, .thread-body) .body .live-bot-keys > div {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+}
+
+.live-app :is(.timeline, .thread-body) .body .live-bot-keys > div > button {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Unified compact Thread Bar flush to exact 8px bubble pad */
+.live-app :is(.timeline, .thread-body) .thread-bar,
+.live-app :is(.timeline, .thread-body) .message.outgoing .thread-bar {
+  width: calc(100% + 16px);
+  margin: var(--b-gap) -8px -8px;
+  padding: 5px 10px;
+  min-height: 30px;
+}
+
 /* Mobile responsive polish (placed last to win cascade over desktop bubble/modal widths) */
 @media (max-width: 640px) {
   .live-app {
@@ -4128,10 +5214,11 @@
     width: min(248px, calc(100% - 62px));
   }
   .live-app :is(.timeline, .thread-body) .message .body .file,
-  .live-app .rocket-videoconf-card,
-  .live-app .contact-block,
-  .live-app .story-card,
-  .live-app .live-poll,
+  .live-app .message .body .rocket-videoconf-card,
+  .live-app .message .body .contact-block,
+  .live-app .message .body .story-card,
+  .live-app .message .body .live-poll,
+  .live-app .message .body blockquote.rc-quote-card,
   .live-app .widget-launch {
     min-width: 0;
     max-width: 100%;

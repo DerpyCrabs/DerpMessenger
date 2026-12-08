@@ -23,10 +23,17 @@
   background: var(--pref-control-edge);
 }
 .preferences-theme .folder-rail,
-.preferences-theme .source-accounts {
+.preferences-theme .source-accounts,
+.preferences-theme .sidebar nav,
+.preferences-theme .stacked-list,
+.preferences-theme .timeline {
   scrollbar-width: none;
+  scrollbar-gutter: auto;
 }
 .preferences-theme .folder-rail::-webkit-scrollbar,
-.preferences-theme .source-accounts::-webkit-scrollbar {
+.preferences-theme .source-accounts::-webkit-scrollbar,
+.preferences-theme .sidebar nav::-webkit-scrollbar,
+.preferences-theme .stacked-list::-webkit-scrollbar,
+.preferences-theme .timeline::-webkit-scrollbar {
   display: none;
 }

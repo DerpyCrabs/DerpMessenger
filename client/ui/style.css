@@ -1321,7 +1321,7 @@ dialog header span:first-child {
     @apply grid;
     --folder-rail-width: 0px;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto minmax(0, 1fr);
   }
   .workspace:not(.searching) .sidebar:has(> .folder-rail) {
     --folder-rail-width: 72px;
@@ -1401,7 +1401,8 @@ dialog header span:first-child {
   .folder-rail .tool {
     @apply ml-auto;
   }
-  .sidebar > nav {
+  .sidebar > nav,
+  .sidebar > .stacked-sections {
     order: 2;
   }
   .sidebar > footer {
@@ -1434,7 +1435,7 @@ dialog header span:first-child {
     padding: var(--space);
   }
   .workspace:not(.searching):not(.forum-open) .avatar-list {
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr);
   }
   .avatar-list .list-controls .inbox-search,
   .avatar-list .archive-label,

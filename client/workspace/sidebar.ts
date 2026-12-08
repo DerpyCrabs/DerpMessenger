@@ -404,6 +404,13 @@ export interface SidebarRenderParams<Msg> {
   readonly topicsView: unknown;
   readonly searchOpen: boolean;
   readonly searchPanelView: unknown;
+  readonly splitRatio?: number;
+  readonly splitDragging?: boolean;
+  readonly splitSnapped?: boolean;
+  readonly tgCollapsed?: boolean;
+  readonly rcCollapsed?: boolean;
+  readonly tgArchive?: boolean;
+  readonly rcArchive?: boolean;
   readonly _msgBrand?: Msg;
 }
 
@@ -431,18 +438,228 @@ export function buildSearchHits(
   });
 }
 
+export function computeSplitIntervals(available: number, rowPitch = 52): number {
+  const pitch = Math.max(40, rowPitch);
+  const rawEven = Math.round(Math.max(0, available) / pitch / 2) * 2;
+  return Math.max(2, Math.min(10, rawEven));
+}
+
+export function snapSplitRatio(ratio: number, intervals: number): number {
+  const clamped = Math.max(0, Math.min(1, ratio));
+  return Math.round(clamped * intervals) / intervals;
+}
+
+function sectionBadge(chats: readonly Chat[]): { count: number; important: boolean } {
+  const active = chats.filter((c) => !c.archived);
+  const importantChats = active.filter(isImportantUnread);
+  const allUnread = active.filter(isChatUnread);
+  const important = importantChats.length > 0;
+  const list = important ? importantChats : allUnread;
+  const count = list.reduce((sum, c) => {
+    if (important && c.source === "Rocket.Chat" && c.type !== "Direct message") {
+      return sum + Math.max(1, rocketRoomMentionCount(c) + (c.unreadThreads?.length ?? 0));
+    }
+    return sum + (c.unread || (c.unreadThreads?.length ?? 0) || 1);
+  }, 0);
+  return { count, important };
+}
+
+function renderAccountErrorBanners<Msg>(
+  h: ViewHelper<Msg>,
+  accounts: readonly Account[],
+): View.Content<Msg, never>[] {
+  return accounts
+    .filter((a) => Boolean(a.error))
+    .map((a) =>
+      h.div
+        .class("account-status-banner")
+        .key("account-error-" + a.id)
+        .attr("role", "alert")
+        .children(
+          icon(h, brand(a.source)),
+          h.span.class("account-status-copy").children(
+            h.strong.children(a.name || a.source),
+            h.small.children(a.error!),
+          ),
+          a.error === "Sign in again" &&
+            button(h, "Sign in", "reconnect-account", a.id, "account-status-action"),
+        ),
+    );
+}
+
+function renderRoomRow<Msg>(
+  h: ViewHelper<Msg>,
+  c: Chat,
+  p: SidebarRenderParams<Msg>,
+  opts: { roomIndex?: number; showSourceMark: boolean; stacked: boolean },
+): View.Content<Msg, never> {
+  const mentions = c.unreadMentions
+    ? c.unreadMentions === 1
+      ? "1 unread reply or mention"
+      : c.unreadMentions + " unread replies and mentions"
+    : "";
+  const reactions = c.unreadReactions
+    ? c.unreadReactions === 1
+      ? "1 unread reaction"
+      : c.unreadReactions + " unread reactions"
+    : "";
+  const threads = c.unreadThreads?.length
+    ? c.unreadThreads.length === 1
+      ? "1 unread thread"
+      : c.unreadThreads.length + " unread threads"
+    : "";
+  const pendingPreview = p.pendingPreviews.get(c.id);
+  const lastOutgoing = pendingPreview?.mine
+    ? pendingPreview
+    : c.lastMessage?.mine && !c.unread
+      ? c.lastMessage
+      : undefined;
+  const pendingSend =
+    lastOutgoing?.delivery === "queued" || lastOutgoing?.delivery === "sending";
+  const outgoingRead = Boolean(
+    lastOutgoing && !lastOutgoing.delivery && isOutgoingMessageRead(lastOutgoing, c),
+  );
+  const outgoingReceipt = lastOutgoing
+    ? pendingSend
+      ? h.span
+          .class("room-receipt pending")
+          .attr("aria-label", "Sending")
+          .attr("title", "Sending")
+          .children(icon(h, "loader-circle").class("icon delivery-spinner"))
+      : !lastOutgoing.delivery &&
+        h.span
+          .class("room-receipt " + (outgoingRead ? "read" : "sent"))
+          .attr("aria-label", outgoingRead ? "Read" : "Sent")
+          .attr("title", outgoingRead ? "Read" : "Sent")
+          .children(icon(h, outgoingRead ? "check-check" : "check"))
+    : false;
+  const btn = button(
+    h,
+    "",
+    "room",
+    c.id,
+    "room" +
+      (opts.stacked ? " stacked-room" : "") +
+      (p.activeChatId === c.id ? " current" : ""),
+  ).key(c.id);
+  if (opts.roomIndex !== undefined) {
+    btn.attr("data-room-index", String(opts.roomIndex));
+  }
+  return btn
+    .attr("aria-label", c.name + ", " + c.source)
+    .attr("aria-current", String(p.activeChatId === c.id))
+    .attr(
+      "aria-description",
+      [
+        c.unread
+          ? c.unread + (c.unread === 1 ? " unread message" : " unread messages")
+          : c.unreadMark
+            ? "Unread"
+            : "",
+        mentions,
+        reactions,
+        threads,
+        c.muted && "Muted",
+        c.pinned && "Pinned",
+        c.summary,
+      ]
+        .filter(Boolean)
+        .join(". "),
+    )
+    .attr("title", c.name)
+    .children(
+      h.span
+        .class(
+          "room-identity tone" +
+            (Array.from(c.name).reduce((n, v) => n + v.charCodeAt(0), 0) % 4),
+        )
+        .children(
+          h.span.children(initials(c.name)),
+          telegramAvatar(h, c.avatar),
+          c.pinned &&
+            h.span
+              .class("pin-mark")
+              .attr("title", "Pinned")
+              .attr("aria-hidden", "true")
+              .children(icon(h, "pin")),
+          opts.showSourceMark &&
+            h.span
+              .class("source-mark " + (c.source === "Telegram" ? "telegram" : "rocket"))
+              .children(icon(h, brand(c.source))),
+        ),
+      h.span.class("room-label").children(
+        h.span.class("room-head").children(
+          h.strong.children(c.name, c.muted && icon(h, "bell-off")),
+          outgoingReceipt,
+        ),
+        h.small.children(
+          (pendingPreview?.text ?? c.summary ?? "")
+            .replace(/^\[\s*\]\(https?:\/\/[^\s)]+\)\s*/i, "")
+            .trim() || (c.summary?.startsWith("[ ](") ? "Quoted message" : ""),
+        ),
+      ),
+      c.unread ||
+        c.unreadMark ||
+        c.unreadMentions ||
+        c.unreadReactions ||
+        c.unreadThreads?.length
+        ? h.span.class("room-badges").children(
+            c.unread
+              ? h.span
+                  .class(c.muted ? "unread-count muted" : "unread-count")
+                  .children(String(c.unread))
+              : c.unreadMark &&
+                  h.span.class("unread-indicator").attr("aria-label", "Unread"),
+            mentions || reactions || threads
+              ? h.span.class("room-attention").children(
+                  mentions
+                    ? h.span.class("attention-mention").attr("title", mentions).children("@")
+                    : false,
+                  reactions
+                    ? h.span
+                        .class("attention-reaction")
+                        .attr("title", reactions)
+                        .children(icon(h, "heart-filled"))
+                    : false,
+                  threads
+                    ? h.span
+                        .class("attention-thread")
+                        .attr("title", threads)
+                        .children(
+                          icon(h, "messages-square"),
+                          c.unreadThreads!.length > 1 ? String(c.unreadThreads!.length) : false,
+                        )
+                    : false,
+                )
+              : false,
+          )
+        : false,
+    );
+}
+
 export function renderSidebar<Msg>(
   h: ViewHelper<Msg>,
   p: SidebarRenderParams<Msg>,
 ): View.Content<Msg, never> {
   const selectedFolder = p.availableFolders.find((f) => f.id === p.folderFilter);
+  const searchNeedle = p.query.trim().toLowerCase();
+  const hasTg =
+    p.accounts.some((a) => a.source === "Telegram") ||
+    p.chats.some((c) => c.source === "Telegram");
+  const hasRc =
+    p.accounts.some((a) => a.source === "Rocket.Chat") ||
+    p.chats.some((c) => c.source === "Rocket.Chat");
+  const useStacked =
+    !p.accountFilter && !selectedFolder && !p.archiveView && hasTg && hasRc;
+
   const scoped = p.chats.filter(
     (c) =>
       (!p.accountFilter || c.accountId === p.accountFilter) &&
       (selectedFolder ? contains(selectedFolder, c) : !!c.archived === p.archiveView),
   );
-  const unreadChatsCount = scoped.filter(isChatUnread).length;
-  const searchNeedle = p.query.trim().toLowerCase();
+  const unreadChatsCount = useStacked
+    ? p.chats.filter((c) => !c.archived && isChatUnread(c)).length
+    : scoped.filter(isChatUnread).length;
   const visible = scoped.filter(
     (c) =>
       (!p.unreadOnly || isChatUnread(c) || c.id === p.activeChatId) &&
@@ -451,6 +668,173 @@ export function renderSidebar<Msg>(
   const range = p.windowRange;
   const spacer = (size: number, key: string) =>
     size > 0 && h.div.key(key).attr("aria-hidden", "true").style({ height: size + "px" });
+
+  const renderStackedBody = () => {
+    const splitRatio = Math.max(0, Math.min(1, p.splitRatio ?? 0.5));
+    const tgCollapsed = Boolean(p.tgCollapsed);
+    const rcCollapsed = Boolean(p.rcCollapsed);
+    const tgArchive = Boolean(p.tgArchive);
+    const rcArchive = Boolean(p.rcArchive);
+
+    const tgAll = p.chats.filter((c) => c.source === "Telegram");
+    const rcAll = p.chats.filter((c) => c.source === "Rocket.Chat");
+    const tgHasArchived = tgAll.some((c) => c.archived);
+    const rcHasArchived = rcAll.some((c) => c.archived);
+
+    const filterSection = (list: readonly Chat[], showArchived: boolean) =>
+      list.filter(
+        (c) =>
+          Boolean(c.archived) === showArchived &&
+          (!p.unreadOnly || isChatUnread(c) || c.id === p.activeChatId) &&
+          (!searchNeedle ||
+            c.name.toLowerCase().includes(searchNeedle) ||
+            (c.summary ?? "").toLowerCase().includes(searchNeedle)),
+      );
+
+    const tgVisible = filterSection(tgAll, tgArchive);
+    const rcVisible = filterSection(rcAll, rcArchive);
+    const tgBadge = sectionBadge(tgAll);
+    const rcBadge = sectionBadge(rcAll);
+
+    const bothExpanded = !tgCollapsed && !rcCollapsed;
+    const tgZero = tgCollapsed || (bothExpanded && splitRatio <= 0.001);
+    const rcZero = rcCollapsed || (bothExpanded && splitRatio >= 0.999);
+    const tgFlex = tgCollapsed
+      ? "0 0 32px"
+      : bothExpanded
+        ? `${splitRatio.toFixed(4)} 1 32px`
+        : "1 1 32px";
+    const rcFlex = rcCollapsed
+      ? "0 0 32px"
+      : bothExpanded
+        ? `${(1 - splitRatio).toFixed(4)} 1 32px`
+        : "1 1 32px";
+
+    const renderSection = (opts: {
+      key: "tg" | "rc";
+      source: "Telegram" | "Rocket.Chat";
+      label: string;
+      collapsed: boolean;
+      zeroHeight: boolean;
+      archive: boolean;
+      hasArchived: boolean;
+      badge: { count: number; important: boolean };
+      visible: readonly Chat[];
+      flex: string;
+    }) => {
+      const sectionAccounts = p.accounts.filter((a) => a.source === opts.source);
+      return h.section
+        .key(opts.key)
+        .class(
+          `stacked-section stacked-${opts.key}` +
+            (opts.collapsed ? " is-collapsed" : "") +
+            (opts.zeroHeight ? " is-zero" : ""),
+        )
+        .style({ flex: opts.flex })
+        .children(
+          h.div.class("stacked-section-head").children(
+            button(h, "", `toggle-${opts.key}`, "", "stacked-section-toggle")
+              .attr("aria-expanded", String(!opts.zeroHeight))
+              .children(
+                h.span
+                  .class(`stacked-brand-icon ${opts.key === "tg" ? "telegram" : "rocket"}`)
+                  .attr("aria-hidden", "true")
+                  .children(icon(h, brand(opts.source))),
+                h.span.class("stacked-section-title").children(opts.label),
+                opts.badge.count > 0 &&
+                  h.span
+                    .class(
+                      `stacked-section-badge ${opts.key === "tg" ? "telegram" : "rocket"}` +
+                        (opts.badge.important ? " is-important" : ""),
+                    )
+                    .children(opts.badge.count > 99 ? "99+" : String(opts.badge.count)),
+                h.span
+                  .class("stacked-chevron" + (!opts.zeroHeight ? " is-expanded" : ""))
+                  .attr("aria-hidden", "true")
+                  .children(icon(h, "chevron-right")),
+              ),
+            (opts.hasArchived || opts.archive) &&
+              button(
+                h,
+                "",
+                `archive-${opts.key}`,
+                "",
+                "stacked-archive-btn" + (opts.archive ? " is-active" : ""),
+              )
+                .attr("aria-pressed", String(opts.archive))
+                .attr("title", opts.archive ? "Back to active chats" : "Archived chats")
+                .attr("aria-label", opts.archive ? "Back to active chats" : "Archived chats")
+                .children(icon(h, opts.archive ? "chevron-left" : "folder-open")),
+          ),
+          !opts.zeroHeight &&
+            h.nav
+              .class("stacked-list")
+              .attr("aria-label", `${opts.label} chats`)
+              .children(
+                ...renderAccountErrorBanners(h, sectionAccounts),
+                opts.archive &&
+                  h.div.class("stacked-archive-banner").children(
+                    icon(h, "folder-open"),
+                    h.span.children("Archived"),
+                  ),
+                ...opts.visible.map((c) =>
+                  renderRoomRow(h, c, p, { showSourceMark: false, stacked: true }),
+                ),
+                p.initialized &&
+                  opts.visible.length === 0 &&
+                  h.p
+                    .class("inbox-empty stacked-empty")
+                    .children(
+                      p.unreadOnly
+                        ? "No unread chats"
+                        : searchNeedle
+                          ? "No matching chats"
+                          : opts.archive
+                            ? "No archived chats"
+                            : "No chats",
+                    ),
+              ),
+        );
+    };
+
+    return h.div.class("stacked-sections").children(
+      renderSection({
+        key: "tg",
+        source: "Telegram",
+        label: "Telegram",
+        collapsed: tgCollapsed,
+        zeroHeight: tgZero,
+        archive: tgArchive,
+        hasArchived: tgHasArchived,
+        badge: tgBadge,
+        visible: tgVisible,
+        flex: tgFlex,
+      }),
+      bothExpanded &&
+        h.div
+          .key("splitter")
+          .class("stacked-splitter" + (p.splitDragging ? " is-dragging" : ""))
+          .attr("role", "separator")
+          .attr("aria-orientation", "horizontal")
+          .attr("aria-label", "Resize Telegram and Rocket.Chat lists")
+          .attr("data-action", "resize-split")
+          .attr("data-snapped", p.splitSnapped ? "true" : "false")
+          .attr("title", "Drag to resize · Double-click to reset")
+          .children(h.span.class("stacked-splitter-pill").attr("aria-hidden", "true")),
+      renderSection({
+        key: "rc",
+        source: "Rocket.Chat",
+        label: "Rocket.Chat",
+        collapsed: rcCollapsed,
+        zeroHeight: rcZero,
+        archive: rcArchive,
+        hasArchived: rcHasArchived,
+        badge: rcBadge,
+        visible: rcVisible,
+        flex: rcFlex,
+      }),
+    );
+  };
 
   return h.aside
     .class("sidebar")
@@ -537,251 +921,50 @@ export function renderSidebar<Msg>(
                   .class("unread-filter-count")
                   .children(unreadChatsCount > 99 ? "99+" : String(unreadChatsCount)),
             ),
+          tool(h, "settings-2", "Settings", "panel", "settings", "sidebar-settings-btn"),
         ),
       !p.topicsEnabled &&
-        h.nav.attr("aria-label", "Chat list").children(
-          ...p.accounts
-            .filter((a) => (!p.accountFilter || a.id === p.accountFilter) && Boolean(a.error))
-            .map((a) =>
-              h.div
-                .class("account-status-banner")
-                .key("account-error-" + a.id)
-                .attr("role", "alert")
-                .children(
-                  icon(h, brand(a.source)),
-                  h.span.class("account-status-copy").children(
-                    h.strong.children(a.name || a.source),
-                    h.small.children(a.error!),
-                  ),
-                  a.error === "Sign in again" &&
-                    button(h, "Sign in", "reconnect-account", a.id, "account-status-action"),
-                ),
-            ),
-          (p.archiveView ||
-            (!p.folderFilter &&
-              p.chats.some((c) => c.archived && (!p.accountFilter || c.accountId === p.accountFilter)))) &&
-            button(h, "", "archive-list", "", "archive-row")
-              .attr("aria-label", p.archiveView ? "Back to chats" : "Archived chats")
-              .attr("title", p.archiveView ? "Back to chats" : "Archived chats")
-              .children(
-                icon(h, p.archiveView ? "chevron-left" : "folder-open"),
-                h.span
-                  .class("archive-label")
-                  .children(p.archiveView ? "Back to chats" : "Archived chats"),
-              ),
-          spacer(range.before, "before"),
-          ...visible.slice(range.start, range.end).map((c, index) => {
-            const mentions = c.unreadMentions
-              ? c.unreadMentions === 1
-                ? "1 unread reply or mention"
-                : c.unreadMentions + " unread replies and mentions"
-              : "";
-            const reactions = c.unreadReactions
-              ? c.unreadReactions === 1
-                ? "1 unread reaction"
-                : c.unreadReactions + " unread reactions"
-              : "";
-            const threads = c.unreadThreads?.length
-              ? c.unreadThreads.length === 1
-                ? "1 unread thread"
-                : c.unreadThreads.length + " unread threads"
-              : "";
-            const pendingPreview = p.pendingPreviews.get(c.id);
-            const lastOutgoing = pendingPreview?.mine
-              ? pendingPreview
-              : c.lastMessage?.mine && !c.unread
-                ? c.lastMessage
-                : undefined;
-            const pendingSend =
-              lastOutgoing?.delivery === "queued" || lastOutgoing?.delivery === "sending";
-            const outgoingRead =
-              Boolean(lastOutgoing && !lastOutgoing.delivery && isOutgoingMessageRead(lastOutgoing, c));
-            const outgoingReceipt = lastOutgoing
-              ? pendingSend
-                ? h.span
-                    .class("room-receipt pending")
-                    .attr("aria-label", "Sending")
-                    .attr("title", "Sending")
-                    .children(icon(h, "loader-circle").class("icon delivery-spinner"))
-                : !lastOutgoing.delivery &&
-                  h.span
-                    .class("room-receipt " + (outgoingRead ? "read" : "sent"))
-                    .attr("aria-label", outgoingRead ? "Read" : "Sent")
-                    .attr("title", outgoingRead ? "Read" : "Sent")
-                    .children(icon(h, outgoingRead ? "check-check" : "check"))
-              : false;
-            return button(h, "", "room", c.id, "room" + (p.activeChatId === c.id ? " current" : ""))
-              .key(c.id)
-              .attr("data-room-index", String(range.start + index))
-              .attr("aria-label", c.name + ", " + c.source)
-              .attr("aria-current", String(p.activeChatId === c.id))
-              .attr(
-                "aria-description",
-                [
-                  c.unread
-                    ? c.unread + (c.unread === 1 ? " unread message" : " unread messages")
-                    : c.unreadMark
-                      ? "Unread"
-                      : "",
-                  mentions,
-                  reactions,
-                  threads,
-                  c.muted && "Muted",
-                  c.pinned && "Pinned",
-                  c.summary,
-                ]
-                  .filter(Boolean)
-                  .join(". "),
-              )
-              .attr("title", c.name)
-              .children(
-                h.span
-                  .class(
-                    "room-identity tone" +
-                      (Array.from(c.name).reduce((n, v) => n + v.charCodeAt(0), 0) % 4),
-                  )
-                  .children(
-                    h.span.children(initials(c.name)),
-                    telegramAvatar(h, c.avatar),
-                    c.pinned &&
-                      h.span
-                        .class("pin-mark")
-                        .attr("title", "Pinned")
-                        .attr("aria-hidden", "true")
-                        .children(icon(h, "pin")),
-                    h.span
-                      .class("source-mark " + (c.source === "Telegram" ? "telegram" : "rocket"))
-                      .children(icon(h, brand(c.source))),
-                  ),
-                h.span
-                  .class("room-label")
-                  .children(
-                    h.span.class("room-head").children(
-                      h.strong.children(c.name, c.muted && icon(h, "bell-off")),
-                      outgoingReceipt,
-                    ),
-                    h.small.children(
-                      (pendingPreview?.text ?? c.summary ?? "")
-                        .replace(/^\[\s*\]\(https?:\/\/[^\s)]+\)\s*/i, "")
-                        .trim() || (c.summary?.startsWith("[ ](") ? "Quoted message" : ""),
-                    ),
-                  ),
-                c.unread ||
-                  c.unreadMark ||
-                  c.unreadMentions ||
-                  c.unreadReactions ||
-                  c.unreadThreads?.length
-                  ? h.span.class("room-badges").children(
-                      c.unread
-                        ? h.span
-                            .class(c.muted ? "unread-count muted" : "unread-count")
-                            .children(String(c.unread))
-                        : c.unreadMark &&
-                            h.span.class("unread-indicator").attr("aria-label", "Unread"),
-                      mentions || reactions || threads
-                        ? h.span.class("room-attention").children(
-                            mentions
-                              ? h.span.class("attention-mention").attr("title", mentions).children("@")
-                              : false,
-                            reactions
-                              ? h.span
-                                  .class("attention-reaction")
-                                  .attr("title", reactions)
-                                  .children(icon(h, "heart-filled"))
-                              : false,
-                            threads
-                              ? h.span
-                                  .class("attention-thread")
-                                  .attr("title", threads)
-                                  .children(
-                                    icon(h, "messages-square"),
-                                    c.unreadThreads!.length > 1 ? String(c.unreadThreads!.length) : false,
-                                  )
-                              : false,
-                          )
-                        : false,
-                    )
-                  : false,
-              );
-          }),
-          spacer(range.after, "after"),
-          p.initialized &&
-            !visible.length &&
-            h.p
-              .class("inbox-empty")
-              .children(
-                p.unreadOnly
-                  ? "No unread chats"
-                  : p.query
-                    ? "No matching chats"
-                    : "No chats",
-              ),
-        ),
-      h.footer.class("account").children(
-        h.div
-          .class("source-accounts")
-          .attr("aria-label", "Accounts")
-          .children(
-            tool(h, "layers", "All accounts", "account-filter", "", p.accountFilter ? "" : "selected"),
-            ...p.accounts.map((a) => {
-              const accountChats = p.chats.filter((c) => c.accountId === a.id && !c.archived);
-              const importantUnreadChats = accountChats.filter(isImportantUnread);
-              const allUnreadChats = accountChats.filter(isChatUnread);
-              const hasImportantUnread = importantUnreadChats.length > 0;
-              const sumImportant = (list: readonly Chat[]) =>
-                list.reduce((sum, c) => {
-                  if (c.source === "Rocket.Chat" && c.type !== "Direct message") {
-                    const mentions = rocketRoomMentionCount(c);
-                    const threads = c.unreadThreads?.length ?? 0;
-                    return sum + Math.max(1, mentions + threads);
-                  }
-                  const threads = c.unreadThreads?.length ?? 0;
-                  const count = (c.unread || 0) + threads;
-                  return sum + (count > 0 ? count : 1);
-                }, 0);
-              const sumAll = (list: readonly Chat[]) =>
-                list.reduce((sum, c) => sum + (c.unread || (c.unreadThreads?.length ?? 0) || 1), 0);
-              const badgeVal = hasImportantUnread
-                ? sumImportant(importantUnreadChats)
-                : sumAll(allUnreadChats);
-              const accountUnreadChats = allUnreadChats.length;
-              const accountHasError = Boolean(a.error);
-              const accountTitle =
-                a.name +
-                " · " +
-                a.source +
-                (accountHasError
-                  ? ` — ${a.error}`
-                  : accountUnreadChats
-                    ? ` (${accountUnreadChats} unread)`
-                    : "");
-              return button(
+        (useStacked
+          ? renderStackedBody()
+          : h.nav.attr("aria-label", "Chat list").children(
+              ...renderAccountErrorBanners(
                 h,
-                "",
-                "account-filter",
-                a.id,
-                "tool " +
-                  (p.accountFilter === a.id ? "selected" : "") +
-                  (badgeVal > 0 || accountHasError ? " has-badge" : ""),
-              )
-                .attr("aria-label", accountTitle)
-                .attr("title", accountTitle)
-                .children(
-                  icon(h, brand(a.source)),
-                  accountHasError
-                    ? h.span
-                        .class("account-badge error")
-                        .attr("aria-hidden", "true")
-                        .children("!")
-                    : badgeVal > 0 &&
-                        h.span
-                          .class("account-badge" + (hasImportantUnread ? "" : " subtle"))
-                          .attr("aria-hidden", "true")
-                          .children(badgeVal > 99 ? "99+" : String(badgeVal)),
-                );
-            }),
-          ),
-        tool(h, "settings-2", "Settings", "panel", "settings"),
-      ),
+                p.accounts.filter((a) => !p.accountFilter || a.id === p.accountFilter),
+              ),
+              (p.archiveView ||
+                (!p.folderFilter &&
+                  p.chats.some(
+                    (c) => c.archived && (!p.accountFilter || c.accountId === p.accountFilter),
+                  ))) &&
+                button(h, "", "archive-list", "", "archive-row")
+                  .attr("aria-label", p.archiveView ? "Back to chats" : "Archived chats")
+                  .attr("title", p.archiveView ? "Back to chats" : "Archived chats")
+                  .children(
+                    icon(h, p.archiveView ? "chevron-left" : "folder-open"),
+                    h.span
+                      .class("archive-label")
+                      .children(p.archiveView ? "Back to chats" : "Archived chats"),
+                  ),
+              spacer(range.before, "before"),
+              ...visible.slice(range.start, range.end).map((c, index) =>
+                renderRoomRow(h, c, p, {
+                  roomIndex: range.start + index,
+                  showSourceMark: hasTg && hasRc && !p.accountFilter,
+                  stacked: false,
+                }),
+              ),
+              spacer(range.after, "after"),
+              p.initialized &&
+                !visible.length &&
+                h.p
+                  .class("inbox-empty")
+                  .children(
+                    p.unreadOnly
+                      ? "No unread chats"
+                      : p.query
+                        ? "No matching chats"
+                        : "No chats",
+                  ),
+            )),
     );
 }
