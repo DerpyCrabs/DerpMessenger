@@ -1,6 +1,7 @@
 import "./proxy-env.mjs";
 import { folderAction, topicAction } from "./telegram/actions.ts";
 import { messageText, mentions } from "./message-body.mjs";
+import { resolveAndReadLink } from "./links.mjs";
 import { request } from "node:http";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
@@ -494,6 +495,35 @@ export function messagingMcp(call) {
     ({ chatId, requestId }) =>
       call("DELETE", chatURL(chatId) + "/outbox/" + encodeURIComponent(requestId)),
     { destructive: true },
+  );
+  register(
+    "resolve_link",
+    "Resolve a Rocket.Chat or Telegram link (chat, DM, channel, private room, thread, forum topic, or message URL like https://rc.bcs.ru/direct/<roomId>/thread/<threadId> or https://t.me/...) to its workspace IDs and immediately read its messages/thread (set read=false to resolve IDs only).",
+    {
+      url: S.Trim.check(S.isMinLength(1)).check(S.isMaxLength(4096)),
+      read: S.optionalKey(S.Boolean),
+      accountId: S.optionalKey(id),
+      count: limit,
+      cursor: S.optionalKey(id),
+      offset: S.optionalKey(S.Int.check(S.isGreaterThanOrEqualTo(0))),
+    },
+    (input) => resolveAndReadLink(call, input),
+    { read: true },
+  );
+  register(
+    "list_threads",
+    "List or search threads in a Rocket.Chat room.",
+    {
+      chatId: id,
+      type: S.optionalKey(S.Literals(["all", "following", "unread"])),
+      query: S.optionalKey(text),
+      count: limit,
+      cursor: S.optionalKey(id),
+      offset: S.optionalKey(S.Int.check(S.isGreaterThanOrEqualTo(0))),
+    },
+    ({ chatId, query: q, ...p }) =>
+      call("GET", query(chatURL(chatId) + "/threads", { ...p, q })),
+    { read: true },
   );
   register(
     "read_thread",

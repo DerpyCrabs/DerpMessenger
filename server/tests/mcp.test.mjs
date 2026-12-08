@@ -213,3 +213,276 @@ test("MCP strictly rejects unknown fields, supports granular notifications, atom
   assert.equal(upCall[4], "hello mcp file");
   assert.equal(upCall[5], "See attached");
 });
+
+test("MCP resolve_link resolves and reads Rocket.Chat and Telegram chat/thread/topic/message links", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "derp-mcp-links-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = serverConfig({ DERP_DATA_DIR: dir, DERP_SANDBOX: "1" });
+  const calls = [];
+  const app = await createApplication(config, {
+    connect: (account) => {
+      if (account.source === "Rocket.Chat") {
+        return {
+          rooms: async () => [
+            {
+              id: "9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n",
+              name: "Alice Direct",
+              type: "Direct message",
+              slug: "alice",
+              username: "alice",
+              muted: false,
+            },
+            {
+              id: "chan-42",
+              name: "Product Team",
+              type: "Channel",
+              slug: "product-team",
+              muted: false,
+            },
+          ],
+          history: async (peer, opts) => {
+            calls.push(["rc.history", peer, opts]);
+            return { messages: [{ id: "h1", text: "latest in " + peer }], cursor: null };
+          },
+          thread: async (peer, mid, opts) => {
+            calls.push(["rc.thread", peer, mid, opts]);
+            return {
+              messages: [
+                { id: "rep-1", parent: mid, text: "First reply in " + mid },
+                { id: "rep-2", parent: mid, text: "Second reply in " + mid },
+              ],
+              cursor: null,
+            };
+          },
+          threads: async (peer, opts) => {
+            calls.push(["rc.threads", peer, opts]);
+            return {
+              messages: [{ id: "ar8izgQL5frC3upps", text: "Thread root" }],
+              total: 1,
+              cursor: null,
+            };
+          },
+          around: async (peer, mid, opts) => {
+            calls.push(["rc.around", peer, mid, opts]);
+            if (mid === "ar8izgQL5frC3upps") {
+              return {
+                messages: [{ id: "ar8izgQL5frC3upps", text: "Original DM thread starter" }],
+                cursor: null,
+              };
+            }
+            if (mid === "rep-2") {
+              return {
+                messages: [{ id: "ar8izgQL5frC3upps", text: "Original DM thread starter" }],
+                cursor: null,
+                anchorParent: "ar8izgQL5frC3upps",
+              };
+            }
+            return {
+              messages: [
+                { id: "before-1", text: "before" },
+                { id: mid, text: "target " + mid },
+              ],
+              cursor: null,
+            };
+          },
+        };
+      }
+      return {
+        rooms: async () => [
+          {
+            id: "c:1987654321",
+            name: "Engineering Forum",
+            type: "Supergroup",
+            username: "eng_forum",
+            forum: true,
+            muted: false,
+          },
+        ],
+        history: async (peer, opts) => {
+          calls.push(["tg.history", peer, opts]);
+          return { messages: [{ id: "900", text: "latest tg" }], cursor: null };
+        },
+        around: async (peer, mid, opts) => {
+          calls.push(["tg.around", peer, mid, opts]);
+          return {
+            messages: [{ id: String(mid), text: "tg msg " + mid }],
+            cursor: null,
+          };
+        },
+        thread: async (peer, mid, opts) => {
+          calls.push(["tg.thread", peer, mid, opts]);
+          return {
+            messages: [{ id: "777", text: "tg comment 777" }],
+            cursor: null,
+          };
+        },
+        topic: async (peer, tid, opts) => {
+          calls.push(["tg.topic", peer, tid, opts]);
+          return {
+            topic: { id: Number(tid), title: "Release 2.0" },
+            messages: [{ id: "501", text: "topic post" }],
+            cursor: null,
+          };
+        },
+      };
+    },
+  });
+  t.after(() => app.close());
+
+  app.workspace.store.saveAccount({
+    id: "rc-bcs",
+    source: "Rocket.Chat",
+    name: "BCS",
+    url: "https://rc.bcs.ru",
+    session: {},
+  });
+  app.workspace.store.saveAccount({
+    id: "tg-main",
+    source: "Telegram",
+    name: "Personal",
+    session: {},
+  });
+  app.workspace.store.cache("rc-bcs", "rooms", "", [
+    {
+      id: "9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n",
+      name: "Alice Direct",
+      type: "Direct message",
+      slug: "alice",
+      username: "alice",
+      muted: false,
+    },
+    {
+      id: "chan-42",
+      name: "Product Team",
+      type: "Channel",
+      slug: "product-team",
+      muted: false,
+    },
+  ]);
+  app.workspace.store.cache("tg-main", "rooms", "", [
+    {
+      id: "c:1987654321",
+      name: "Engineering Forum",
+      type: "Supergroup",
+      username: "eng_forum",
+      forum: true,
+      muted: false,
+    },
+  ]);
+
+  const client = new Client({ name: "workspace-links-test", version: "1" });
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [fileURLToPath(new URL("../mcp.mjs", import.meta.url))],
+    env: { DERP_DATA_DIR: dir },
+  });
+  await client.connect(transport);
+  t.after(() => client.close());
+
+  const call = async (name, args = {}) => {
+    const result = await client.callTool({ name, arguments: args });
+    assert.ok(!result.isError, `${name} failed: ${JSON.stringify(result.content)}`);
+    return JSON.parse(result.content[0].text);
+  };
+
+  // 1. Exact user scenario: Rocket.Chat DM thread URL returns chatId, rootMessage, and replies.
+  const dmThread = await call("resolve_link", {
+    url: "https://rc.bcs.ru/direct/9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n/thread/ar8izgQL5frC3upps",
+  });
+  assert.equal(dmThread.source, "Rocket.Chat");
+  assert.equal(dmThread.targetType, "thread");
+  assert.equal(dmThread.accountId, "rc-bcs");
+  assert.equal(dmThread.chatId, "rc-bcs:9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n");
+  assert.equal(dmThread.threadId, "ar8izgQL5frC3upps");
+  assert.equal(dmThread.rootMessage.id, "ar8izgQL5frC3upps");
+  assert.equal(dmThread.rootMessage.text, "Original DM thread starter");
+  assert.deepEqual(
+    dmThread.messages.map((m) => m.id),
+    ["rep-1", "rep-2"],
+  );
+
+  // 2. Rocket.Chat ?msg=<threadReplyId> detects anchorParent and reads the thread + targetMessage.
+  const threadReplyByQuery = await call("resolve_link", {
+    url: "https://rc.bcs.ru/direct/alice?msg=rep-2",
+  });
+  assert.equal(threadReplyByQuery.targetType, "thread_message");
+  assert.equal(threadReplyByQuery.threadId, "ar8izgQL5frC3upps");
+  assert.equal(threadReplyByQuery.targetMessage.id, "rep-2");
+  assert.equal(threadReplyByQuery.rootMessage.id, "ar8izgQL5frC3upps");
+
+  // 3. Rocket.Chat channel link by slug with ?msg= for a normal channel message.
+  const chanMsg = await call("resolve_link", {
+    url: "https://rc.bcs.ru/channel/product-team?msg=m-99",
+  });
+  assert.equal(chanMsg.chatId, "rc-bcs:chan-42");
+  assert.equal(chanMsg.targetType, "message");
+  assert.equal(chanMsg.targetMessage.id, "m-99");
+
+  // 4. Rocket.Chat unlisted DM room ID still resolves directly via <accountId>:<roomId>.
+  const unlistedDm = await call("resolve_link", {
+    url: "https://rc.bcs.ru/direct/UnlistedRoomId12345/thread/ar8izgQL5frC3upps",
+  });
+  assert.equal(unlistedDm.chatId, "rc-bcs:UnlistedRoomId12345");
+  assert.equal(unlistedDm.messages.length, 2);
+
+  // 5. read=false resolves metadata without hitting history/thread endpoints.
+  const callCountBefore = calls.length;
+  const resolveOnly = await call("resolve_link", {
+    url: "https://rc.bcs.ru/direct/9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n/thread/ar8izgQL5frC3upps",
+    read: false,
+  });
+  assert.equal(calls.length, callCountBefore);
+  assert.equal(resolveOnly.chatId, "rc-bcs:9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n");
+  assert.equal(resolveOnly.threadId, "ar8izgQL5frC3upps");
+  assert.equal("messages" in resolveOnly, false);
+
+  // 6. Telegram private supergroup topic + message link (t.me/c/<channel>/<topic>/<msg>).
+  const tgTopicMsg = await call("resolve_link", {
+    url: "https://t.me/c/1987654321/42/567",
+  });
+  assert.equal(tgTopicMsg.source, "Telegram");
+  assert.equal(tgTopicMsg.chatId, "tg-main:c:1987654321");
+  assert.equal(tgTopicMsg.topicId, "42");
+  assert.equal(tgTopicMsg.messageId, "567");
+  assert.equal(tgTopicMsg.targetType, "topic_message");
+  assert.equal(tgTopicMsg.targetMessage.id, "567");
+
+  // 7. Telegram public username link with ?comment= thread reply.
+  const tgComment = await call("resolve_link", {
+    url: "https://t.me/eng_forum/100?comment=777",
+  });
+  assert.equal(tgComment.chatId, "tg-main:c:1987654321");
+  assert.equal(tgComment.threadId, "100");
+  assert.equal(tgComment.messageId, "777");
+  assert.equal(tgComment.targetType, "thread_message");
+  assert.equal(tgComment.targetMessage.id, "777");
+
+  // 8. Telegram tg://privatepost with ?thread= (no post -> reads topic).
+  const tgTopicOnly = await call("resolve_link", {
+    url: "tg://privatepost?channel=1987654321&thread=42",
+  });
+  assert.equal(tgTopicOnly.targetType, "topic");
+  assert.equal(tgTopicOnly.topic.title, "Release 2.0");
+
+  // 9. list_threads tool lists Rocket.Chat room threads.
+  const threadsList = await call("list_threads", {
+    chatId: "rc-bcs:9veowkTwAup7Y3NANBe3qbMiNdxn6F8P7n",
+    type: "unread",
+    query: "root",
+  });
+  assert.equal(threadsList.total, 1);
+  assert.equal(threadsList.messages[0].id, "ar8izgQL5frC3upps");
+
+  // 10. Unrecognized URL and Telegram invite links fail cleanly.
+  const badUrl = await client.callTool({
+    name: "resolve_link",
+    arguments: { url: "https://example.com/not-a-chat" },
+  });
+  assert.equal(badUrl.isError, true);
+
+  const inviteUrl = await client.callTool({
+    name: "resolve_link",
+    arguments: { url: "https://t.me/+secretInviteHash" },
+  });
+  assert.equal(inviteUrl.isError, true);
+});
