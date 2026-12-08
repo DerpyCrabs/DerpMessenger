@@ -766,7 +766,7 @@ export class RocketClient {
       );
     }
     const safeHeaders = new Headers({
-      "Cache-Control": "private, no-store",
+      "Cache-Control": "private, max-age=3600",
       "X-Content-Type-Options": "nosniff",
       "Content-Type":
         upstream.headers.get("Content-Type") || file.type || "application/octet-stream",

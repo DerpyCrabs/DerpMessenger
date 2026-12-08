@@ -566,6 +566,7 @@ test("rocketMessage maps nested quote screenshot attachments and RocketClient.do
   const downloaded = await client.download("r1", "m-quote", quotedFileId);
   assert.equal(downloaded.status, 200);
   assert.equal(downloaded.headers.get("content-type"), "image/png");
+  assert.equal(downloaded.headers.get("cache-control"), "private, max-age=3600");
   assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), pngBytes);
   await assert.rejects(() => client.download("r1", "m-quote", "unknown-file"), { status: 404 });
 });
