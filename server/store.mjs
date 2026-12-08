@@ -200,6 +200,27 @@ export function createStore(directory) {
       expires_at INTEGER NOT NULL,
       updated INTEGER NOT NULL,
       PRIMARY KEY(account, scope, key));
+    CREATE TABLE IF NOT EXISTS seen_messages (
+      account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      chat TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      data TEXT NOT NULL,
+      updated INTEGER NOT NULL,
+      PRIMARY KEY(chat, message_id));
+    CREATE INDEX IF NOT EXISTS idx_seen_messages_account_updated
+      ON seen_messages(account, updated DESC);
+    CREATE TABLE IF NOT EXISTS deleted_messages (
+      account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      chat TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      parent TEXT,
+      topic_id TEXT,
+      timestamp INTEGER NOT NULL,
+      deleted_at INTEGER NOT NULL,
+      data TEXT NOT NULL,
+      PRIMARY KEY(chat, message_id));
+    CREATE INDEX IF NOT EXISTS idx_deleted_messages_chat_ts
+      ON deleted_messages(chat, timestamp DESC);
   `);
   for (const suffix of ["-wal", "-shm"]) {
     try {
@@ -657,6 +678,159 @@ export function createStore(directory) {
         ...(r.source ? { source: r.source } : {}),
         ...(r.ai_reason ? { aiReason: r.ai_reason } : {}),
       }));
+    },
+    rememberMessages(account, chat, messages) {
+      if (!account || !chat || !Array.isArray(messages) || !messages.length) return;
+      const valid = [];
+      for (const m of messages) {
+        if (!m || !m.id || m.delivery || m.kind === "removed" || m.raw?.t === "rm") continue;
+        valid.push(m);
+      }
+      if (!valid.length) return;
+      transaction(() => {
+        const now = Date.now();
+        const stmt = db.prepare(
+          `INSERT INTO seen_messages(account,chat,message_id,data,updated) VALUES(?,?,?,?,?)
+           ON CONFLICT(chat,message_id) DO UPDATE SET data=excluded.data, updated=excluded.updated`,
+        );
+        for (const m of valid) {
+          stmt.run(account, chat, String(m.id), JSON.stringify({ ...m, chatId: chat }), now);
+        }
+        const total = db
+          .prepare("SELECT COUNT(*) AS n FROM seen_messages WHERE account=?")
+          .get(account)?.n ?? 0;
+        if (total > 5500) {
+          db.prepare(
+            "DELETE FROM seen_messages WHERE rowid IN (SELECT rowid FROM seen_messages WHERE account=? ORDER BY updated DESC LIMIT -1 OFFSET 5000)",
+          ).run(account);
+        }
+      });
+    },
+    seenMessage(chat, messageId) {
+      if (!chat || !messageId) return undefined;
+      const row = db
+        .prepare("SELECT data FROM seen_messages WHERE chat=? AND message_id=?")
+        .get(chat, String(messageId));
+      return row ? JSON.parse(row.data) : undefined;
+    },
+    seenMessagesByIds(account, messageIds) {
+      if (!account || !Array.isArray(messageIds) || !messageIds.length) return [];
+      const ids = [...new Set(messageIds.map((id) => String(id)).filter(Boolean))];
+      if (!ids.length) return [];
+      const rows = db
+        .prepare(
+          `SELECT chat, message_id, data FROM seen_messages WHERE account=? AND message_id IN (${ids.map(() => "?").join(",")})`,
+        )
+        .all(account, ...ids);
+      return rows.map((row) => ({
+        chat: row.chat,
+        messageId: row.message_id,
+        data: JSON.parse(row.data),
+      }));
+    },
+    saveDeletedMessage(account, chat, original, deletedAt = Date.now()) {
+      if (!account || !chat || !original?.id) return undefined;
+      if (original.kind === "removed" || original.raw?.t === "rm") return undefined;
+      const mid = String(original.id);
+      const existing = db
+        .prepare("SELECT * FROM deleted_messages WHERE chat=? AND message_id=?")
+        .get(chat, mid);
+      if (existing) {
+        return {
+          messageId: existing.message_id,
+          parent: existing.parent ?? undefined,
+          topicId: existing.topic_id ?? undefined,
+          timestamp: existing.timestamp,
+          deletedAt: existing.deleted_at,
+          data: JSON.parse(existing.data),
+        };
+      }
+      const clean = { ...original, chatId: chat };
+      delete clean.deletedContent;
+      delete clean.deletedAt;
+      const parent = clean.parent ? String(clean.parent) : null;
+      const topicId = clean.topicId ? String(clean.topicId) : null;
+      const timestamp = Number(clean.timestamp) || deletedAt;
+      transaction(() => {
+        db.prepare(
+          `INSERT OR IGNORE INTO deleted_messages(account,chat,message_id,parent,topic_id,timestamp,deleted_at,data)
+           VALUES(?,?,?,?,?,?,?,?)`,
+        ).run(account, chat, mid, parent, topicId, timestamp, deletedAt, JSON.stringify(clean));
+        const total = db
+          .prepare("SELECT COUNT(*) AS n FROM deleted_messages WHERE account=?")
+          .get(account)?.n ?? 0;
+        if (total > 2200) {
+          db.prepare(
+            "DELETE FROM deleted_messages WHERE rowid IN (SELECT rowid FROM deleted_messages WHERE account=? ORDER BY deleted_at DESC LIMIT -1 OFFSET 2000)",
+          ).run(account);
+        }
+      });
+      return {
+        messageId: mid,
+        ...(parent ? { parent } : {}),
+        ...(topicId ? { topicId } : {}),
+        timestamp,
+        deletedAt,
+        data: clean,
+      };
+    },
+    deletedMessage(chat, messageId) {
+      if (!chat || !messageId) return undefined;
+      const row = db
+        .prepare("SELECT * FROM deleted_messages WHERE chat=? AND message_id=?")
+        .get(chat, String(messageId));
+      if (!row) return undefined;
+      return {
+        messageId: row.message_id,
+        ...(row.parent ? { parent: row.parent } : {}),
+        ...(row.topic_id ? { topicId: row.topic_id } : {}),
+        timestamp: row.timestamp,
+        deletedAt: row.deleted_at,
+        data: JSON.parse(row.data),
+      };
+    },
+    deletedMessages(chat, { minTs, maxTs, parent, topicId, ids, limit = 100 } = {}) {
+      if (!chat) return [];
+      const clauses = ["chat=?"];
+      const params = [chat];
+      if (Array.isArray(ids) && ids.length) {
+        clauses.push(`message_id IN (${ids.map(() => "?").join(",")})`);
+        for (const id of ids) params.push(String(id));
+      } else {
+        if (parent !== undefined) {
+          clauses.push("parent=?");
+          params.push(String(parent));
+        }
+        if (topicId !== undefined) {
+          clauses.push("topic_id=?");
+          params.push(String(topicId));
+        }
+        if (typeof minTs === "number" && Number.isFinite(minTs)) {
+          clauses.push("timestamp>=?");
+          params.push(minTs);
+        }
+        if (typeof maxTs === "number" && Number.isFinite(maxTs)) {
+          clauses.push("timestamp<=?");
+          params.push(maxTs);
+        }
+      }
+      const capped = Math.max(1, Math.min(500, Number(limit) || 100));
+      params.push(capped);
+      const rows = db
+        .prepare(
+          `SELECT * FROM deleted_messages WHERE ${clauses.join(" AND ")} ORDER BY timestamp DESC LIMIT ?`,
+        )
+        .all(...params);
+      return rows
+        .map((row) => ({
+          messageId: row.message_id,
+          ...(row.parent ? { parent: row.parent } : {}),
+          ...(row.topic_id ? { topicId: row.topic_id } : {}),
+          timestamp: row.timestamp,
+          deletedAt: row.deleted_at,
+          data: JSON.parse(row.data),
+        }))
+        .reverse();
     },
     close: () => db.close(),
   };

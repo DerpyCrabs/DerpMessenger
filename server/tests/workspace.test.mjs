@@ -95,7 +95,13 @@ test("Telegram updates invalidate only the affected rooms unless a gap needs rec
     { type: "reaction-changed", peerId: "u:2" },
   ] });
   emit({ updates: [{ type: "delete-messages", messageIds: [7] }] });
-  assert.deepEqual(events, [{ type: "rooms" }, { type: "message", roomId: "u:2" }, { type: "resync" }]);
+  emit({ updates: [{ type: "too-long" }] });
+  assert.deepEqual(events, [
+    { type: "rooms" },
+    { type: "message", roomId: "u:2" },
+    { type: "delete", deletedMessageIds: ["7"] },
+    { type: "resync" },
+  ]);
 });
 test("Telegram updates ignore offline connection-state and coalesce rapid resync bursts", async () => {
   let emit;
@@ -1682,6 +1688,10 @@ test("remote delete and local remove purge threads cache, clear liveRoomPatches,
       rooms: async () => [
         { id: "r1", name: "General", timestamp: 1000, summary: "keep", lastMessage: { id: "m1", mine: false, timestamp: 1000 } },
       ],
+      history: async () => ({
+        messages: [{ id: "m1", author: "Bob", text: "keep", timestamp: 1000 }],
+        cursor: null,
+      }),
       threads: async () => {
         threadsCalls++;
         return { messages: [], total: 0, cursor: null };
@@ -1713,25 +1723,54 @@ test("remote delete and local remove purge threads cache, clear liveRoomPatches,
   });
   events.length = 0;
 
-  // Remote delete with deletedMessageIds removes m2 from cached history, drops threads cache, clears liveRoomPatches,
-  // and publishes both messages (with deletedMessageIds) and workspace events.
+  // Remote delete with deletedMessageIds preserves m2 as a removed tombstone with saved deletedContent,
+  // drops threads cache, clears liveRoomPatches, and publishes both messages (with deletedMessageIds/deletedMessages) and workspace events.
   emitUpdate({ type: "delete", roomId: "r1", deletedMessageIds: ["m2"] });
 
   const openedAfterRemote = ws.openChat("rc-del:r1");
   assert.deepEqual(
     openedAfterRemote.history.messages.map((m) => m.id),
-    ["m1"],
+    ["m1", "m2"],
   );
+  const removedM2 = openedAfterRemote.history.messages.find((m) => m.id === "m2");
+  assert.equal(removedM2.kind, "removed");
+  assert.equal(removedM2.text, "");
+  assert.equal(removedM2.deletedContent?.text, "to delete remotely");
+
+  // Upstream history() no longer returns m2, yet workspace merges the saved deleted tombstone back in.
+  const historyAfterRemote = await ws.chat("rc-del:r1", "history", { count: 50 });
+  const mergedM2 = historyAfterRemote.messages.find((m) => m.id === "m2");
+  assert.equal(mergedM2?.kind, "removed");
+  assert.equal(mergedM2?.deletedContent?.text, "to delete remotely");
+
   assert.ok(
     events.some(
       (e) =>
         e.kind === "messages" &&
         e.chatId === "rc-del:r1" &&
         Array.isArray(e.deletedMessageIds) &&
-        e.deletedMessageIds[0] === "m2",
+        e.deletedMessageIds[0] === "m2" &&
+        Array.isArray(e.deletedMessages) &&
+        e.deletedMessages[0]?.deletedContent?.text === "to delete remotely",
     ),
   );
   assert.ok(events.some((e) => e.kind === "workspace" && e.accountId === "rc-del"));
+
+  // Rocket.Chat soft-delete (t="rm") live update preserves the original content in deletedContent.
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m-rm", author: "Bob", mine: false, text: "secret before rm", kind: "text", timestamp: 5500 }],
+  });
+  events.length = 0;
+  emitUpdate({
+    type: "message",
+    roomId: "r1",
+    liveMessages: [{ id: "m-rm", author: "Bob", mine: false, text: "", kind: "removed", raw: { t: "rm" }, timestamp: 5500 }],
+  });
+  const liveRmEv = events.find((e) => e.kind === "message-live" && e.message?.id === "m-rm");
+  assert.equal(liveRmEv?.message?.kind, "removed");
+  assert.equal(liveRmEv?.message?.deletedContent?.text, "secret before rm");
 
   // Fresh rooms() must NOT resurrect deleted m2 from stale liveRoomPatches
   const snapAfterRemote = await ws.snapshot();
@@ -1762,7 +1801,103 @@ test("remote delete and local remove purge threads cache, clear liveRoomPatches,
         e.kind === "messages" &&
         e.chatId === "rc-del:r1" &&
         Array.isArray(e.deletedMessageIds) &&
-        e.deletedMessageIds[0] === "m3",
+        e.deletedMessageIds[0] === "m3" &&
+        Array.isArray(e.deletedMessages) &&
+        e.deletedMessages[0]?.deletedContent?.text === "delete locally",
+    ),
+  );
+  const historyAfterLocal = await ws.chat("rc-del:r1", "history", { count: 50 });
+  const mergedM3 = historyAfterLocal.messages.find((m) => m.id === "m3");
+  assert.equal(mergedM3?.kind, "removed");
+  assert.equal(mergedM3?.deletedContent?.text, "delete locally");
+});
+
+test("Telegram scoped, mixed-message, and unscoped delete-messages preserve deleted tombstones with saved content", async (t) => {
+  const dir = await fixture(t);
+  const store = createStore(dir);
+  t.after(() => store.close());
+  store.saveAccount({ id: "tg-del", source: "Telegram", name: "Me", session: { directoryId: "d1" } });
+  store.cache("tg-del", "rooms", "", [
+    { id: "u:456", name: "Угпуту Pond", timestamp: 1000, summary: "keep", lastMessage: { id: "10", mine: false, timestamp: 1000 } },
+  ]);
+  store.cache("tg-del", "history:u:456", JSON.stringify([50, null]), {
+    messages: [{ id: "10", author: "Угпуту Pond", mine: false, text: "keep", kind: "text", timestamp: 1000 }],
+    cursor: null,
+  });
+
+  let emitUpdate;
+  const ws = createWorkspace(store, {
+    connect: () => ({
+      rooms: async () => [
+        { id: "u:456", name: "Угпуту Pond", timestamp: 1000, summary: "keep", lastMessage: { id: "10", mine: false, timestamp: 1000 } },
+      ],
+      history: async () => ({
+        messages: [{ id: "10", author: "Угпуту Pond", mine: false, text: "keep", kind: "text", timestamp: 1000 }],
+        cursor: null,
+      }),
+      updates: (_ids, cb) => {
+        emitUpdate = cb;
+      },
+    }),
+  });
+  const events = [];
+  const unsub = ws.subscribe((ev) => events.push(ev));
+  t.after(async () => {
+    unsub();
+    await ws.close();
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // 1. Live message arrives with raw peerId author, then deleted via type:"message" carrying deletedMessageIds
+  emitUpdate({
+    type: "message",
+    roomId: "u:456",
+    liveMessages: [{ id: "11", author: "u:456", mine: false, text: "secret tg 1", kind: "text", timestamp: 2000 }],
+  });
+  events.length = 0;
+  emitUpdate({
+    type: "message",
+    roomId: "u:456",
+    deletedMessageIds: ["11"],
+  });
+  const hist1 = await ws.chat("tg-del:u:456", "history", { count: 50 });
+  const m11 = hist1.messages.find((m) => m.id === "11");
+  assert.equal(m11?.kind, "removed");
+  assert.equal(m11?.author, "Угпуту Pond");
+  assert.equal(m11?.deletedContent?.text, "secret tg 1");
+  assert.ok(
+    events.some(
+      (e) =>
+        e.kind === "messages" &&
+        e.chatId === "tg-del:u:456" &&
+        e.deletedMessageIds?.[0] === "11" &&
+        e.deletedMessages?.[0]?.deletedContent?.text === "secret tg 1",
+    ),
+  );
+
+  // 2. Live message arrives, then deleted via unscoped UpdateDeleteMessages (no roomId)
+  emitUpdate({
+    type: "message",
+    roomId: "u:456",
+    liveMessages: [{ id: "12", author: "u:456", mine: false, text: "secret tg unscoped", kind: "text", timestamp: 3000 }],
+  });
+  events.length = 0;
+  emitUpdate({
+    type: "delete",
+    deletedMessageIds: ["12"],
+  });
+  const hist2 = await ws.chat("tg-del:u:456", "history", { count: 50 });
+  const m12 = hist2.messages.find((m) => m.id === "12");
+  assert.equal(m12?.kind, "removed");
+  assert.equal(m12?.author, "Угпуту Pond");
+  assert.equal(m12?.deletedContent?.text, "secret tg unscoped");
+  assert.ok(
+    events.some(
+      (e) =>
+        e.kind === "messages" &&
+        e.chatId === "tg-del:u:456" &&
+        e.deletedMessageIds?.[0] === "12" &&
+        e.deletedMessages?.[0]?.deletedContent?.text === "secret tg unscoped",
     ),
   );
 });

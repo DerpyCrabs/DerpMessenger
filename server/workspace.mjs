@@ -178,7 +178,147 @@ export function createWorkspace(
     bumpScope(accountId, scope);
     store.cache(accountId, scope, pageKey, { ...existing, messages: merged });
   };
-  const removeCachedHistoryMessages = (accountId, rid, ids) => {
+  const isRemovedMessage = (m) => Boolean(m && (m.kind === "removed" || m.raw?.t === "rm"));
+  const buildDeletedTombstone = (chatId, saved) => {
+    const [accId, rawRid] = splitChatId(chatId);
+    let author = saved.data?.author || "";
+    if (!saved.data?.mine && rawRid?.startsWith("u:") && (!author || author === rawRid)) {
+      const room = (store.cached(accId, "rooms") ?? []).find((r) => r.id === rawRid);
+      if (room?.name) author = room.name;
+    }
+    return {
+      id: String(saved.messageId),
+      chatId,
+      author,
+      ...(saved.data?.senderId ? { senderId: saved.data.senderId } : {}),
+      ...(saved.data?.avatar ? { avatar: saved.data.avatar } : {}),
+      mine: Boolean(saved.data?.mine),
+      timestamp: saved.timestamp,
+      ...(saved.parent ? { parent: saved.parent } : {}),
+      ...(saved.topicId ? { topicId: saved.topicId } : {}),
+      kind: "removed",
+      text: "",
+      deletedAt: saved.deletedAt,
+      deletedContent: { ...saved.data, ...(author ? { author } : {}), chatId },
+    };
+  };
+  const captureDeletedMessages = (accountId, rid, ids) => {
+    if (closed || !Array.isArray(ids) || !ids.length) return [];
+    const chatId = publicChatId(accountId, rid);
+    const cachedPage = store.cached(accountId, "history:" + rid, JSON.stringify([50, null]));
+    const cachedById = new Map(
+      Array.isArray(cachedPage?.messages)
+        ? cachedPage.messages.map((m) => [String(m?.id ?? ""), m])
+        : [],
+    );
+    const tombstones = [];
+    for (const rawId of ids) {
+      const mid = String(rawId);
+      if (!mid) continue;
+      let saved = store.deletedMessage?.(chatId, mid);
+      if (!saved) {
+        const orig = store.seenMessage?.(chatId, mid) ?? cachedById.get(mid);
+        if (orig && !isRemovedMessage(orig)) {
+          saved = store.saveDeletedMessage?.(accountId, chatId, { ...orig, chatId });
+        }
+      }
+      if (saved) tombstones.push(buildDeletedTombstone(chatId, saved));
+    }
+    return tombstones;
+  };
+  const mergeDeletedIntoMessages = (
+    chatId,
+    source,
+    messages,
+    { parent, topicId, hasRequestCursor = false, hasNextCursor = false } = {},
+  ) => {
+    const list = Array.isArray(messages) ? messages.map((m) => ({ ...m, chatId })) : [];
+    if (!store.deletedMessages) return list;
+    const removedIds = list.filter(isRemovedMessage).map((m) => String(m.id));
+    const savedById = new Map();
+    if (removedIds.length) {
+      for (const saved of store.deletedMessages(chatId, { ids: removedIds })) {
+        savedById.set(String(saved.messageId), saved);
+      }
+    }
+    const queryOpts = { limit: 100 };
+    if (parent !== undefined) {
+      queryOpts.parent = String(parent);
+    } else if (topicId !== undefined) {
+      queryOpts.topicId = String(topicId);
+    } else if (list.length > 0) {
+      let minMsgTs = Infinity;
+      let maxMsgTs = -Infinity;
+      for (const m of list) {
+        const ts = Number(m.timestamp);
+        if (Number.isFinite(ts)) {
+          if (ts < minMsgTs) minMsgTs = ts;
+          if (ts > maxMsgTs) maxMsgTs = ts;
+        }
+      }
+      if (Number.isFinite(minMsgTs) && (hasRequestCursor || hasNextCursor)) {
+        queryOpts.minTs = minMsgTs;
+      }
+      if (Number.isFinite(maxMsgTs) && hasRequestCursor) {
+        queryOpts.maxTs = maxMsgTs;
+      }
+    }
+    const ranged = store.deletedMessages(chatId, queryOpts);
+    for (const saved of ranged) {
+      if (
+        parent === undefined &&
+        topicId === undefined &&
+        source === "Rocket.Chat" &&
+        saved.parent &&
+        !saved.data?.raw?.tshow
+      ) {
+        continue;
+      }
+      savedById.set(String(saved.messageId), saved);
+    }
+    if (!savedById.size) return list;
+    const presentIds = new Set();
+    const out = list.map((m) => {
+      const mid = String(m.id);
+      presentIds.add(mid);
+      if (isRemovedMessage(m)) {
+        const saved = savedById.get(mid);
+        if (saved && !m.deletedContent) {
+          return {
+            ...m,
+            kind: "removed",
+            deletedAt: m.deletedAt ?? saved.deletedAt,
+            deletedContent: { ...saved.data, chatId },
+          };
+        }
+      }
+      return m;
+    });
+    let injected = false;
+    for (const [mid, saved] of savedById) {
+      if (presentIds.has(mid)) continue;
+      if (
+        parent === undefined &&
+        topicId === undefined &&
+        source === "Rocket.Chat" &&
+        saved.parent &&
+        !saved.data?.raw?.tshow
+      ) {
+        continue;
+      }
+      out.push(buildDeletedTombstone(chatId, saved));
+      injected = true;
+    }
+    if (injected) {
+      out.sort(
+        (a, b) =>
+          (a.timestamp ?? 0) - (b.timestamp ?? 0) ||
+          String(a.id).localeCompare(String(b.id), undefined, { numeric: true }),
+      );
+    }
+    return out;
+  };
+  const removeCachedHistoryMessages = (accountId, rid, ids, tombstones = []) => {
     if (closed || !Array.isArray(ids) || !ids.length) return;
     const scope = "history:" + rid;
     const pageKey = JSON.stringify([50, null]);
@@ -186,8 +326,18 @@ export function createWorkspace(
     dropCache(accountId, scope);
     if (!existing || !Array.isArray(existing.messages)) return;
     const idSet = new Set(ids.map((id) => String(id)));
-    const filtered = existing.messages.filter((m) => !idSet.has(String(m?.id ?? "")));
-    store.cache(accountId, scope, pageKey, { ...existing, messages: filtered });
+    const tombstoneById = new Map(tombstones.map((t) => [String(t.id), t]));
+    const updated = [];
+    for (const m of existing.messages) {
+      const mid = String(m?.id ?? "");
+      if (idSet.has(mid)) {
+        const tomb = tombstoneById.get(mid);
+        if (tomb) updated.push(tomb);
+      } else {
+        updated.push(m);
+      }
+    }
+    store.cache(accountId, scope, pageKey, { ...existing, messages: updated });
   };
   const events = new EventEmitter();
   events.setMaxListeners(0);
@@ -354,9 +504,9 @@ export function createWorkspace(
       const patchId = patch.lastMessage?.id;
       const roomId = r.lastMessage?.id;
       const patchThreadAt = Number(patch.threadActivityAt) || 0;
-      const hasNewerTimestamp = patch.timestamp > rTime || patchThreadAt > rTime;
+      const sameMessageId = Boolean(patchId && roomId && String(roomId) === String(patchId));
       const roomHasSameOrNewer =
-        (patchId && roomId && String(roomId) === String(patchId) && !hasNewerTimestamp) ||
+        (sameMessageId && !(patchThreadAt > rTime)) ||
         (!isNewerMsg(patchId, patch.timestamp, roomId, rTime) && !(patchThreadAt > rTime));
       if (roomHasSameOrNewer) {
         if (consume) perAccount.delete(r.id);
@@ -568,6 +718,32 @@ export function createWorkspace(
               publish("pins", publicChatId(account.id, rid));
               return;
             }
+            if (!rid && event.type === "delete" && Array.isArray(event.deletedMessageIds) && event.deletedMessageIds.length) {
+              const unscopedIds = event.deletedMessageIds.map((mid) => String(mid)).filter(Boolean);
+              const matches = store.seenMessagesByIds?.(account.id, unscopedIds) ?? [];
+              const byRid = new Map();
+              for (const m of matches) {
+                const [, matchedRid] = splitChatId(m.chat);
+                if (!matchedRid || matchedRid.startsWith("c:")) continue;
+                const list = byRid.get(matchedRid) ?? [];
+                list.push(String(m.messageId));
+                byRid.set(matchedRid, list);
+              }
+              for (const [targetRid, targetIds] of byRid) {
+                const targetChatId = publicChatId(account.id, targetRid);
+                const tombstones = captureDeletedMessages(account.id, targetRid, targetIds);
+                removeCachedHistoryMessages(account.id, targetRid, targetIds, tombstones);
+                dropCachedValues(account.id, "pinned:" + targetRid);
+                dropCachedValues(account.id, "threads:" + targetRid);
+                liveRoomPatches.get(account.id)?.delete(targetRid);
+                publish("messages", targetChatId, {
+                  deletedMessageIds: targetIds,
+                  ...(tombstones.length ? { deletedMessages: tombstones } : {}),
+                });
+              }
+              publish("workspace", undefined, { accountId: account.id });
+              return;
+            }
             if (rid) {
               const chatId = publicChatId(account.id, rid);
               const cachedBeforeDrop =
@@ -575,29 +751,54 @@ export function createWorkspace(
                   ? store.cached(account.id, "history:" + rid, JSON.stringify([50, null]))
                   : null;
               const deletedIds =
-                event.type === "delete"
-                  ? Array.isArray(event.deletedMessageIds) && event.deletedMessageIds.length
-                    ? event.deletedMessageIds.map((mid) => String(mid))
-                    : event.messageId
-                      ? [String(event.messageId)]
-                      : []
-                  : [];
-              if (event.type === "delete") {
+                Array.isArray(event.deletedMessageIds) && event.deletedMessageIds.length
+                  ? event.deletedMessageIds.map((mid) => String(mid)).filter(Boolean)
+                  : event.type === "delete" && event.messageId
+                    ? [String(event.messageId)]
+                    : [];
+              let deletedTombstones = [];
+              if (event.type === "delete" || deletedIds.length) {
                 if (deletedIds.length) {
-                  removeCachedHistoryMessages(account.id, rid, deletedIds);
-                } else {
+                  deletedTombstones = captureDeletedMessages(account.id, rid, deletedIds);
+                  removeCachedHistoryMessages(account.id, rid, deletedIds, deletedTombstones);
+                } else if (event.type === "delete") {
                   dropCache(account.id, "history:" + rid);
                 }
                 dropCachedValues(account.id, "pinned:" + rid);
                 dropCachedValues(account.id, "threads:" + rid);
                 liveRoomPatches.get(account.id)?.delete(rid);
-              } else if (event.type === "message") {
+              }
+              if (event.type === "message") {
                 if (Array.isArray(event.liveMessages) && event.liveMessages.length) {
-                  upsertCachedHistory(account.id, rid, event.liveMessages, account.source);
-                  if (event.liveMessages.some((m) => m.parent)) {
+                  const enrichedLive = [];
+                  const toRemember = [];
+                  for (const lm of event.liveMessages) {
+                    if (isRemovedMessage(lm)) {
+                      const [tomb] = captureDeletedMessages(account.id, rid, [lm.id]);
+                      liveRoomPatches.get(account.id)?.delete(rid);
+                      dropCachedValues(account.id, "pinned:" + rid);
+                      enrichedLive.push(
+                        tomb
+                          ? {
+                              ...lm,
+                              kind: "removed",
+                              deletedAt: tomb.deletedAt,
+                              deletedContent: tomb.deletedContent,
+                            }
+                          : lm,
+                      );
+                    } else {
+                      toRemember.push(lm);
+                      enrichedLive.push(lm);
+                    }
+                  }
+                  if (toRemember.length) store.rememberMessages?.(account.id, chatId, toRemember);
+                  event.liveMessages = enrichedLive;
+                  upsertCachedHistory(account.id, rid, enrichedLive, account.source);
+                  if (enrichedLive.some((m) => m.parent)) {
                     dropCachedValues(account.id, "threads:" + rid);
                   }
-                } else {
+                } else if (!deletedIds.length) {
                   dropCache(account.id, "history:" + rid);
                 }
               }
@@ -770,7 +971,10 @@ export function createWorkspace(
               const isEventUpdate = isRocketUpdate || Boolean(event.isUpdate);
               if (Array.isArray(event.liveMessages) && event.liveMessages.length) {
                 for (const liveMsg of event.liveMessages) {
-                  if (!(account.source === "Rocket.Chat" && liveMsg.parent && rocketThreadRelevant === false)) {
+                  if (
+                    !isRemovedMessage(liveMsg) &&
+                    !(account.source === "Rocket.Chat" && liveMsg.parent && rocketThreadRelevant === false)
+                  ) {
                     recordLiveRoomPatch(account.id, rid, liveMsg, {
                       isThreadReply: Boolean(
                         account.source === "Rocket.Chat" && liveMsg.parent && !liveMsg.raw?.tshow,
@@ -812,7 +1016,10 @@ export function createWorkspace(
                 "messages",
                 chatId,
                 deletedIds.length
-                  ? { deletedMessageIds: deletedIds }
+                  ? {
+                      deletedMessageIds: deletedIds,
+                      ...(deletedTombstones.length ? { deletedMessages: deletedTombstones } : {}),
+                    }
                   : hasLivePayload
                     ? { fromLive: true }
                     : undefined,
@@ -1211,11 +1418,17 @@ export function createWorkspace(
     },
     openChat(id, { count = 50 } = {}) {
       const [account, peer] = splitChatId(id);
-      store.account(account);
+      const acc = store.account(account);
       const cached = store.cached(account, "history:" + peer, JSON.stringify([count, null]));
       return {
         history: cached
-          ? { ...cached, messages: (cached.messages ?? []).map((m) => ({ ...m, chatId: id })) }
+          ? {
+              ...cached,
+              messages: mergeDeletedIntoMessages(id, acc.source, cached.messages ?? [], {
+                hasRequestCursor: false,
+                hasNextCursor: Boolean(cached.cursor),
+              }),
+            }
           : null,
         outbox: outbox.list(id),
         drafts: store.drafts(id),
@@ -1423,6 +1636,10 @@ export function createWorkspace(
           }
         }
       }
+      let localDeletedTombstones = [];
+      if (action === "remove" && args[0] && !closed) {
+        localDeletedTombstones = captureDeletedMessages(account, peer, [String(args[0])]);
+      }
       if (
         (action !== "chatTools" || telegramChatMutations.has(args[0]?.action)) && ![
           "history",
@@ -1443,11 +1660,16 @@ export function createWorkspace(
         ].includes(action)
       ) {
         if (["remove", "react", "star", "pin"].includes(action)) {
-          dropCache(account, scope);
-          if (action === "remove") liveRoomPatches.get(account)?.delete(peer);
+          if (action === "remove" && args[0]) {
+            removeCachedHistoryMessages(account, peer, [String(args[0])], localDeletedTombstones);
+            liveRoomPatches.get(account)?.delete(peer);
+          } else {
+            dropCache(account, scope);
+          }
         } else if (["send", "upload", "edit"].includes(action)) {
           if (value?.id) {
             const source = store.account(account).source;
+            store.rememberMessages?.(account, id, [value]);
             upsertCachedHistory(account, peer, [value], source);
             if (action === "send" || action === "upload" || action === "edit") {
               recordLiveRoomPatch(account, peer, value, {
@@ -1460,6 +1682,7 @@ export function createWorkspace(
           }
         } else if (action === "uploadAlbum" && Array.isArray(value?.messages) && value.messages.length) {
           const source = store.account(account).source;
+          store.rememberMessages?.(account, id, value.messages);
           upsertCachedHistory(account, peer, value.messages, source);
           recordLiveRoomPatch(account, peer, value.messages[value.messages.length - 1], {
             isThreadReply: Boolean(
@@ -1471,6 +1694,7 @@ export function createWorkspace(
           if (toPeer) {
             const source = store.account(account).source;
             if (value?.id) {
+              store.rememberMessages?.(account, publicChatId(account, toPeer), [value]);
               upsertCachedHistory(account, toPeer, [value], source);
               recordLiveRoomPatch(account, toPeer, value);
             } else {
@@ -1537,13 +1761,34 @@ export function createWorkspace(
           publish(
             "messages",
             id,
-            action === "remove" && args[0] ? { deletedMessageIds: [String(args[0])] } : undefined,
+            action === "remove" && args[0]
+              ? {
+                  deletedMessageIds: [String(args[0])],
+                  ...(localDeletedTombstones.length ? { deletedMessages: localDeletedTombstones } : {}),
+                }
+              : undefined,
           );
         }
         publish("workspace", undefined, { accountId: account });
       }
-      if (value?.messages)
+      if (value?.messages) {
+        if (!closed && ["history", "around", "thread", "topic"].includes(action)) {
+          const acc = store.account(account);
+          store.rememberMessages?.(account, id, value.messages);
+          const merged = mergeDeletedIntoMessages(id, acc.source, value.messages, {
+            ...(action === "thread" ? { parent: args[0] } : {}),
+            ...(action === "topic" ? { topicId: args[0] } : {}),
+            hasRequestCursor: Boolean(
+              action === "history"
+                ? args[0]?.cursor
+                : action === "around",
+            ),
+            hasNextCursor: Boolean(value.cursor),
+          });
+          return { ...value, messages: merged };
+        }
         return { ...value, messages: value.messages.map((m) => ({ ...m, chatId: id })) };
+      }
       if (action === "forward" && args[1]?.toPeerId && value?.id) {
         return { ...value, chatId: publicChatId(account, args[1].toPeerId) };
       }
