@@ -444,6 +444,7 @@ function providerDocument(
   renderMention?: MentionRenderer<any>,
   renderEmoji?: EmojiRenderer<any>,
   chat?: Chat,
+  eagerMedia = false,
 ) {
   const raw = m.raw || {};
   const attachments = Array.isArray(raw.attachments) ? raw.attachments : [];
@@ -509,7 +510,9 @@ function providerDocument(
             width: Number(a.image_dimensions.width),
             height: Number(a.image_dimensions.height),
           }
-        : undefined;
+        : imageUrl
+          ? observedMediaDims.get(imageUrl)
+          : undefined;
     const imageBox = imageDims ? fitMediaBox(imageDims.width, imageDims.height, 360, 320, 140) : undefined;
     const imagePreviewNode = imageUrl
       ? (() => {
@@ -517,7 +520,7 @@ function providerDocument(
             .class("rc-attachment-img")
             .attr("src", imageUrl)
             .attr("alt", a.title || "Attachment")
-            .attr("loading", "lazy")
+            .attr("loading", eagerMedia ? "eager" : "lazy")
             .attr("decoding", "async");
           if (imageDims) {
             imgEl = imgEl
@@ -530,7 +533,9 @@ function providerDocument(
             "image-url",
             JSON.stringify({ url: imageUrl, name: a.title || "Image" }),
             "picture rc-attachment-picture",
-          ).attr("aria-label", "Open " + (a.title || "image"));
+          )
+            .attr("aria-label", "Open " + (a.title || "image"))
+            .attr("data-loaded", observedMediaDims.has(imageUrl) ? "true" : undefined);
           if (imageBox && imageDims) {
             btn = btn.attr(
               "style",
@@ -660,13 +665,35 @@ export function isNewerMessageRef(
  * and the chat-list sidebar.
  */
 export function isOutgoingMessageRead(
-  m: Pick<Message, "id" | "delivery" | "raw">,
-  chat?: Pick<Chat, "source" | "readOutboxMaxId">,
+  m: Pick<Message, "id" | "delivery" | "raw"> & { timestamp?: number },
+  chat?: Pick<Chat, "source" | "type" | "readOutboxMaxId" | "lastMessage">,
 ): boolean {
   if (m.delivery || isSyntheticMessageId(m.id)) return false;
   if (chat?.readOutboxMaxId !== undefined) {
     const id = Number(m.id);
     return Number.isFinite(id) && id > 0 && id <= chat.readOutboxMaxId;
+  }
+  if (
+    chat?.source === "Rocket.Chat" &&
+    chat.lastMessage &&
+    !chat.lastMessage.delivery &&
+    !isSyntheticMessageId(chat.lastMessage.id)
+  ) {
+    const lm = chat.lastMessage;
+    if (String(lm.id) === String(m.id) && lm.raw?.unread !== true) {
+      return true;
+    }
+    const lmTs = Number(lm.timestamp) || 0;
+    const mTs = Number(m.timestamp) || 0;
+    if (
+      chat.type === "Direct message" &&
+      lmTs > 0 &&
+      mTs > 0 &&
+      lmTs >= mTs &&
+      (!lm.mine || lm.raw?.unread !== true)
+    ) {
+      return true;
+    }
   }
   if (typeof m.raw?.unread === "boolean") {
     return !m.raw.unread;
@@ -713,8 +740,14 @@ export function reconcileChatWithTimelineHead(
   const sameId = Boolean(current?.id && String(current.id) === String(head.id));
   const headIsNewer = !current || isNewerMessageRef(head, current);
   if (!headIsNewer && !sameId) return chat;
+  // Read receipts are monotonic: once Rocket.Chat rooms() clears `unread` on this message,
+  // a stale cached timeline head with `raw.unread === true` must never flip it back to unread.
   const nextRaw =
-    typeof head.raw?.unread === "boolean" ? { unread: head.raw.unread } : undefined;
+    sameId && chat.source === "Rocket.Chat" && current && current.raw?.unread !== true
+      ? undefined
+      : typeof head.raw?.unread === "boolean"
+        ? { unread: head.raw.unread }
+        : undefined;
   const nextSummary =
     messagePreview(head) || head.text || head.fileName || head.kind || chat.summary;
   if (
@@ -898,8 +931,9 @@ export function messageBody(
     m.fileName || (typeof m.raw?.file?.name === "string" ? m.raw.file.name : "Attachment");
   const kind = m.kind.toLowerCase();
   const photo = kind === "sticker" || isVisualPhoto(m);
+  const eagerMedia = scope === "thread";
   let media = album
-    ? albumGrid(h, album, hasObservedMediaDims)
+    ? albumGrid(h, album, hasObservedMediaDims, eagerMedia)
     : localBlobUrl
       ? undefined
       : telegramMedia?.body(h, m, scope);
@@ -981,7 +1015,7 @@ export function messageBody(
         : undefined;
       let img = h.img
         .attr("src", url)
-        .attr("loading", "lazy")
+        .attr("loading", eagerMedia ? "eager" : "lazy")
         .attr("decoding", "async")
         .attr("alt", name);
       if (dims) {
@@ -1178,7 +1212,7 @@ export function messageBody(
         };
       let img = h.img
         .attr("src", storyUrl)
-        .attr("loading", "lazy")
+        .attr("loading", eagerMedia ? "eager" : "lazy")
         .attr("decoding", "async")
         .attr("alt", story.caption || `Story by ${author}`);
       if (dims) img = img.attr("width", String(dims.width)).attr("height", String(dims.height));
@@ -1408,7 +1442,7 @@ export function messageBody(
             partFormats.length ? formatted(h, part.text, partFormats) : richText(h, part.text),
           );
       }) || []),
-    ...providerDocument(h, m, videoConfMeta, mentionRenderer, emojiRenderer, chat),
+    ...providerDocument(h, m, videoConfMeta, mentionRenderer, emojiRenderer, chat, eagerMedia),
     !m.text &&
       !media &&
       !m.service?.text &&
@@ -1458,6 +1492,7 @@ type MessageRowCacheEntry = {
   outgoingRead: boolean;
   canSend: boolean;
   accountId: string | undefined;
+  deletedExpanded: boolean;
   epoch: number;
   view: any;
 };
@@ -1477,6 +1512,7 @@ export function messageRow(
   next?: Message,
   renderKey?: string,
   parentAlbum?: Message[],
+  deletedExpanded = false,
 ) {
   if (!telegram && m.avatar && m.author) {
     const match = /[?&]u=([^&]+)/.exec(m.avatar);
@@ -1492,6 +1528,7 @@ export function messageRow(
   const outgoingRead = Boolean(m.mine && !m.delivery && isOutgoingMessageRead(m, chat));
   const canSend = chat?.permissions?.canSendMessages !== false;
   const accountId = chat?.accountId;
+  const isRemoved = m.kind === "removed" || m.raw?.t === "rm";
   const cacheable =
     !album &&
     !menuItem &&
@@ -1512,6 +1549,7 @@ export function messageRow(
       cached.outgoingRead === outgoingRead &&
       cached.canSend === canSend &&
       cached.accountId === accountId &&
+      cached.deletedExpanded === deletedExpanded &&
       cached.epoch === messageRenderCacheEpoch
     ) {
       return cached.view;
@@ -1541,13 +1579,41 @@ export function messageRow(
     grouped ? "grouped" : "group-start",
     grouped && groupedNext ? "group-mid" : "",
     !groupedNext ? "group-end" : "",
-    isMediaBubble ? "media-message" : "",
-    isMediaBubble && !m.text && !hasReactions && !hasFailedDelivery ? "media-only" : "",
+    isRemoved ? "removed-message" : "",
+    isRemoved && deletedExpanded ? "removed-expanded" : "",
+    !isRemoved && isMediaBubble ? "media-message" : "",
+    !isRemoved && isMediaBubble && !m.text && !hasReactions && !hasFailedDelivery ? "media-only" : "",
   ]
     .filter(Boolean)
     .join(" ");
-  const content = messageBody(h, m, telegramMedia, scope, album, inlineMeta, chat);
-  const needsBottomRow = hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed);
+  const content = isRemoved
+    ? h.div.class("real-message-content deleted-message-content").children(
+        h.div.class("deleted-message-head").children(
+          icon(h, "trash-2"),
+          h.small.children("Message removed"),
+          m.deletedContent &&
+            button(
+              h,
+              "",
+              "toggle-deleted-content",
+              m.id,
+              "deleted-toggle-btn" + (deletedExpanded ? " is-open" : ""),
+            )
+              .attr("aria-expanded", String(deletedExpanded))
+              .attr("title", deletedExpanded ? "Hide saved content" : "View saved content")
+              .children(
+                icon(h, "history"),
+                h.span.children(deletedExpanded ? "Hide saved" : "View saved"),
+              ),
+        ),
+        deletedExpanded &&
+          m.deletedContent &&
+          h.div.class("deleted-saved-box").children(
+            messageBody(h, m.deletedContent, telegramMedia, scope, undefined, undefined, chat),
+          ),
+      )
+    : messageBody(h, m, telegramMedia, scope, album, inlineMeta, chat);
+  const needsBottomRow = !isRemoved && (hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed));
   const quoteThumb = parent ? replyQuoteThumb(parent, parentAlbum) : undefined;
   const quoteText =
     m.replyQuote || (parent ? messagePreview(parent, parentAlbum) : "") || "Replied message";
@@ -1700,7 +1766,8 @@ export function messageRow(
           )
           .attr("aria-hidden", isPlaceholder ? "true" : undefined)
           .children(
-            !m.service &&
+            !isRemoved &&
+              !m.service &&
               chat?.permissions?.canSendMessages !== false &&
               inert(
                 tool(
@@ -1712,7 +1779,8 @@ export function messageRow(
                   "message-more message-reply-btn",
                 ),
               ),
-            !telegram &&
+            !isRemoved &&
+              !telegram &&
               !m.service &&
               scope === "chat" &&
               chat?.permissions?.canSendMessages !== false &&
@@ -1726,7 +1794,8 @@ export function messageRow(
                   "message-more message-thread-btn",
                 ),
               ),
-            inert(tool(h, "ellipsis", "Message actions", "message-menu", m.id, "message-more")),
+            (!isRemoved || Boolean(m.deletedContent)) &&
+              inert(tool(h, "ellipsis", "Message actions", "message-menu", m.id, "message-more")),
             h.time
               .class("message-hover-time")
               .attr("datetime", new Date(m.timestamp).toISOString())
@@ -1747,6 +1816,7 @@ export function messageRow(
       outgoingRead,
       canSend,
       accountId,
+      deletedExpanded,
       epoch: messageRenderCacheEpoch,
       view,
     });
@@ -1755,6 +1825,19 @@ export function messageRow(
 }
 
 function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
+  if (m.kind === "removed" || m.raw?.t === "rm") {
+    return h.div
+      .class("actions menu live-message-menu")
+      .children(
+        m.deletedContent &&
+          button(h, "", "toggle-deleted-content", m.id).children(
+            icon(h, "history"),
+            "Toggle saved content",
+          ),
+        (m.deletedContent?.text || m.deletedContent?.richMessage) &&
+          button(h, "", "copy-message", m.id).children(icon(h, "copy"), "Copy saved text"),
+      );
+  }
   const options = chat?.deletion?.[m.mine ? "own" : "incoming"];
   const canSend = chat?.permissions?.canSendMessages !== false;
   const isRocketThreadRoot =

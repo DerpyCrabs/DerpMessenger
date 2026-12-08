@@ -2306,16 +2306,23 @@
 }
 .live-app .message .body .md-list {
   margin: 4px 0;
-  padding-left: 20px;
+  padding-inline: calc(var(--b-text-inset, 2px) + 18px) var(--b-text-inset, 2px);
   font-size: 14px;
   line-height: 1.48;
   color: var(--pref-text);
+}
+.live-app .message .body .md-list:first-child {
+  margin-top: 0;
+}
+.live-app .message .body .md-list:last-child {
+  margin-bottom: 0;
 }
 .live-app .message .body .md-ul {
   list-style: disc;
 }
 .live-app .message .body .md-ol {
   list-style: decimal;
+  padding-inline: calc(var(--b-text-inset, 2px) + 1.15em + 0.65em * var(--ol-digits, 1)) var(--b-text-inset, 2px);
 }
 .live-app .message .body .md-list li {
   white-space: pre-wrap;
@@ -2400,12 +2407,17 @@
 }
 .live-app .message .body .md-task-list {
   list-style: none;
-  padding-left: 2px;
+  padding-inline: var(--b-text-inset, 2px);
 }
 .live-app .message .body .md-task-item {
   display: flex;
   align-items: flex-start;
   gap: 7px;
+}
+.live-app .message .body .md-task-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .live-app .message .body .md-task-box {
   display: inline-flex;
@@ -4284,6 +4296,8 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding: 4px 6px 6px;
+  scroll-padding-top: 6px;
+  scroll-padding-bottom: 6px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -4307,6 +4321,7 @@
 }
 
 .live-app .sidebar .stacked-room {
+  flex: 0 0 auto;
   min-height: 50px;
   height: auto;
   padding: 6px 9px;
@@ -4444,8 +4459,6 @@
 .live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h1,
 .live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h2,
 .live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > h3,
-.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > ul,
-.live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > ol,
 .live-app :is(.timeline, .thread-body) .message:not(.media-message) .real-message-content > small:only-child,
 .live-app :is(.timeline, .thread-body) .message:not(.media-message) .forwarded-label {
   padding-inline: var(--b-text-inset);
@@ -5062,19 +5075,27 @@
 }
 
 .live-app .real-message-content .md-table-wrap,
-.live-app .real-message-content .md-code-block {
+.live-app .real-message-content .md-codeblock {
   margin: var(--b-gap) 0;
   border-radius: 8px;
 }
 
+.live-app .real-message-content > :is(.md-table-wrap, .md-codeblock, .md-quote):first-child {
+  margin-top: 0;
+}
+
+.live-app .real-message-content > :is(.md-table-wrap, .md-codeblock, .md-quote):last-child {
+  margin-bottom: 0;
+}
+
 .live-app .real-message-content .md-task-item {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
 }
 
 .live-app .real-message-content .md-task-box {
-  margin: 0;
+  margin-top: 3px;
 }
 
 .live-app .real-message-content pre {
@@ -5082,7 +5103,8 @@
   word-break: break-word;
 }
 
-/* Removed Message — uniform 8px bubble pad, calm muted italic */
+/* Removed Message — uniform 8px bubble pad, calm muted italic + saved content toggle */
+.live-app .message.removed-message > .body,
 .live-app .message:has(.real-message-content > small:only-child) > .body {
   background: color-mix(in srgb, var(--pref-panel) 55%, transparent);
   border: 1px dashed var(--hairline-subtle);
@@ -5092,6 +5114,107 @@
 .live-app .real-message-content > small:only-child {
   font-style: italic;
   color: var(--derp-subtle);
+}
+
+.live-app .deleted-message-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--b-gap);
+}
+
+.live-app .deleted-message-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: var(--b-text-inset);
+  min-height: 22px;
+}
+
+.live-app .deleted-message-head > .icon {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 auto;
+  color: var(--derp-subtle);
+  opacity: 0.78;
+}
+
+.live-app .deleted-message-head > small {
+  font-style: italic;
+  font-size: 12.5px;
+  color: var(--derp-subtle);
+}
+
+.live-app .deleted-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  margin-left: 4px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline-subtle);
+  background: color-mix(in srgb, var(--pref-text) 6%, transparent);
+  color: var(--pref-muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms var(--ease-ui), color 120ms var(--ease-ui), border-color 120ms var(--ease-ui);
+}
+
+.live-app .deleted-toggle-btn .icon {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
+}
+
+.live-app .deleted-toggle-btn:hover {
+  background: color-mix(in srgb, var(--pref-text) 11%, transparent);
+  color: var(--pref-text);
+  border-color: var(--hairline);
+}
+
+.live-app .deleted-toggle-btn.is-open {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--pref-focus) 36%, transparent);
+  color: var(--pref-focus);
+}
+
+.live-app .deleted-saved-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgb(0 0 0 / 0.18);
+  border: 1px solid rgb(255 255 255 / 0.06);
+  color: color-mix(in srgb, var(--pref-text) 86%, transparent);
+}
+
+.live-app[data-theme="light"] .deleted-saved-box {
+  background: rgb(15 23 42 / 0.045);
+  border-color: rgb(15 23 42 / 0.08);
+}
+
+.live-app .deleted-saved-box .picture[data-deleted-media-unavailable="true"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto !important;
+  height: auto !important;
+  aspect-ratio: auto !important;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--pref-text) 7%, transparent);
+  color: var(--derp-subtle);
+  font-size: 12px;
+  font-style: italic;
+}
+
+.live-app .deleted-saved-box .picture[data-deleted-media-unavailable="true"] img {
+  display: none;
+}
+
+.live-app .deleted-saved-box .picture[data-deleted-media-unavailable="true"]::after {
+  content: attr(data-fallback-label);
 }
 
 /* Inline Bot Keyboard — full-width balanced compact grid, exact 8px concentric radius */

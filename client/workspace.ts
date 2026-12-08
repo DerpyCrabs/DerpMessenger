@@ -251,8 +251,28 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     searchHits: Message[] = [],
     searchBusy = false,
     searchRevision = 0;
+  type ComposerScope = "main" | "thread";
+  let activeComposerScope: ComposerScope = "main",
+    editingScope: ComposerScope = "main",
+    replyingScope: ComposerScope = "main",
+    emojiScope: ComposerScope = "main",
+    recordMenuScope: ComposerScope = "main";
   let threadRows: Message[] = [],
-    threadRevision = 0;
+    threadRevision = 0,
+    threadNearEnd = true;
+  const threadCache = new Map<string, { rows: Message[]; cursor: string | null }>();
+  const THREAD_CACHE_LIMIT = 40;
+  function rememberThreadCache(chatId: string, threadId: string, rows: Message[], cursor: string | null) {
+    if (!chatId || !threadId) return;
+    const key = JSON.stringify([chatId, threadId]);
+    if (threadCache.has(key)) threadCache.delete(key);
+    threadCache.set(key, { rows, cursor });
+    while (threadCache.size > THREAD_CACHE_LIMIT) {
+      const oldest = threadCache.keys().next().value;
+      if (oldest === undefined) break;
+      threadCache.delete(oldest);
+    }
+  }
   let threadsList: Message[] = [],
     threadsFilter: ThreadsFilter = "all",
     threadsQuery = "",
@@ -434,6 +454,56 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     | { scope: "global" }
     | { scope: "folder"; id: string }
     | { scope: "chat"; id: string } = null;
+  const expandedDeleted = new Set<string>();
+  const markThreadRowsDeleted = (chatId: string, ids: Iterable<string>, tombstones?: readonly Message[]) => {
+    const idSet = new Set(Array.from(ids, (id) => String(id)));
+    const tombstoneById = new Map((tombstones ?? []).map((t) => [String(t.id), { ...t, chatId }]));
+    const now = Date.now();
+    const patchList = (rows: Message[]): { next: Message[]; changed: boolean } => {
+      let changed = false;
+      const next = rows.map((m) => {
+        const mid = String(m.id);
+        if (!idSet.has(mid)) return m;
+        const provided = tombstoneById.get(mid);
+        if (provided) {
+          changed = true;
+          return provided;
+        }
+        if (m.kind === "removed" || m.raw?.t === "rm") return m;
+        changed = true;
+        const clean: Message = { ...m };
+        delete clean.deletedContent;
+        delete clean.deletedAt;
+        return {
+          id: m.id,
+          chatId: m.chatId || chatId,
+          author: m.author,
+          ...(m.senderId ? { senderId: m.senderId } : {}),
+          ...(m.avatar ? { avatar: m.avatar } : {}),
+          mine: m.mine,
+          timestamp: m.timestamp,
+          ...(m.parent ? { parent: m.parent } : {}),
+          ...(m.topicId ? { topicId: m.topicId } : {}),
+          kind: "removed",
+          text: "",
+          deletedAt: now,
+          deletedContent: clean,
+        };
+      });
+      return { next, changed };
+    };
+    for (const [cacheKey, entry] of threadCache) {
+      if (!cacheKey.startsWith(JSON.stringify([chatId, ""]).slice(0, -3))) continue;
+      const res = patchList(entry.rows);
+      if (res.changed) threadCache.set(cacheKey, { ...entry, rows: res.next });
+    }
+    if (chatId !== history.id || !threadRows.length) return;
+    const res = patchList(threadRows);
+    if (res.changed) {
+      threadRows = res.next;
+      draw();
+    }
+  };
   let moreReactions = "",
     menuAnchor: DOMRect | undefined;
   let pendingRoomFlip: {
@@ -661,15 +731,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     if (targets.thread !== false && pendingThreadAnchor) {
       const body = root.querySelector<HTMLElement>(".thread-body");
-      if (body && body === pendingThreadAnchor.container && panel === "thread") {
-        restoreScrollAnchor(pendingThreadAnchor, thread);
+      if (body && body === pendingThreadAnchor.container && panel === "thread" && !threadNearEnd) {
+        const shift = restoreScrollAnchor(pendingThreadAnchor, thread);
+        threadPin.markProgrammaticScroll(body, Math.abs(shift) >= 0.5);
       }
       pendingThreadAnchor = undefined;
     }
   };
   let drawScheduled = false;
   const flushDraw = () => {
-    const composer = host.captureComposerSelection(draftKey());
+    const activeEl = document.activeElement;
+    const focusedScope =
+      activeEl instanceof HTMLTextAreaElement && activeEl.name === "message"
+        ? scopeFromElement(activeEl)
+        : currentComposerScope();
+    const composer = host.captureComposerSelection(draftKey(focusedScope));
     const timelineEl = root.querySelector<HTMLElement>(".timeline");
     if (
       timelineEl &&
@@ -699,7 +775,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       pendingTimelineAnchor = undefined;
     }
     const threadEl = panel === "thread" ? root.querySelector<HTMLElement>(".thread-body") : null;
-    if (threadEl && thread && renderedThreadId === thread) {
+    if (threadEl && !threadNearEnd && thread && renderedThreadId === thread) {
       const atThreadBottom = threadEl.scrollHeight - threadEl.scrollTop - threadEl.clientHeight <= 40;
       if (atThreadBottom) {
         pendingThreadAnchor = undefined;
@@ -728,7 +804,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     update();
     host.scheduleAfterRender({
       composer,
-      currentDraftKey: draftKey,
+      currentDraftKey: () => draftKey(composer?.scope === "thread" ? "thread" : composer?.scope === "main" ? "main" : undefined),
       layout: () => {
         flushPendingScrollAnchors();
         layout();
@@ -761,15 +837,31 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             if (scrolled) pendingRoomFlip = null;
           }
         } else if (!nav && revealId) {
-          const row = root.querySelector<HTMLElement>(
-            `.sidebar .stacked-list .room[data-action="room"][data-value="${CSS.escape(revealId)}"]`,
-          );
-          if (row) {
-            row.scrollIntoView({
-              block: "nearest",
-              behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-            });
-            pendingRoomFlip = null;
+          const targetChat = snapshot.chats.find((c) => c.id === revealId);
+          if (targetChat) {
+            const isTg = targetChat.source === "Telegram";
+            const secNav = root.querySelector<HTMLElement>(
+              `.stacked-list[data-stacked-section="${isTg ? "tg" : "rc"}"]`,
+            );
+            const secWindow = isTg ? tgWindow : rcWindow;
+            const secArchive = isTg ? tgArchive : rcArchive;
+            const needle = query.trim().toLowerCase();
+            const secVisible = snapshot.chats.filter(
+              (c) =>
+                c.source === targetChat.source &&
+                Boolean(c.archived) === secArchive &&
+                (!unreadOnly || isChatUnread(c) || c.id === history.id) &&
+                (!needle ||
+                  c.name.toLowerCase().includes(needle) ||
+                  (c.summary ?? "").toLowerCase().includes(needle)),
+            );
+            const idx = secVisible.findIndex((c) => c.id === revealId);
+            if (secNav && idx >= 0) {
+              const scrolled = secWindow.reveal(secNav, idx, {
+                smooth: !matchMedia("(prefers-reduced-motion: reduce)").matches,
+              });
+              if (scrolled) pendingRoomFlip = null;
+            }
           }
         }
         const flipContainer =
@@ -1266,8 +1358,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (!commentId || !postId || history.id !== chatId) return;
       threadBackToList = false;
       thread = postId;
-      editing = "";
-      threadRows = [];
+      activeComposerScope = "thread";
+      threadNearEnd = false;
+      if (editingScope === "thread") editing = "";
+      const cached = threadCache.get(JSON.stringify([chatId, postId]));
+      threadRows = cached ? cached.rows : [];
+      threadCursor = cached ? cached.cursor : null;
       openPanel("thread");
       await loadThread();
       if (history.id !== chatId || panel !== "thread" || thread !== postId) return;
@@ -1398,8 +1494,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     list = false;
     threadBackToList = false;
     thread = targetThreadId;
-    editing = "";
-    threadRows = [];
+    activeComposerScope = "thread";
+    threadNearEnd = !(targetReplyId && targetReplyId !== targetThreadId);
+    if (editingScope === "thread") editing = "";
+    const cached = threadCache.get(JSON.stringify([targetChatId, targetThreadId]));
+    threadRows = cached ? cached.rows : [];
+    threadCursor = cached ? cached.cursor : null;
     openPanel("thread");
     const needsRoot = !history.messages.some((m) => m.id === targetThreadId);
     const aroundTask = needsRoot
@@ -1640,13 +1740,38 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     draw,
   );
-  const draftKey = () =>
-    JSON.stringify([history.id, panel === "thread" ? thread : topics.active, editing]);
+  const currentComposerScope = (explicit?: ComposerScope): ComposerScope =>
+    explicit ?? (panel === "thread" ? activeComposerScope : "main");
+  const scopeFromElement = (el: EventTarget | null | undefined): ComposerScope => {
+    const node =
+      el instanceof Element
+        ? el
+        : el instanceof Node
+          ? el.parentElement
+          : null;
+    const declared = node?.closest<HTMLElement>("[data-composer-scope]")?.dataset.composerScope;
+    if (declared === "thread" || declared === "main") return declared;
+    if (node?.closest(".inspector") && panel === "thread") return "thread";
+    return currentComposerScope();
+  };
+  const draftKey = (scope?: ComposerScope) => {
+    const target = currentComposerScope(scope);
+    return JSON.stringify([
+      history.id,
+      target === "thread" ? thread : topics.active,
+      editingScope === target ? editing : "",
+    ]);
+  };
+  const composerSelector = (scope?: ComposerScope) =>
+    `.composer[data-composer-scope="${currentComposerScope(scope)}"] textarea[name="message"]`;
+  const composerTextarea = (scope?: ComposerScope): HTMLTextAreaElement | null =>
+    root.querySelector<HTMLTextAreaElement>(composerSelector(scope)) ??
+    root.querySelector<HTMLTextAreaElement>('textarea[name="message"]');
   let composerDraftsReady = false;
   let loadedComposerKey = "";
   function loadDrafts(id: string) {
     if (!id) return;
-    loadedComposerKey = draftKey();
+    loadedComposerKey = draftKey("main") + "|" + (panel === "thread" ? draftKey("thread") : "");
     if (drafts.reads.peek(id)) {
       composerDraftsReady = true;
       return;
@@ -1701,20 +1826,45 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     const img = new Image();
     img.decoding = "async";
+    img.onload = () => {
+      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+        rememberMediaDims(safe, img.naturalWidth, img.naturalHeight);
+      }
+    };
     img.src = safe;
   }
-  function prewarmMessagesMedia(msgs: readonly Message[]) {
+  function collectAttachmentImageUrls(rawAttachments: unknown, out: string[], depth = 0) {
+    if (!Array.isArray(rawAttachments) || depth > 2) return;
+    for (const entry of rawAttachments) {
+      if (!entry || typeof entry !== "object") continue;
+      const a = entry as Record<string, unknown>;
+      if (typeof a.image_url === "string" && a.image_url) out.push(a.image_url);
+      if (Array.isArray(a.attachments)) collectAttachmentImageUrls(a.attachments, out, depth + 1);
+    }
+  }
+  function prewarmMessagesMedia(msgs: readonly Message[], eagerAll = false) {
     let mediaCount = 0;
-    for (let i = msgs.length - 1; i >= 0 && i >= msgs.length - 8; i--) {
+    const maxMedia = eagerAll ? 16 : 4;
+    const minIndex = eagerAll ? Math.max(0, msgs.length - 30) : Math.max(0, msgs.length - 8);
+    for (let i = msgs.length - 1; i >= minIndex; i--) {
       const m = msgs[i]!;
       if (m.avatar) prewarmImage(m.avatar);
       if (
-        mediaCount < 4 &&
+        mediaCount < maxMedia &&
         m.attachment &&
         ["photo", "image", "sticker"].includes(m.kind.toLowerCase())
       ) {
         prewarmImage(m.attachment);
         mediaCount++;
+      }
+      if (mediaCount < maxMedia && m.raw?.attachments) {
+        const urls: string[] = [];
+        collectAttachmentImageUrls(m.raw.attachments, urls);
+        for (const u of urls) {
+          if (mediaCount >= maxMedia) break;
+          prewarmImage(u);
+          mediaCount++;
+        }
       }
     }
   }
@@ -1799,6 +1949,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     imageEditKey = "";
     recordMenu = false;
     recording.cancel();
+    activeComposerScope = "main";
+    editingScope = "main";
+    replyingScope = "main";
+    emojiScope = "main";
+    recordMenuScope = "main";
+    threadNearEnd = true;
     menu = editing = thread = image = botNotice = botUrl = "";
     imagePreview = null;
     threadRows = [];
@@ -1854,7 +2010,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     syncActiveChatPresence();
     const needOpenBundle = !!id && (!cachedQueue || !drafts.reads.peek(id) || !history.messages.length);
     if (needOpenBundle) {
-      loadedComposerKey = draftKey();
+      loadedComposerKey = draftKey("main") + "|";
       const controller = new AbortController();
       openController = controller;
       const seq = ++queueRevision;
@@ -1915,7 +2071,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
       });
     }
-    if (id && !host.isNarrowViewport()) focus(".composer textarea");
+    if (id && !host.isNarrowViewport()) focus(composerSelector("main"));
     if (chat?.type === "Forum") void topics.list();
     if (chat?.source === "Rocket.Chat") loadRocketCustomEmojis(chat.accountId);
   }
@@ -2041,12 +2197,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const lostSelection = !!history.id && !selectableIds.has(history.id);
       void history.retain(selectableIds);
       void pinCache.retain(selectableIds);
-      // Enforce monotonic Telegram readOutboxMaxId across snapshot refreshes so a stale cached
-      // workspace payload can never flip an already-read message (✓✓) back to sent (✓).
+      // Enforce monotonic Telegram readOutboxMaxId and Rocket.Chat read receipts across snapshot
+      // refreshes so a stale cached workspace payload can never flip an already-read message (✓✓)
+      // back to sent (✓).
       const prevOutboxRead = new Map<string, number>();
+      const prevRocketReadLastId = new Map<string, string>();
       for (const prevChat of snapshot.chats) {
         if (typeof prevChat.readOutboxMaxId === "number" && Number.isFinite(prevChat.readOutboxMaxId)) {
           prevOutboxRead.set(prevChat.id, prevChat.readOutboxMaxId);
+        }
+        if (
+          prevChat.source === "Rocket.Chat" &&
+          prevChat.lastMessage?.id &&
+          prevChat.lastMessage.mine &&
+          !prevChat.lastMessage.delivery &&
+          !isSyntheticMessageId(prevChat.lastMessage.id) &&
+          prevChat.lastMessage.raw?.unread !== true
+        ) {
+          prevRocketReadLastId.set(prevChat.id, String(prevChat.lastMessage.id));
         }
       }
       for (const nextChat of next.chats) {
@@ -2057,6 +2225,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           nextChat.readOutboxMaxId < prevMax
         ) {
           nextChat.readOutboxMaxId = prevMax;
+        }
+        const prevReadLastId = prevRocketReadLastId.get(nextChat.id);
+        if (
+          prevReadLastId &&
+          nextChat.source === "Rocket.Chat" &&
+          nextChat.lastMessage?.id &&
+          String(nextChat.lastMessage.id) === prevReadLastId &&
+          nextChat.lastMessage.mine &&
+          nextChat.lastMessage.raw?.unread === true
+        ) {
+          nextChat.lastMessage = {
+            ...nextChat.lastMessage,
+            raw: undefined,
+          };
         }
         const readGuard = lastReadHead.get(nextChat.id);
         if (readGuard) {
@@ -2394,10 +2576,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     threadError = "",
     threadRetryTimer: number | undefined;
   function applyThreadMessage(chatId: string, msg: Message) {
+    if (msg.parent) {
+      const cacheKey = JSON.stringify([chatId, msg.parent]);
+      const cached = threadCache.get(cacheKey);
+      if (cached) {
+        threadCache.set(cacheKey, { ...cached, rows: mergeMessages([...cached.rows, msg]) });
+      }
+    }
     if (chatId !== history.id || !thread) return;
     if (msg.parent !== thread && msg.id !== thread) return;
+    const prevCount = threadRows.length;
+    const wasNew = !threadRows.some((m) => m.id === msg.id);
     threadRows = mergeMessages([...threadRows, msg]);
-    if (panel === "thread" && msg.mine) scrollEnd();
+    rememberThreadCache(chatId, thread, threadRows, threadCursor);
+    prewarmMessagesMedia([msg], true);
+    if (panel === "thread" && (msg.mine || (wasNew && (threadNearEnd || prevCount === 0)))) {
+      threadNearEnd = true;
+      scrollEnd(chatId, thread);
+    }
   }
   async function loadThread(more = false, retryAttempt = 0) {
     const id = history.id,
@@ -2408,11 +2604,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!mid) return;
     const key = JSON.stringify([id, mid]);
     const sameThread = loadedThread === key;
+    const cached = !more ? threadCache.get(key) : undefined;
     if (!sameThread) {
       loadedThread = key;
-      threadRows = [];
+      threadRows = cached ? cached.rows : [];
       threadDepth = 1;
-      threadCursor = null;
+      threadCursor = cached ? cached.cursor : null;
+      if (cached?.rows.length) prewarmMessagesMedia(cached.rows, true);
     }
     const pages = more ? 1 : threadDepth;
     let cursor = more ? threadCursor : null;
@@ -2420,9 +2618,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const original =
       history.messages.find((m) => m.id === mid) ?? threadsList.find((m) => m.id === mid);
     const rows = more ? [...threadRows] : original ? [original] : [];
-    const hadLoadedReplies = sameThread && threadRows.length > 0 && !threadError;
+    const hadLoadedReplies = (sameThread || Boolean(cached?.rows.length)) && threadRows.length > 0 && !threadError;
     const silentRefresh = !more && hadLoadedReplies;
-    if (!more && !threadRows.length && original) threadRows = [original];
+    if (!more && !threadRows.length && original) {
+      threadRows = [original];
+      prewarmMessagesMedia([original], true);
+    }
     threadError = "";
     if (!silentRefresh) {
       threadLoading = true;
@@ -2455,12 +2656,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         !more && sameThread
           ? threadRows.filter((m) => m.mine && Date.now() - m.timestamp < 15_000)
           : [];
+      const hadLastId = threadRows.at(-1)?.id;
       threadRows = mergeMessages([...rows, ...recentMine]);
       sends.reconcileWithHistory(id, threadRows);
       threadCursor = cursor;
       threadError = "";
+      rememberThreadCache(id, mid, threadRows, threadCursor);
+      prewarmMessagesMedia(threadRows, true);
       if (more) threadDepth++;
       markThreadReadIfFocused(id, mid);
+      const hasNewTail = threadRows.at(-1)?.id !== hadLastId;
+      if (!more && panel === "thread" && threadNearEnd && (hasNewTail || !sameThread)) {
+        scrollEnd(id, mid);
+      }
     } catch (e) {
       if (version === threadRevision && mid === thread && id === history.id) {
         if (isTransientError(e) && retryAttempt < 1) {
@@ -2845,11 +3053,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     if (change.kind === "messages" && change.chatId && change.deletedMessageIds?.length) {
-      const deletedSet = new Set(change.deletedMessageIds.map(String));
-      history.removeMessages(change.chatId, deletedSet);
-      if (change.chatId === history.id && threadRows.length) {
-        threadRows = threadRows.filter((m) => !deletedSet.has(String(m.id)));
-      }
+      const tombstones = Array.isArray(change.deletedMessages)
+        ? (change.deletedMessages as Message[])
+        : undefined;
+      history.markMessagesDeleted(change.chatId, change.deletedMessageIds, tombstones);
+      markThreadRowsDeleted(change.chatId, change.deletedMessageIds, tombstones);
       liveChatUpdates.delete(change.chatId);
     }
     if (change.kind === "messages" && change.fromLive && !change.deletedMessageIds?.length) {
@@ -2969,28 +3177,34 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const fromSend = sends.renderKeyFor(id);
         return fromSend !== id ? fromSend : history.renderKeyFor(id);
       },
+      expandedDeleted,
     });
   const typingText = (topic?: string) =>
     activity.status(history.id, topic || undefined, selected()?.type === "Direct message") || "";
-  const composer = (h: ViewHelper<WorkspaceMessageType>) => {
-    const key = draftKey();
+  const composer = (h: ViewHelper<WorkspaceMessageType>, scope: ComposerScope = "main") => {
+    const key = draftKey(scope);
     const stagedFiles = files.get(key) ?? [];
     const stagedFileModes = new Map<File, StagedSendMode>(
       stagedFiles.map((f) => [f, effectiveFileMode(f)]),
     );
-    const editingMedia = editing ? editingMediaFor(getMessage(editing), selected()) : undefined;
+    const scopedEditing = editingScope === scope ? editing : "";
+    const scopedReplying = replyingScope === scope ? replying : "";
+    const scopedEmoji = emoji && emojiScope === scope;
+    const scopedRecordMenu = recordMenu && recordMenuScope === scope;
+    const editingMedia = scopedEditing ? editingMediaFor(getMessage(scopedEditing), selected()) : undefined;
     return renderComposer(h, {
+      scope,
       draftKey: key,
       text: drafts.get(key) || "",
-      panel,
+      panel: scope === "thread" ? "thread" : "",
       historyMessages: history.messages,
       hiddenKeyboard,
-      replying,
-      replyPreview: replying ? messagePreview(getMessage(replying)) || "Reply" : "",
-      editing,
+      replying: scopedReplying,
+      replyPreview: scopedReplying ? messagePreview(getMessage(scopedReplying)) || "Reply" : "",
+      editing: scopedEditing,
       editingMedia,
-      emojiOpen: emoji,
-      emojiView: emoji ? expressions.view(h) : false,
+      emojiOpen: scopedEmoji,
+      emojiView: scopedEmoji ? expressions.view(h) : false,
       stagedFiles,
       stagedFileModes,
       supportsMediaToggle: selected()?.source === "Telegram",
@@ -2998,8 +3212,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       uploadLabel: transfer?.key === key ? transfer.label : undefined,
       uploadIndeterminate: transfer?.key === key ? transfer.indeterminate : undefined,
       uploadingFiles: transfer?.key === key ? transfer.files : undefined,
-      recordMenu,
-      recordingActive: recording.active,
+      recordMenu: scopedRecordMenu,
+      recordingActive: recording.active && recordMenuScope === scope,
       mentionsView: mentions.view(h, key),
       mentionsListId: mentions.listId(key),
       mentionsSelectedId: mentions.selectedId(key),
@@ -3550,7 +3764,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               "thread",
             )
           : [],
-      threadComposer: panel === "thread" ? composer(h) : false,
+      threadComposer: panel === "thread" ? composer(h, "thread") : false,
     });
   }
   function pinnedBar(h: ViewHelper<WorkspaceMessageType>, rows: Message[]) {
@@ -3721,12 +3935,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                   ),
                 )
             : h.div.class("workspace-empty").children(initialized && h.p.children("Select a chat")),
-          c && panel !== "thread" && h.div.class("history-controls").children(
+          c && h.div.class("history-controls").children(
             c.source === "Telegram" && legacyNode(notifications.view(h, c, live)),
             tool(h, "arrow-up", "Jump to present", "latest", "",
               history.anchor ? "jump-latest anchored" : "jump-latest"),
           ),
-          c && panel !== "thread" && composer(h),
+          c && composer(h, "main"),
         ),
         menuChat &&
           RoomContextMenu(h, {
@@ -3936,9 +4150,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                     const text = inlineSwitch;
                     inlineSwitch = undefined;
                     choose(targetChatId);
-                    drafts.set(draftKey(), text);
+                    drafts.set(draftKey("main"), text);
                     draw();
-                    focus(".composer textarea");
+                    focus(composerSelector("main"));
                   } else if (forwarding) {
                     const mid = forwarding;
                     void run(async () => {
@@ -4192,9 +4406,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           ? "details"
           : "";
     menu = "";
-    editing = "";
-    if (wasThread) replying = "";
-    emoji = false;
+    if (!wasThread || editingScope === "thread") {
+      editing = "";
+      editingScope = "main";
+    }
+    if (wasThread && replyingScope === "thread") {
+      replying = "";
+      replyingScope = "main";
+    }
+    if (!wasThread || emojiScope === "thread") {
+      emoji = false;
+      emojiScope = "main";
+    }
+    if (wasThread) {
+      activeComposerScope = "main";
+      if (recordMenuScope === "thread") {
+        recordMenu = false;
+        recordMenuScope = "main";
+      }
+      threadNearEnd = true;
+    }
     thread = "";
     threadRows = [];
     loadedThread = "";
@@ -4212,7 +4443,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   }
   function openPanel(next: Panel) {
     if (panel === "thread" && next !== "thread") {
-      editing = "";
+      if (editingScope === "thread") {
+        editing = "";
+        editingScope = "main";
+      }
+      if (emojiScope === "thread") {
+        emoji = false;
+        emojiScope = "main";
+      }
+      activeComposerScope = "main";
+    } else if (next === "thread") {
+      activeComposerScope = "thread";
     }
     panel = next;
     const generation = ++collectionRevision;
@@ -4267,9 +4508,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     searchOpen = false;
     draw();
   }
-  function scrollEnd(expectedChatId = history.id, expectedThread = thread) {
-    const isThread = panel === "thread";
-    if (!isThread) {
+  function scrollEnd(expectedChatId = history.id, expectedThread = "") {
+    const isThread = Boolean(expectedThread);
+    if (isThread) {
+      threadNearEnd = true;
+      threadPin.pinNow();
+    } else {
       nearEnd = true;
       timelinePin.pinNow();
     }
@@ -4278,9 +4522,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (isThread) {
         if (panel !== "thread" || thread !== expectedThread) return;
         const list = root.querySelector<HTMLElement>(".thread-body");
-        if (list) list.scrollTop = list.scrollHeight;
+        if (list) {
+          threadPin.sync(list, {
+            chatId: `${expectedChatId}:${expectedThread}`,
+            anchored: false,
+            nearEnd: true,
+          });
+          threadPin.pinNow();
+        }
       } else {
-        if (panel === "thread") return;
         timelinePin.pinNow();
       }
     });
@@ -4324,10 +4574,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
   const resizeComposer = (field: HTMLTextAreaElement) => host.resizeComposer(field);
-  function setComposerDraft(value: string) {
-    const key = draftKey();
+  function setComposerDraft(value: string, scope: ComposerScope = currentComposerScope()) {
+    const key = draftKey(scope);
     drafts.set(key, value);
-    const textarea = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+    const textarea = composerTextarea(scope);
     if (textarea) {
       textarea.value = value;
       resizeComposer(textarea);
@@ -4337,23 +4587,34 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (isSelectedReadOnly()) return;
     activity.stop();
     const isExplicitSend = explicitText !== undefined;
-    const key = draftKey();
+    const scope: ComposerScope =
+      submittedForm?.dataset.composerScope === "thread"
+        ? "thread"
+        : submittedForm?.dataset.composerScope === "main"
+          ? "main"
+          : isExplicitSend
+            ? "main"
+            : currentComposerScope();
+    activeComposerScope = scope;
+    const key = draftKey(scope);
     const activeField =
       submittedForm?.querySelector<HTMLTextAreaElement>("textarea[name=message]") ??
-      root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+      composerTextarea(scope);
     if (!isExplicitSend && activeField && activeField.value !== (drafts.get(key) || "")) {
       drafts.set(key, activeField.value);
     }
+    const scopedReplying = replyingScope === scope ? replying : "";
+    const scopedEditing = editingScope === scope ? editing : "";
     const attachments = isExplicitSend ? undefined : files.get(key),
       draftText = isExplicitSend ? explicitText : drafts.get(key) || "",
       isRocket = selected()?.source === "Rocket.Chat",
       entities = !isExplicitSend && selected()?.source === "Telegram" ? drafts.mentions(key) : [],
       text = entities.length ? draftText : draftText.trim(),
       cid = history.id,
-      parent = panel === "thread" ? thread : isRocket ? "" : replying || topics.active,
-      quoteMessageId = !isExplicitSend && isRocket && replying ? replying : undefined,
+      parent = scope === "thread" ? thread : isRocket ? "" : scopedReplying || topics.active,
+      quoteMessageId = !isExplicitSend && isRocket && scopedReplying ? scopedReplying : undefined,
       quotedMessage = quoteMessageId ? getMessage(quoteMessageId) : undefined,
-      id = isExplicitSend ? "" : editing,
+      id = isExplicitSend ? "" : scopedEditing,
       editingMedia = id ? editingMediaFor(getMessage(id), selected()) : undefined,
       editingHasMedia = Boolean(editingMedia);
     if (!cid || (!text && !attachments && !editingHasMedia)) return;
@@ -4368,11 +4629,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     };
     const syncComposerField = (targetKey: string) => {
-      if (history.id !== cid || draftKey() !== targetKey) return;
+      if (history.id !== cid || draftKey(scope) !== targetKey) return;
       const textarea =
         submittedForm?.isConnected
           ? submittedForm.querySelector<HTMLTextAreaElement>("textarea[name=message]")
-          : root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+          : composerTextarea(scope);
       if (textarea) {
         textarea.value = drafts.get(targetKey) || "";
         resizeComposer(textarea);
@@ -4441,8 +4702,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         existingConfirmed.map((m) => m.id),
       );
       clearActiveComposer();
-      replying = "";
-      nearEnd = true;
+      if (replyingScope === scope) replying = "";
+      if (scope === "thread") threadNearEnd = true;
+      else nearEnd = true;
       const isRocketThreadSend = Boolean(parent && selected()?.source !== "Telegram");
       promoteChatToTop(
         cid,
@@ -4459,7 +4721,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         { follow: true },
       );
       draw();
-      scrollEnd(cid, panel === "thread" ? thread : "");
+      scrollEnd(cid, scope === "thread" ? thread : "");
       manuallyUnreadChats.delete(cid);
       if (selected()?.unread || selected()?.unreadMark) markVisibleHistoryRead(true);
       deliverLocal(requestId);
@@ -4467,8 +4729,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
 
     const targetAccountId = snapshot.chats.find((chat) => chat.id === cid)?.accountId;
-    const expectedThread = panel === "thread" ? thread : "";
-    const savedReplying = replying;
+    const expectedThread = scope === "thread" ? thread : "";
+    const savedReplying = scopedReplying;
     const savedAttachments = attachments ? [...attachments] : undefined;
     const savedKinds = new Map<File, RecordingKind | StagedSendMode>();
     if (savedAttachments) {
@@ -4605,8 +4867,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       // Clear composer synchronously so user can immediately type/send the next message.
       files.delete(key);
       clearActiveComposer();
-      replying = "";
-      nearEnd = true;
+      if (replyingScope === scope) replying = "";
+      if (scope === "thread") threadNearEnd = true;
+      else nearEnd = true;
       promoteChatToTop(
         cid,
         isRocketThreadUpload ? undefined : uploadPreview,
@@ -4912,9 +5175,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             }
             if (draftText) drafts.set(key, draftText, entities);
             const activeEmpty =
-              !(drafts.get(draftKey()) || "").trim() && !(files.get(draftKey())?.length);
+              !(drafts.get(draftKey(scope)) || "").trim() && !(files.get(draftKey(scope))?.length);
             if (history.id === cid && !editing && activeEmpty) {
               editing = id;
+              editingScope = scope;
               syncComposerField(key);
             }
             if (!abortedByUser) report(err);
@@ -4929,12 +5193,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       });
     }
   }
-  function beginEdit(message: Message) {
+  function beginEdit(message: Message, scope: ComposerScope = currentComposerScope()) {
     editing = message.id;
-    drafts.set(draftKey(), message.text, (message.formats ?? []).flatMap(format =>
+    editingScope = scope;
+    activeComposerScope = scope;
+    drafts.set(draftKey(scope), message.text, (message.formats ?? []).flatMap(format =>
       format.userId && (format.kind === "mentionName" || format.kind === "mention")
         ? [{peerId: format.userId, offset: format.offset, length: format.length}] : []));
-    focus(".composer textarea", true);
+    focus(composerSelector(scope), true);
   }
   let loadingOlder = false;
   let lastAutoOlderCursor = "";
@@ -4971,8 +5237,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const contextRoom = roomMenu;
     roomMenu = "";
     if (action === "mention-member") {
-      const field = b.closest("form")?.querySelector("textarea");
-      if (field) mentions.choose(field, draftKey(), Number(v));
+      const form = b.closest("form");
+      const field = form?.querySelector("textarea");
+      const scope = scopeFromElement(form ?? b);
+      activeComposerScope = scope;
+      if (field) mentions.choose(field, draftKey(scope), Number(v));
       return;
     }
     if (action.startsWith("mini-")) {
@@ -5622,11 +5891,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
         }
         return;
+      case "toggle-deleted-content": {
+        if (history.id && v) {
+          const key = `${history.id}:${v}`;
+          if (expandedDeleted.has(key)) expandedDeleted.delete(key);
+          else expandedDeleted.add(key);
+          menu = "";
+          draw();
+        }
+        return;
+      }
       case "copy-message": {
         const message = getMessage(v);
+        const source =
+          message && (message.kind === "removed" || message.raw?.t === "rm") && message.deletedContent
+            ? message.deletedContent
+            : message;
         draw();
-        if (message) await host.copyText(messageTextForClipboard({
-          body: message.text, richMessage: message.richMessage,
+        if (source) await host.copyText(messageTextForClipboard({
+          body: source.text, richMessage: source.richMessage,
         }));
         return;
       }
@@ -5707,9 +5990,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       case "choose-command":
         botDialogs.clear();
-        setComposerDraft("/" + v);
+        setComposerDraft("/" + v, "main");
         panel = "";
-        focus(".composer textarea", true);
+        activeComposerScope = "main";
+        focus(composerSelector("main"), true);
         break;
       case "clear-bot":
         botNotice = botUrl = "";
@@ -5718,8 +6002,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         hiddenKeyboard = hiddenKeyboard === v ? "" : v;
         break;
       case "insert-command":
-        setComposerDraft(v);
-        focus(".composer textarea", true);
+        setComposerDraft(v, "main");
+        focus(composerSelector("main"), true);
         break;
       case "bot-start":
         await run(async () => {
@@ -5802,8 +6086,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
           setComposerDraft(
             (command.botUsername ? "@" + command.botUsername + " " : "") + (command.query || ""),
+            "main",
           );
-          focus(".composer textarea", true);
+          focus(composerSelector("main"), true);
         }
         if (command.kind === "url") {
           const url = safeLink(command.url);
@@ -5861,17 +6146,38 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       case "attach":
-      case "replace-edit-media":
-        root.querySelector<HTMLInputElement>("[name=attachment]")?.click();
+      case "replace-edit-media": {
+        const form = b.closest("form");
+        const scope = scopeFromElement(form ?? b);
+        activeComposerScope = scope;
+        (
+          form?.querySelector<HTMLInputElement>("[name=attachment]") ??
+          root.querySelector<HTMLInputElement>(
+            `.composer[data-composer-scope="${scope}"] [name=attachment]`,
+          ) ??
+          root.querySelector<HTMLInputElement>("[name=attachment]")
+        )?.click();
         return;
+      }
       case "cancel-upload":
         transfer?.controller.abort();
         break;
-      case "record-menu":
-        recordMenu = !recordMenu;
+      case "record-menu": {
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        if (recordMenu && recordMenuScope === scope) {
+          recordMenu = false;
+        } else {
+          recordMenu = true;
+          recordMenuScope = scope;
+        }
         break;
+      }
       case "start-recording": {
-        const key = draftKey();
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        recordMenuScope = scope;
+        const key = draftKey(scope);
         const kind: RecordingKind = v === "round-video" ? "round-video" : "voice";
         recordMenu = false;
         draw();
@@ -5892,13 +6198,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         recordMenu = false;
         recording.cancel();
         break;
-      case "edit-image":
+      case "edit-image": {
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
         imageIndex = Number(v);
-        imageEditKey = draftKey();
+        imageEditKey = draftKey(scope);
         break;
+      }
       case "set-attach-mode": {
         const mode: StagedSendMode = v === "file" ? "file" : "media";
-        const key = draftKey();
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
         for (const f of files.get(key) ?? []) {
           const existing = mediaKinds.get(f);
           if (existing === "voice" || existing === "round-video") continue;
@@ -5907,7 +6218,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       }
       case "toggle-file-mode": {
-        const key = draftKey();
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
         const f = (files.get(key) ?? [])[Number(v)];
         if (f && isMediaCapableFile(f)) {
           mediaKinds.set(f, effectiveFileMode(f) === "file" ? "media" : "file");
@@ -5915,13 +6228,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       }
       case "clear-files": {
-        const key = draftKey();
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
         for (const file of files.get(key) ?? []) revokeFilePreviewUrl(file);
         files.delete(key);
         break;
       }
       case "unstage": {
-        const key = draftKey();
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
         const indexToRemove = Number(v);
         const current = files.get(key) ?? [];
         const removed = current[indexToRemove];
@@ -6115,8 +6432,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               await api(messageRoute(deletedId) + (v === "self" ? "?scope=self" : ""), "DELETE");
               confirmDelete = "";
               if (cid) {
-                history.removeMessages(cid, [deletedId]);
-                threadRows = threadRows.filter((m) => m.id !== deletedId);
+                history.markMessagesDeleted(cid, [deletedId]);
+                markThreadRowsDeleted(cid, [deletedId]);
                 liveChatUpdates.delete(cid);
               }
               await updateLists();
@@ -6130,17 +6447,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
         });
         return;
-      case "reply":
+      case "reply": {
+        const inThread = Boolean(b.closest(".thread-body, .inspector") && panel === "thread");
+        const scope: ComposerScope = inThread ? "thread" : "main";
         replying = v;
-        editing = "";
+        replyingScope = scope;
+        if (editingScope === scope) editing = "";
+        activeComposerScope = scope;
         menu = "";
         if (panel !== "thread") panel = "";
-        focus(".composer textarea");
+        focus(composerSelector(scope));
         break;
-      case "cancel-reply":
+      }
+      case "cancel-reply": {
+        const scope = scopeFromElement(b);
         replying = "";
-        focus(".composer textarea");
+        replyingScope = "main";
+        activeComposerScope = scope;
+        focus(composerSelector(scope));
         break;
+      }
       case "show-pin":
         activePin = v;
         break;
@@ -6196,9 +6522,16 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const cid = history.id;
         threadBackToList = panel === "threads";
         thread = v;
-        editing = "";
-        threadRows = [];
+        activeComposerScope = "thread";
+        threadNearEnd = true;
+        if (editingScope === "thread") editing = "";
+        const cached = threadCache.get(JSON.stringify([cid, v]));
+        threadRows = cached ? cached.rows : [];
+        threadCursor = cached ? cached.cursor : null;
+        if (cached?.rows.length) prewarmMessagesMedia(cached.rows, true);
         openPanel("thread");
+        if (cached?.rows.length) scrollEnd(cid, v);
+        if (!host.isNarrowViewport()) focus(composerSelector("thread"));
         await loadThread();
         if (history.id === cid && panel === "thread" && thread === v) {
           scrollEnd(cid, v);
@@ -6220,15 +6553,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       case "edit": {
         const m = getMessage(v);
-        if (m && canEditMessage(m, selected())) beginEdit(m);
+        if (m && canEditMessage(m, selected())) {
+          const inThread = Boolean(
+            panel === "thread" &&
+              (b.closest(".thread-body, .inspector") ||
+                (thread && (m.parent === thread || (threadRows.some((r) => r.id === m.id) && !history.messages.some((r) => r.id === m.id))))),
+          );
+          beginEdit(m, inThread ? "thread" : "main");
+        }
         break;
       }
-      case "cancel-edit":
-        clearStagedFiles(draftKey());
-        drafts.delete(draftKey());
+      case "cancel-edit": {
+        const scope = scopeFromElement(b);
+        clearStagedFiles(draftKey(scope));
+        drafts.delete(draftKey(scope));
         editing = "";
-        focus(".composer textarea");
+        editingScope = "main";
+        activeComposerScope = scope;
+        focus(composerSelector(scope));
         break;
+      }
       case "poll-vote": {
         const form = root.querySelector<HTMLFormElement>('form[data-poll="' + CSS.escape(v) + '"]');
         if (!form) return;
@@ -6347,13 +6691,16 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         await expressions.load(expressions.tab, true);
         return;
       case "expression-send": {
+        const scope = emojiScope;
         const id = history.id;
         const topic = topics.active;
-        const parent = panel === "thread" ? thread : replying || topic;
-        const reply = replying;
+        const scopedReplying = replyingScope === scope ? replying : "";
+        const parent = scope === "thread" && panel === "thread" ? thread : scopedReplying || topic;
+        const reply = scopedReplying;
         emoji = false;
-        replying = "";
-        focus("textarea[name=message]");
+        if (replyingScope === scope) replying = "";
+        activeComposerScope = scope;
+        focus(composerSelector(scope));
         draw();
         try {
           await api(chatPath(id, "/telegram"), "POST", {
@@ -6364,27 +6711,37 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           history.invalidate(id);
           if (history.id === id) await updateLists();
         } catch (reason) {
-          if (history.id === id && !replying && !editing && topics.active === topic)
+          if (history.id === id && !replying && !editing && topics.active === topic) {
             replying = reply;
+            replyingScope = scope;
+          }
           report(reason);
         }
         return;
       }
-      case "emoji":
-        emoji = !emoji;
-        if (emoji) {
-          focus("[name=expression-search]");
+      case "emoji": {
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        if (emoji && emojiScope === scope) {
+          emoji = false;
+        } else {
+          emoji = true;
+          emojiScope = scope;
+          focus(`.composer[data-composer-scope="${scope}"] [name=expression-search]`);
           expressions.reset();
           void expressions.load("emoji");
         }
         break;
+      }
       case "insert-emoji": {
-        const input = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+        const scope = scopeFromElement(b);
+        activeComposerScope = scope;
+        const input = composerTextarea(scope);
         if (input) {
           input.setRangeText(v, input.selectionStart, input.selectionEnd, "end");
-          drafts.set(draftKey(), input.value);
+          drafts.set(draftKey(scope), input.value);
           emoji = false;
-          focus("textarea[name=message]");
+          focus(composerSelector(scope));
         }
         break;
       }
@@ -6833,19 +7190,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (el.name === "message") {
+        const scope = scopeFromElement(el.form ?? el);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
         if (!el.value.trim()) activity.stop();
         else if (selected())
-          activity.input(history.id, (panel === "thread" ? thread : topics.active) || undefined);
+          activity.input(history.id, (scope === "thread" ? thread : topics.active) || undefined);
         const changedMode =
-          Boolean((drafts.get(draftKey()) || "").trim()) !== Boolean(el.value.trim());
-        drafts.set(draftKey(), el.value);
-        if (el instanceof HTMLTextAreaElement) mentions.update(el, draftKey(), selected());
+          Boolean((drafts.get(key) || "").trim()) !== Boolean(el.value.trim());
+        drafts.set(key, el.value);
+        if (el instanceof HTMLTextAreaElement) mentions.update(el, key, selected());
         if (changedMode) draw();
         const send = el.form?.querySelector<HTMLButtonElement>("[type=submit]");
-        const editingHasMedia = Boolean(editing && editingMediaFor(getMessage(editing), selected()));
+        const scopedEditing = editingScope === scope ? editing : "";
+        const editingHasMedia = Boolean(
+          scopedEditing && editingMediaFor(getMessage(scopedEditing), selected()),
+        );
         if (send) {
           send.disabled =
-            !el.value.trim() && !files.has(draftKey()) && !editingHasMedia;
+            !el.value.trim() && !files.has(key) && !editingHasMedia;
         }
         if (el instanceof HTMLTextAreaElement) resizeComposer(el);
       }
@@ -6995,10 +7358,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           el.value = "";
           return;
         }
-        stage(draftKey(), Array.from(el.files));
+        const scope = scopeFromElement(el.form ?? el);
+        activeComposerScope = scope;
+        stage(draftKey(scope), Array.from(el.files));
         el.value = "";
         draw();
-        focus(".composer textarea");
+        focus(composerSelector(scope));
       }
     },
     { signal },
@@ -7150,6 +7515,16 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal, capture: true },
   );
+  root.addEventListener(
+    "focusin",
+    (e) => {
+      const target = e.target;
+      if (target instanceof Element && target.closest(".composer")) {
+        activeComposerScope = scopeFromElement(target);
+      }
+    },
+    { signal },
+  );
   for (const name of ["click", "select", "keyup"])
     root.addEventListener(
       name,
@@ -7160,8 +7535,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           f.name === "message" &&
           (!(e instanceof KeyboardEvent) ||
             ["ArrowLeft", "ArrowRight", "End", "Home"].includes(e.key))
-        )
-          mentions.update(f, draftKey(), selected());
+        ) {
+          const scope = scopeFromElement(f.form ?? f);
+          activeComposerScope = scope;
+          mentions.update(f, draftKey(scope), selected());
+        }
       },
       { signal },
     );
@@ -7195,16 +7573,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (e.target instanceof HTMLTextAreaElement && e.target.name === "message") {
-        if (e.isComposing || e.keyCode === 229 || mentions.key(e, e.target, draftKey())) return;
+        const scope = scopeFromElement(e.target.form ?? e.target);
+        activeComposerScope = scope;
+        const key = draftKey(scope);
+        const scopedEditing = editingScope === scope ? editing : "";
+        const scopedReplying = replyingScope === scope ? replying : "";
+        if (e.isComposing || e.keyCode === 229 || mentions.key(e, e.target, key)) return;
         if (e.key === "ArrowUp" && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
-            !e.target.value && !editing && !replying && !files.get(draftKey())?.length) {
-          const rows = panel === "thread" ? threadRows : topics.active ? topics.rows : history.messages;
+            !e.target.value && !scopedEditing && !scopedReplying && !files.get(key)?.length) {
+          const rows = scope === "thread" ? threadRows : topics.active ? topics.rows : history.messages;
           const chat = selected();
           const last = rows.findLast(message => message.mine && (message.text || message.media) &&
-            canEditMessage(message, chat) && (panel === "thread" || chat?.source === "Telegram" || !message.parent));
+            canEditMessage(message, chat) && (scope === "thread" || chat?.source === "Telegram" || !message.parent));
           if (last) {
             e.preventDefault();
-            beginEdit(last);
+            beginEdit(last, scope);
             draw();
             return;
           }
@@ -7240,8 +7623,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         e.target.name === "message"
       ) {
         e.preventDefault();
-        const editingHasMedia = Boolean(editing && editingMediaFor(getMessage(editing), selected()));
-        if (e.target.value.trim() || files.get(draftKey())?.length || editingHasMedia) {
+        const scope = scopeFromElement(e.target.form ?? e.target);
+        activeComposerScope = scope;
+        const scopedEditing = editingScope === scope ? editing : "";
+        const editingHasMedia = Boolean(
+          scopedEditing && editingMediaFor(getMessage(scopedEditing), selected()),
+        );
+        if (e.target.value.trim() || files.get(draftKey(scope))?.length || editingHasMedia) {
           e.target.form?.requestSubmit();
         }
         return;
@@ -7252,21 +7640,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           e.target.value = expressions.query = "";
           if (expressions.tab !== "emoji") void expressions.load(expressions.tab);
         } else if (emoji) {
+          const scope = emojiScope;
           emoji = false;
-          focus("[data-action=emoji]");
+          focus(`.composer[data-composer-scope="${scope}"] [data-action=emoji]`);
         } else if (folderMenu !== null) {
           folderMenu = null;
         } else if (roomMenu || menu) {
           if (roomMenu) focus('.room[data-value="' + CSS.escape(roomMenu) + '"]');
           roomMenu = menu = "";
         } else if (editing) {
-          clearStagedFiles(draftKey());
-          drafts.delete(draftKey());
+          const scope = editingScope;
+          clearStagedFiles(draftKey(scope));
+          drafts.delete(draftKey(scope));
           editing = "";
-          focus(".composer textarea");
+          editingScope = "main";
+          focus(composerSelector(scope));
         } else if (replying) {
+          const scope = replyingScope;
           replying = "";
-          focus(".composer textarea");
+          replyingScope = "main";
+          focus(composerSelector(scope));
         } else if (searchOpen) closeSearch();
         else if (panel) closePanel();
         else list = true;
@@ -7282,6 +7675,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     () => markVisibleHistoryRead(),
   );
+  const threadPin = createTimelinePinController((atBottom) => {
+    threadNearEnd = atBottom;
+  });
+  signal.addEventListener("abort", () => threadPin.disconnect(), { once: true });
   let markedReadKey = "";
   let markedReadAt = 0;
   let readRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -7787,6 +8184,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     { signal },
   );
   root.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (!(img instanceof HTMLImageElement)) return;
+      const savedBox = img.closest<HTMLElement>(".deleted-saved-box");
+      if (!savedBox) return;
+      const pic = img.closest<HTMLElement>(".picture");
+      if (pic) {
+        pic.dataset.deletedMediaUnavailable = "true";
+        pic.dataset.fallbackLabel = `Saved media unavailable (${img.alt || "attachment"})`;
+        pic.dataset.loaded = "true";
+        pic.classList.remove("picture-pending");
+      }
+    },
+    { signal, capture: true },
+  );
+  root.addEventListener(
     "load",
     (e) => {
       const img = e.target;
@@ -7794,13 +8208,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
       if (pic) {
         pic.dataset.loaded = "true";
+        const threadBody = pic.closest<HTMLElement>(".thread-body");
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           rememberMediaDims(img.getAttribute("src") || img.currentSrc, img.naturalWidth, img.naturalHeight);
           if (pic.classList.contains("picture-pending")) {
-            const threadBody = pic.closest<HTMLElement>(".thread-body");
             const threadAnchor =
               threadBody &&
               thread &&
+              !threadNearEnd &&
               threadBody.scrollHeight - threadBody.scrollTop - threadBody.clientHeight > 40
                 ? captureScrollAnchor(threadBody, thread)
                 : undefined;
@@ -7810,8 +8225,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
             }
             pic.classList.remove("picture-pending");
-            if (threadAnchor) restoreScrollAnchor(threadAnchor, thread);
+            if (threadAnchor) {
+              const shift = restoreScrollAnchor(threadAnchor, thread);
+              if (threadBody) threadPin.markProgrammaticScroll(threadBody, Math.abs(shift) >= 0.5);
+            }
           }
+        }
+        if (threadBody && panel === "thread" && threadNearEnd) {
+          threadPin.pinNow();
         }
       }
     },
@@ -7853,7 +8274,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         active?.closest("dialog")
       )
         return;
-      const composer = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
+      const composer = composerTextarea();
       if (composer) composer.focus({ preventScroll: true });
     },
     { signal },
@@ -7862,7 +8283,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "paste",
     (e) => {
       if (!history.id || isSelectedReadOnly()) return;
-      if (editing && !editingMediaFor(getMessage(editing), selected())?.replaceable) return;
+      const scope = scopeFromElement(e.target);
+      const scopedEditing = editingScope === scope ? editing : "";
+      if (scopedEditing && !editingMediaFor(getMessage(scopedEditing), selected())?.replaceable) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest("dialog, .workspace-search, .inbox-search")) return;
       const data = e.clipboardData;
@@ -7881,8 +8304,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (!pasted.length && data.files?.length) pasted.push(...Array.from(data.files));
       if (!pasted.length) return;
       if (!data.getData("text/plain")) e.preventDefault();
-      stage(draftKey(), pasted);
-      focus(".composer textarea");
+      activeComposerScope = scope;
+      stage(draftKey(scope), pasted);
+      focus(composerSelector(scope));
     },
     { signal },
   );
@@ -8010,7 +8434,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         clearAttachDrag();
         if (target) {
           const to = Number(target.dataset.attachIndex);
-          const key = draftKey();
+          const scope = scopeFromElement(target);
+          const key = draftKey(scope);
           const list = files.get(key);
           if (list && Number.isInteger(to) && to !== from) {
             files.set(key, reorderStagedFiles(list, from, to, side));
@@ -8023,8 +8448,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       setDropping(false);
       if (!canAcceptExternalFileDrop(e.target) || !e.dataTransfer?.files?.length) return;
       e.preventDefault();
-      stage(draftKey(), Array.from(e.dataTransfer.files));
-      focus(".composer textarea");
+      const dropScope: ComposerScope =
+        e.target instanceof Element && e.target.closest(".inspector") && panel === "thread"
+          ? "thread"
+          : "main";
+      activeComposerScope = dropScope;
+      stage(draftKey(dropScope), Array.from(e.dataTransfer.files));
+      focus(composerSelector(dropScope));
     },
     { signal },
   );
@@ -8066,6 +8496,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
       }
       if (el.matches?.(".thread-body")) {
+        const isProgrammatic = threadPin.isProgrammaticScroll(el);
+        threadNearEnd = threadPin.noteScroll(el, {
+          anchored: false,
+          nearEnd: threadNearEnd,
+        });
         if (pendingThreadAnchor && pendingThreadAnchor.container === el) {
           if (el.scrollHeight !== pendingThreadAnchor.prevScrollHeight) {
             flushPendingScrollAnchors(undefined, { timeline: false, thread: true });
@@ -8077,6 +8512,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
         }
         if (
+          !isProgrammatic &&
+          !threadNearEnd &&
           panel === "thread" &&
           threadCursor &&
           !threadLoading &&
@@ -8182,21 +8619,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  let lastObservedComposerEl: HTMLTextAreaElement | null = null;
-  let lastObservedComposerValue = "";
+  const lastObservedComposerValues = new WeakMap<HTMLTextAreaElement, string>();
   const observer = new MutationObserver((records) => {
-    const composer = root.querySelector<HTMLTextAreaElement>("textarea[name=message]");
-    if (composer && loadedComposerKey !== draftKey()) {
+    const composers = Array.from(
+      root.querySelectorAll<HTMLTextAreaElement>("textarea[name=message]"),
+    );
+    const expectedComposerKey =
+      draftKey("main") + "|" + (panel === "thread" ? draftKey("thread") : "");
+    if (composers.length && loadedComposerKey !== expectedComposerKey) {
       composerDraftsReady = false;
       loadDrafts(history.id);
     }
-    if (composer && (composer !== lastObservedComposerEl || composer.value !== lastObservedComposerValue)) {
-      lastObservedComposerEl = composer;
-      lastObservedComposerValue = composer.value;
-      host.syncComposerSize(composer);
-    } else if (!composer) {
-      lastObservedComposerEl = null;
-      lastObservedComposerValue = "";
+    for (const field of composers) {
+      if (lastObservedComposerValues.get(field) !== field.value) {
+        lastObservedComposerValues.set(field, field.value);
+        host.syncComposerSize(field);
+      }
     }
     const el = root.querySelector<HTMLElement>(".timeline");
     const threadBody = root.querySelector<HTMLElement>(".thread-body");
@@ -8265,6 +8703,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         chatId: history.id,
         anchored: Boolean(history.anchor),
         nearEnd,
+      });
+    } else if (el) {
+      // Keep main timeline pinned/anchored synchronously if sibling layout (e.g., opening/closing
+      // the thread inspector on wide screens) resized the conversation column.
+      timelinePin.compensateLayoutShift(el);
+    }
+    const activeThreadBody = panel === "thread" ? threadBody : null;
+    if (touchedThread || !activeThreadBody || (panel === "thread" && thread)) {
+      threadPin.sync(activeThreadBody, {
+        chatId: panel === "thread" && thread ? `${history.id}:${thread}` : "",
+        anchored: false,
+        nearEnd: threadNearEnd,
       });
     }
     if (hasAddedElements) {

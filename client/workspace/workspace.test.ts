@@ -4625,4 +4625,275 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(computeSplitIntervals(300, 52)).toBe(6);  // 50px (~1 dialog) per detent
     expect(computeSplitIntervals(200, 52)).toBe(4);  // 50px (~1 dialog) per detent
   });
+
+  it("renders removed messages with a View saved / Hide saved toggle when saved content exists", async () => {
+    const chat: Chat = {
+      id: "tg:1",
+      accountId: "tg",
+      source: "Telegram",
+      name: "Alice",
+      type: "Direct message",
+      summary: "",
+      unread: 0,
+      muted: false,
+      archived: false,
+    };
+    const rows: Message[] = [
+      {
+        id: "m-with-saved",
+        chatId: "tg:1",
+        author: "Alice",
+        mine: false,
+        text: "",
+        kind: "removed",
+        timestamp: 1000,
+        deletedAt: 2000,
+        deletedContent: {
+          id: "m-with-saved",
+          chatId: "tg:1",
+          author: "Alice",
+          mine: false,
+          text: "Original saved message body",
+          kind: "text",
+          timestamp: 1000,
+        },
+      },
+      {
+        id: "m-without-saved",
+        chatId: "tg:1",
+        author: "Alice",
+        mine: false,
+        text: "",
+        kind: "removed",
+        timestamp: 1500,
+      },
+    ];
+
+    const renderWithExpanded = (expanded: Set<string>) => {
+      const Host = Html.component({
+        name: "DeletedTimelineHost",
+        props: Schema.Struct({}),
+        model: Schema.Struct({}),
+        message: Schema.Never,
+      }).make({
+        init: () => ({}),
+        update: ($) => $.model,
+        view: (h) =>
+          h.div.class("timeline").children(
+            ...renderTimeline(h, {
+              rows,
+              scope: "chat",
+              chat,
+              allChats: [chat],
+              activeMenuId: "",
+              expandedDeleted: expanded,
+            }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const root = yield* TestHost.mount(Host, {});
+        yield* TestHost.settle;
+        const toggles = root.all(Locator.attr("data-action", "toggle-deleted-content"));
+        const savedBoxes = root
+          .all(Locator.tag("div"))
+          .filter((n) => n.attrs?.class?.includes("deleted-saved-box"));
+        const text = root.text();
+        return { toggleCount: toggles.length, savedBoxCount: savedBoxes.length, text };
+      }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    };
+
+    const collapsed = await renderWithExpanded(new Set());
+    expect(collapsed.toggleCount).toBe(1); // Only m-with-saved gets a toggle button
+    expect(collapsed.savedBoxCount).toBe(0);
+    expect(collapsed.text).toContain("Message removed");
+    expect(collapsed.text).toContain("View saved");
+    expect(collapsed.text).not.toContain("Original saved message body");
+
+    const expanded = await renderWithExpanded(new Set(["tg:1:m-with-saved"]));
+    expect(expanded.toggleCount).toBe(1);
+    expect(expanded.savedBoxCount).toBe(1);
+    expect(expanded.text).toContain("Hide saved");
+    expect(expanded.text).toContain("Original saved message body");
+  });
+
+  it("never regresses Rocket.Chat read receipts when entering a chat whose cached timeline still has raw.unread=true", async () => {
+    const { isOutgoingMessageRead, reconcileChatWithTimelineHead } = await import("../messages");
+    const readChat: Chat = {
+      id: "rc:dm1",
+      accountId: "rc",
+      source: "Rocket.Chat",
+      name: "Даниил",
+      type: "Direct message",
+      summary: "https://jira.example/1",
+      timestamp: 2000,
+      unread: 0,
+      muted: false,
+      archived: false,
+      lastMessage: { id: "m-out", mine: true, timestamp: 2000 },
+    };
+    const staleCachedHead: Message = {
+      id: "m-out",
+      chatId: "rc:dm1",
+      author: "Me",
+      mine: true,
+      timestamp: 2000,
+      kind: "text",
+      text: "https://jira.example/1",
+      raw: { unread: true },
+    };
+
+    const reconciled = reconcileChatWithTimelineHead(readChat, staleCachedHead);
+    expect(reconciled.lastMessage?.raw?.unread).toBeUndefined();
+    expect(isOutgoingMessageRead(reconciled.lastMessage!, reconciled)).toBe(true);
+    expect(isOutgoingMessageRead(staleCachedHead, readChat)).toBe(true);
+
+    // Earlier outgoing message with stale raw.unread=true in a DM is also read once the peer replies
+    const chatAfterReply: Chat = {
+      ...readChat,
+      timestamp: 3000,
+      lastMessage: { id: "m-reply", mine: false, timestamp: 3000 },
+    };
+    expect(isOutgoingMessageRead(staleCachedHead, chatAfterReply)).toBe(true);
+  });
+
+  it("scales ordered list marker width for multi-digit lists and avoids false italic on spaced math symbols", async () => {
+    const Host = Html.component({
+      name: "MarkdownEdgeHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          ...renderMarkdown(
+            h,
+            "9. девятый\n10. десятый\n\n2 * 3 * 4 и *курсив* и a _ b _ c и _тоже_",
+          ),
+        ),
+    });
+
+    const out = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const ol = root.get(Locator.tag("ol")) as {
+        attrs?: Record<string, string>;
+        props?: Record<string, unknown>;
+      } | undefined;
+      const ems = root.all(Locator.tag("em")).map((n) => Locator.textOf(n));
+      return {
+        olStart: ol?.attrs?.start ?? "",
+        olStyle: ol?.attrs?.style ?? "",
+        ems,
+        text: root.text(),
+      };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(out.olStart).toBe("9");
+    expect(out.olStyle).toContain("--ol-digits");
+    expect(out.ems).toEqual(["курсив", "тоже"]);
+    expect(out.text).toContain("2 * 3 * 4");
+    expect(out.text).toContain("a _ b _ c");
+  });
+
+  it("renders independent main and thread composers and marks thread images eager", async () => {
+    const { messageBody } = await import("../messages");
+    const photoMsg: Message = {
+      id: "m-photo",
+      chatId: "rc:r1",
+      author: "Alice",
+      kind: "photo",
+      text: "",
+      timestamp: 1000,
+      mine: false,
+      attachment: "/api/chats/rc%3Ar1/messages/m-photo/attachment?fileId=f1",
+      fileName: "shot.png",
+      raw: {
+        attachments: [
+          {
+            title: "Quoted shot",
+            image_url: "/api/chats/rc%3Ar1/messages/m-photo/attachment?fileId=f2",
+          },
+        ],
+      },
+    };
+    const Host = Html.component({
+      name: "ThreadUxHost",
+      props: Schema.Struct({}),
+      model: Schema.Struct({}),
+      message: Schema.Never,
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: (h) =>
+        h.div.children(
+          renderComposer(h, {
+            scope: "main",
+            draftKey: '["rc:r1","",""]',
+            text: "main draft",
+            panel: "thread",
+            historyMessages: [],
+            hiddenKeyboard: "",
+            replying: "",
+            replyPreview: "",
+            editing: "",
+            emojiOpen: false,
+            emojiView: false,
+            stagedFiles: [],
+            recordMenu: false,
+            recordingActive: false,
+            mentionsView: false,
+            busy: false,
+            canRecord: false,
+          }),
+          renderComposer(h, {
+            scope: "thread",
+            draftKey: '["rc:r1","t1",""]',
+            text: "thread draft",
+            panel: "thread",
+            historyMessages: [],
+            hiddenKeyboard: "",
+            replying: "",
+            replyPreview: "",
+            editing: "",
+            emojiOpen: false,
+            emojiView: false,
+            stagedFiles: [],
+            recordMenu: false,
+            recordingActive: false,
+            mentionsView: false,
+            busy: false,
+            canRecord: false,
+          }),
+          h.div.class("chat-wrap").children(messageBody(h, photoMsg, undefined, "chat") as never),
+          h.div.class("thread-wrap").children(messageBody(h, photoMsg, undefined, "thread") as never),
+        ),
+    });
+
+    const out = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, {});
+      yield* TestHost.settle;
+      const forms = root.all(Locator.tag("form")).map((f) => ({
+        scope: f.attrs?.["data-composer-scope"] ?? "",
+        placeholder: root
+          .all(Locator.inside(Locator.attr("data-composer-scope", f.attrs?.["data-composer-scope"] ?? ""), Locator.tag("textarea")))[0]
+          ?.attrs?.placeholder ?? "",
+      }));
+      const chatImgs = root
+        .all(Locator.inside(Locator.attr("class", "chat-wrap"), Locator.tag("img")))
+        .map((img) => img.attrs?.loading ?? "");
+      const threadImgs = root
+        .all(Locator.inside(Locator.attr("class", "thread-wrap"), Locator.tag("img")))
+        .map((img) => img.attrs?.loading ?? "");
+      return { forms, chatImgs, threadImgs };
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+
+    expect(out.forms).toEqual([
+      { scope: "main", placeholder: "Message…" },
+      { scope: "thread", placeholder: "Reply in thread…" },
+    ]);
+    expect(out.chatImgs).toEqual(["lazy", "lazy"]);
+    expect(out.threadImgs).toEqual(["eager", "eager"]);
+  });
 });

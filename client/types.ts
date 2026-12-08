@@ -147,6 +147,8 @@ export type Message = {
   kind: string;
   timestamp: number;
   editedAt?: number;
+  deletedAt?: number;
+  deletedContent?: Message;
   mine: boolean;
   editableContent?: boolean;
   parent?: string;

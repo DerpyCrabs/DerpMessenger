@@ -71,6 +71,7 @@ export function albumGrid(
   h: any,
   album: Message[],
   isLoaded?: (url?: string) => boolean,
+  eager = false,
 ) {
   const files = album.every((m) => m.kind === "file");
   return h.div
@@ -115,7 +116,10 @@ export function albumGrid(
                           .attr("preload", "metadata")
                           .attr("muted", "")
                           .attr("playsinline", "")
-                      : h.img.attr("src", src).attr("alt", label).attr("loading", "lazy"),
+                      : h.img
+                          .attr("src", src)
+                          .attr("alt", label)
+                          .attr("loading", eager ? "eager" : "lazy"),
                     movie(m) && h.span.class("album-video-icon").children(icon(h, "play")),
                   ];
               const open = preview

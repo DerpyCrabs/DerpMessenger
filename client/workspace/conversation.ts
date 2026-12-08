@@ -193,6 +193,7 @@ export interface TimelineRenderParams {
   readonly activeMenuId: string;
   readonly telegramMedia?: unknown;
   readonly renderKeyFor?: (id: string) => string;
+  readonly expandedDeleted?: ReadonlySet<string>;
 }
 
 export function renderTimeline<Msg>(
@@ -258,6 +259,7 @@ export function renderTimeline<Msg>(
         next,
         params.renderKeyFor?.(m.id),
         m.parent ? albumById.get(m.parent) : undefined,
+        Boolean(params.expandedDeleted?.has(`${chat?.id || m.chatId}:${m.id}`)),
       ),
     ];
   });
@@ -306,6 +308,7 @@ export interface EditingMediaInfo {
 }
 
 export interface ComposerRenderParams {
+  readonly scope?: "main" | "thread";
   readonly draftKey: string;
   readonly text: string;
   readonly panel: string;
@@ -386,13 +389,16 @@ export function renderComposer<Msg>(
   h: ViewHelper<Msg>,
   p: ComposerRenderParams,
 ): View.Content<Msg, never> {
+  const scope = p.scope ?? (p.panel === "thread" ? "thread" : "main");
   if (p.readOnly && !p.editing) {
     return h.div
+      .key("composer-readonly:" + scope)
       .class("composer composer-readonly")
+      .attr("data-composer-scope", scope)
       .attr("role", "status")
       .children(icon(h, "lock-keyhole"), h.span.children("You cannot send messages in this chat"));
   }
-  const keys = p.panel === "thread" ? undefined : latestKeyboard([...p.historyMessages]);
+  const keys = scope === "thread" ? undefined : latestKeyboard([...p.historyMessages]);
   const hasFiles = p.stagedFiles.length > 0;
   const uploading = p.uploadPercent !== undefined;
   const totalBytes = p.stagedFiles.reduce((sum, f) => sum + (f.size || 0), 0);
@@ -434,8 +440,10 @@ export function renderComposer<Msg>(
     return editingHasMedia ? "Edit media" : "Edit message";
   })();
   return h.form
+    .key("composer:" + scope)
     .class("composer")
     .attr("data-form", "message")
+    .attr("data-composer-scope", scope)
     .children(
       keys && keys.id !== p.hiddenKeyboard && keyboard(h, keys),
       p.replying &&
@@ -760,7 +768,7 @@ export function renderComposer<Msg>(
             ? editingHasMedia
               ? "Edit caption…"
               : "Edit message…"
-            : p.panel === "thread"
+            : scope === "thread"
               ? "Reply in thread…"
               : "Message…",
         )

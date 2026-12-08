@@ -8,6 +8,7 @@ import {
 export interface ComposerSelectionSnapshot {
   readonly field: HTMLTextAreaElement;
   readonly key: string;
+  readonly scope?: string;
   readonly start: number;
   readonly end: number;
   readonly direction: "forward" | "backward" | "none" | null;
@@ -359,6 +360,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
         return {
           field: active,
           key,
+          scope: active.form?.dataset.composerScope,
           start: active.selectionStart,
           end: active.selectionEnd,
           direction: active.selectionDirection,
@@ -377,7 +379,12 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
           document.activeElement === document.body &&
           composer.key === params.currentDraftKey()
         ) {
-          const replacement = root.querySelector<HTMLTextAreaElement>('textarea[name="message"]');
+          const replacement =
+            (composer.scope
+              ? root.querySelector<HTMLTextAreaElement>(
+                  `.composer[data-composer-scope="${composer.scope}"] textarea[name="message"]`,
+                )
+              : null) ?? root.querySelector<HTMLTextAreaElement>('textarea[name="message"]');
           replacement?.focus({ preventScroll: true });
           replacement?.setSelectionRange(composer.start, composer.end, composer.direction ?? undefined);
         }

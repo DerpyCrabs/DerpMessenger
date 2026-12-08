@@ -32,6 +32,7 @@ export function sameMessage(a: Message, b: Message): boolean {
     a.topicId !== b.topicId ||
     a.groupedId !== b.groupedId ||
     a.editedAt !== b.editedAt ||
+    a.deletedAt !== b.deletedAt ||
     Boolean(a.pinned) !== Boolean(b.pinned) ||
     Boolean(a.starred) !== Boolean(b.starred) ||
     a.delivery !== b.delivery ||
@@ -51,6 +52,7 @@ export function sameMessage(a: Message, b: Message): boolean {
     sameOptionalJson(a.forwardedFrom, b.forwardedFrom) &&
     sameOptionalJson(a.formats, b.formats) &&
     sameOptionalJson(a.botKeyboard, b.botKeyboard) &&
+    sameOptionalJson(a.deletedContent, b.deletedContent) &&
     sameOptionalJson(a.raw, b.raw)
   );
 }
@@ -257,6 +259,84 @@ export class Conversation {
       const reconciled = reconcileMessages(this.messages, merged);
       if (reconciled.changed) {
         this.messages = reconciled.messages;
+        this.rememberView();
+        this.render();
+      }
+    }
+  }
+  markMessagesDeleted(chatId: string, ids: Iterable<string>, tombstones?: readonly Message[]) {
+    const idSet = new Set(Array.from(ids, (id) => String(id)).filter(Boolean));
+    if (!chatId || !idSet.size) return;
+    const tombstoneById = new Map<string, Message>();
+    for (const t of tombstones ?? []) {
+      if (t?.id) tombstoneById.set(String(t.id), { ...t, chatId });
+    }
+    const now = Date.now();
+    const toTombstone = (m: Message): Message => {
+      const provided = tombstoneById.get(String(m.id));
+      if (provided) return provided;
+      if (m.kind === "removed" || m.raw?.t === "rm") return m;
+      const clean: Message = { ...m };
+      delete clean.deletedContent;
+      delete clean.deletedAt;
+      return {
+        id: m.id,
+        chatId: m.chatId || chatId,
+        author: m.author,
+        ...(m.senderId ? { senderId: m.senderId } : {}),
+        ...(m.avatar ? { avatar: m.avatar } : {}),
+        mine: m.mine,
+        timestamp: m.timestamp,
+        ...(m.parent ? { parent: m.parent } : {}),
+        ...(m.topicId ? { topicId: m.topicId } : {}),
+        kind: "removed",
+        text: "",
+        deletedAt: now,
+        deletedContent: clean,
+      };
+    };
+    const recent = this.liveRecent.get(chatId);
+    if (recent) {
+      const nextRecent = recent.filter((entry) => !idSet.has(String(entry.message.id)));
+      if (nextRecent.length) this.liveRecent.set(chatId, nextRecent);
+      else this.liveRecent.delete(chatId);
+    }
+    const applyList = (list: Message[]) => {
+      let changed = false;
+      const seen = new Set<string>();
+      const out = list.map((m) => {
+        const mid = String(m.id);
+        seen.add(mid);
+        if (!idSet.has(mid)) return m;
+        const next = toTombstone(m);
+        if (next !== m) changed = true;
+        return next;
+      });
+      for (const [mid, tomb] of tombstoneById) {
+        if (!seen.has(mid)) {
+          out.push(tomb);
+          changed = true;
+        }
+      }
+      return changed ? mergeMessages(out) : null;
+    };
+    const existing = this.cache.peek(chatId);
+    if (existing) {
+      const patched = applyList(existing.messages);
+      if (patched) {
+        const updated: CachedPage = {
+          ...existing,
+          messages: patched,
+          savedAt: now,
+        };
+        void this.cache.write(chatId, { messages: patched, cursor: existing.cursor });
+        this.cache.remember(updated);
+      }
+    }
+    if (this.id === chatId) {
+      const patched = applyList(this.messages);
+      if (patched) {
+        this.messages = patched;
         this.rememberView();
         this.render();
       }
