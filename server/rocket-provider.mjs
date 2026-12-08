@@ -590,6 +590,14 @@ export async function connectRocket(account, { logger, store } = {}) {
                 ? lmTs
                 : 0;
         const rawLastMsg = r.raw?.lastMessage;
+        const lastMsgRemoved = rawLastMsg?.t === "rm";
+        const suppressRemovedUnread =
+          lastMsgRemoved && (r.unread ?? 0) <= 1 && tunread.length === 0;
+        const effectiveUnread = suppressRemovedUnread ? 0 : (r.unread ?? 0);
+        const effectiveUnreadMark = suppressRemovedUnread ? false : Boolean(r.subscription?.alert);
+        const effectiveUserMentions = suppressRemovedUnread ? 0 : userMentions;
+        const effectiveGroupMentions = suppressRemovedUnread ? 0 : groupMentions;
+        const effectiveUnreadMentions = suppressRemovedUnread ? 0 : unreadMentions;
         const mappedLastMsg = rawLastMsg
           ? rocketMessage(rawLastMsg, account.session.userId, account.id, account.url, account.name)
           : undefined;
@@ -601,11 +609,11 @@ export async function connectRocket(account, { logger, store } = {}) {
           avatar,
           type: { c: "Channel", d: "Direct message", p: "Private room" }[r.type] ?? "Room",
           summary: formatMessagePreview(mappedLastMsg),
-          unread: r.unread ?? 0,
-          unreadMark: Boolean(r.subscription?.alert),
-          ...(unreadMentions > 0 ? { unreadMentions } : {}),
-          ...(userMentions > 0 ? { userMentions } : {}),
-          ...(groupMentions > 0 ? { groupMentions } : {}),
+          unread: effectiveUnread,
+          unreadMark: effectiveUnreadMark,
+          ...(effectiveUnreadMentions > 0 ? { unreadMentions: effectiveUnreadMentions } : {}),
+          ...(effectiveUserMentions > 0 ? { userMentions: effectiveUserMentions } : {}),
+          ...(effectiveGroupMentions > 0 ? { groupMentions: effectiveGroupMentions } : {}),
           ...(desktopNotif === "all" || desktopNotif === "mentions" || desktopNotif === "nothing"
             ? { rocketDesktopNotifications: desktopNotif }
             : {}),

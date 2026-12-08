@@ -223,6 +223,7 @@ export function createWorkspace(
       : undefined;
     if (isEdit) {
       if (isThreadReply || summary === undefined) return;
+      const isRemoved = liveMsg.kind === "removed" || liveMsg.raw?.t === "rm";
       let matchedLast = existing?.lastMessage?.id === msgId;
       const cachedRooms = store.cached(accountId, "rooms");
       if (Array.isArray(cachedRooms) && cachedRooms.length) {
@@ -232,9 +233,20 @@ export function createWorkspace(
           if (String(r.lastMessage?.id ?? "") !== msgId) return r;
           matchedLast = true;
           updated = true;
+          const clearRemovedUnread =
+            isRemoved && (r.unread ?? 0) <= 1 && !(Array.isArray(r.unreadThreads) && r.unreadThreads.length > 0);
           return {
             ...r,
             summary,
+            ...(clearRemovedUnread
+              ? {
+                  unread: 0,
+                  unreadMark: false,
+                  unreadMentions: 0,
+                  userMentions: 0,
+                  groupMentions: 0,
+                }
+              : {}),
             lastMessage: {
               ...r.lastMessage,
               ...liveMsg,
@@ -262,6 +274,7 @@ export function createWorkspace(
       });
       return;
     }
+    if (liveMsg.kind === "removed" || liveMsg.raw?.t === "rm") return;
     if (existing && !isNewerMsg(msgId, ts, existing.lastMessage?.id, existing.timestamp) && String(existing.lastMessage?.id ?? "") !== msgId) return;
     const lastMessage = !isThreadReply
       ? {

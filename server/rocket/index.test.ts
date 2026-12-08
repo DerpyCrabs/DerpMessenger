@@ -933,3 +933,79 @@ test("connectRocket awaits readThread on send/upload, surfaces anchorParent on a
   await running;
   assert.equal(received.liveMessages?.[0]?.raw?.blocks?.[0]?.info?.url, "https://jitsi.example.test/Sync42");
 });
+
+test("connectRocket rooms() suppresses phantom unread/alert badges when the only unread message was removed (t=rm)", async (t) => {
+  const server = createServer((req, res) => {
+    const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    res.writeHead(200, { "content-type": "application/json" });
+    if (reqUrl.pathname === "/api/v1/rooms.get") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          update: [
+            {
+              _id: "r-removed-only",
+              t: "p",
+              name: "ops",
+              fname: "Ops",
+              lastMessage: {
+                _id: "m1",
+                t: "rm",
+                msg: "",
+                ts: "2026-12-07T14:57:08.000Z",
+                u: { _id: "u2", username: "marina" },
+              },
+            },
+            {
+              _id: "r-more-unread",
+              t: "p",
+              name: "dev",
+              fname: "Dev",
+              lastMessage: {
+                _id: "m2",
+                t: "rm",
+                msg: "",
+                ts: "2026-12-07T14:57:08.000Z",
+                u: { _id: "u2", username: "marina" },
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (reqUrl.pathname === "/api/v1/subscriptions.get") {
+      res.end(
+        JSON.stringify({
+          success: true,
+          update: [
+            { rid: "r-removed-only", t: "p", name: "ops", unread: 1, alert: true, userMentions: 1 },
+            { rid: "r-more-unread", t: "p", name: "dev", unread: 3, alert: true, userMentions: 1 },
+          ],
+        }),
+      );
+      return;
+    }
+    res.end(JSON.stringify({ success: true }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address() as { port: number };
+  const provider = await connectRocket({
+    id: "rc-rm",
+    name: "me",
+    url: `http://127.0.0.1:${addr.port}`,
+    session: { userId: "u1", authToken: "tok" },
+  });
+
+  const rooms = await provider.rooms();
+  const removedOnly = rooms.find((r) => r.id === "r-removed-only");
+  const moreUnread = rooms.find((r) => r.id === "r-more-unread");
+  assert.equal(removedOnly?.unread, 0);
+  assert.equal(removedOnly?.unreadMark, false);
+  assert.equal(removedOnly?.unreadMentions, undefined);
+  assert.equal(removedOnly?.userMentions, undefined);
+  assert.equal(moreUnread?.unread, 3);
+  assert.equal(moreUnread?.unreadMark, true);
+  assert.equal(moreUnread?.userMentions, 1);
+});

@@ -2530,6 +2530,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         thread === incoming.parent &&
         history.id === change.chatId &&
         isWindowFocused();
+      const isRemoved = incoming.kind === "removed" || incoming.raw?.t === "rm";
       if (isExisting) {
         if (chat) {
           if (chat.lastMessage && String(chat.lastMessage.id) === String(incoming.id)) {
@@ -2541,10 +2542,26 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                   : undefined,
             };
           }
+          if (isRemoved) {
+            const isLast = chat.lastMessage && String(chat.lastMessage.id) === String(incoming.id);
+            if (isLast && (chat.unread || 0) <= 1 && !(chat.unreadThreads?.length)) {
+              chat.unread = 0;
+              chat.unreadMark = false;
+              chat.unreadMentions = 0;
+              chat.userMentions = 0;
+              chat.groupMentions = 0;
+              bumpChatUnreadRevision(change.chatId);
+              updateTab(snapshot.chats);
+            } else if ((chat.unread || 0) > 1) {
+              chat.unread = Math.max(0, chat.unread - 1);
+              bumpChatUnreadRevision(change.chatId);
+              updateTab(snapshot.chats);
+            }
+          }
           updateChatLastMessageSummary(change.chatId, incoming);
         }
         draw();
-      } else if (chat) {
+      } else if (chat && !isRemoved) {
         const preview = messagePreview(incoming) || incoming.text || incoming.fileName || incoming.kind || "";
         const activelyViewing =
           history.id === change.chatId &&
@@ -2593,7 +2610,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         updateTab(snapshot.chats);
         draw();
       }
-      if (!isExisting && history.id === change.chatId && !incoming.mine && isWindowFocused()) {
+      if (!isExisting && !isRemoved && history.id === change.chatId && !incoming.mine && isWindowFocused()) {
         if (viewingThread && chat?.source === "Rocket.Chat" && incoming.parent) {
           markThreadReadIfFocused(change.chatId, incoming.parent, true);
         } else if (

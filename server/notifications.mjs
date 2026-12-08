@@ -383,10 +383,14 @@ export function evaluateNotificationDetailed({
   const resolved = resolveEffectivePolicy({ chatId, room, prefs, folders, settings, now });
   const { effective, sources, matchingFolders } = resolved;
 
-  if (!message || message.mine || message.system) {
+  if (!message || message.mine || message.system || message.kind === "removed") {
     return {
       show: false,
-      reason: message?.mine ? "own_message" : "system_message",
+      reason: message?.mine
+        ? "own_message"
+        : message?.kind === "removed"
+          ? "removed_message"
+          : "system_message",
       payload: null,
       candidatePayload: null,
       effective,
