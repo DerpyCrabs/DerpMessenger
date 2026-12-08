@@ -744,7 +744,11 @@ export function renderSidebar<Msg>(
   );
   const range = p.windowRange;
   const spacer = (size: number, key: string) =>
-    size > 0 && h.div.key(key).attr("aria-hidden", "true").style({ height: size + "px" });
+    size > 0 &&
+    h.div
+      .key(key)
+      .attr("aria-hidden", "true")
+      .style({ height: size + "px", flex: "0 0 auto" });
 
   const renderStackedBody = () => {
     const splitRatio = Math.max(0, Math.min(1, p.splitRatio ?? 0.5));

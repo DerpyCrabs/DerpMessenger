@@ -36,16 +36,19 @@ export class RoomWindow {
       }
     }
     if (!nav || this.count <= 120) return;
-    const row = nav.querySelector<HTMLElement>(".room")?.offsetHeight;
-    if (!row || !nav.clientHeight) return;
+    const rowHeight = nav.querySelector<HTMLElement>(".room")?.offsetHeight;
+    if (!rowHeight || !nav.clientHeight) return;
+    const gap =
+      typeof getComputedStyle === "function" ? parseFloat(getComputedStyle(nav).rowGap) || 0 : 0;
+    const row = rowHeight + gap;
     const before = roomRange(this.count, this.top, this.height, this.row);
     const changed = this.row !== row;
     this.row = row;
     this.height = nav.clientHeight;
-    this.top = Math.max(
-      0,
-      nav.scrollTop - (nav.querySelector<HTMLElement>(".archive-row")?.offsetHeight ?? 0),
-    );
+    const prefix =
+      (nav.querySelector<HTMLElement>(".archive-row")?.offsetHeight ?? 0) +
+      (nav.querySelector<HTMLElement>(".stacked-archive-banner")?.offsetHeight ?? 0);
+    this.top = Math.max(0, nav.scrollTop - prefix);
     const next = roomRange(this.count, this.top, this.height, this.row);
     if (changed || next.start !== before.start || next.end !== before.end) this.redraw();
   }
@@ -64,11 +67,14 @@ export class RoomWindow {
     const selector = '[data-room-index="' + target + '"]';
     const row = nav.querySelector<HTMLElement>(selector);
     if (row) {
-      row.focus();
-      row.scrollIntoView({ block: "nearest" });
+      row.focus({ preventScroll: target === 0 });
+      if (target === 0) nav.scrollTop = 0;
+      else row.scrollIntoView({ block: "nearest" });
     } else {
       nav.scrollTop =
-        target * this.row + (nav.querySelector<HTMLElement>(".archive-row")?.offsetHeight ?? 0);
+        target === 0
+          ? 0
+          : target * this.row + (nav.querySelector<HTMLElement>(".archive-row")?.offsetHeight ?? 0);
       this.measure(nav);
       requestAnimationFrame(() =>
         nav.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true }),
@@ -80,22 +86,40 @@ export class RoomWindow {
     if (index < 0 || index >= this.count) return false;
     const selector = '[data-room-index="' + index + '"]';
     const row = nav.querySelector<HTMLElement>(selector);
+    const paddingTop =
+      typeof getComputedStyle === "function" ? parseFloat(getComputedStyle(nav).paddingTop) || 0 : 0;
     let targetTop: number;
-    if (row && typeof nav.getBoundingClientRect === "function" && typeof row.getBoundingClientRect === "function") {
+    if (index === 0) {
+      targetTop = 0;
+    } else if (
+      row &&
+      typeof nav.getBoundingClientRect === "function" &&
+      typeof row.getBoundingClientRect === "function"
+    ) {
       const navRect = nav.getBoundingClientRect();
       const rowRect = row.getBoundingClientRect();
-      if (navRect.height > 0 && rowRect.top >= navRect.top && rowRect.bottom <= navRect.bottom) {
+      const visibleTop = navRect.top + paddingTop;
+      if (navRect.height > 0 && rowRect.top >= visibleTop && rowRect.bottom <= navRect.bottom) {
         return false;
       }
-      targetTop = Math.max(0, nav.scrollTop + (rowRect.top - navRect.top) - (index > 0 ? 8 : 0));
+      targetTop = Math.max(
+        0,
+        nav.scrollTop + (rowRect.top - navRect.top) - Math.max(paddingTop, 8),
+      );
+      if (targetTop <= paddingTop + 4) targetTop = 0;
     } else {
       let prefixHeight = 0;
-      for (const el of nav.querySelectorAll<HTMLElement>(".account-status-banner, .archive-row")) {
+      for (const el of nav.querySelectorAll<HTMLElement>(
+        ".account-status-banner, .archive-row, .stacked-archive-banner",
+      )) {
         prefixHeight += el.offsetHeight;
       }
-      targetTop = index === 0 ? 0 : Math.max(0, prefixHeight + index * this.row - 8);
+      targetTop = Math.max(0, prefixHeight + index * this.row - Math.max(paddingTop, 8));
+      if (targetTop <= paddingTop + 4) targetTop = 0;
     }
-    if (Math.abs(nav.scrollTop - targetTop) < 2) return false;
+    if (Math.abs(nav.scrollTop - targetTop) < 2 && !(targetTop === 0 && nav.scrollTop > 0)) {
+      return false;
+    }
     if (opts?.smooth && typeof nav.scrollTo === "function") {
       nav.scrollTo({ top: targetTop, behavior: "smooth" });
     } else {

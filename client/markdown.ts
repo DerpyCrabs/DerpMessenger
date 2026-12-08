@@ -19,7 +19,7 @@ function safeMarkdownLink(url: string): string | undefined {
 }
 
 const INLINE_RE =
-  /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:https?|tg):\/\/[^\s)]+)\)|<((?:https?|tg):\/\/[^>\s|]+)(?:\|([^>\n]+))?>|((?:https?|tg):\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*([^*\n](?:[^*\n]*?[^*\n])?)\*\*|~~([^~\n](?:[^~\n]*?[^~\n])?)~~|(?<![\w~])~([^~\n\s](?:[^~\n]*?[^~\n\s])?)~(?!~)|(?<![\w*])\*([^*\n]+?)\*(?!\*)|(?<![\w])_([^_\n]+?)_(?![\w])|(?<![\w.@])(@[A-Za-z0-9_.-]{2,32})\b|(:[a-z0-9_+-]+(?:::skin-tone-[2-6])?:)/gi;
+  /`([^`\n]+)`|\[([^\]\n]+)\]\(((?:https?|tg):\/\/[^\s)]+)\)|<((?:https?|tg):\/\/[^>\s|]+)(?:\|([^>\n]+))?>|((?:https?|tg):\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)|\*\*([^*\n](?:[^*\n]*?[^*\n])?)\*\*|~~([^~\n](?:[^~\n]*?[^~\n])?)~~|(?<![\w~])~([^~\n\s](?:[^~\n]*?[^~\n\s])?)~(?!~)|(?<![\w*])\*([^*\n\s](?:[^*\n]*?[^*\n\s])?)\*(?!\*)|(?<![\w])_([^_\n\s](?:[^_\n]*?[^_\n\s])?)_(?![\w])|(?<![\w.@])(@[A-Za-z0-9_.-]{2,32})\b|(:[a-z0-9_+-]+(?:::skin-tone-[2-6])?:)/gi;
 
 function trimTrailingPunctuation(raw: string): [string, string] {
   let url = raw;
@@ -480,8 +480,11 @@ export function renderMarkdown<Msg>(
         );
       }
       case "ol": {
+        const maxNum = Math.max(1, b.start + b.items.length - 1);
+        const maxDigits = String(maxNum).length;
         let ol = h.ol.class("md-list md-ol");
         if (b.start !== 1) ol = ol.attr("start", String(b.start));
+        if (maxDigits > 1) ol = ol.style({ "--ol-digits": String(maxDigits) });
         return ol.children(
           ...b.items.map((item, j) => {
             const liAttach = attach && j === b.items.length - 1 ? attach : false;

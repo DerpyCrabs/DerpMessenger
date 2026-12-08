@@ -47,4 +47,9 @@ test("RoomWindow.reveal skips already-visible rows and scrolls offscreen promote
   const virtualNav = makeNav({ scrollTop: 2400, rowTop: 0, mounted: false, archiveHeight: 40 });
   assert.equal(rw.reveal(virtualNav, 3, { smooth: true }), true);
   assert.deepEqual(scrollCalls[1], { top: 40 + 3 * 52 - 8, behavior: "smooth" });
+
+  // 4. Index 0 always scrolls all the way to top=0 even if scrollTop was only slightly offset (e.g. 4px padding)
+  const clippedTopNav = makeNav({ scrollTop: 4, rowTop: 100 });
+  assert.equal(rw.reveal(clippedTopNav, 0, { smooth: true }), true);
+  assert.deepEqual(scrollCalls[2], { top: 0, behavior: "smooth" });
 });
