@@ -229,6 +229,7 @@ export type Message = {
   };
   linkPreview?: import("../telegram/src/telegram/types").TelegramLinkPreview & {poster?:string};
   media?: { kind: string; name?: string; mimeType?: string; size?: number; width?:number; height?:number; duration?:number; waveform?:readonly number[] };
+  transcription?: { text: string; language?: string; model?: string; created?: number };
   raw?: { tshow?: boolean; unread?: boolean; [key: string]: any };
 };
 export type Settings = {

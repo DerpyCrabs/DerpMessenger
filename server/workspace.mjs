@@ -1420,14 +1420,30 @@ export function createWorkspace(
       const [account, peer] = splitChatId(id);
       const acc = store.account(account);
       const cached = store.cached(account, "history:" + peer, JSON.stringify([count, null]));
+      const attachTranscriptions = (messages) => {
+        if (!Array.isArray(messages) || !messages.length || typeof store.getTranscriptions !== "function") {
+          return messages;
+        }
+        const voiceIds = messages.filter((m) => m?.kind === "voice" && m?.id).map((m) => String(m.id));
+        if (!voiceIds.length) return messages;
+        const map = store.getTranscriptions(id, voiceIds);
+        if (!map.size) return messages;
+        return messages.map((m) => {
+          if (m?.kind !== "voice" || !m?.id) return m;
+          const tr = map.get(String(m.id));
+          return tr ? { ...m, transcription: tr } : m;
+        });
+      };
       return {
         history: cached
           ? {
               ...cached,
-              messages: mergeDeletedIntoMessages(id, acc.source, cached.messages ?? [], {
-                hasRequestCursor: false,
-                hasNextCursor: Boolean(cached.cursor),
-              }),
+              messages: attachTranscriptions(
+                mergeDeletedIntoMessages(id, acc.source, cached.messages ?? [], {
+                  hasRequestCursor: false,
+                  hasNextCursor: Boolean(cached.cursor),
+                }),
+              ),
             }
           : null,
         outbox: outbox.list(id),
@@ -1772,6 +1788,20 @@ export function createWorkspace(
         publish("workspace", undefined, { accountId: account });
       }
       if (value?.messages) {
+        const attachTranscriptions = (messages) => {
+          if (!Array.isArray(messages) || !messages.length || typeof store.getTranscriptions !== "function") {
+            return messages;
+          }
+          const voiceIds = messages.filter((m) => m?.kind === "voice" && m?.id).map((m) => String(m.id));
+          if (!voiceIds.length) return messages;
+          const map = store.getTranscriptions(id, voiceIds);
+          if (!map.size) return messages;
+          return messages.map((m) => {
+            if (m?.kind !== "voice" || !m?.id) return m;
+            const tr = map.get(String(m.id));
+            return tr ? { ...m, transcription: tr } : m;
+          });
+        };
         if (!closed && ["history", "around", "thread", "topic"].includes(action)) {
           const acc = store.account(account);
           store.rememberMessages?.(account, id, value.messages);
@@ -1785,9 +1815,12 @@ export function createWorkspace(
             ),
             hasNextCursor: Boolean(value.cursor),
           });
-          return { ...value, messages: merged };
+          return { ...value, messages: attachTranscriptions(merged) };
         }
-        return { ...value, messages: value.messages.map((m) => ({ ...m, chatId: id })) };
+        return {
+          ...value,
+          messages: attachTranscriptions(value.messages.map((m) => ({ ...m, chatId: id }))),
+        };
       }
       if (action === "forward" && args[1]?.toPeerId && value?.id) {
         return { ...value, chatId: publicChatId(account, args[1].toPeerId) };

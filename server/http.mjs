@@ -649,6 +649,60 @@ export function apiHandler(ws, options) {
             );
             return await streamFile(file, res, url.searchParams.get("download") === "1");
           }
+          if (mid && operation === "transcribe" && post) {
+            if (!options.voiceTranscriber) {
+              throw new ApiError(503, "Voice transcription is unavailable");
+            }
+            const rawBody =
+              req.headers["content-type"]?.split(";")[0] === "application/json"
+                ? await json(req)
+                : {};
+            const body = decodeBody({
+              force: Schema.optionalKey(Schema.Boolean),
+              language: Schema.optionalKey(Schema.String.check(Schema.isBetweenLength(2, 16))),
+            })(rawBody);
+            if (!body.force && typeof ws.store?.getTranscription === "function") {
+              const cached = ws.store.getTranscription(id, mid);
+              if (cached) {
+                return reply({ ...cached, cached: true });
+              }
+            }
+            const file = await ws.chat(id, "download", mid, undefined, undefined, {
+              fullStream: true,
+            });
+            if (!file || (typeof file.status === "number" && file.status >= 400)) {
+              throw new ApiError(file?.status || 502, "Failed to download voice message");
+            }
+            const contentType =
+              typeof file.headers?.get === "function"
+                ? file.headers.get("content-type")
+                : file.headers?.["content-type"];
+            const result = await options.voiceTranscriber.transcribeStream({
+              key: `${id}:${mid}`,
+              body: file.body,
+              contentType,
+              language: body.language,
+            });
+            const saved =
+              typeof ws.store?.saveTranscription === "function"
+                ? ws.store.saveTranscription(id, mid, {
+                    text: result.text,
+                    language: result.language,
+                    model: result.model,
+                  })
+                : {
+                    text: result.text,
+                    language: result.language,
+                    model: result.model,
+                    created: Date.now(),
+                  };
+            return reply({
+              ...saved,
+              duration: result.duration,
+              device: result.device,
+              cached: false,
+            });
+          }
           if (mid && ["pin", "star"].includes(operation) && method === "PUT") {
             const { selected } = decodeBody({ selected: Schema.Boolean })(await json(req));
             return reply(await ws.chat(id, operation, mid, selected));

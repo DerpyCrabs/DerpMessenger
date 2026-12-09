@@ -35,3 +35,20 @@ export const moreVoices = (chat: string, offset?: VoicePage["nextOffset"]) =>
     count: 50,
     offset,
   });
+export type VoiceTranscription = {
+  text: string;
+  language?: string;
+  model?: string;
+  created?: number;
+  cached?: boolean;
+};
+export const transcribeVoice = (
+  chat: string,
+  messageId: string,
+  options?: { force?: boolean; language?: string },
+) =>
+  api<VoiceTranscription>(
+    chatPath(chat, "/messages/" + encodeURIComponent(messageId) + "/transcribe"),
+    "POST",
+    options ?? {},
+  );

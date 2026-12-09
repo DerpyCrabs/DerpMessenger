@@ -355,6 +355,22 @@ export function messagingMcp(call) {
     { read: true },
   );
   register(
+    "transcribe_voice",
+    "Transcribe a Telegram voice message using local AI speech recognition (faster-whisper). Caches results in SQLite.",
+    {
+      chatId: id,
+      messageId: id,
+      force: S.optionalKey(S.Boolean),
+      language: S.optionalKey(S.String.check(S.isBetweenLength(2, 16))),
+    },
+    ({ chatId, messageId, force, language }) =>
+      call("POST", messageURL(chatId, messageId) + "/transcribe", {
+        ...(force ? { force } : {}),
+        ...(language ? { language } : {}),
+      }),
+    { read: true },
+  );
+  register(
     "view_attachment",
     "View an image attachment from a Rocket.Chat or Telegram message at full original resolution (returns an MCP image block for vision models, up to 12 MiB).",
     {

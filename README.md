@@ -44,3 +44,16 @@ DERP_SANDBOX=1 vp dev
 [Контракт Rocket.Chat и каталог операций](docs/MESSENGER-API.md) · [Версия и происхождение TeleVecha](telegram/UPSTREAM.md)
 
 Для обработки голосовых и круглых видеосообщений Telegram в `PATH` сервера должны быть доступны `ffmpeg` и `ffprobe`.
+
+## Транскрибация голосовых сообщений Telegram
+
+Локальная транскрибация голосовых сообщений работает через `faster-whisper` с моделью `deepdml/faster-whisper-large-v3-turbo-ct2` (~1.4 ГБ VRAM в режиме CUDA `int8_float16`, автоматический fallback на CPU `int8`). Модель загружается лениво при первом запросе и выгружается после 5 минут простоя.
+
+Для установки окружения:
+
+```sh
+uv venv --python 3.12 .venv-asr
+uv pip install --python .venv-asr/bin/python faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12
+```
+
+Переменные окружения (необязательно): `DERP_TRANSCRIBE_PYTHON`, `DERP_TRANSCRIBE_MODEL`, `DERP_TRANSCRIBE_DEVICE` (`auto`/`cuda`/`cpu`), `DERP_TRANSCRIBE_COMPUTE_TYPE`, `DERP_TRANSCRIBE_LANGUAGE`, `DERP_TRANSCRIBE_IDLE_MS`.

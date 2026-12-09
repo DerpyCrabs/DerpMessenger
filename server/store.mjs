@@ -221,6 +221,15 @@ export function createStore(directory) {
       PRIMARY KEY(chat, message_id));
     CREATE INDEX IF NOT EXISTS idx_deleted_messages_chat_ts
       ON deleted_messages(chat, timestamp DESC);
+    CREATE TABLE IF NOT EXISTS voice_transcriptions (
+      account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      chat TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      text TEXT NOT NULL,
+      language TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      created INTEGER NOT NULL,
+      PRIMARY KEY(chat, message_id));
   `);
   for (const suffix of ["-wal", "-shm"]) {
     try {
@@ -831,6 +840,67 @@ export function createStore(directory) {
           data: JSON.parse(row.data),
         }))
         .reverse();
+    },
+    getTranscription(chat, messageId) {
+      if (!chat || !messageId) return null;
+      const row = db
+        .prepare(
+          "SELECT text, language, model, created FROM voice_transcriptions WHERE chat=? AND message_id=?",
+        )
+        .get(chat, String(messageId));
+      if (!row) return null;
+      return {
+        text: row.text,
+        language: row.language || "",
+        model: row.model || "",
+        created: row.created,
+      };
+    },
+    getTranscriptions(chat, messageIds) {
+      const map = new Map();
+      if (!chat || !Array.isArray(messageIds) || !messageIds.length) return map;
+      const ids = [...new Set(messageIds.map((id) => String(id)).filter(Boolean))];
+      if (!ids.length) return map;
+      const rows = db
+        .prepare(
+          `SELECT message_id, text, language, model, created FROM voice_transcriptions WHERE chat=? AND message_id IN (${ids.map(() => "?").join(",")})`,
+        )
+        .all(chat, ...ids);
+      for (const row of rows) {
+        map.set(row.message_id, {
+          text: row.text,
+          language: row.language || "",
+          model: row.model || "",
+          created: row.created,
+        });
+      }
+      return map;
+    },
+    saveTranscription(chat, messageId, { text, language = "", model = "" }) {
+      const [account] = splitChatId(chat);
+      const created = Date.now();
+      db.prepare(
+        `INSERT INTO voice_transcriptions(account, chat, message_id, text, language, model, created)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(chat, message_id) DO UPDATE SET
+           text=excluded.text,
+           language=excluded.language,
+           model=excluded.model,
+           created=excluded.created`,
+      ).run(account, chat, String(messageId), String(text ?? ""), String(language ?? ""), String(model ?? ""), created);
+      return {
+        text: String(text ?? ""),
+        language: String(language ?? ""),
+        model: String(model ?? ""),
+        created,
+      };
+    },
+    deleteTranscription(chat, messageId) {
+      if (!chat || !messageId) return;
+      db.prepare("DELETE FROM voice_transcriptions WHERE chat=? AND message_id=?").run(
+        chat,
+        String(messageId),
+      );
     },
     close: () => db.close(),
   };

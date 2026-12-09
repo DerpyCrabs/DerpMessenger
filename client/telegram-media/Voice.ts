@@ -5,6 +5,7 @@ import { Effect, Queue, Schema, Stream } from "effect";
 import type { Message } from "../types";
 import {
   moreVoices,
+  transcribeVoice,
   type createPlayedReceipts,
   type MediaContext,
   type VoicePage,
@@ -18,11 +19,24 @@ import {
 import { voiceWaveformBars } from "../../telegram/src/ui/media/voiceWaveform";
 import { formatMediaDuration as time } from "../../telegram/src/ui/media/mediaPresentation";
 
+type TranscriptState = {
+  status: "idle" | "loading" | "done" | "error";
+  text?: string;
+  language?: string;
+  error?: string;
+  expanded: boolean;
+};
+
+type VoiceModel = {
+  playback: VoicePlaybackState;
+  transcript?: TranscriptState;
+};
+
 const Source = Schema.declare<Message>(
   (v): v is Message => !!v && typeof v === "object" && "chatId" in v && "id" in v,
 );
-const State = Schema.declare<VoicePlaybackState>(
-  (v): v is VoicePlaybackState => !!v && typeof v === "object" && "position" in v && "rate" in v,
+const State = Schema.declare<VoiceModel>(
+  (v): v is VoiceModel => !!v && typeof v === "object" && "playback" in v,
 );
 const Msg = UiSchema.TaggedEnum({
   Changed: { state: State },
@@ -30,6 +44,7 @@ const Msg = UiSchema.TaggedEnum({
   Seek: { position: Schema.Number },
   Speed: {},
   Close: {},
+  Transcribe: {},
 });
 const wave = Mount.make(
   "Paint Telegram waveform",
@@ -63,6 +78,79 @@ export function createVoice(
   markPlayed: ReturnType<typeof createPlayedReceipts>,
 ) {
   const player = createVoicePlayback();
+  const transcripts = new Map<string, TranscriptState>();
+  const transcriptListeners = new Map<string, Set<() => void>>();
+
+  const notifyTranscript = (key: string) => {
+    const listeners = transcriptListeners.get(key);
+    if (!listeners) return;
+    for (const listener of listeners) listener();
+  };
+
+  const subscribeTranscript = (key: string, listener: () => void) => {
+    let set = transcriptListeners.get(key);
+    if (!set) {
+      set = new Set();
+      transcriptListeners.set(key, set);
+    }
+    set.add(listener);
+    return () => {
+      set!.delete(listener);
+      if (!set!.size) transcriptListeners.delete(key);
+    };
+  };
+
+  const readTranscript = (source?: Message): TranscriptState | undefined => {
+    if (!source) return undefined;
+    const key = source.chatId + ":" + source.id;
+    const existing = transcripts.get(key);
+    if (existing) return existing;
+    if (source.transcription) {
+      const hydrated: TranscriptState = {
+        status: "done",
+        text: source.transcription.text,
+        language: source.transcription.language,
+        expanded: true,
+      };
+      transcripts.set(key, hydrated);
+      return hydrated;
+    }
+    return undefined;
+  };
+
+  const toggleTranscript = (source: Message) => {
+    const key = source.chatId + ":" + source.id;
+    const current = readTranscript(source);
+    if (current?.status === "loading") return;
+    if (current?.status === "done") {
+      transcripts.set(key, { ...current, expanded: !current.expanded });
+      notifyTranscript(key);
+      return;
+    }
+    transcripts.set(key, { status: "loading", expanded: true });
+    notifyTranscript(key);
+    void transcribeVoice(source.chatId, source.id)
+      .then((res) => {
+        if (ctx.signal.aborted) return;
+        transcripts.set(key, {
+          status: "done",
+          text: res.text,
+          language: res.language,
+          expanded: true,
+        });
+        notifyTranscript(key);
+      })
+      .catch((error) => {
+        if (ctx.signal.aborted) return;
+        transcripts.set(key, {
+          status: "error",
+          error: error instanceof Error ? error.message : "Unable to transcribe",
+          expanded: true,
+        });
+        notifyTranscript(key);
+      });
+  };
+
   ctx.signal.addEventListener("abort", () => player.dispose(), { once: true });
   const track = (message: Message): VoiceTrack => {
     const key = message.chatId + ":" + message.id;
@@ -119,18 +207,43 @@ export function createVoice(
     model: State,
     message: Msg,
   }).make({
-    init: () => player.snapshot(),
+    init: ({ props }) => ({
+      playback: player.snapshot(),
+      transcript: readTranscript(props.source),
+    }),
     subscriptions: ({ props }) => [
       Subscription.make(
-        "Observe voice playback",
+        props.source
+          ? "Observe voice playback:" + props.source.chatId + ":" + props.source.id
+          : "Observe voice playback",
         Stream.callback<typeof Msg.Type>((q) =>
           Effect.gen(function* () {
-            const release = player.subscribe(() =>
-              Queue.offerUnsafe(q, Msg.Changed({ state: player.snapshot() })),
-            );
+            const key = props.source ? props.source.chatId + ":" + props.source.id : undefined;
+            let wasActive = !key || player.snapshot().track?.key === key;
+            const push = () =>
+              Queue.offerUnsafe(
+                q,
+                Msg.Changed({
+                  state: {
+                    playback: player.snapshot(),
+                    transcript: readTranscript(props.source),
+                  },
+                }),
+              );
+            const release = player.subscribe(() => {
+              const snap = player.snapshot();
+              if (key) {
+                const isActive = snap.track?.key === key;
+                if (!isActive && !wasActive) return;
+                wasActive = isActive;
+              }
+              push();
+            });
+            const releaseTranscript = key ? subscribeTranscript(key, push) : undefined;
             yield* Effect.addFinalizer(() =>
               Effect.sync(() => {
                 release();
+                releaseTranscript?.();
                 if (!props.source) player.dispose();
               }),
             );
@@ -150,9 +263,11 @@ export function createVoice(
       if (m._tag === "Speed") player.speed();
       if (m._tag === "Seek") player.seek(m.position);
       if (m._tag === "Close") player.stop();
+      if (m._tag === "Transcribe" && p) toggleTranscript(p);
       return $.model;
     },
-    view: (h, m) => {
+    view: (h, model) => {
+      const m = model.playback;
       const p = h.props.source,
         active = !p || m.track?.key === p.chatId + ":" + p.id;
       const playing = active && m.playing,
@@ -221,6 +336,20 @@ export function createVoice(
               seek,
             ),
           );
+      const transcript = model.transcript ?? readTranscript(p);
+      const trLoading = transcript?.status === "loading";
+      const trDone = transcript?.status === "done";
+      const trError = transcript?.status === "error";
+      const trExpanded = Boolean(transcript?.expanded);
+      const trLabel = trLoading
+        ? "Transcribing voice message"
+        : trError
+          ? "Retry transcription"
+          : trDone
+            ? trExpanded
+              ? "Hide transcript"
+              : "Show transcript"
+            : "Transcribe voice message";
       const d = voiceWaveformBars(p.media?.waveform)
         .map((height, i) => `M${i * 5 + 2.5} ${29 - height}v${height}`)
         .join(" ");
@@ -251,22 +380,52 @@ export function createVoice(
               .class("voice-seek")
               .onMount(wave({ d, clip: 100 - progress }))
               .children(seek),
-            h.div
-              .class("voice-details")
-              .children(
-                h.span
-                  .class("voice-duration")
-                  .children(
-                    failed
-                      ? "Unable to play"
-                      : playing || waiting || (pos > 0 && pos < duration)
-                        ? time(Math.floor(pos)) + " / " + time(duration)
-                        : time(duration),
-                    p.mediaUnread &&
-                      h.span.class("voice-unheard-dot").attr("aria-label", "Unheard voice message"),
-                  ),
-              ),
+            h.div.class("voice-details").children(
+              h.span
+                .class("voice-duration")
+                .children(
+                  failed
+                    ? "Unable to play"
+                    : playing || waiting || (pos > 0 && pos < duration)
+                      ? time(Math.floor(pos)) + " / " + time(duration)
+                      : time(duration),
+                  p.mediaUnread &&
+                    h.span.class("voice-unheard-dot").attr("aria-label", "Unheard voice message"),
+                ),
+            ),
           ),
+          h.button
+            .attr("type", "button")
+            .class(
+              "voice-transcribe-btn",
+              trLoading && "is-loading",
+              trDone && trExpanded && "is-active",
+            )
+            .attr("aria-label", trLabel)
+            .attr("title", trLabel)
+            .attr("aria-busy", String(trLoading))
+            .disabled(trLoading)
+            .on("click", Msg.Transcribe())
+            .children(
+              trLoading
+                ? icon(h, "loader-circle")
+                : h.span.class("voice-transcribe-glyph").children("→A"),
+            ),
+          trLoading
+            ? h.div
+                .class("voice-transcript", "voice-transcript-loading")
+                .attr("aria-live", "polite")
+                .children("Transcribing…")
+            : trError
+              ? h.div
+                  .class("voice-transcript", "voice-transcript-error")
+                  .attr("role", "status")
+                  .children(transcript?.error || "Unable to transcribe")
+              : trDone && trExpanded
+                ? h.div
+                    .class("voice-transcript", !transcript?.text && "voice-transcript-empty")
+                    .children(transcript?.text || "No speech detected")
+                : undefined,
         );
     },
   });
