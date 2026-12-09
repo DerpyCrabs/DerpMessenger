@@ -1118,10 +1118,8 @@
   overflow: hidden;
 }
 
-.shared-media-dialog .sm-lightbox-canvas.is-zoomed {
-  overflow: auto;
-  align-items: flex-start;
-  justify-content: flex-start;
+.shared-media-dialog .sm-lightbox-canvas:has(> img) {
+  touch-action: none;
 }
 
 .shared-media-dialog .sm-lightbox-media {
@@ -1131,17 +1129,24 @@
   border-radius: 8px;
   box-shadow: 0 16px 48px rgb(0 0 0 / 55%);
   cursor: zoom-in;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-.shared-media-dialog .sm-lightbox-media.is-zoomed {
-  max-width: none;
-  max-height: none;
-  cursor: zoom-out;
-  margin: auto;
+.shared-media-dialog .sm-lightbox-media.is-zoomed,
+.shared-media-dialog .sm-lightbox-media[data-zoomed="true"] {
+  cursor: grab;
+  will-change: transform;
+}
+
+.shared-media-dialog .sm-lightbox-media[data-panning="true"] {
+  cursor: grabbing;
 }
 
 .shared-media-dialog video.sm-lightbox-media {
   cursor: default;
+  touch-action: auto;
   background: #000;
 }
 

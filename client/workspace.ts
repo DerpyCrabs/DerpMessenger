@@ -6,6 +6,7 @@ import { MentionPicker } from "./mention-picker";
 import { createTelegramMedia } from "./telegram-media";
 import { createTelegramManagement } from "./telegram-management";
 import { dismissDrawer } from "./ui/drawer-motion";
+import { attachImageZoom } from "./ui/image-zoom";
 import { TelegramNotifications } from "./telegram-details-notifications";
 import { TelegramDetails } from "./telegram-details";
 import "./telegram-details.css";
@@ -878,7 +879,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (!signal.aborted) flushDraw();
     });
   };
-  const activity = new TypingActivity(draw);
+  const activity = new TypingActivity((chatId) => {
+    if (!chatId || chatId === history.id) draw();
+  });
   signal.addEventListener("abort", () => activity.close(), { once: true });
   let replying = "",
     widgetMessage = "";
@@ -1687,7 +1690,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     return true;
   }
   const telegramDetails = new TelegramDetails(draw, jumpToChatMessage);
-  const sharedMedia = new SharedMediaExplorer(draw, jumpToChatMessage);
+  const sharedMedia = new SharedMediaExplorer(draw, jumpToChatMessage, signal);
+  const imageZoom = attachImageZoom(root, {
+    signal,
+    onZoomChange: (img, scale) => {
+      if (img.classList.contains("sm-lightbox-media")) {
+        sharedMedia.setZoomed(scale > 1.01);
+      }
+    },
+  });
   const accountTools = new AccountTools(draw);
   const miniApp = new MiniApp(root, draw, signal);
   const botDialogs = new BotDialogs();
@@ -2791,6 +2802,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!composerDraftsReady) loadDrafts(history.id);
   }
   function handleStreamReady() {
+    const wasLive = live;
+    const hadError = Boolean(error);
     live = true;
     refreshBackoff = 1000;
     clearTransientError();
@@ -2804,12 +2817,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (panel === "threads") void loadThreads(false);
     if (panel === "thread" && thread && threadError) void loadThread(false, 0);
     scheduleSync(true, history.id);
-    draw();
+    if (wasLive && hadError) draw();
   }
   function handleStreamDisconnected() {
+    const wasLive = live;
+    const hadError = Boolean(error);
     live = false;
     clearTransientError();
-    draw();
+    if (!wasLive && hadError) draw();
   }
   function handleStreamMalformed() {
     history.invalidate();
@@ -3012,6 +3027,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                 },
             delivered.timestamp,
           );
+          draw();
         }
         queueReads.invalidate(change.chatId);
         if (!isRocketThread) {
@@ -5265,6 +5281,18 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       await sharedMedia.open(c);
       return;
     }
+    if (action === "shared-media-preview-zoom") {
+      const lbImg = root.querySelector<HTMLImageElement>(
+        ".sm-lightbox-canvas > img.sm-lightbox-media",
+      );
+      if (lbImg) {
+        const scale = imageZoom.toggleZoom(lbImg);
+        sharedMedia.setZoomed(scale > 1.01);
+      } else {
+        sharedMedia.toggleZoom();
+      }
+      return;
+    }
     if (action.startsWith("shared-media-")) {
       await sharedMedia.act(action, v);
       return;
@@ -7135,18 +7163,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  root.addEventListener(
-    "wheel",
-    (e) => {
-      const tabs = e.target instanceof Element ? e.target.closest<HTMLElement>(".sm-tabs") : null;
-      if (!tabs || tabs.scrollWidth <= tabs.clientWidth + 1) return;
-      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-        e.preventDefault();
-        tabs.scrollLeft += e.deltaY;
-      }
-    },
-    { passive: false, signal },
-  );
+  const wheelBoundTabBars = new WeakSet<HTMLElement>();
+  const bindSharedMediaTabWheel = () => {
+    for (const tabs of root.querySelectorAll<HTMLElement>(".sm-tabs")) {
+      if (wheelBoundTabBars.has(tabs)) continue;
+      wheelBoundTabBars.add(tabs);
+      tabs.addEventListener(
+        "wheel",
+        (e) => {
+          if (tabs.scrollWidth <= tabs.clientWidth + 1) return;
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+            e.preventDefault();
+            tabs.scrollLeft += e.deltaY;
+          }
+        },
+        { passive: false, signal },
+      );
+    }
+  };
   let searchTimer = 0;
   root.addEventListener(
     "input",
@@ -8183,19 +8217,110 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
+  const observedMediaNodes = new Set<Element>();
+  const visibleGifVideos = new Set<HTMLVideoElement>();
+  const reducedMotionQuery =
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)")
+      : undefined;
+  const mediaVisibilityObserver =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            const allowGifPlay = !document.hidden && !reducedMotionQuery?.matches;
+            for (const entry of entries) {
+              const target = entry.target;
+              if (target instanceof HTMLVideoElement) {
+                if (entry.isIntersecting) {
+                  visibleGifVideos.add(target);
+                  if (allowGifPlay) void target.play().catch(() => {});
+                } else {
+                  visibleGifVideos.delete(target);
+                  if (!target.paused) target.pause();
+                }
+              } else if (target instanceof HTMLElement) {
+                if (target.dataset.loaded === "true") {
+                  delete target.dataset.mediaVisible;
+                  mediaVisibilityObserver?.unobserve(target);
+                  observedMediaNodes.delete(target);
+                } else if (entry.isIntersecting) {
+                  target.dataset.mediaVisible = "true";
+                } else {
+                  delete target.dataset.mediaVisible;
+                }
+              }
+            }
+          },
+          { rootMargin: "120px" },
+        )
+      : undefined;
+  const syncGifPlayback = () => {
+    const allowGifPlay = !document.hidden && !reducedMotionQuery?.matches;
+    for (const vid of [...visibleGifVideos]) {
+      if (!vid.isConnected) {
+        visibleGifVideos.delete(vid);
+        continue;
+      }
+      if (allowGifPlay) {
+        if (vid.paused) void vid.play().catch(() => {});
+      } else if (!vid.paused) {
+        vid.pause();
+      }
+    }
+  };
+  const syncMediaVisibility = () => {
+    if (!mediaVisibilityObserver) return;
+    for (const node of [...observedMediaNodes]) {
+      if (
+        !node.isConnected ||
+        (node instanceof HTMLElement &&
+          !(node instanceof HTMLVideoElement) &&
+          node.dataset.loaded === "true")
+      ) {
+        mediaVisibilityObserver.unobserve(node);
+        observedMediaNodes.delete(node);
+        if (node instanceof HTMLVideoElement) visibleGifVideos.delete(node);
+        else if (node instanceof HTMLElement) delete node.dataset.mediaVisible;
+      }
+    }
+    const candidates = root.querySelectorAll(
+      ".timeline .picture:not([data-loaded='true']):not(.gif-picture), .thread-body .picture:not([data-loaded='true']):not(.gif-picture), .timeline video.animation-video, .thread-body video.animation-video",
+    );
+    for (const node of candidates) {
+      if (observedMediaNodes.has(node)) continue;
+      observedMediaNodes.add(node);
+      mediaVisibilityObserver.observe(node);
+    }
+  };
+  reducedMotionQuery?.addEventListener("change", syncGifPlayback, { signal });
+  document.addEventListener("visibilitychange", syncGifPlayback, { signal });
+  signal.addEventListener(
+    "abort",
+    () => {
+      mediaVisibilityObserver?.disconnect();
+      observedMediaNodes.clear();
+      visibleGifVideos.clear();
+    },
+    { once: true },
+  );
+
   root.addEventListener(
     "error",
     (e) => {
       const img = e.target;
       if (!(img instanceof HTMLImageElement)) return;
-      const savedBox = img.closest<HTMLElement>(".deleted-saved-box");
-      if (!savedBox) return;
-      const pic = img.closest<HTMLElement>(".picture");
+      const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
       if (pic) {
-        pic.dataset.deletedMediaUnavailable = "true";
-        pic.dataset.fallbackLabel = `Saved media unavailable (${img.alt || "attachment"})`;
         pic.dataset.loaded = "true";
-        pic.classList.remove("picture-pending");
+        delete pic.dataset.mediaVisible;
+        mediaVisibilityObserver?.unobserve(pic);
+        observedMediaNodes.delete(pic);
+        const savedBox = img.closest<HTMLElement>(".deleted-saved-box");
+        if (savedBox) {
+          pic.dataset.deletedMediaUnavailable = "true";
+          pic.dataset.fallbackLabel = `Saved media unavailable (${img.alt || "attachment"})`;
+          pic.classList.remove("picture-pending");
+        }
       }
     },
     { signal, capture: true },
@@ -8208,6 +8333,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
       if (pic) {
         pic.dataset.loaded = "true";
+        delete pic.dataset.mediaVisible;
+        mediaVisibilityObserver?.unobserve(pic);
+        observedMediaNodes.delete(pic);
         const threadBody = pic.closest<HTMLElement>(".thread-body");
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           rememberMediaDims(img.getAttribute("src") || img.currentSrc, img.naturalWidth, img.naturalHeight);
@@ -8477,7 +8605,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             );
           }
         }
-        const atBottom = timelinePin.noteScroll(el, { anchored: Boolean(history.anchor), nearEnd });
+        const atBottom = timelinePin.noteScroll(el, {
+          anchored: Boolean(history.anchor),
+          nearEnd,
+          anchor: pendingTimelineAnchor,
+        });
         if (el.scrollTop > AUTO_OLDER_RESET_PX) lastAutoOlderCursor = "";
         const activeCursor = topics.active ? topics.cursor : history.cursor;
         if (
@@ -8497,10 +8629,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       if (el.matches?.(".thread-body")) {
         const isProgrammatic = threadPin.isProgrammaticScroll(el);
-        threadNearEnd = threadPin.noteScroll(el, {
-          anchored: false,
-          nearEnd: threadNearEnd,
-        });
         if (pendingThreadAnchor && pendingThreadAnchor.container === el) {
           if (el.scrollHeight !== pendingThreadAnchor.prevScrollHeight) {
             flushPendingScrollAnchors(undefined, { timeline: false, thread: true });
@@ -8511,6 +8639,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             );
           }
         }
+        threadNearEnd = threadPin.noteScroll(el, {
+          anchored: false,
+          nearEnd: threadNearEnd,
+          anchor: pendingThreadAnchor,
+        });
         if (
           !isProgrammatic &&
           !threadNearEnd &&
@@ -8653,6 +8786,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const touchedTimeline = recordTouches(el);
     const touchedThread = recordTouches(threadBody);
     const hasAddedElements = records.some((r) => r.addedNodes.length > 0);
+    const hasRemovedElements = records.some((r) => r.removedNodes.length > 0);
     // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
     // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
     if (hasAddedElements && (touchedTimeline || touchedThread)) {
@@ -8665,6 +8799,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
             if (pic) {
               pic.dataset.loaded = "true";
+              delete pic.dataset.mediaVisible;
               if (pic.classList.contains("picture-pending")) {
                 const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
                 if (box) {
@@ -8681,6 +8816,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             );
           }
         });
+    }
+    if ((hasAddedElements || hasRemovedElements) && (touchedTimeline || touchedThread)) {
+      syncMediaVisibility();
     }
     const shouldFlushTimeline = Boolean(
       pendingTimelineAnchor &&
@@ -8721,6 +8859,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => {
         if (d.isConnected) d.showModal();
       });
+      if (sharedMedia.isOpen) bindSharedMediaTabWheel();
     }
     if (touchedTimeline) {
       markVisibleHistoryRead();

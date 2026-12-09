@@ -202,7 +202,7 @@ export function mediaViewer(h: any, current: Message, items: Message[]) {
                   .attr("preload", "auto")
                   .attr("aria-label", name);
               })()
-            : h.img.key(current.id).attr("src", src).attr("alt", name),
+            : h.img.key(current.id).attr("src", src).attr("alt", name).attr("draggable", "false"),
           index + 1 < items.length &&
             tool(h, "chevron-right", "Next image", "step-image", "1", "gallery-next"),
         ),

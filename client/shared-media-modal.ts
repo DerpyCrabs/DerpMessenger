@@ -310,14 +310,41 @@ export class SharedMediaExplorer {
   constructor(
     draw: () => void,
     jump: (chatId: string, messageId: string) => Promise<void>,
+    signal?: AbortSignal,
   ) {
     this.draw = draw;
     this.jump = jump;
     if (typeof window !== "undefined") {
       const onUnload = () => this.abortPendingThumbs();
-      window.addEventListener("beforeunload", onUnload);
-      window.addEventListener("pagehide", onUnload);
+      window.addEventListener("beforeunload", onUnload, { signal });
+      window.addEventListener("pagehide", onUnload, { signal });
     }
+  }
+
+  private setCountsCache(chatId: string, counts: SharedMediaCounts) {
+    this.countsByChat.delete(chatId);
+    this.countsByChat.set(chatId, counts);
+    if (this.countsByChat.size > 100) {
+      this.countsByChat.delete(this.countsByChat.keys().next().value!);
+    }
+  }
+
+  private setPageCache(key: string, page: CachedBrowsePage) {
+    this.pageCache.delete(key);
+    this.pageCache.set(key, page);
+    if (this.pageCache.size > 40) {
+      this.pageCache.delete(this.pageCache.keys().next().value!);
+    }
+  }
+
+  private readFreshPageCache(key: string): CachedBrowsePage | undefined {
+    const cached = this.pageCache.get(key);
+    if (!cached) return undefined;
+    if (Date.now() - cached.loadedAt >= 60_000) {
+      this.pageCache.delete(key);
+      return undefined;
+    }
+    return cached;
   }
 
   get isOpen() {
@@ -359,8 +386,8 @@ export class SharedMediaExplorer {
     if (chat.source === "Telegram") {
       this.ensureCounts(chat);
     }
-    const cached = this.pageCache.get(this.cacheKey(chat.id, this.kind));
-    if (cached && Date.now() - cached.loadedAt < 60_000) {
+    const cached = this.readFreshPageCache(this.cacheKey(chat.id, this.kind));
+    if (cached) {
       this.rows = [...cached.rows];
       this.offset = cached.offset;
       this.cursor = cached.cursor;
@@ -495,7 +522,7 @@ export class SharedMediaExplorer {
     })
       .then(
         (counts) => {
-          this.countsByChat.set(chatId, counts);
+          this.setCountsCache(chatId, counts);
           if (this.chat?.id === chatId) {
             this.counts = counts;
             this.draw();
@@ -523,8 +550,8 @@ export class SharedMediaExplorer {
     this.playingId = "";
     this.error = "";
     if (!this.query.trim()) {
-      const cached = this.pageCache.get(this.cacheKey(this.chat.id, kind));
-      if (cached && Date.now() - cached.loadedAt < 60_000) {
+      const cached = this.readFreshPageCache(this.cacheKey(this.chat.id, kind));
+      if (cached) {
         this.revision++;
         this.rows = [...cached.rows];
         this.offset = cached.offset;
@@ -618,7 +645,7 @@ export class SharedMediaExplorer {
         this.offset = result.nextOffset;
         this.cursor = undefined;
         this.hasMore = Boolean(result.nextOffset && (result.hasMore ?? result.messages.length > 0));
-        this.pageCache.set(this.cacheKey(chat.id, kind), {
+        this.setPageCache(this.cacheKey(chat.id, kind), {
           rows: [...this.rows],
           offset: this.offset,
           cursor: undefined,
@@ -656,7 +683,7 @@ export class SharedMediaExplorer {
         this.cursor = cursor ?? null;
         this.hasMore = Boolean(cursor);
         if (!needle) {
-          this.pageCache.set(this.cacheKey(chat.id, kind), {
+          this.setPageCache(this.cacheKey(chat.id, kind), {
             rows: [...this.rows],
             offset: undefined,
             cursor: this.cursor,
@@ -716,6 +743,12 @@ export class SharedMediaExplorer {
 
   toggleZoom() {
     this.previewZoomed = !this.previewZoomed;
+    this.draw();
+  }
+
+  setZoomed(zoomed: boolean) {
+    if (this.previewZoomed === zoomed) return;
+    this.previewZoomed = zoomed;
     this.draw();
   }
 
@@ -1204,6 +1237,7 @@ export class SharedMediaExplorer {
                     .class("sm-lightbox-media" + (this.previewZoomed ? " is-zoomed" : ""))
                     .attr("src", src)
                     .attr("alt", caption || name)
+                    .attr("draggable", "false")
                     .attr("data-action", "shared-media-preview-zoom"),
             ),
           index >= 0 &&

@@ -189,8 +189,8 @@
 }
 .voice-player {
   @apply grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr);
-  @apply items-center gap-3 w-full p-0;
+  grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+  @apply items-center gap-x-2.5 gap-y-1.5 w-full p-0;
   color: var(--message-control-accent, var(--pref-focus));
 }
 .voice-play {
@@ -232,10 +232,87 @@
   border-radius: 0.2rem;
 }
 .voice-details {
-  @apply flex items-center justify-between;
+  @apply flex items-center justify-between gap-2;
   min-height: calc(1rem * var(--chat-font-scale, 1));
   font-size: calc(0.72rem * var(--chat-font-scale, 1));
   line-height: 1.1;
+}
+.voice-transcribe-btn,
+.live-app .voice-transcribe-btn {
+  @apply inline-flex items-center justify-center shrink-0;
+  align-self: start;
+  margin-top: 2px;
+  width: 28px;
+  height: 22px;
+  min-width: 28px;
+  min-height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--message-control-accent, var(--pref-focus)) 16%, transparent);
+  color: var(--message-control-accent, var(--pref-focus));
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: -0.03em;
+  @apply cursor-pointer;
+  transition:
+    background-color 120ms ease,
+    transform 120ms ease,
+    opacity 120ms ease;
+}
+.voice-transcribe-btn:hover:not(:disabled),
+.live-app .voice-transcribe-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--message-control-accent, var(--pref-focus)) 26%, transparent);
+}
+.voice-transcribe-btn:active:not(:disabled),
+.live-app .voice-transcribe-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.voice-transcribe-btn.is-active,
+.live-app .voice-transcribe-btn.is-active {
+  background: var(--message-control-accent, var(--pref-focus));
+  color: var(--accent-fg, #141416);
+}
+.voice-transcribe-btn:disabled,
+.live-app .voice-transcribe-btn:disabled {
+  @apply cursor-default;
+  opacity: 0.7;
+}
+.voice-transcribe-btn .icon,
+.live-app .voice-transcribe-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+.voice-transcribe-btn.is-loading .icon {
+  animation: voice-transcribe-spin 0.9s linear infinite;
+}
+@keyframes voice-transcribe-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.voice-transcript {
+  grid-column: 1 / -1;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--pref-muted, currentColor) 22%, transparent);
+  color: var(--pref-text, inherit);
+  font-size: calc(0.875rem * var(--chat-font-scale, 1));
+  line-height: 1.42;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.voice-transcript-loading,
+.voice-transcript-empty {
+  color: var(--pref-muted, currentColor);
+  font-style: italic;
+  opacity: 0.8;
+}
+.voice-transcript-error {
+  color: var(--pref-danger, #d9534f);
+  font-size: calc(0.8rem * var(--chat-font-scale, 1));
 }
 .global-voice-player {
   @apply relative flex items-center gap-2 shrink-0 h-10.5 pt-0 pb-0.5 px-3;
@@ -345,9 +422,9 @@
   @apply block rounded-full w-full h-full object-cover;
 }
 .live-app .voice-player {
-  width: min(268px, 100%);
-  grid-template-columns: 38px minmax(0, 1fr);
-  gap: 10px;
+  width: min(296px, 100%);
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  gap: 6px 10px;
   padding: 2px 0;
   --message-control-accent: var(--pref-focus);
 }
@@ -397,10 +474,10 @@
   margin-left: 2px;
   background: var(--pref-focus);
 }
-.live-app .timeline .message .body:has(.voice-player):not(:has(.reaction-pill, .delivery-error, p)) .voice-details {
+.live-app .timeline .message .body:has(.voice-player):not(:has(.reaction-pill, .delivery-error, p, .voice-transcript)) .voice-details {
   padding-right: 68px;
 }
-.live-app .timeline .message .body:has(.voice-player):not(:has(.reaction-pill, .delivery-error, p)) .actions.bubble-bottom-row {
+.live-app .timeline .message .body:has(.voice-player):not(:has(.reaction-pill, .delivery-error, p, .voice-transcript)) .actions.bubble-bottom-row {
   margin-top: -15px;
   pointer-events: none;
 }
@@ -481,21 +558,41 @@
     opacity: 1;
   }
 }
+.live-gallery header.top {
+  position: relative;
+  z-index: 2;
+}
 .live-gallery header strong {
   @apply flex-1 min-w-0 overflow-hidden text-ellipsis whitespace-nowrap;
 }
 .live-viewer-frame {
-  @apply relative min-h-0 flex-1 grid place-items-center;
+  @apply relative min-h-0 flex-1 grid place-items-center overflow-hidden;
+}
+.live-viewer-frame:has(> img) {
+  touch-action: none;
 }
 .live-viewer-frame :is(img, video) {
   @apply w-full h-full min-h-0 object-contain;
+}
+.live-viewer-frame > img {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: zoom-in;
+}
+.live-viewer-frame > img[data-zoomed="true"] {
+  cursor: grab;
+  will-change: transform;
+}
+.live-viewer-frame > img[data-panning="true"] {
+  cursor: grabbing;
 }
 .live-gallery .gallery-prev,
 .live-gallery .gallery-next {
   @apply absolute;
   top: 50%;
   translate: 0 -50%;
-  z-index: 1;
+  z-index: 2;
   border: 1px solid var(--pref-line);
   background: var(--pref-panel);
   color: var(--pref-text);
