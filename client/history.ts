@@ -139,6 +139,7 @@ export class Conversation {
   close() {
     this.abortActive();
     clearTimeout(this.loadingTimer);
+    this.liveRecent.clear();
     return this.cache.close();
   }
   get hasConfirmedHead() {
@@ -185,12 +186,17 @@ export class Conversation {
       (entry) => now - entry.seenAt < 15_000 && entry.message.id !== message.id,
     );
     recent.push({ message, seenAt: now });
+    this.liveRecent.delete(chatId);
     this.liveRecent.set(chatId, recent.slice(-20));
+    if (this.liveRecent.size > 100) {
+      this.liveRecent.delete(this.liveRecent.keys().next().value!);
+    }
     const existing = this.cache.peek(chatId);
     if (existing) {
+      const mergedCached = mergeMessages([...existing.messages, message]);
       this.cache.remember({
         ...existing,
-        messages: mergeMessages([...existing.messages, message]),
+        messages: mergedCached.length > 500 ? mergedCached.slice(-500) : mergedCached,
         savedAt: now,
       });
     }
@@ -415,6 +421,7 @@ export class Conversation {
   retain(ids: Set<string>) {
     if (this.id && !ids.has(this.id)) this.select("");
     for (const id of this.fresh) if (!ids.has(id)) this.fresh.delete(id);
+    for (const id of this.liveRecent.keys()) if (!ids.has(id)) this.liveRecent.delete(id);
     return this.cache.retain(ids);
   }
   private rememberView() {

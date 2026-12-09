@@ -95,10 +95,18 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
       const property = "--" + side + "-width";
       if (pane.style.getPropertyValue(property) !== width + "px")
         pane.style.setProperty(property, width + "px");
-      handle.setAttribute("aria-valuemin", String(minimumFor(side)));
-      handle.setAttribute("aria-valuemax", String(max));
-      handle.setAttribute("aria-valuenow", String(width));
-      handle.setAttribute("aria-valuetext", width + " pixels");
+      const minText = String(minimumFor(side));
+      const maxText = String(max);
+      const nowText = String(width);
+      const valueText = width + " pixels";
+      if (handle.getAttribute("aria-valuemin") !== minText)
+        handle.setAttribute("aria-valuemin", minText);
+      if (handle.getAttribute("aria-valuemax") !== maxText)
+        handle.setAttribute("aria-valuemax", maxText);
+      if (handle.getAttribute("aria-valuenow") !== nowText)
+        handle.setAttribute("aria-valuenow", nowText);
+      if (handle.getAttribute("aria-valuetext") !== valueText)
+        handle.setAttribute("aria-valuetext", valueText);
     }
   }
   let priority: Side = "sidebar";

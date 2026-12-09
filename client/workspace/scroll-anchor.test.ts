@@ -906,4 +906,32 @@ describe("timeline scroll stability and anchoring", () => {
       pin.disconnect();
     }
   });
+
+  it("uses binary search to capture visible rows in O(log N) layout reads on long timelines", () => {
+    const items: MockItem[] = Array.from({ length: 400 }, (_, i) => ({
+      id: `m${i}`,
+      height: i === 299 ? 0 : 60,
+    }));
+    const tl = createVirtualTimeline(items, 500);
+    tl.container.scrollTop = 299 * 60 + 15; // m300 starts at 299*60 (since m299 has height 0) and straddles top edge
+
+    let rectReads = 0;
+    const origQsa = tl.container.querySelectorAll.bind(tl.container);
+    tl.container.querySelectorAll = ((selector: string) => {
+      const rows = origQsa(selector);
+      return Array.from(rows).map((row) => {
+        const origRect = row.getBoundingClientRect.bind(row);
+        row.getBoundingClientRect = () => {
+          rectReads++;
+          return origRect();
+        };
+        return row;
+      });
+    }) as unknown as typeof tl.container.querySelectorAll;
+
+    const anchor = captureScrollAnchor(tl.container, "c1");
+    expect(anchor?.messageId).toBe("m300");
+    expect(anchor?.candidates.map((c) => c.messageId)).toEqual(["m300", "m301", "m302", "m303"]);
+    expect(rectReads).toBeLessThan(30);
+  });
 });

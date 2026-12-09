@@ -77,7 +77,41 @@ export function captureScrollAnchor(
   const rows = topLevelMessageRows(container);
   const candidates: ScrollAnchorCandidate[] = [];
 
-  for (let i = 0; i < rows.length; i++) {
+  // Rows are in document order top-to-bottom; binary-search for the first row intersecting
+  // or below containerTop to avoid O(N) getBoundingClientRect() calls in long timelines.
+  let start = 0;
+  if (rows.length > 16) {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const rect = rows[mid]!.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom <= containerTop + 1) {
+        lo = mid + 1;
+      } else if (rect.height <= 0) {
+        let probe = mid + 1;
+        let probeRect: DOMRect | undefined;
+        while (probe < hi) {
+          const r = rows[probe]!.getBoundingClientRect();
+          if (r.height > 0) {
+            probeRect = r;
+            break;
+          }
+          probe++;
+        }
+        if (probeRect && probeRect.bottom <= containerTop + 1) {
+          lo = probe + 1;
+        } else {
+          hi = mid;
+        }
+      } else {
+        hi = mid;
+      }
+    }
+    start = lo;
+  }
+
+  for (let i = start; i < rows.length; i++) {
     const row = rows[i]!;
     const id = row.dataset.message;
     if (!id) continue;

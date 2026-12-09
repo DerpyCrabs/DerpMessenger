@@ -12,8 +12,8 @@ export class TypingActivity {
   private current?:{chatId:string;threadId?:string;last:number};
   private idle?:ReturnType<typeof setTimeout>;
   private people=new Map<string,{label:string;name:string;chatId:string;threadId?:string;timer:ReturnType<typeof setTimeout>}>();
-  private draw:()=>void;
-  constructor(draw:()=>void){this.draw=draw;}
+  private draw:(chatId?:string)=>void;
+  constructor(draw:(chatId?:string)=>void){this.draw=draw;}
   private send(active:boolean) {
     if(!this.current)return;
     const {chatId,threadId}=this.current;
@@ -35,10 +35,10 @@ export class TypingActivity {
     const label = [...labels].find(([kind]) => activities.includes(kind))?.[1];
     if(!label)this.people.delete(key);
     else {
-      const timer=setTimeout(()=>{this.people.delete(key);this.draw();},15000);
+      const timer=setTimeout(()=>{this.people.delete(key);this.draw(chatId);},15000);
       this.people.set(key,{name,chatId,threadId,timer,label});
     }
-    if(before?.label !== label || (label && before?.name !== name))this.draw();
+    if(before?.label !== label || (label && before?.name !== name))this.draw(chatId);
   }
   status(chatId: string, threadId?: string, direct = false) {
     const groups = new Map<string, string[]>();

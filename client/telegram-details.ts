@@ -132,7 +132,11 @@ export class TelegramDetails {
           void this.request<SharedMediaCounts>("shared-media-counts")
             .then(
               (counts) => {
+                this.countsByChat.delete(chatId);
                 this.countsByChat.set(chatId, counts);
+                if (this.countsByChat.size > 100) {
+                  this.countsByChat.delete(this.countsByChat.keys().next().value!);
+                }
                 if (this.chat?.id === chatId) {
                   this.counts = counts;
                   this.draw();

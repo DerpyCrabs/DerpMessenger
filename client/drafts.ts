@@ -85,7 +85,11 @@ export class Drafts {
       this.values.set(key, value);
     } else this.values.delete(key);
     const revision = ++this.revision;
+    this.changed.delete(key);
     this.changed.set(key, revision);
+    if (this.changed.size > 400) {
+      this.changed.delete(this.changed.keys().next().value!);
+    }
     const write = this.writes.get(key) ?? { value, revision, writing: false };
     Object.assign(write, { value, revision });
     this.writes.set(key, write);

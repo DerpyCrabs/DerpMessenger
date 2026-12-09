@@ -93,6 +93,30 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(model.replying).toBe("");
   });
 
+  it("does not trigger redundant root model updates on StreamChange or unchanged stream status", () => {
+    const base = initialWorkspaceModel(false);
+    expect(
+      reduceWorkspaceModel(
+        base,
+        WorkspaceMessage.StreamChange({ change: { kind: "messages", chatId: "tg:1" } }),
+      ),
+    ).toBe(base);
+    expect(reduceWorkspaceModel(base, WorkspaceMessage.StreamMalformed())).toBe(base);
+    expect(
+      reduceWorkspaceModel(base, WorkspaceMessage.ClientUpdateAvailable({ buildId: "v2" })),
+    ).toBe(base);
+    expect(reduceWorkspaceModel(base, WorkspaceMessage.StreamReady())).toBe(base);
+
+    const offline = reduceWorkspaceModel(base, WorkspaceMessage.StreamDisconnected());
+    expect(offline).not.toBe(base);
+    expect(offline.live).toBe(false);
+    expect(reduceWorkspaceModel(offline, WorkspaceMessage.StreamDisconnected())).toBe(offline);
+
+    const onlineAgain = reduceWorkspaceModel(offline, WorkspaceMessage.StreamReady());
+    expect(onlineAgain).not.toBe(offline);
+    expect(onlineAgain.live).toBe(true);
+  });
+
   it("ConfirmDialog emits typed Cancel and scoped Confirm events", async () => {
     const events: string[] = [];
     const Msg = UiSchema.TaggedEnum({ Done: {} });

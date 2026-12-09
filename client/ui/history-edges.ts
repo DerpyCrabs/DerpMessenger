@@ -6,6 +6,10 @@ export function watchHistoryEdges(root: HTMLElement, signal?: AbortSignal) {
     '.sidebar > nav, .forum-navigation > nav, .timeline, .thread-body, [data-testid="message-scroller"]';
   let frame = 0;
   let known = new Map<HTMLElement, HTMLElement>();
+  const surfaceState = new WeakMap<
+    HTMLElement,
+    { left: string; top: string; bottom: string; above: boolean; below: boolean; farBelow: boolean }
+  >();
   const sizes = new ResizeObserver(schedule);
 
   function schedule() {
@@ -15,6 +19,17 @@ export function watchHistoryEdges(root: HTMLElement, signal?: AbortSignal) {
   function measure() {
     frame = 0;
     const next = new Map<HTMLElement, HTMLElement>();
+    const reads: Array<{
+      surface: HTMLElement;
+      left: string;
+      top: string;
+      bottom: string;
+      above: boolean;
+      below: boolean;
+      farBelow: boolean;
+    }> = [];
+
+    // Phase 1: batch all DOM layout reads before any writes to avoid layout thrashing.
     for (const scroller of root.querySelectorAll<HTMLElement>(selector)) {
       const surface = scroller.parentElement;
       if (!surface) continue;
@@ -23,37 +38,57 @@ export function watchHistoryEdges(root: HTMLElement, signal?: AbortSignal) {
         sizes.observe(scroller);
         scroller.addEventListener("scroll", schedule, { passive: true, signal });
       }
-      const range = scroller.scrollHeight - scroller.clientHeight;
+      const clientHeight = scroller.clientHeight;
+      const scrollTop = scroller.scrollTop;
+      const range = scroller.scrollHeight - clientHeight;
       const bounds = scroller.getBoundingClientRect();
       const outer = surface.getBoundingClientRect();
-      surface.style.setProperty(
-        "--history-left",
-        bounds.left - outer.left - surface.clientLeft + "px",
-      );
-      surface.style.setProperty("--history-top", bounds.top - outer.top - surface.clientTop + "px");
-      surface.style.setProperty("--history-bottom", outer.bottom - bounds.bottom + "px");
-      const remaining = range - scroller.scrollTop;
-      surface.toggleAttribute(
-        "data-history-above",
-        scroller.clientHeight > 0 && scroller.scrollTop > 2,
-      );
-      surface.toggleAttribute(
-        "data-history-below",
-        scroller.clientHeight > 0 && remaining > 4,
-      );
-      surface.toggleAttribute(
-        "data-history-far-below",
-        scroller.clientHeight > 0 && remaining > 56,
-      );
+      const remaining = range - scrollTop;
+      reads.push({
+        surface,
+        left: bounds.left - outer.left - surface.clientLeft + "px",
+        top: bounds.top - outer.top - surface.clientTop + "px",
+        bottom: outer.bottom - bounds.bottom + "px",
+        above: clientHeight > 0 && scrollTop > 2,
+        below: clientHeight > 0 && remaining > 4,
+        farBelow: clientHeight > 0 && remaining > 56,
+      });
     }
+
+    // Phase 2: apply only changed style/attribute writes.
+    for (const item of reads) {
+      const { surface } = item;
+      const prev = surfaceState.get(surface);
+      if (!prev || prev.left !== item.left) surface.style.setProperty("--history-left", item.left);
+      if (!prev || prev.top !== item.top) surface.style.setProperty("--history-top", item.top);
+      if (!prev || prev.bottom !== item.bottom)
+        surface.style.setProperty("--history-bottom", item.bottom);
+      if (!prev || prev.above !== item.above)
+        surface.toggleAttribute("data-history-above", item.above);
+      if (!prev || prev.below !== item.below)
+        surface.toggleAttribute("data-history-below", item.below);
+      if (!prev || prev.farBelow !== item.farBelow)
+        surface.toggleAttribute("data-history-far-below", item.farBelow);
+      surfaceState.set(surface, {
+        left: item.left,
+        top: item.top,
+        bottom: item.bottom,
+        above: item.above,
+        below: item.below,
+        farBelow: item.farBelow,
+      });
+    }
+
+    const activeSurfaces = new Set(next.values());
     for (const [scroller, surface] of known) {
       if (next.has(scroller)) continue;
       sizes.unobserve(scroller);
       scroller.removeEventListener("scroll", schedule);
-      if (![...next.values()].includes(surface)) {
+      if (!activeSurfaces.has(surface)) {
         surface.removeAttribute("data-history-above");
         surface.removeAttribute("data-history-below");
         surface.removeAttribute("data-history-far-below");
+        surfaceState.delete(surface);
       }
     }
     known = next;

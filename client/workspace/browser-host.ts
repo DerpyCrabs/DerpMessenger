@@ -27,7 +27,10 @@ export interface AfterRenderParams {
 export interface TimelinePinController {
   sync(timeline: HTMLElement | null, opts: { chatId: string; anchored: boolean; nearEnd: boolean }): void;
   pinNow(): void;
-  noteScroll(timeline: HTMLElement, opts: { anchored: boolean; nearEnd: boolean }): boolean;
+  noteScroll(
+    timeline: HTMLElement,
+    opts: { anchored: boolean; nearEnd: boolean; anchor?: ScrollAnchor },
+  ): boolean;
   isProgrammaticScroll(timeline: HTMLElement): boolean;
   markProgrammaticScroll(timeline: HTMLElement, didScroll?: boolean): void;
   compensateLayoutShift(timeline?: HTMLElement | null): number;
@@ -197,7 +200,7 @@ export function createTimelinePinController(
       liveAnchor = undefined;
       if (activeEl?.isConnected && !currentAnchored) pinElement(activeEl);
     },
-    noteScroll(timeline, { anchored, nearEnd }) {
+    noteScroll(timeline, { anchored, nearEnd, anchor }) {
       currentAnchored = anchored;
       currentNearEnd = nearEnd;
       if (timeline !== activeEl) attach(timeline);
@@ -227,7 +230,19 @@ export function createTimelinePinController(
         currentNearEnd = atBottom;
         onNearEndChange(atBottom);
       }
-      refreshLiveAnchor(timeline);
+      if (
+        !currentNearEnd &&
+        !currentAnchored &&
+        anchor &&
+        anchor.container === timeline &&
+        anchor.chatId === activeChatId &&
+        Math.abs(anchor.prevScrollTop - prevScrollTop) < 0.5 &&
+        anchor.prevScrollHeight === prevScrollHeight
+      ) {
+        liveAnchor = anchor;
+      } else {
+        refreshLiveAnchor(timeline);
+      }
       return atBottom;
     },
     isProgrammaticScroll,

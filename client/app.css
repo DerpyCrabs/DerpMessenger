@@ -1949,7 +1949,7 @@
   width: min(320px, 100%);
   aspect-ratio: 4 / 3;
 }
-.live-app :is(.timeline, .thread-body) .message.media-message .picture:not([data-loaded="true"]) {
+.live-app :is(.timeline, .thread-body) .message.media-message .picture:not([data-loaded="true"]):not(.gif-picture) {
   background-image: linear-gradient(
     110deg,
     color-mix(in srgb, var(--pref-raised) 78%, var(--pref-bg)) 25%,
@@ -1959,7 +1959,7 @@
   background-size: 220% 100%;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .live-app :is(.timeline, .thread-body) .message.media-message .picture:not([data-loaded="true"]) {
+  .live-app :is(.timeline, .thread-body) .message.media-message .picture[data-media-visible="true"]:not([data-loaded="true"]):not(.gif-picture) {
     animation: derp-media-shimmer 1.4s ease-in-out infinite;
   }
   @keyframes derp-media-shimmer {
@@ -4829,11 +4829,16 @@
 /* Voice Player — centered cleanly, tight width */
 .live-app .voice-player {
   display: grid;
-  grid-template-columns: 36px 182px;
+  grid-template-columns: 36px 182px auto;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
   padding: 0 2px;
   width: fit-content;
+  max-width: 100%;
+}
+.live-app .voice-player:has(.voice-transcript) {
+  grid-template-columns: 36px minmax(182px, 1fr) auto;
+  width: 100%;
 }
 
 .live-app .voice-play {

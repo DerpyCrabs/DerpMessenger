@@ -108,7 +108,11 @@ export class MentionPicker {
           ? first.members.concat((await api<MemberPage>(path + "100")).members)
           : first.members,
       );
+      this.cache.delete(room.id);
       this.cache.set(room.id, pending);
+      if (this.cache.size > 60) {
+        this.cache.delete(this.cache.keys().next().value!);
+      }
     }
     void pending.then(
       (members) => {

@@ -180,11 +180,12 @@ export function reduceWorkspaceModel(
 ): WorkspaceModel {
   return WorkspaceMessage.match(message, {
     Sync: () => ({ ...model, version: model.version + 1 }),
-    StreamReady: () => ({ ...model, live: true, version: model.version + 1 }),
-    ClientUpdateAvailable: () => ({ ...model, version: model.version + 1 }),
-    StreamDisconnected: () => ({ ...model, live: false, version: model.version + 1 }),
-    StreamChange: () => ({ ...model, version: model.version + 1 }),
-    StreamMalformed: () => ({ ...model, version: model.version + 1 }),
+    StreamReady: () => (model.live ? model : { ...model, live: true, version: model.version + 1 }),
+    ClientUpdateAvailable: () => model,
+    StreamDisconnected: () =>
+      !model.live ? model : { ...model, live: false, version: model.version + 1 },
+    StreamChange: () => model,
+    StreamMalformed: () => model,
     SelectChat: ({ chatId }) => ({
       ...model,
       selectedChatId: chatId,
