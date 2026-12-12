@@ -129,11 +129,11 @@ export function createLinkPreview() {
                       ? String(media.duration)
                       : undefined
                   }
-                  controls={(media.kind === "animation" ? undefined : "") != null}
+                  controls={!(media.kind === "animation")}
                   autoplay={true}
                   playsinline={true}
-                  loop={(media.kind === "animation" ? "" : undefined) != null}
-                  muted={(media.kind === "animation" ? "" : undefined) != null}
+                  loop={media.kind === "animation"}
+                  muted={media.kind === "animation"}
                   data-auto-muted={media.kind === "animation" ? "1" : undefined}
                   preload="auto"
                   aria-label={p.title || media.name}

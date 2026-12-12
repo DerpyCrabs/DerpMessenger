@@ -291,6 +291,9 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
 
   function resizeComposer(field: HTMLTextAreaElement) {
     measuredDrafts.set(field, field.value);
+    // A freshly mounted empty field already has its CSS height. Measuring the
+    // adjacent scroller here would force layout of the entire new history.
+    if (!field.value && !field.style.height) return;
     const scroller = field.form?.parentElement?.querySelector<HTMLElement>(".timeline, .thread-body");
     const atEnd = scroller && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
     field.style.height = "";

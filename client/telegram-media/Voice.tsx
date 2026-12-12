@@ -291,7 +291,7 @@ export function createVoice(
             }
             role="region"
             aria-label="Voice memo player"
-            hidden={(m.track ? undefined : "") != null}
+            hidden={!m.track}
             style={{ transitionDuration: VOICE_DISMISS_ANIMATION_MS + "ms" }}
           >
             <button

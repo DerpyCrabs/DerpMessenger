@@ -57,7 +57,7 @@ export const SettingsDialog = view<{
       class="inspector-row"
       data-action={action}
       data-value={value}
-      data-eui-action="1"
+      data-local-action="1"
       onClick={() => {
         activate();
       }}
@@ -83,7 +83,7 @@ export const SettingsDialog = view<{
           type="button"
           class="tool "
           data-action="close-panel"
-          data-eui-action="1"
+          data-local-action="1"
           aria-label="Close settings"
           title="Close settings"
           onClick={() => {
@@ -104,7 +104,7 @@ export const SettingsDialog = view<{
               aria-checked={String(p.darkTheme)}
               data-action="setting"
               data-value="theme"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 actions.ToggleTheme();
               }}
@@ -120,7 +120,7 @@ export const SettingsDialog = view<{
               aria-checked={String(p.compactDensity)}
               data-action="setting"
               data-value="density"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 actions.ToggleDensity();
               }}
@@ -149,7 +149,7 @@ export const SettingsDialog = view<{
                       type="button"
                       class={p.notifications === mode ? "notif-pill active" : "notif-pill"}
                       aria-pressed={String(p.notifications === mode)}
-                      data-eui-action="1"
+                      data-local-action="1"
                       onClick={() => {
                         actions.SetNotifications({ mode });
                       }}
@@ -167,7 +167,7 @@ export const SettingsDialog = view<{
               aria-checked={String(p.showPreviews)}
               data-action="setting"
               data-value="showPreviews"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 actions.ToggleShowPreviews();
               }}
@@ -183,7 +183,7 @@ export const SettingsDialog = view<{
               aria-checked={String(p.sound)}
               data-action="setting"
               data-value="sound"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 actions.ToggleSound();
               }}
@@ -265,7 +265,7 @@ export const ChatNotificationsCard = view<{
                   type="button"
                   class={p.mode === mode ? "notif-pill active" : "notif-pill"}
                   aria-pressed={String(p.mode === mode)}
-                  data-eui-action="1"
+                  data-local-action="1"
                   onClick={() => {
                     actions.SetMode({ mode });
                   }}
@@ -285,7 +285,7 @@ export const ChatNotificationsCard = view<{
               <button
                 type="button"
                 class="notif-pill active"
-                data-eui-action="1"
+                data-local-action="1"
                 onClick={() => {
                   actions.Snooze({ durationMs: null });
                 }}
@@ -296,7 +296,7 @@ export const ChatNotificationsCard = view<{
               <button
                 type="button"
                 class="notif-pill"
-                data-eui-action="1"
+                data-local-action="1"
                 onClick={() => {
                   actions.Snooze({ durationMs: 3600_000 });
                 }}
@@ -308,7 +308,7 @@ export const ChatNotificationsCard = view<{
               <button
                 type="button"
                 class="notif-pill"
-                data-eui-action="1"
+                data-local-action="1"
                 onClick={() => {
                   actions.Snooze({ durationMs: 8 * 3600_000 });
                 }}
@@ -320,7 +320,7 @@ export const ChatNotificationsCard = view<{
               <button
                 type="button"
                 class="notif-pill"
-                data-eui-action="1"
+                data-local-action="1"
                 onClick={() => {
                   actions.Snooze({ durationMs: -1 });
                 }}
@@ -345,7 +345,7 @@ export const ChatNotificationsCard = view<{
                   type="button"
                   class={p.previews === value ? "notif-pill active" : "notif-pill"}
                   aria-pressed={String(p.previews === value)}
-                  data-eui-action="1"
+                  data-local-action="1"
                   onClick={() => {
                     actions.SetPreviews({ value });
                   }}
@@ -445,12 +445,12 @@ export interface InspectorRenderParams {
   readonly threadId?: string;
   readonly threadShareUrl?: string;
   readonly threadLinkCopied?: boolean;
-  readonly chatNotificationsView?: unknown;
+  readonly chatNotificationsView?: Content;
   readonly chatNotificationsSummary?: string;
-  readonly chatAdvancedNotificationsView?: unknown;
-  readonly globalNotificationsView?: unknown;
+  readonly chatAdvancedNotificationsView?: Content;
+  readonly globalNotificationsView?: Content;
   readonly telegramDetailsTitle: string;
-  readonly telegramDetailsView: unknown;
+  readonly telegramDetailsView: Content;
   readonly threadTypingStatus: string;
   readonly historyMessages: readonly Message[];
   readonly memberNames: readonly string[];
@@ -467,9 +467,9 @@ export interface InspectorRenderParams {
   readonly threadsLoading?: boolean;
   readonly threadsError?: string;
   readonly threadsCursor?: string | null;
-  readonly collectionTimeline: readonly unknown[];
-  readonly threadTimeline: readonly unknown[];
-  readonly threadComposer: unknown;
+  readonly collectionTimeline: readonly Content[];
+  readonly threadTimeline: readonly Content[];
+  readonly threadComposer: Content;
 }
 
 export function renderInspectorPanel(p: InspectorRenderParams): false | Content {
@@ -532,12 +532,12 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
           tool("check-check", "Mark all threads read", "read", c.id)}
         {tool("x", "Close panel", "close-panel")}
       </header>
-      {p.panel === "telegram-details" && (p.telegramDetailsView as Content)}
+      {p.panel === "telegram-details" && p.telegramDetailsView}
       {p.panel === "notifications" && (
-        <div class="details notif-panel">{p.globalNotificationsView as Content}</div>
+        <div class="details notif-panel">{p.globalNotificationsView}</div>
       )}
       {p.panel === "chat-notifications" && c && (
-        <div class="details notif-panel">{p.chatAdvancedNotificationsView as Content}</div>
+        <div class="details notif-panel">{p.chatAdvancedNotificationsView}</div>
       )}
       {p.panel === "details" && c && (
         <div class="details">
@@ -589,7 +589,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
             </button>
           </div>
           {p.chatNotificationsView ? (
-            (p.chatNotificationsView as Content)
+            p.chatNotificationsView
           ) : (
             <div class="inspector-group">
               <div class="inspector-group-title">Notifications</div>
@@ -697,7 +697,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
       )}
       {(p.panel === "pinned" || p.panel === "starred") && (
         <div class="thread-body">
-          {p.collectionTimeline as ReadonlyArray<Content>}
+          {p.collectionTimeline}
           {p.loadingCollection && !p.collection.length && (
             <p class="thread-status" role="status">
               {"Loading messages…"}
@@ -817,7 +817,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
       {p.panel === "thread" && (
         <div class="thread-body" data-thread={p.threadId}>
           {p.threadCursor && !p.threadLoading && button("More replies", "thread-more")}
-          {p.threadTimeline as ReadonlyArray<Content>}
+          {p.threadTimeline}
           {p.threadLoading && (
             <p class="thread-status" role="status">
               {"Loading replies…"}
@@ -831,7 +831,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
           )}
         </div>
       )}
-      {p.panel === "thread" && (p.threadComposer as Content)}
+      {p.panel === "thread" && p.threadComposer}
       {p.panel === "media" && (
         <div class="details choices">
           {!selectedMedia.length && <p>No attachments in loaded messages</p>}

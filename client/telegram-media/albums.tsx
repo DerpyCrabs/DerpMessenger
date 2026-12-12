@@ -1,3 +1,4 @@
+import { keyedContent } from "../ui/component";
 import { list } from "effectweb";
 import type { Message } from "../types";
 import { icon, tool } from "../ui/controls";
@@ -229,7 +230,8 @@ export function mediaViewer(current: Message, items: Message[]) {
                 current.chatId.startsWith("tg")
                   ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
                   : undefined;
-              return list([current.id], () => (
+              return keyedContent(
+                current.id,
                 <video
                   class={isVideoSticker ? "video-sticker" : undefined}
                   src={resolveVideoUrl(src)}
@@ -239,18 +241,18 @@ export function mediaViewer(current: Message, items: Message[]) {
                       ? String(current.media.duration)
                       : undefined
                   }
-                  controls={(isVideoSticker ? undefined : "") != null}
+                  controls={!isVideoSticker}
                   autoplay={true}
-                  loop={(autoMuted ? "" : undefined) != null}
-                  muted={(autoMuted ? "" : undefined) != null}
+                  loop={autoMuted}
+                  muted={autoMuted}
                   data-auto-muted={autoMuted ? "1" : undefined}
                   playsinline={true}
                   preload="auto"
                   aria-label={name}
-                />
-              ));
+                />,
+              );
             })()
-          : list([current.id], () => <img src={src} alt={name} draggable="false" />)}
+          : keyedContent(current.id, <img src={src} alt={name} draggable="false" />)}
         {index + 1 < items.length &&
           tool("chevron-right", "Next image", "step-image", "1", "gallery-next")}
       </div>

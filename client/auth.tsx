@@ -1,3 +1,4 @@
+import { keyedContent } from "./ui/component";
 import { list } from "effectweb";
 import { button, icon, tool } from "./ui/controls";
 import type { Account } from "./types";
@@ -132,7 +133,8 @@ export function loginView(
       )}
       {provider === "telegram" &&
         config.telegramConfigured &&
-        list(["telegram-" + config.state], () => (
+        keyedContent(
+          "telegram-" + config.state,
           <form data-form="telegram-login">
             {!accounts.length && <h1>Telegram</h1>}
             {(config.state === "phone" || config.state === "qr") && (
@@ -188,8 +190,8 @@ export function loginView(
                 )}
               </footer>
             )}
-          </form>
-        ))}
+          </form>,
+        )}
     </div>
   );
 }

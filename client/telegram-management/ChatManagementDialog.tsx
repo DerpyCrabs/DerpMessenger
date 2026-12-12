@@ -29,6 +29,7 @@ import {
   panelClass,
   panelHeaderClass,
   panelCloseButtonClass,
+  openPanelCommand,
   ClientProps,
   type ClientContext,
 } from "./context";
@@ -193,11 +194,20 @@ export function createChatManagementDialog(ctx: ClientContext) {
               },
             };
           case "Log":
-            ctx.openPanel(message.open ? "admin-log" : "management");
-            return { model: current };
+            return {
+              model: current,
+              commands: [openPanelCommand(ctx, message.open ? "admin-log" : "management")],
+            };
           case "Participants":
-            ctx.openPanel(message.filter ? "participants:" + message.filter : "management");
-            return { model: current };
+            return {
+              model: current,
+              commands: [
+                openPanelCommand(
+                  ctx,
+                  message.filter ? "participants:" + message.filter : "management",
+                ),
+              ],
+            };
           case "Load":
             return !model.props.online
               ? { model: current }

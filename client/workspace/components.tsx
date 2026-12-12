@@ -40,7 +40,7 @@ export const PinnedBar = view<{
         type="button"
         data-action="jump-quote"
         data-value={current.id}
-        data-eui-action="1"
+        data-local-action="1"
         aria-label={label + ": " + current.summary}
         onClick={() => {
           actions.Jump({ messageId: current.id });
@@ -58,7 +58,7 @@ export const PinnedBar = view<{
           class="tool "
           data-action="show-pin"
           data-value={prev.id}
-          data-eui-action="1"
+          data-local-action="1"
           aria-label="Previous pinned message"
           title="Previous pinned message"
           onClick={() => {
@@ -74,7 +74,7 @@ export const PinnedBar = view<{
           class="tool "
           data-action="show-pin"
           data-value={next.id}
-          data-eui-action="1"
+          data-local-action="1"
           aria-label="Next pinned message"
           title="Next pinned message"
           onClick={() => {
@@ -117,7 +117,7 @@ export const ConfirmDialog = view<{
       type="button"
       class="confirm-btn confirm-btn-cancel"
       data-action="cancel-confirm"
-      data-eui-action="1"
+      data-local-action="1"
       onClick={() => {
         actions.Cancel();
       }}
@@ -132,7 +132,7 @@ export const ConfirmDialog = view<{
       class={"confirm-btn " + (showPrimary ? "confirm-btn-danger-soft" : "confirm-btn-danger")}
       data-action="confirm"
       data-value="self"
-      data-eui-action="1"
+      data-local-action="1"
       onClick={() => {
         actions.Confirm({ scope: "self" });
       }}
@@ -146,7 +146,7 @@ export const ConfirmDialog = view<{
       type="button"
       class="confirm-btn confirm-btn-danger"
       data-action="confirm"
-      data-eui-action="1"
+      data-local-action="1"
       onClick={() => {
         actions.Confirm({ scope: "everyone" });
       }}
@@ -222,7 +222,7 @@ export const NoticeBanner = view<{
       type="button"
       class="tool "
       data-action={data.dismissAction}
-      data-eui-action="1"
+      data-local-action="1"
       aria-label={data.dismissLabel}
       title={data.dismissLabel}
       onClick={() => {

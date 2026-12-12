@@ -1,5 +1,5 @@
+import { keyedContent, type Content } from "../ui/component";
 import { list } from "effectweb";
-import { type Content } from "../ui/component";
 export { ConversationHeader } from "./header";
 import { albumRows } from "../telegram-media/albums";
 import { keyboard, latestKeyboard } from "../bot";
@@ -77,39 +77,50 @@ export function renderTimeline(params: TimelineRenderParams): ReadonlyArray<Cont
       for (const part of parts) albumById.set(part.id, parts);
     }
   }
+  // A separator has its own identity so prepending a page doesn't remount
+  // the message which used to start the day (including active media).
+  const entries: { key: string; content: Content }[] = [];
+  let previousDate: string | undefined;
+  for (const [i, parts] of groups.entries()) {
+    const m = parts[0]!;
+    const date = formatShortDate(m.timestamp);
+    const renderKey = params.renderKeyFor?.(m.id);
+    const key = renderKey ?? m.id;
+    if (date !== previousDate) {
+      entries.push({
+        key: "date:" + key,
+        content: (
+          <div class="date">
+            <span>{date}</span>
+          </div>
+        ),
+      });
+      previousDate = date;
+    }
+    entries.push({
+      key: "message:" + key,
+      content: messageRow(
+        m,
+        groups[i - 1]?.at(-1),
+        params.activeMenuId,
+        params.scope,
+        chat?.source === "Telegram",
+        m.parent ? parents.get(m.parent) : undefined,
+        chat?.source === "Telegram" ? params.telegramMedia : undefined,
+        parts.length > 1 ? parts : undefined,
+        chat,
+        groups[i + 1]?.[0],
+        renderKey,
+        m.parent ? albumById.get(m.parent) : undefined,
+        Boolean(params.expandedDeleted?.has(`${chat?.id || m.chatId}:${m.id}`)),
+      ),
+    });
+  }
   return [
     list(
-      groups,
-      (parts) => params.renderKeyFor?.(parts[0]!.id) ?? parts[0]!.id,
-      (parts, i) => {
-        const m = parts[0]!;
-        const previous = groups[i - 1]?.at(-1);
-        const next = groups[i + 1]?.[0];
-        const dateLabel = formatShortDate(m.timestamp);
-        const showDate = !previous || dateLabel !== formatShortDate(previous.timestamp);
-        return [
-          showDate && (
-            <div class="date">
-              <span>{dateLabel}</span>
-            </div>
-          ),
-          messageRow(
-            m,
-            previous,
-            params.activeMenuId,
-            params.scope,
-            chat?.source === "Telegram",
-            m.parent ? parents.get(m.parent) : undefined,
-            chat?.source === "Telegram" ? params.telegramMedia : undefined,
-            parts.length > 1 ? parts : undefined,
-            chat,
-            next,
-            params.renderKeyFor?.(m.id),
-            m.parent ? albumById.get(m.parent) : undefined,
-            Boolean(params.expandedDeleted?.has(`${chat?.id || m.chatId}:${m.id}`)),
-          ),
-        ];
-      },
+      entries,
+      (entry) => entry.key,
+      (entry) => entry.content,
     ),
   ];
 }
@@ -169,7 +180,7 @@ export interface ComposerRenderParams {
   readonly editingMedia?: EditingMediaInfo;
   readonly editAlbum?: readonly (EditingMediaInfo & { id: string; selected: boolean })[];
   readonly emojiOpen: boolean;
-  readonly emojiView: unknown;
+  readonly emojiView: Content;
   readonly stagedFiles: readonly File[];
   readonly stagedFileModes?: ReadonlyMap<File, StagedSendMode>;
   readonly supportsMediaToggle?: boolean;
@@ -186,7 +197,7 @@ export interface ComposerRenderParams {
   readonly dictationError?: string;
   readonly canRecordVideo?: boolean;
   readonly recordingActive: boolean;
-  readonly mentionsView: unknown;
+  readonly mentionsView: Content;
   readonly mentionsListId?: string;
   readonly mentionsSelectedId?: string;
   readonly busy: boolean;
@@ -260,12 +271,13 @@ function fileKey(file: File) {
 export function renderComposer(p: ComposerRenderParams): Content {
   const scope = p.scope ?? (p.panel === "thread" ? "thread" : "main");
   if (p.readOnly && !p.editing) {
-    return list(["composer-readonly:" + scope], () => (
+    return keyedContent(
+      "composer-readonly:" + scope,
       <div class="composer composer-readonly" data-composer-scope={scope} role="status">
         {icon("lock-keyhole")}
         <span>You cannot send messages in this chat</span>
-      </div>
-    ));
+      </div>,
+    );
   }
   const keys = scope === "thread" ? undefined : latestKeyboard([...p.historyMessages]);
   const hasFiles = p.stagedFiles.length > 0;
@@ -322,7 +334,8 @@ export function renderComposer(p: ComposerRenderParams): Content {
     }
     return editingHasMedia ? "Edit media" : "Edit message";
   })();
-  return list(["composer:" + scope], () => (
+  return keyedContent(
+    "composer:" + scope,
     <form
       class={p.recordingActive ? "composer capturing" : "composer"}
       data-form="message"
@@ -370,7 +383,7 @@ export function renderComposer(p: ComposerRenderParams): Content {
                   data-value={part.id}
                   aria-label={"Select " + (part.name || part.kind) + " for replacement"}
                   aria-pressed={String(part.selected)}
-                  disabled={(hasFiles || !part.replaceable ? "" : undefined) != null}
+                  disabled={hasFiles || !part.replaceable}
                 >
                   {part.thumbUrl ? <img src={part.thumbUrl} alt="" /> : icon("file-text")}
                   <span>{String(i + 1)}</span>
@@ -388,7 +401,7 @@ export function renderComposer(p: ComposerRenderParams): Content {
           </div>
         </div>
       )}
-      {p.emojiOpen && (p.emojiView as Content)}
+      {p.emojiOpen && p.emojiView}
       {!p.voice && p.stagedFiles.length > 0 && (
         <div class="composer-attach-dock">
           <div class="composer-attach-bar">
@@ -731,8 +744,9 @@ export function renderComposer(p: ComposerRenderParams): Content {
       ) : (
         <input name="attachment" type="file" multiple={true} hidden={true} />
       )}
-      {p.mentionsView as Content}
-      {list([p.draftKey], () => (
+      {p.mentionsView}
+      {keyedContent(
+        p.draftKey,
         <textarea
           name="message"
           aria-label="Message"
@@ -751,8 +765,8 @@ export function renderComposer(p: ComposerRenderParams): Content {
           rows={1}
         >
           {p.text}
-        </textarea>
-      ))}
+        </textarea>,
+      )}
       {keys &&
         tool(
           "keyboard",
@@ -786,6 +800,6 @@ export function renderComposer(p: ComposerRenderParams): Content {
           {p.editing ? "Save" : icon("send")}
         </button>
       )}
-    </form>
-  ));
+    </form>,
+  );
 }

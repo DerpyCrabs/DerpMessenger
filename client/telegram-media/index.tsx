@@ -11,14 +11,14 @@ export function createTelegramMedia(ctx: MediaContext) {
     Preview = createLinkPreview();
   let last: Message[] | undefined;
   return {
-    global(id: string) {
+    syncQueue(id: string) {
       const messages = ctx.messages();
       if (last !== messages) {
         last = messages;
         voice.updateQueue(id, messages);
       }
-      return <voice.component identity={"voice-player"} data={{}} />;
     },
+    player: <voice.component identity="voice-player" data={{}} />,
     body(m: Message, scope: string) {
       if (m.kind === "voice" && m.attachment)
         return <voice.component identity={m.chatId + ":" + m.id} data={{ source: m }} />;

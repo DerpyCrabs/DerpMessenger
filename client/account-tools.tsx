@@ -103,7 +103,7 @@ export class AccountTools {
         ? "contacts"
         : "nobody";
     const option = (value: string, name: string, current: string) => (
-      <option selected={(current === value ? "" : undefined) != null} value={value}>
+      <option selected={current === value} value={value}>
         {name}
       </option>
     );

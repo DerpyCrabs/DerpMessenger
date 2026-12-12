@@ -1,3 +1,4 @@
+import { keyedContent } from "./ui/component";
 import { galleryItems, mediaViewer } from "./telegram-media/albums";
 import { messageTextForClipboard } from "../telegram/src/domain/messageText";
 import { parseTelegramLink } from "../telegram/src/ui/shared/telegramLink";
@@ -35,7 +36,7 @@ import { Topics } from "./topics";
 import { HistoryCache } from "./history-cache";
 import { ChatResource } from "./chat-resource";
 import { Drafts } from "./drafts";
-import { list as keyedList, byKey, makeMount, mapSource, program, view } from "effectweb";
+import { byKey, makeMount, mapSource, program, view } from "effectweb";
 
 import { Effect, Stream } from "effect";
 import { api, ApiRequestError, chatPath } from "./api";
@@ -945,6 +946,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     } else {
       pendingThreadAnchor = undefined;
     }
+    telegramMedia.syncQueue(history.id);
     renderedTimelineChatId = history.id;
     renderedThreadId = panel === "thread" ? thread : "";
     update();
@@ -3786,7 +3788,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const folderObj = snapshot.folders.find((f) => f.id === modal.id);
       if (!folderObj) return false;
       const p = folderObj.notifications ?? null;
-      return keyedList(["notif-modal:folder:" + folderObj.id], () => (
+      return keyedContent(
+        "notif-modal:folder:" + folderObj.id,
         <dialog
           class="pref-dialog notif-modal-dialog notif-modal-scoped"
           aria-label="Folder notification settings"
@@ -3818,12 +3821,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               aiPrompt: p?.aiPrompt ?? null,
             })}
           </div>
-        </dialog>
-      ));
+        </dialog>,
+      );
     }
     const chatObj = snapshot.chats.find((chat) => chat.id === modal.id);
     if (!chatObj) return false;
-    return keyedList(["notif-modal:chat:" + chatObj.id], () => (
+    return keyedContent(
+      "notif-modal:chat:" + chatObj.id,
       <dialog
         class="pref-dialog notif-modal-dialog notif-modal-scoped"
         aria-label="Chat notification settings"
@@ -3859,8 +3863,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             aiPrompt: chatObj.aiPrompt ?? null,
           })}
         </div>
-      </dialog>
-    ));
+      </dialog>,
+    );
   }
   function renderPanel(c?: Chat) {
     if (panel === "settings") {
@@ -4122,7 +4126,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         (panel && panel !== "accounts" && panel !== "settings" ? " inspector-open" : "") +
         (searchOpen ? " searching" : ""),
       sidebar: sidebar(),
-      player: telegramMedia.global(history.id),
+      player: telegramMedia.player,
       header: {
         data: {
           hasChat: Boolean(c),
@@ -4169,7 +4173,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           {c?.source === "Telegram" && pinnedBar(topics.active ? topics.rows : history.messages)}
           <ConnectionBanner data={{ live, initialized }} />
           {c ? (
-            keyedList([c.id], () => (
+            keyedContent(
+              c.id,
               <div
                 class="timeline"
                 aria-busy={String(history.showLoading)}
@@ -4220,8 +4225,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                       ),
                   "chat",
                 )}
-              </div>
-            ))
+              </div>,
+            )
           ) : (
             <div class="workspace-empty">{initialized && <p>Select a chat</p>}</div>
           )}
@@ -4292,7 +4297,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               const anyFolder = folderMenu
                 ? railFolders().find((f) => f.id === folderMenu)
                 : undefined;
-              return keyedList(["folder-menu:" + folderMenu], () => (
+              return keyedContent(
+                "folder-menu:" + folderMenu,
                 <div
                   class="actions menu live-message-menu"
                   role="menu"
@@ -4335,8 +4341,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                       {"Manage folders…"}
                     </button>
                   )}
-                </div>
-              ));
+                </div>,
+              );
             })()}
           {renderNotifModal()}
           {sharedMedia.isOpen && sharedMedia.view()}
@@ -7562,7 +7568,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       if ((e.target as Element).closest(".message-extra summary")) return;
       const b = (e.target as Element).closest<HTMLElement>("[data-action]");
-      if (b?.dataset.euiAction) return;
+      if (b?.dataset.localAction) return;
       if (b) {
         void doAction(b.dataset.action!, b.dataset.value || "", b).catch(report);
         return;
@@ -7627,7 +7633,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "input",
     (e) => {
       const el = e.target as HTMLInputElement;
-      if (el.closest("[data-eui-form]")) return;
+      if (el.closest("[data-local-form]")) return;
       if (
         el.name === "folder-name" ||
         el.name === "folder-search" ||
@@ -7689,7 +7695,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "change",
     (e) => {
       const el = e.target as HTMLInputElement;
-      if (el.closest("[data-eui-form]")) return;
+      if (el.closest("[data-local-form]")) return;
       if (el.dataset.rocketInput) {
         const value =
           el instanceof HTMLSelectElement && el.multiple
@@ -7842,7 +7848,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "submit",
     (e) => {
       const form = e.target as HTMLFormElement;
-      if (form.dataset.euiForm) return;
+      if (form.dataset.localForm) return;
       e.preventDefault();
       const data = new FormData(form);
       if (form.dataset.form === "topic-edit") {

@@ -3677,16 +3677,13 @@ describe("EffectWeb workspace", () => {
         const root = yield* TestHost.mount(Host({}));
         yield* TestHost.settle;
         const btns = root.all(Locator.attr("data-action", "copy-thread-link"));
-        const iconPaths = root
-          .all(Locator.tag("svg"))
-          .filter((svg) => (svg.attrs?.class ?? "").includes("icon"))
-          .map((svg) => svg.children?.length ?? 0);
+        const copyIcon = btns[0]?.el.querySelector(".icon")?.getAttribute("style");
         return {
           count: btns.length,
           value: btns[0]?.attrs?.["data-value"],
           label: btns[0]?.attrs?.["aria-label"],
           cls: btns[0]?.attrs?.class ?? "",
-          iconPaths,
+          copyIcon,
         };
       }).pipe(Effect.scoped, Effect.runPromise);
     };
@@ -3699,7 +3696,7 @@ describe("EffectWeb workspace", () => {
     expect(idle.value).toBe("tRoot1");
     expect(idle.label).toBe("Copy thread link");
     expect(idle.cls).not.toContain("copied");
-    expect(idle.iconPaths.every((n) => n > 0)).toBe(true);
+    expect(idle.copyIcon).toContain("--icon:url(");
 
     const copied = await mountThreadHeader(
       "https://chat.bcs.ru/group/team-sp-product/thread/tRoot1",

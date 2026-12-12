@@ -1,4 +1,5 @@
-import { list } from "effectweb";
+import { keyedContent } from "./ui/component";
+
 import { api, chatPath } from "./api";
 import { tool, button, icon } from "./ui/controls";
 import { parseWebAppEvent, validWebAppData } from "../telegram/src/domain/webApp";
@@ -194,7 +195,8 @@ export class MiniApp {
           </a>
           {tool("x", "Close Mini App", "mini-close")}
         </header>
-        {list([s.id], () => (
+        {keyedContent(
+          s.id,
           <iframe
             class="mini-app-frame"
             title={s.title}
@@ -202,8 +204,8 @@ export class MiniApp {
             referrerpolicy="no-referrer"
             {...{ ["credentialless"]: "" }}
             src={s.url}
-          />
-        ))}
+          />,
+        )}
         {this.error && <p role="alert">{this.error}</p>}
         {this.external && (
           <a href={this.external} target="_blank" rel="noopener noreferrer">

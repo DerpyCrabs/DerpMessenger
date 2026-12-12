@@ -389,6 +389,20 @@ export function renderMarkdown(
       lastBlock.kind === "ul" ||
       lastBlock.kind === "ol");
 
+  const paragraph = (value: string, meta: Content) => {
+    const parts = renderInlineMarkdown(value, 0, renderMention, renderEmoji);
+    const body = parts.length === 1 ? parts[0] : parts;
+    return meta ? (
+      <p class="has-inline-meta">
+        {body}
+        {meta}
+      </p>
+    ) : (
+      <p class="">{body}</p>
+    );
+  };
+  if (blocks.length === 1 && lastBlock.kind === "paragraph")
+    return [paragraph(lastBlock.text, trailing)];
   const nodes: Content[] = [
     list(sequence(blocks), (b, idx) => {
       const isLast = idx === lastBlockIndex;
@@ -536,12 +550,7 @@ export function renderMarkdown(
           );
         }
         case "paragraph":
-          return (
-            <p class={attach ? "has-inline-meta" : ""}>
-              {renderInlineMarkdown(b.text, 0, renderMention, renderEmoji)}
-              {attach}
-            </p>
-          );
+          return paragraph(b.text, attach);
       }
     }),
   ];

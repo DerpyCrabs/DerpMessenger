@@ -126,10 +126,19 @@ export function openWidgetMount(container: HTMLDivElement, read: () => typeof pr
   );
   return { update: () => onUpdate(read()), dispose: () => task.interruptUnsafe() };
 }
-const InteractiveWidgetProps = props;
-export const InteractiveWidget = view<{ data: typeof InteractiveWidgetProps.Type }>(({ data }) => (
+export const InteractiveWidget = view<{ data: typeof props.Type }>(({ data }) => (
   <div
     class="interactive-widget"
-    use={domBinding(data, openWidgetMount, { identity: data.messageId })}
+    use={domBinding(data, openWidgetMount, {
+      identity: JSON.stringify([
+        data.chatId,
+        data.messageId,
+        data.theme,
+        data.canQuery,
+        data.isCopy,
+        data.backgroundQuery,
+        data.html,
+      ]),
+    })}
   />
 ));

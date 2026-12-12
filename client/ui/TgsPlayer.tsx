@@ -1,7 +1,7 @@
 import { previewBlob } from "./expression-preview";
 import { domBinding, view } from "effectweb";
 
-import { Effect, Schema } from "effect";
+import { Effect } from "effect";
 import { gunzipSync, strFromU8 } from "fflate";
 
 const play = (element: HTMLDivElement, current: () => string) => {
@@ -100,16 +100,11 @@ const play = (element: HTMLDivElement, current: () => string) => {
   ).pipe(Effect.asVoid);
 };
 
-export function createTgsPlayer() {
-  const TgsPlayerProps = Schema.Struct({ source: Schema.String, label: Schema.String });
-  return view<{ data: typeof TgsPlayerProps.Type }>(({ data }) => (
-    <div
-      class={"tgs-player"}
-      role={"img"}
-      aria-label={data.label}
-      use={domBinding(data.source, play, { identity: data.source })}
-    />
-  ));
-}
-
-export const TgsPlayer = createTgsPlayer();
+export const TgsPlayer = view<{ data: { source: string; label: string } }>(({ data }) => (
+  <div
+    class="tgs-player"
+    role="img"
+    aria-label={data.label}
+    use={domBinding(data.source, play, { identity: data.source })}
+  />
+));

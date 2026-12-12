@@ -1,5 +1,5 @@
 import { sequence, list, view } from "effectweb";
-import { type Content, type Actions } from "../ui/component";
+import { keyedContent, type Content, type Actions } from "../ui/component";
 import { messages } from "effectweb/advanced";
 
 import { Schema } from "effect";
@@ -143,7 +143,7 @@ export const WorkspaceSearchPanel = view<{
     <section class="workspace-search">
       <form
         data-form="search"
-        data-eui-form="1"
+        data-local-form="1"
         onSubmit={(event) => {
           event.preventDefault();
           actions.Submit();
@@ -154,7 +154,7 @@ export const WorkspaceSearchPanel = view<{
             type="button"
             class="tool"
             data-action="close-search"
-            data-eui-action="1"
+            data-local-action="1"
             aria-label="Back to chats"
             title="Back to chats"
             onClick={() => {
@@ -180,7 +180,7 @@ export const WorkspaceSearchPanel = view<{
                 type="button"
                 class="search-clear"
                 data-action="search-clear"
-                data-eui-action="1"
+                data-local-action="1"
                 aria-label="Clear search"
                 title="Clear search"
                 onClick={() => {
@@ -195,7 +195,7 @@ export const WorkspaceSearchPanel = view<{
             type="button"
             class="tool"
             data-action="search-filters"
-            data-eui-action="1"
+            data-local-action="1"
             data-active={String(p.filtersOpen || hasActiveFilters)}
             aria-label="Search filters"
             title="Search filters"
@@ -212,7 +212,7 @@ export const WorkspaceSearchPanel = view<{
             type="button"
             class={"search-scope-pill" + (p.global ? " is-global" : "")}
             data-action="search-scope"
-            data-eui-action="1"
+            data-local-action="1"
             title={p.global ? "Switch to current chat" : "Switch to all chats"}
             onClick={() => {
               actions.ToggleScope();
@@ -330,7 +330,7 @@ export const WorkspaceSearchPanel = view<{
                 class="search-hit"
                 data-action="search-result"
                 data-value={JSON.stringify([hit.chatId, hit.messageId])}
-                data-eui-action="1"
+                data-local-action="1"
                 onClick={() => {
                   actions.SelectResult({
                     chatId: hit.chatId,
@@ -361,8 +361,8 @@ export const WorkspaceSearchPanel = view<{
             type="button"
             class="search-more-btn"
             data-action="search-more"
-            data-eui-action="1"
-            disabled={(p.busy ? "true" : undefined) != null}
+            data-local-action="1"
+            disabled={p.busy}
             onClick={() => {
               actions.LoadMore();
             }}
@@ -446,9 +446,9 @@ export interface SidebarRenderParams {
   readonly tgWindowRange?: { start: number; end: number; before: number; after: number };
   readonly rcWindowRange?: { start: number; end: number; before: number; after: number };
   readonly topicsEnabled: boolean;
-  readonly topicsView: unknown;
+  readonly topicsView: Content;
   readonly searchOpen: boolean;
-  readonly searchPanelView: unknown;
+  readonly searchPanelView: Content;
   readonly splitRatio?: number;
   readonly splitDragging?: boolean;
   readonly splitSnapped?: boolean;
@@ -584,7 +584,7 @@ function renderRoomRow(
     cached.showSourceMark === opts.showSourceMark &&
     cached.stacked === opts.stacked
   ) {
-    return cached.view as Content;
+    return cached.view;
   }
   const mentions = c.unreadMentions
     ? c.unreadMentions === 1
@@ -785,7 +785,7 @@ export function renderSidebar(p: SidebarRenderParams): Content {
   const range = p.windowRange;
   const spacer = (size: number, key: string) =>
     size > 0 &&
-    list([key], () => <div aria-hidden="true" style={{ height: size + "px", flex: "0 0 auto" }} />);
+    keyedContent(key, <div aria-hidden="true" style={{ height: size + "px", flex: "0 0 auto" }} />);
 
   const renderStackedBody = () => {
     const splitRatio = Math.max(0, Math.min(1, p.splitRatio ?? 0.5));
@@ -848,7 +848,8 @@ export function renderSidebar(p: SidebarRenderParams): Content {
         before: 0,
         after: 0,
       };
-      return list([opts.key], () => (
+      return keyedContent(
+        opts.key,
         <section
           class={
             `stacked-section stacked-${opts.key}` +
@@ -930,7 +931,8 @@ export function renderSidebar(p: SidebarRenderParams): Content {
               {spacer(secRange.after, `${opts.key}-after`)}
               {p.initialized &&
                 opts.visible.length === 0 &&
-                list([`${opts.key}-empty`], () => (
+                keyedContent(
+                  `${opts.key}-empty`,
                   <p class="inbox-empty stacked-empty">
                     {p.unreadOnly
                       ? "No unread chats"
@@ -939,12 +941,12 @@ export function renderSidebar(p: SidebarRenderParams): Content {
                         : opts.archive
                           ? "No archived chats"
                           : "No chats"}
-                  </p>
-                ))}
+                  </p>,
+                )}
             </nav>
           )}
-        </section>
-      ));
+        </section>,
+      );
     };
 
     return (
@@ -995,7 +997,7 @@ export function renderSidebar(p: SidebarRenderParams): Content {
   return (
     <aside class="sidebar" id="sidebar-pane">
       {resizeHandle("sidebar")}
-      {p.searchOpen && (p.searchPanelView as Content)}
+      {p.searchOpen && p.searchPanelView}
       {p.availableFolders.length > 0 && (
         <div class="folder-rail" aria-label="Chat folders">
           {list(
@@ -1033,7 +1035,7 @@ export function renderSidebar(p: SidebarRenderParams): Content {
           )}
         </div>
       )}
-      {p.topicsEnabled && (p.topicsView as Content)}
+      {p.topicsEnabled && p.topicsView}
       {!p.topicsEnabled && (
         <div class="list-controls">
           <label class="inbox-search">

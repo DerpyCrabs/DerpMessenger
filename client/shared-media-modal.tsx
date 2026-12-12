@@ -1,3 +1,4 @@
+import { keyedContent } from "./ui/component";
 import { sequence, list } from "effectweb";
 import { api, chatPath } from "./api.ts";
 import { initials, telegramAvatar } from "./messages";
@@ -1185,15 +1186,16 @@ export class SharedMediaExplorer {
           )}
           {active &&
             src &&
-            list(["audio-" + m.id], () => (
+            keyedContent(
+              "audio-" + m.id,
               <audio
                 class="sm-audio-native"
                 src={src}
                 controls={true}
                 autoplay={true}
                 preload="auto"
-              />
-            ))}
+              />,
+            )}
           {subtitle && <div class="sm-audio-meta">{subtitle}</div>}
           {caption && <p class="sm-file-caption">{caption}</p>}
         </div>
@@ -1292,7 +1294,8 @@ export class SharedMediaExplorer {
             )}
           <div class={"sm-lightbox-canvas" + (this.previewZoomed ? " is-zoomed" : "")}>
             {video
-              ? list(["lb-video-" + current.id], () => (
+              ? keyedContent(
+                  "lb-video-" + current.id,
                   <video
                     class="sm-lightbox-media"
                     src={resolveVideoUrl(src)}
@@ -1305,22 +1308,23 @@ export class SharedMediaExplorer {
                     controls={true}
                     playsinline={true}
                     autoplay={true}
-                    loop={(gif ? "" : undefined) != null}
-                    muted={(gif ? "" : undefined) != null}
+                    loop={gif}
+                    muted={gif}
                     data-auto-muted={gif ? "1" : undefined}
                     preload="auto"
                     aria-label={name}
-                  />
-                ))
-              : list(["lb-img-" + current.id], () => (
+                  />,
+                )
+              : keyedContent(
+                  "lb-img-" + current.id,
                   <img
                     class={"sm-lightbox-media" + (this.previewZoomed ? " is-zoomed" : "")}
                     src={src}
                     alt={caption || name}
                     draggable="false"
                     data-action="shared-media-preview-zoom"
-                  />
-                ))}
+                  />,
+                )}
           </div>
           {index >= 0 &&
             index + 1 < items.length &&
@@ -1337,7 +1341,7 @@ export class SharedMediaExplorer {
     return (
       <div class={grid ? "sm-grid sm-grid-" + this.kind : "sm-list"} aria-busy="true">
         {Array.from({ length: count }, (_, i) =>
-          list(["sk-" + i], () => <div class={grid ? "sm-skeleton-tile" : "sm-skeleton-row"} />),
+          keyedContent("sk-" + i, <div class={grid ? "sm-skeleton-tile" : "sm-skeleton-row"} />),
         )}
       </div>
     );
@@ -1353,7 +1357,8 @@ export class SharedMediaExplorer {
     const groups = groupByMonth(this.rows);
     const isGrid = this.kind === "photos" || this.kind === "videos" || this.kind === "gifs";
 
-    return list(["shared-media-modal:" + chat.id], () => (
+    return keyedContent(
+      "shared-media-modal:" + chat.id,
       <dialog class="shared-media-dialog tg-details" aria-label={"Shared media — " + chat.name}>
         <div class="sm-topbar">
           <div class="sm-chat-pill" title={chat.name}>
@@ -1495,7 +1500,7 @@ export class SharedMediaExplorer {
                 data-action="shared-media-more"
                 data-value=""
                 class="sm-load-more"
-                disabled={(this.loadingMore ? "" : undefined) != null}
+                disabled={this.loadingMore}
               >
                 {this.loadingMore ? "Loading more…" : "Load more"}
               </button>
@@ -1503,7 +1508,7 @@ export class SharedMediaExplorer {
           )}
         </div>
         {this.renderLightbox()}
-      </dialog>
-    ));
+      </dialog>,
+    );
   }
 }

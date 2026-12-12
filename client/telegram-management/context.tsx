@@ -1,6 +1,7 @@
-import { list, view } from "effectweb";
+import { keyedContent } from "../ui/component";
+import { view } from "effectweb";
 import type { EffectMessagingClient } from "./group-api";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import type { TelegramDialog, TelegramPeer } from "../../telegram/src/telegram/types";
 
 export const panelClass = "telegram-management-panel";
@@ -21,6 +22,14 @@ export type ClientContext = {
   selectPeer: (id: string) => void;
   openPanel: (page: string) => void;
 };
+export function openPanelCommand(ctx: ClientContext, page: string) {
+  return {
+    key: "management-panel",
+    policy: "replace" as const,
+    effect: Effect.sync(() => ctx.openPanel(page)),
+  };
+}
+
 export function avatarKey(id: string, version: string | undefined, has: boolean, online: boolean) {
   return [id, version, has, online].join("/");
 }
@@ -37,7 +46,8 @@ export const Avatar = view<{
     online: boolean;
   };
 }>(({ account, identity, data: p }) =>
-  list([identity], () => (
+  keyedContent(
+    identity,
     <span class="telegram-management-avatar">
       {p.hasAvatar ? (
         <img
@@ -52,6 +62,6 @@ export const Avatar = view<{
       ) : (
         p.initials
       )}
-    </span>
-  )),
+    </span>,
+  ),
 );

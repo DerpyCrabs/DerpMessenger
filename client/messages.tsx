@@ -1,3 +1,4 @@
+import { keyedContent, type Content } from "./ui/component";
 import { sequence, list } from "effectweb";
 import { resolveVideoUrl, safeLink } from "./ui/safe-link";
 export { buildCompatVideoUrl, markCompatVideoUrl, resolveVideoUrl, safeLink } from "./ui/safe-link";
@@ -33,7 +34,8 @@ export function telegramAvatar(url?: string) {
     (!url.includes("/telegram-media/avatar") && !url.includes("/rocket-avatar"))
   )
     return false;
-  return list([url], () => (
+  return keyedContent(
+    url,
     <img
       class="telegram-avatar-image"
       alt=""
@@ -41,8 +43,8 @@ export function telegramAvatar(url?: string) {
       decoding="async"
       fetchpriority="low"
       src={url}
-    />
-  ));
+    />,
+  );
 }
 export const brand = (source: string) => (source === "Telegram" ? "telegram" : "rocketchat");
 const time = new Intl.DateTimeFormat(undefined, {
@@ -59,7 +61,7 @@ function linked(text: string, renderMention?: MentionRenderer, renderEmoji?: Emo
 }
 function richText(
   text: string,
-  trailing?: any,
+  trailing?: Content,
   renderMention?: MentionRenderer,
   renderEmoji?: EmojiRenderer,
 ) {
@@ -462,7 +464,7 @@ function stripRocketQuotePrefix(text: string, hasQuoteAttachment: boolean): stri
 
 function providerDocument(
   m: Message,
-  videoConfMeta?: any,
+  videoConfMeta?: Content,
   renderMention?: MentionRenderer,
   renderEmoji?: EmojiRenderer,
   chat?: Chat,
@@ -472,7 +474,7 @@ function providerDocument(
   const attachments = Array.isArray(raw.attachments) ? raw.attachments : [];
   const blocks = Array.isArray(raw.blocks) ? raw.blocks : [];
   const accountId = chat?.source === "Rocket.Chat" ? chat.accountId : undefined;
-  const renderAttachment = (a: any, depth = 0): any => {
+  const renderAttachment = (a: any, depth = 0): Content => {
     if (!a || typeof a !== "object" || depth > 2) return false;
     if (depth === 0 && isRedundantMediaAttachment(a, m)) {
       return a.description && a.description !== m.text ? (
@@ -961,7 +963,7 @@ export function messageBody(
   telegramMedia?: TelegramMedia,
   scope = "chat",
   album?: Message[],
-  inlineMeta?: { placed: boolean; render: () => any },
+  inlineMeta?: { placed: boolean; render: () => Content },
   chat?: Chat,
 ) {
   const localBlobUrl =
@@ -1104,7 +1106,8 @@ export function messageBody(
       const box = dims
         ? fitMediaBox(dims.width, dims.height, 360, 340, 180)
         : { width: 280, height: 210 };
-      let vid = list([url], () => (
+      let vid = keyedContent(
+        url,
         <video
           class="animation-video"
           autoplay={true}
@@ -1120,8 +1123,8 @@ export function messageBody(
               : undefined
           }
           data-duration={m.media?.duration && m.media.duration > 0 ? m.media.duration : undefined}
-        />
-      ));
+        />,
+      );
       media = (
         <button
           type="button"
@@ -1150,7 +1153,8 @@ export function messageBody(
       const box = dims
         ? fitMediaBox(dims.width, dims.height, 400, 360, 240)
         : { width: 360, height: 202 };
-      media = list([url], () => (
+      media = keyedContent(
+        url,
         <video
           controls
           preload="metadata"
@@ -1163,8 +1167,8 @@ export function messageBody(
           }
           data-duration={m.media?.duration && m.media.duration > 0 ? m.media.duration : undefined}
           style={box && { width: box.width, aspectRatio: box.width + "/" + box.height }}
-        />
-      ));
+        />,
+      );
     } else if (kind === "preview")
       media = (
         <a class="card" href={url} target="_blank" rel="noopener noreferrer">
@@ -1284,7 +1288,7 @@ export function messageBody(
     const isStoryPhoto = Boolean(
       sMedia && !isStoryVideo && (sMedia.kind === "photo" || sMedia.mimeType?.startsWith("image/")),
     );
-    let mediaEl: any = false;
+    let mediaEl: Content = false;
     if (storyUrl && isStoryPhoto) {
       const dims =
         sMedia?.width && sMedia?.height
@@ -1434,6 +1438,19 @@ export function messageBody(
       : richText(displayText, trailingTextMeta, mentionRenderer, emojiRenderer));
   const fwdOwner = m.forwardedFrom ? m : album?.find((part) => part.forwardedFrom);
   const fwd = fwdOwner?.forwardedFrom;
+  // Ordinary text needs no media, document or album slots. Keep the same
+  // formatter and inline status used by captions, including links and mentions.
+  if (
+    displayText &&
+    !media &&
+    !hasRichAfterText &&
+    !fwd &&
+    !m.service?.text &&
+    !m.raw?.attachments?.length &&
+    !m.raw?.blocks?.length
+  ) {
+    return <div class="real-message-content">{captionNode}</div>;
+  }
   const canJumpForwarded = Boolean(
     chat?.source === "Telegram" &&
     fwd &&
@@ -1620,8 +1637,11 @@ type MessageRowCacheEntry = {
   canSend: boolean;
   accountId: string | undefined;
   deletedExpanded: boolean;
+  pinned: Message["pinned"];
+  emojiCounts: Message["emojiCounts"];
+  myEmoji: Message["myEmoji"];
   epoch: number;
-  view: any;
+  view: Content;
 };
 const messageRowCache = new WeakMap<Message, MessageRowCacheEntry>();
 
@@ -1656,6 +1676,7 @@ export function messageRow(
   const accountId = chat?.accountId;
   const isRemoved = m.kind === "removed" || m.raw?.t === "rm";
   const cacheable =
+    !m.delivery &&
     !album &&
     !menuItem &&
     !m.poll &&
@@ -1676,6 +1697,9 @@ export function messageRow(
       cached.canSend === canSend &&
       cached.accountId === accountId &&
       cached.deletedExpanded === deletedExpanded &&
+      cached.pinned === m.pinned &&
+      cached.emojiCounts === m.emojiCounts &&
+      cached.myEmoji === m.myEmoji &&
       cached.epoch === messageRenderCacheEpoch
     ) {
       return cached.view;
@@ -1759,18 +1783,23 @@ export function messageRow(
         album && album.length > 1 ? album.map((part) => part.id).join(" ") : undefined
       }
       class={rowClass}
+      aria-label={m.mine || grouped ? m.author : undefined}
     >
-      <span class={"avatar tone" + tone}>
-        {initials(m.author)}
-        {telegramAvatar(m.avatar)}
-      </span>
+      {!m.mine &&
+        (groupedNext ? (
+          <span class="avatar" aria-hidden="true" />
+        ) : (
+          <span class={"avatar tone" + tone} aria-hidden="true">
+            {initials(m.author)}
+            {telegramAvatar(m.avatar)}
+          </span>
+        ))}
       <div class="body">
-        <header>
-          <strong class={"sender-tone-" + tone}>{m.author}</strong>
-          <time class="header-time" datetime={new Date(m.timestamp).toISOString()}>
-            {time.format(m.timestamp)}
-          </time>
-        </header>
+        {!m.mine && !grouped && (
+          <header>
+            <strong class={"sender-tone-" + tone}>{m.author}</strong>
+          </header>
+        )}
         {telegram && m.parent && m.parent !== m.topicId && (
           <button type="button" data-action="jump-quote" data-value={m.parent} class="reply-quote">
             <span class="quote-bar" aria-hidden="true" />
@@ -1894,61 +1923,56 @@ export function messageRow(
         )}
         {menuItem && messageMenu(menuItem, telegram, scope, chat)}
       </div>
-      {(() => {
-        const isPlaceholder = Boolean(m.delivery);
-
-        return (
-          <span
-            class={
-              isPlaceholder
-                ? "message-hover-actions message-more-placeholder"
-                : "message-hover-actions"
-            }
-            aria-hidden={isPlaceholder ? "true" : undefined}
-          >
-            {!isRemoved &&
-              !m.service &&
-              chat?.permissions?.canSendMessages !== false &&
-              tool(
-                "reply",
-                "Reply",
-                "reply",
-                m.id,
-                "message-more message-reply-btn",
-                isPlaceholder,
-              )}
-            {!isRemoved &&
-              !telegram &&
-              !m.service &&
-              scope === "chat" &&
-              chat?.permissions?.canSendMessages !== false &&
-              tool(
-                "messages-square",
-                "Reply in thread",
-                "thread",
-                m.id,
-                "message-more message-thread-btn",
-                isPlaceholder,
-              )}
-            {(!isRemoved || Boolean(m.deletedContent)) &&
-              tool(
-                "ellipsis",
-                "Message actions",
-                "message-menu",
-                m.id,
-                "message-more",
-                isPlaceholder,
-              )}
-            <time
-              class="message-hover-time"
-              datetime={new Date(m.timestamp).toISOString()}
-              title={fullDateTime.format(m.timestamp)}
-            >
-              {time.format(m.timestamp)}
-            </time>
-          </span>
-        );
-      })()}
+      <span
+        class={
+          m.delivery ? "message-hover-actions message-more-placeholder" : "message-hover-actions"
+        }
+        aria-hidden={m.delivery ? "true" : undefined}
+      >
+        {!isRemoved && !m.service && canSend && (
+          <button
+            type="button"
+            class="tool message-more message-reply-btn"
+            data-action="reply"
+            data-value={m.id}
+            disabled={!!m.delivery}
+            tabindex={m.delivery ? -1 : undefined}
+            aria-label="Reply"
+            title="Reply"
+          />
+        )}
+        {!isRemoved && !telegram && !m.service && scope === "chat" && canSend && (
+          <button
+            type="button"
+            class="tool message-more message-thread-btn"
+            data-action="thread"
+            data-value={m.id}
+            disabled={!!m.delivery}
+            tabindex={m.delivery ? -1 : undefined}
+            aria-label="Reply in thread"
+            title="Reply in thread"
+          />
+        )}
+        {(!isRemoved || Boolean(m.deletedContent)) && (
+          <button
+            type="button"
+            class="tool message-more"
+            data-action="message-menu"
+            data-value={m.id}
+            disabled={!!m.delivery}
+            tabindex={m.delivery ? -1 : undefined}
+            aria-label="Message actions"
+            title="Message actions"
+          />
+        )}
+        <time
+          class="message-hover-time"
+          datetime={new Date(m.timestamp).toISOString()}
+          title={fullDateTime.format(m.timestamp)}
+        >
+          {time.format(m.timestamp)}
+        </time>
+      </span>
     </article>
   );
   if (cacheable) {
@@ -1964,6 +1988,9 @@ export function messageRow(
       canSend,
       accountId,
       deletedExpanded,
+      pinned: m.pinned,
+      emojiCounts: m.emojiCounts,
+      myEmoji: m.myEmoji,
       epoch: messageRenderCacheEpoch,
       view,
     });
@@ -2016,7 +2043,8 @@ function messageMenu(m: Message, telegram: boolean, scope: string, chat?: Chat) 
       row("tg-detail-reactors", "heart", "Reactions"),
     telegram && m.savedReactions && row("tg-detail-tags", "bookmark", "Message tags"),
   ].filter(Boolean);
-  return list(["menu:" + m.id], () => (
+  return keyedContent(
+    "menu:" + m.id,
     <div class="actions menu live-message-menu message-options">
       <div class="quick-reactions">
         {list(quickEmoji, (e) => (
@@ -2053,6 +2081,6 @@ function messageMenu(m: Message, telegram: boolean, scope: string, chat?: Chat) 
       )}
       {(telegram ? !m.service && (options?.self || options?.everyone) : m.mine) &&
         row("delete-confirm", "trash-2", "Delete", "menu-danger")}
-    </div>
-  ));
+    </div>,
+  );
 }

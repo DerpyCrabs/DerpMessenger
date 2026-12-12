@@ -1,3 +1,4 @@
+import type { Content } from "./ui/component";
 import { sequence, list } from "effectweb";
 import type { RichBlock, RichText, RichMessage } from "../telegram/src/domain/richMessage";
 import type { TelegramTextFormat } from "../telegram/src/telegram/types";
@@ -33,7 +34,7 @@ const tags: Record<string, string> = {
   diffDelete: "del",
   diffReplace: "mark",
 };
-function decorate(kind: string, child: any, url?: string, rawSlice?: string, userId?: string) {
+function decorate(kind: string, child: Content, url?: string, rawSlice?: string, userId?: string) {
   const href = kind === "link" || kind === "textUrl" ? safeRichLink(url) : undefined;
   if (href) {
     return (
@@ -157,7 +158,7 @@ function renderInlineRanges(
     const slice = text.slice(from, to);
     return active
       .filter((r) => r.offset <= from && r.offset + r.length >= to)
-      .reduce<any>(
+      .reduce<Content>(
         (value, r) =>
           decorate(r.kind, value, r.url, text.slice(r.offset, r.offset + r.length), r.userId),
         slice,
@@ -165,7 +166,7 @@ function renderInlineRanges(
   });
 }
 
-export function formatted(text: string, ranges: TelegramTextFormat[], trailing?: any) {
+export function formatted(text: string, ranges: TelegramTextFormat[], trailing?: Content) {
   const valid = ranges.filter(
     (r) =>
       Number.isSafeInteger(r.offset) &&
@@ -199,7 +200,7 @@ export function formatted(text: string, ranges: TelegramTextFormat[], trailing?:
     lastEnd = end;
   }
 
-  const nodes: any[] = [];
+  const nodes: Content[] = [];
   let cursor = 0;
   for (const b of topBlocks) {
     const bStart = b.offset;
@@ -249,7 +250,7 @@ export function formatted(text: string, ranges: TelegramTextFormat[], trailing?:
     </div>
   );
 }
-function richButton(v: import("../telegram/src/telegram/types").TelegramBotButton, child: any) {
+function richButton(v: import("../telegram/src/telegram/types").TelegramBotButton, child: Content) {
   const command = v as typeof v & { row?: number; column?: number };
   if (command.row == null || command.column == null) return decorate("link", child, v.url);
   return (
@@ -258,7 +259,7 @@ function richButton(v: import("../telegram/src/telegram/types").TelegramBotButto
     </button>
   );
 }
-function inline(node?: RichText): any {
+function inline(node?: RichText): Content {
   if (!node) return "";
   switch (node.kind) {
     case "text":
@@ -281,7 +282,7 @@ function inline(node?: RichText): any {
       return decorate(node.kind, inline(node.child), node.kind === "link" ? node.url : undefined);
   }
 }
-function block(b: RichBlock): any {
+function block(b: RichBlock): Content {
   switch (b.kind) {
     case "text":
       return <p>{inline(b.text)}</p>;
@@ -329,7 +330,7 @@ function block(b: RichBlock): any {
       );
     case "details":
       return (
-        <details open={(b.open ? "" : undefined) != null}>
+        <details open={b.open}>
           <summary>{inline(b.title)}</summary>
           {list(sequence(b.blocks), (v) => block(v))}
         </details>

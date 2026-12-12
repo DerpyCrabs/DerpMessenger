@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { mount, program, view } from "effectweb";
+import { keyedContent } from "../ui/component";
 import { describe, expect, it } from "vitest";
 
 import { Locator, TestHost } from "../tests/dom";
@@ -117,6 +119,73 @@ function makeServerPending(
 }
 
 describe("SendLifecycle targeted regressions", () => {
+  it.each(["Telegram", "Rocket.Chat"] as const)(
+    "updates one mounted %s history while the chat and queue keep their identities",
+    async (source) => {
+      const chat = makeChat(source, "room");
+      const rows: Message[] = [];
+      const pending = makeOptimistic(chat.id, "queued-one", "queued text", 1700000000000);
+      const confirmed = makeConfirmed({
+        id: "41",
+        chatId: chat.id,
+        text: pending.text,
+        mine: true,
+        timestamp: pending.timestamp,
+      });
+      const app = program({
+        initial: 0,
+        update: (revision, _event: "changed") => ({ model: revision + 1 }),
+      });
+      const root = document.createElement("div");
+      const history = () =>
+        renderTimeline({
+          scope: "chat",
+          rows,
+          chat,
+          allChats: [chat],
+          activeMenuId: "",
+          renderKeyFor: (id) => (id === confirmed.id ? pending.id : id),
+        });
+      const mounted = mount(
+        root,
+        view((_revision: number) => keyedContent(chat.id, <section>{history()}</section>)),
+        app,
+      );
+      try {
+        const timeline = root.querySelector("section");
+        rows.push(pending);
+        app.send("changed");
+        const article = root.querySelector("article");
+        expect(article?.dataset.message).toBe(pending.id);
+        expect(article?.querySelector('[aria-label="Queued"]')).toBeTruthy();
+        pending.delivery = "sending";
+        app.send("changed");
+        expect(article?.querySelector('[aria-label="Sending"]')).toBeTruthy();
+        rows[0] = confirmed;
+        app.send("changed");
+        expect(root.querySelector("section")).toBe(timeline);
+        expect(root.querySelector("article")).toBe(article);
+        expect(article?.dataset.message).toBe("41");
+        expect(article?.querySelector(".pending")).toBeNull();
+        confirmed.emojiCounts = { "👍": 1 };
+        confirmed.myEmoji = ["👍"];
+        app.send("changed");
+        expect(article?.textContent).toContain("👍");
+        confirmed.emojiCounts = {};
+        confirmed.pinned = true;
+        rows.unshift(
+          makeConfirmed({ id: "40", chatId: chat.id, timestamp: pending.timestamp - 5000 }),
+        );
+        app.send("changed");
+        expect(root.querySelector('[data-message="41"]')).toBe(article);
+        expect(article?.textContent).not.toContain("👍");
+        expect(article?.querySelector('[title="Pinned"]')).toBeTruthy();
+      } finally {
+        await Effect.runPromise(mounted.close());
+        await Effect.runPromise(app.close());
+      }
+    },
+  );
   it("never vanishes or duplicates during the missed-SSE -> empty GET /outbox -> delayed GET /messages sequence", () => {
     const chatId = "tg-1:u:6070615";
     const sends = new SendLifecycle();

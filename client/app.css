@@ -1746,9 +1746,6 @@
 .live-app :is(.timeline, .thread-body) .message.outgoing {
   @apply flex-row-reverse;
 }
-.live-app :is(.timeline, .thread-body) .message.outgoing > .avatar {
-  display: none; /* No redundant self-avatar on outgoing messages */
-}
 .live-app :is(.timeline, .thread-body) .message.incoming:not(.group-end) > .avatar {
   visibility: hidden; /* Show avatar cleanly at the bottom of the incoming group */
 }
@@ -1830,7 +1827,7 @@
   --r-br: var(--r-tail);
 }
 
-/* Sender header: show colored author only on incoming group-start; visually hide header on outgoing/grouped */
+/* Show the author at the beginning of each incoming group */
 .live-app :is(.timeline, .thread-body) .message > .body > header {
   min-height: 0;
   margin-bottom: 2px;
@@ -1838,22 +1835,6 @@
 .live-app :is(.timeline, .thread-body) .message > .body > header > strong {
   overflow-wrap: break-word;
   word-break: normal;
-}
-.live-app :is(.timeline, .thread-body) .message > .body > header > .header-time {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-.live-app :is(.timeline, .thread-body) .message.outgoing > .body > header,
-.live-app :is(.timeline, .thread-body) .message.grouped > .body > header {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  margin: 0;
 }
 .live-app :is(.timeline, .thread-body) .message.incoming.group-start.media-message > .body > header {
   padding: 4px 8px 5px;
@@ -3683,9 +3664,18 @@
   padding: 0;
   color: var(--pref-muted);
 }
-.live-app .message-more .icon {
+.live-app .message-more::before {
+  content: "";
   width: 15px;
   height: 15px;
+  background: currentColor;
+  mask: url("./ui/icons/ellipsis.svg") center/contain no-repeat;
+}
+.live-app .message-reply-btn::before {
+  mask-image: url("./ui/icons/reply.svg");
+}
+.live-app .message-thread-btn::before {
+  mask-image: url("./ui/icons/messages-square.svg");
 }
 @media (hover: hover) and (pointer: fine) {
   .live-app .message-more:hover {

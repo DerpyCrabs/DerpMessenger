@@ -1,3 +1,4 @@
+import { selectOnFocus } from "./inputFocus";
 import { list, component, byKey, view } from "effectweb";
 import { icon } from "../ui/controls";
 import type { ChatFoldersApi } from "./folder-contract";
@@ -8,6 +9,7 @@ import {
   panelCloseButtonClass,
   Avatar,
   avatarKey,
+  openPanelCommand,
   ClientProps,
   type ClientContext,
 } from "./context";
@@ -107,7 +109,6 @@ const togglePeer = (values: TelegramPeer[], peer: TelegramPeer) =>
   values.some((item) => item.id === peer.id)
     ? values.filter((item) => item.id !== peer.id)
     : [...values, peer];
-import { selectOnFocus } from "./inputFocus";
 const initial = (props: Props): State => ({
   folders: [],
   page: props.initialInvite ? "join" : "list",
@@ -190,8 +191,7 @@ export function createFolders(ctx: ClientContext) {
         });
         switch (message.type) {
           case "Close":
-            ctx.openPanel("");
-            return { model: current };
+            return { model: current, commands: [openPanelCommand(ctx, "")] };
           case "CopyLink":
             return execute(
               Effect.tryPromise({

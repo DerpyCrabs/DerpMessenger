@@ -1,3 +1,4 @@
+import { keyedContent } from "./ui/component";
 import { sequence, list } from "effectweb";
 import { TgsPlayer } from "./ui/TgsPlayer";
 import { api, chatPath } from "./api";
@@ -578,26 +579,29 @@ export class Expressions {
         encodeURIComponent(asset.id);
       const source = typeof IntersectionObserver === "undefined" ? "src" : "data-preview";
       return asset.mimeType?.startsWith("video/") ? (
-        list([path], () => (
+        keyedContent(
+          path,
           <video
             {...{ [source]: path }}
             preload={typeof IntersectionObserver === "undefined" ? "metadata" : "none"}
             muted={true}
             playsinline={true}
             loop={true}
-          />
-        ))
+          />,
+        )
       ) : asset.mimeType === "application/x-tgsticker" ? (
         <TgsPlayer data={{ source: path, label: name }} />
       ) : (
-        list([path], () => (
-          <img {...{ [source]: path }} loading="lazy" decoding="async" alt={name} />
-        ))
+        keyedContent(
+          path,
+          <img {...{ [source]: path }} loading="lazy" decoding="async" alt={name} />,
+        )
       );
     };
     const send = (asset: Asset) => {
       const name = asset.title || asset.emoji || this.tab;
-      return list([asset.id], () => (
+      return keyedContent(
+        asset.id,
         <button
           type="button"
           data-action="expression-send"
@@ -606,8 +610,8 @@ export class Expressions {
           title={name}
         >
           {preview(asset, name)}
-        </button>
-      ));
+        </button>,
+      );
     };
     const { row, columns, heading } = Expressions;
     const start = this.scrollTop - Expressions.mediaBuffer;
@@ -715,7 +719,8 @@ export class Expressions {
             </div>
           </div>
         )}
-        {list([JSON.stringify([this.tab, this.mode, this.pack, this.category, term])], () => (
+        {keyedContent(
+          JSON.stringify([this.tab, this.mode, this.pack, this.category, term]),
           <div
             data-list={term ? "search" : this.listKey}
             class={"expression-scroll" + (feed ? " sticker-feed" : "")}
@@ -734,7 +739,8 @@ export class Expressions {
                   const first = Math.max(0, Math.floor((start - s.top - heading) / row));
                   const last = Math.max(0, Math.ceil((end - s.top - heading) / row));
                   return [
-                    list([String(s.top)], () => (
+                    keyedContent(
+                      String(s.top),
                       <div
                         class="sticker-section"
                         style={{ top: s.top + "px", height: s.height + "px" }}
@@ -752,8 +758,8 @@ export class Expressions {
                             send,
                           )}
                         </div>
-                      </div>
-                    )),
+                      </div>,
+                    ),
                   ];
                 })}
               </div>
@@ -777,12 +783,13 @@ export class Expressions {
             {packs &&
               !this.pack &&
               grid("pack-list expression-assets", this.packs, 3, (p) =>
-                list([p.shortName], () => (
+                keyedContent(
+                  p.shortName,
                   <button type="button" data-action="expression-pack" data-value={p.shortName}>
                     {p.stickers[0] ? preview(p.stickers[0], p.title) : icon("sticker")}
                     <span>{p.title}</span>
-                  </button>
-                )),
+                  </button>,
+                ),
               )}
             {!emoji &&
               !feed &&
@@ -793,8 +800,8 @@ export class Expressions {
               <p role="status">{this.busy ? "Loading…" : "No " + title + " found"}</p>
             )}
             {this.offset != null && button("More", "expression-more")}
-          </div>
-        ))}
+          </div>,
+        )}
         {emoji && !term && (
           <div class="expression-categories">
             {list([...groups, ...(custom.length ? ["Custom emoji"] : [])], (name, i) => (

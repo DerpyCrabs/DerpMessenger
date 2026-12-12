@@ -51,7 +51,6 @@ export function rocketBlocks(
       },
     );
   }
-  const renderText = (el: KitBlock) => [].concat(words(el) as any);
   function picture(el: KitBlock) {
     const url = href(el.imageUrl);
     return url ? (
@@ -232,7 +231,7 @@ export function rocketBlocks(
         return (
           <small>
             {array(b.elements).flatMap((el: any) =>
-              el.type === "image" ? [picture(el)] : [...renderText(el), " "],
+              el.type === "image" ? [picture(el)] : [words(el), " "],
             )}
           </small>
         );
@@ -241,9 +240,9 @@ export function rocketBlocks(
         return (
           <div class="rocket-block-section">
             {b.title && <strong>{txt(b.title)}</strong>}
-            {b.text && <p>{renderText(b.text)}</p>}
+            {b.text && <p>{words(b.text)}</p>}
             {list(sequence(array(b.fields)), (f: any) => (
-              <p>{renderText(f)}</p>
+              <p>{words(f)}</p>
             ))}
             {controls(b).map((el) => control(el, b))}
           </div>
@@ -251,8 +250,8 @@ export function rocketBlocks(
       case "preview":
         return (
           <blockquote>
-            <strong>{array(b.title).flatMap(renderText)}</strong>
-            <p>{array(b.description).flatMap(renderText)}</p>
+            <strong>{array(b.title).map(words)}</strong>
+            <p>{array(b.description).map(words)}</p>
             {href(b.externalUrl) && link("Open preview", b.externalUrl)}
             {b.footer && rocketBlocks([b.footer], "")}
           </blockquote>
@@ -261,7 +260,7 @@ export function rocketBlocks(
         return (
           <div>
             {list(sequence(array(b.rows)), (r: any) => (
-              <p>{array(r.elements).flatMap(renderText)}</p>
+              <p>{array(r.elements).map(words)}</p>
             ))}
           </div>
         );

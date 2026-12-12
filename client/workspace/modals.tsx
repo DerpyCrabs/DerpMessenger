@@ -40,7 +40,7 @@ export const RoomContextMenu = view<{
         role="menuitem"
         data-action={unread ? "read" : "unread"}
         data-value={chatId}
-        data-eui-action="1"
+        data-local-action="1"
         onClick={() => {
           if (unread) actions.MarkRead({ chatId });
           else actions.MarkUnread({ chatId });
@@ -54,7 +54,7 @@ export const RoomContextMenu = view<{
           role="menuitem"
           data-action="chat-setting"
           data-value="pinned"
-          data-eui-action="1"
+          data-local-action="1"
           onClick={() => {
             actions.TogglePinned({ chatId });
           }}
@@ -67,7 +67,7 @@ export const RoomContextMenu = view<{
         role="menuitem"
         data-action="chat-setting"
         data-value="muted"
-        data-eui-action="1"
+        data-local-action="1"
         onClick={() => {
           actions.ToggleMuted({ chatId });
         }}
@@ -80,7 +80,7 @@ export const RoomContextMenu = view<{
           role="menuitem"
           data-action="copy-chat-link"
           data-value={chatId}
-          data-eui-action="1"
+          data-local-action="1"
           onClick={() => {
             actions.CopyLink({ chatId });
           }}
@@ -101,7 +101,7 @@ export const RoomContextMenu = view<{
         role="menuitem"
         data-action="chat-setting"
         data-value="archived"
-        data-eui-action="1"
+        data-local-action="1"
         onClick={() => {
           actions.ToggleArchived({ chatId });
         }}
@@ -204,7 +204,7 @@ export const ReactionPickerDialog = component<
     >
       <form
         data-form="choose-reaction"
-        data-eui-form="1"
+        data-local-form="1"
         onSubmit={(event) => {
           event.preventDefault();
           dispatch(ReactionMsg.create.Submit());
@@ -216,7 +216,7 @@ export const ReactionPickerDialog = component<
             type="button"
             class="tool"
             data-action="close-reactions"
-            data-eui-action="1"
+            data-local-action="1"
             aria-label="Close"
             title="Close"
             onClick={() => {
@@ -234,7 +234,7 @@ export const ReactionPickerDialog = component<
                 type="button"
                 data-action="reaction"
                 data-value={JSON.stringify([input.messageId, emoji])}
-                data-eui-action="1"
+                data-local-action="1"
                 title={emoji}
                 onClick={() => {
                   dispatch(ReactionMsg.create.Choose({ emoji }));
@@ -459,7 +459,7 @@ export const ForwardDialog = component<
       >
         <form
           data-form="forward"
-          data-eui-form="1"
+          data-local-form="1"
           onSubmit={(event) => {
             event.preventDefault();
             dispatch(ForwardMsg.create.Submit());
@@ -471,7 +471,7 @@ export const ForwardDialog = component<
               type="button"
               class="tool"
               data-action="action-dismiss"
-              data-eui-action="1"
+              data-local-action="1"
               aria-label="Close"
               onClick={() => {
                 dispatch(ForwardMsg.create.Cancel());
@@ -599,7 +599,7 @@ export const ForwardDialog = component<
             <button
               type="button"
               data-action="action-dismiss"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 dispatch(ForwardMsg.create.Cancel());
               }}
@@ -737,7 +737,7 @@ export const CreateRoomDialog = component<
       >
         <form
           data-form="create-room"
-          data-eui-form="1"
+          data-local-form="1"
           onSubmit={(event) => {
             event.preventDefault();
             dispatch(CreateRoomMsg.create.Submit());
@@ -749,7 +749,7 @@ export const CreateRoomDialog = component<
               type="button"
               class="tool"
               data-action="action-dismiss"
-              data-eui-action="1"
+              data-local-action="1"
               aria-label="Close"
               onClick={() => {
                 dispatch(CreateRoomMsg.create.Cancel());
@@ -824,7 +824,7 @@ export const CreateRoomDialog = component<
             <button
               type="button"
               data-action="action-dismiss"
-              data-eui-action="1"
+              data-local-action="1"
               onClick={() => {
                 dispatch(CreateRoomMsg.create.Cancel());
               }}
