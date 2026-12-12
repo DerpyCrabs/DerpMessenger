@@ -1010,3 +1010,94 @@ test("connectRocket rooms() suppresses phantom unread/alert badges when the only
   assert.equal(moreUnread?.unreadMark, true);
   assert.equal(moreUnread?.userMentions, 1);
 });
+
+test("DDP typing attaches immediately on auth, emits user-activity + legacy typing, survives auxiliary nosub, and resolves canonical username", async (t) => {
+  const sent: Array<Record<string, unknown>> = [];
+  const authed = Promise.withResolvers<void>();
+  class FakeSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    static CLOSED = 3;
+    readyState = FakeSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor() {
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw: string) {
+      const frame = JSON.parse(raw);
+      sent.push(frame);
+      if (frame.msg === "connect") {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "connected" }) }));
+      } else if (frame.msg === "method" && frame.method === "login") {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ msg: "result", id: "auth", result: { id: "u1" } }) });
+          authed.resolve();
+        });
+      } else if (frame.msg === "sub") {
+        // Leave "pending-room" unacknowledged so ready never fires; reject user-activity sub on "r1".
+        if (frame.name === "stream-notify-room" && frame.params?.[0] === "r1/user-activity") {
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "nosub", id: frame.id }) }));
+        } else if (frame.name === "stream-room-messages" && frame.params?.[0] === "dropped") {
+          queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ msg: "nosub", id: frame.id }) }));
+        }
+      }
+    }
+    close() {
+      this.readyState = FakeSocket.CLOSED;
+    }
+  }
+  t.mock.property(globalThis, "WebSocket", FakeSocket as unknown as typeof WebSocket);
+
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/v1/me") {
+      res.end(JSON.stringify({ success: true, _id: "u1", username: "real.user" }));
+      return;
+    }
+    res.end(JSON.stringify({ success: true }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address() as { port: number };
+  const provider = await connectRocket({
+    id: "rc-typing",
+    name: "user@example.com",
+    url: `http://127.0.0.1:${addr.port}`,
+    session: { userId: "u1", authToken: "tok" },
+  });
+
+  const controller = new AbortController();
+  const running = provider.updates(["r1", "dropped", "pending-room"], () => {}, { signal: controller.signal });
+  await authed.promise;
+  // Wait a tick for nosub frames to process while "pending-room" remains pending.
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Main room typing should work even before all subscriptions become ready,
+  // survive auxiliary user-activity nosub, resolve canonical username from /me,
+  // and emit both user-activity and legacy typing.
+  await provider.typing("r1", true);
+  // Thread typing emits user-activity with tmid (not legacy typing).
+  await provider.typing("r1", true, "thread-1");
+  // Room dropped via stream-room-messages nosub is skipped.
+  await provider.typing("dropped", true);
+  // Newly opened room not in initial subscription list is still allowed.
+  await provider.typing("brand-new-dm", true);
+
+  controller.abort();
+  await running;
+
+  const typingFrames = sent.filter((f) => f.msg === "method" && f.method === "stream-notify-room");
+  assert.deepEqual(
+    typingFrames.map((f) => f.params),
+    [
+      ["r1/user-activity", "real.user", ["user-typing"], {}],
+      ["r1/typing", "real.user", true],
+      ["r1/user-activity", "real.user", ["user-typing"], { tmid: "thread-1" }],
+      ["brand-new-dm/user-activity", "real.user", ["user-typing"], {}],
+      ["brand-new-dm/typing", "real.user", true],
+    ],
+  );
+});

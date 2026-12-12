@@ -336,7 +336,38 @@ export async function connectRocket(account, { logger, store } = {}) {
       return changed ? { ...msg, raw: { ...msg.raw, blocks } } : msg;
     });
   };
+  let selfUsername = account.name;
+  let selfUsernameResolved = false;
+  let selfUsernamePromise = null;
+  const resolveSelfUsername = () => {
+    if (selfUsernameResolved) return Promise.resolve(selfUsername);
+    if (!selfUsernamePromise) {
+      selfUsernamePromise = Promise.resolve()
+        .then(() => client.me?.())
+        .then((profile) => {
+          if (typeof profile?.username === "string" && profile.username.trim()) {
+            selfUsername = profile.username.trim();
+            selfUsernameResolved = true;
+          }
+          return selfUsername;
+        })
+        .catch(() => selfUsername)
+        .finally(() => {
+          selfUsernamePromise = null;
+        });
+    }
+    return selfUsernamePromise;
+  };
   const rememberMessage = (doc) => {
+    if (
+      !selfUsernameResolved &&
+      doc?.u?._id === account.session.userId &&
+      typeof doc.u?.username === "string" &&
+      doc.u.username.trim()
+    ) {
+      selfUsername = doc.u.username.trim();
+      selfUsernameResolved = true;
+    }
     if (!doc?._id || !doc?.rid) return;
     messageRooms.delete(doc._id);
     messageRooms.set(doc._id, doc.rid);
@@ -919,7 +950,13 @@ export async function connectRocket(account, { logger, store } = {}) {
       }));
       return { messages: filterRocket(hits, opts), cursor: null };
     },
-    typing:(id,active,threadId)=>{activity.dispatchEvent(new CustomEvent("typing",{detail:{id,name:account.name,active,threadId}}));},
+    async typing(id, active, threadId) {
+      const name =
+        !selfUsernameResolved && typeof selfUsername === "string" && selfUsername.includes("@")
+          ? await resolveSelfUsername()
+          : (void resolveSelfUsername(), selfUsername);
+      activity.dispatchEvent(new CustomEvent("typing", { detail: { id, name, active, threadId } }));
+    },
     updates: account.session.oauth
       ? async (_ids,notify,{signal})=>{
           try {
@@ -930,6 +967,12 @@ export async function connectRocket(account, { logger, store } = {}) {
           client.updates(
             ids,
             (event) => {
+              if (
+                event.type === "activity" &&
+                (event.name === selfUsername || event.name === account.name)
+              ) {
+                return;
+              }
               if (event.type === "message" && event.message) {
                 const liveMsg = message(event.message);
                 const hasVideoConf =

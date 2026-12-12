@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { RocketError, type RocketMessage, type RocketSession } from "./index.ts";
+import { RocketError, type RocketLogger, type RocketMessage, type RocketSession } from "./index.ts";
 
 export type RocketEvent =
   | { type: "ready" | "resync" }
@@ -70,13 +70,14 @@ export async function streamUpdates(
   notify: (event: RocketEvent) => void,
   signal: AbortSignal,
   activity?: EventTarget,
-  options?: { heartbeatMs?: number; pongTimeoutMs?: number },
+  options?: { heartbeatMs?: number; pongTimeoutMs?: number; logger?: RocketLogger },
 ) {
   const rooms = new Set(roomIds);
   const endpoint = new URL(base + "/websocket");
   endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
   const heartbeatMs = options?.heartbeatMs ?? 25_000;
   const pongTimeoutMs = options?.pongTimeoutMs ?? 10_000;
+  const logger = options?.logger;
   let backoff = 500;
   let everReady = false;
 
@@ -84,7 +85,10 @@ export async function streamUpdates(
     await new Promise<void>((resolve, reject) => {
       const socket = new WebSocket(endpoint);
       const pending = new Map<string, { name: string; roomId?: string }>();
+      const droppedRooms = new Set<string>();
+      const pendingTyping = new Map<string, { roomId: string; event: string }>();
       let settled = false;
+      let authed = false;
       let ready = false;
       let pongTimer: ReturnType<typeof setTimeout> | undefined;
       const end = (error?: Error) => {
@@ -122,10 +126,42 @@ export async function streamUpdates(
           pongTimer = setTimeout(abort, pongTimeoutMs);
         }, heartbeatMs);
       };
+      const trackTyping = (reqId: string, roomId: string, eventName: string) => {
+        pendingTyping.set(reqId, { roomId, event: eventName });
+        if (pendingTyping.size > 100) {
+          const oldest = pendingTyping.keys().next().value;
+          if (oldest !== undefined) pendingTyping.delete(oldest);
+        }
+      };
       const typing=(event:Event)=>{
         const {id,name,active,threadId}=(event as CustomEvent).detail;
-        if(!rooms.has(id) || socket.readyState !== WebSocket.OPEN)return;
-        send({msg:"method",id:randomUUID(),method:"stream-notify-room",params:[id+"/user-activity",name,active?["user-typing"]:[],threadId?{tmid:threadId}:{}]});
+        if(!authed || droppedRooms.has(id) || socket.readyState !== WebSocket.OPEN) {
+          logger?.debug?.("ddp.typing_skipped", {
+            roomId: id,
+            authed,
+            dropped: droppedRooms.has(id),
+            readyState: socket.readyState,
+          });
+          return;
+        }
+        const activityId = randomUUID();
+        trackTyping(activityId, id, "user-activity");
+        send({
+          msg: "method",
+          id: activityId,
+          method: "stream-notify-room",
+          params: [id + "/user-activity", name, active ? ["user-typing"] : [], threadId ? { tmid: threadId } : {}],
+        });
+        if (!threadId) {
+          const legacyId = randomUUID();
+          trackTyping(legacyId, id, "typing");
+          send({
+            msg: "method",
+            id: legacyId,
+            method: "stream-notify-room",
+            params: [id + "/typing", name, Boolean(active)],
+          });
+        }
       };
       const subscribe = (name: string, key: string, roomId?: string) => {
         const id = randomUUID();
@@ -135,8 +171,8 @@ export async function streamUpdates(
       const finishHandshakeIfReady = () => {
         if (pending.size) return;
         ready = true;
-        activity?.addEventListener("typing", typing);
         backoff = 500;
+        logger?.debug?.("ddp.ready", { roomCount: rooms.size, droppedCount: droppedRooms.size });
         notify({ type: everReady ? "resync" : "ready" });
         everReady = true;
         armHeartbeat();
@@ -183,6 +219,8 @@ export async function streamUpdates(
               );
               return;
             }
+            authed = true;
+            activity?.addEventListener("typing", typing);
             subscribe("stream-notify-user", session.userId + "/rooms-changed");
             subscribe("stream-notify-user", session.userId + "/subscriptions-changed");
             for (const id of rooms) {
@@ -190,11 +228,24 @@ export async function streamUpdates(
               subscribe("stream-notify-room", id + "/deleteMessage", id);
               subscribe("stream-notify-room", id + "/user-activity", id);
             }
+          } else if (frame.msg === "result" && typeof frame.id === "string" && pendingTyping.has(frame.id)) {
+            const meta = pendingTyping.get(frame.id)!;
+            pendingTyping.delete(frame.id);
+            if (frame.error) {
+              logger?.warn?.("ddp.typing_error", {
+                roomId: meta.roomId,
+                event: meta.event,
+                error: frame.error,
+              });
+            }
           } else if (frame.msg === "nosub") {
             const sub = typeof frame.id === "string" ? pending.get(frame.id) : undefined;
             if (sub?.roomId) {
               pending.delete(frame.id);
-              rooms.delete(sub.roomId);
+              if (sub.name === "stream-room-messages") {
+                rooms.delete(sub.roomId);
+                droppedRooms.add(sub.roomId);
+              }
               finishHandshakeIfReady();
             } else {
               end(

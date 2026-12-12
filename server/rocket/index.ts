@@ -476,6 +476,9 @@ export class RocketClient {
       state,
     });
   }
+  me() {
+    return this.get<{ _id?: string; username?: string; name?: string }>("me");
+  }
   async userInfo(username: string) {
     return (await this.get<{ user: RocketUserInfo }>("users.info", { username })).user;
   }
@@ -783,8 +786,16 @@ export class RocketClient {
   updates(
     roomIds: readonly string[],
     onEvent: (event: RocketEvent) => void,
-    options: { signal: AbortSignal; activity?:EventTarget },
+    options: { signal: AbortSignal; activity?: EventTarget },
   ) {
-    return streamUpdates(this.baseUrl, this.session, roomIds, onEvent, options.signal, options.activity);
+    return streamUpdates(
+      this.baseUrl,
+      this.session,
+      roomIds,
+      onEvent,
+      options.signal,
+      options.activity,
+      { logger: this.logger },
+    );
   }
 }
