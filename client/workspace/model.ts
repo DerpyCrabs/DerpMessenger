@@ -1,4 +1,4 @@
-import { UiSchema } from "@effect/ui";
+import { messages } from "effectweb/advanced";
 import { Schema } from "effect";
 
 export const PanelSchema = Schema.Literals([
@@ -133,7 +133,7 @@ export const StreamChangePayload = Schema.Struct({
 });
 export type StreamChange = typeof StreamChangePayload.Type;
 
-export const WorkspaceMessage = UiSchema.TaggedEnum({
+export const WorkspaceMessage = messages({
   Sync: {},
   StreamReady: {},
   ClientUpdateAvailable: { buildId: Schema.String },
@@ -152,7 +152,10 @@ export const WorkspaceMessage = UiSchema.TaggedEnum({
   SetSearchScope: { global: Schema.Boolean },
   SetFiltersOpen: { open: Schema.Boolean },
   SetSearchTerm: { term: Schema.String },
-  SetSearchFilter: { key: Schema.Literals(["accountId", "kind", "minDate", "maxDate", "fromPeerId"]), value: Schema.String },
+  SetSearchFilter: {
+    key: Schema.Literals(["accountId", "kind", "minDate", "maxDate", "fromPeerId"]),
+    value: Schema.String,
+  },
   SetBusy: { busy: Schema.Boolean },
   SetError: { error: Schema.String },
   SetInitialized: { initialized: Schema.Boolean },
@@ -205,15 +208,40 @@ export function reduceWorkspaceModel(
       error: "",
       version: model.version + 1,
     }),
-    SetAccountFilter: ({ account }) => ({ ...model, account, folder: "", archive: false, version: model.version + 1 }),
-    SetFolderFilter: ({ folder }) => ({ ...model, folder, archive: false, version: model.version + 1 }),
-    SetArchive: ({ archive }) => ({ ...model, archive, folder: archive ? "" : model.folder, version: model.version + 1 }),
+    SetAccountFilter: ({ account }) => ({
+      ...model,
+      account,
+      folder: "",
+      archive: false,
+      version: model.version + 1,
+    }),
+    SetFolderFilter: ({ folder }) => ({
+      ...model,
+      folder,
+      archive: false,
+      version: model.version + 1,
+    }),
+    SetArchive: ({ archive }) => ({
+      ...model,
+      archive,
+      folder: archive ? "" : model.folder,
+      version: model.version + 1,
+    }),
     SetQuery: ({ query }) => ({ ...model, query, version: model.version + 1 }),
     SetPanel: ({ panel }) => ({ ...model, panel, version: model.version + 1 }),
     SetLogin: ({ login }) => ({ ...model, login, version: model.version + 1 }),
     SetListOpen: ({ open }) => ({ ...model, list: open, version: model.version + 1 }),
-    SetSearchOpen: ({ open }) => ({ ...model, searchOpen: open, list: open ? false : model.list, version: model.version + 1 }),
-    SetSearchScope: ({ global }) => ({ ...model, searchGlobal: global, version: model.version + 1 }),
+    SetSearchOpen: ({ open }) => ({
+      ...model,
+      searchOpen: open,
+      list: open ? false : model.list,
+      version: model.version + 1,
+    }),
+    SetSearchScope: ({ global }) => ({
+      ...model,
+      searchGlobal: global,
+      version: model.version + 1,
+    }),
     SetFiltersOpen: ({ open }) => ({ ...model, filtersOpen: open, version: model.version + 1 }),
     SetSearchTerm: ({ term }) => ({ ...model, searchTerm: term, version: model.version + 1 }),
     SetSearchFilter: ({ key, value }) => ({
@@ -228,16 +256,55 @@ export function reduceWorkspaceModel(
     SetEditing: ({ editing }) => ({ ...model, editing, version: model.version + 1 }),
     SetReplying: ({ replying }) => ({ ...model, replying, version: model.version + 1 }),
     SetImage: ({ image }) => ({ ...model, image, version: model.version + 1 }),
-    SetConfirmDelete: ({ messageId }) => ({ ...model, confirmDelete: messageId, confirmDisconnect: "", confirming: false, version: model.version + 1 }),
-    SetConfirmDisconnect: ({ accountId }) => ({ ...model, confirmDisconnect: accountId, confirmDelete: "", confirming: false, version: model.version + 1 }),
+    SetConfirmDelete: ({ messageId }) => ({
+      ...model,
+      confirmDelete: messageId,
+      confirmDisconnect: "",
+      confirming: false,
+      version: model.version + 1,
+    }),
+    SetConfirmDisconnect: ({ accountId }) => ({
+      ...model,
+      confirmDisconnect: accountId,
+      confirmDelete: "",
+      confirming: false,
+      version: model.version + 1,
+    }),
     SetConfirming: ({ confirming }) => ({ ...model, confirming, version: model.version + 1 }),
-    SetForwarding: ({ messageId }) => ({ ...model, forwarding: messageId, version: model.version + 1 }),
-    SetCreatingRoom: ({ accountId }) => ({ ...model, creatingRoom: accountId, roomName: accountId ? model.roomName : "", version: model.version + 1 }),
+    SetForwarding: ({ messageId }) => ({
+      ...model,
+      forwarding: messageId,
+      version: model.version + 1,
+    }),
+    SetCreatingRoom: ({ accountId }) => ({
+      ...model,
+      creatingRoom: accountId,
+      roomName: accountId ? model.roomName : "",
+      version: model.version + 1,
+    }),
     SetRoomName: ({ name }) => ({ ...model, roomName: name, version: model.version + 1 }),
     SetEmoji: ({ open }) => ({ ...model, emoji: open, version: model.version + 1 }),
-    SetMenu: ({ messageId }) => ({ ...model, menu: messageId, roomMenu: "", version: model.version + 1 }),
-    SetRoomMenu: ({ chatId }) => ({ ...model, roomMenu: chatId, menu: "", version: model.version + 1 }),
-    SetMoreReactions: ({ messageId }) => ({ ...model, moreReactions: messageId, version: model.version + 1 }),
-    SetActivePin: ({ messageId }) => ({ ...model, activePin: messageId, version: model.version + 1 }),
+    SetMenu: ({ messageId }) => ({
+      ...model,
+      menu: messageId,
+      roomMenu: "",
+      version: model.version + 1,
+    }),
+    SetRoomMenu: ({ chatId }) => ({
+      ...model,
+      roomMenu: chatId,
+      menu: "",
+      version: model.version + 1,
+    }),
+    SetMoreReactions: ({ messageId }) => ({
+      ...model,
+      moreReactions: messageId,
+      version: model.version + 1,
+    }),
+    SetActivePin: ({ messageId }) => ({
+      ...model,
+      activePin: messageId,
+      version: model.version + 1,
+    }),
   });
 }

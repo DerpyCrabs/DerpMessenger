@@ -15,7 +15,7 @@ export function dismissDrawer(root: HTMLElement, finish: () => void) {
   const attempt = {};
   pending.set(drawer, attempt);
   if (drawer.classList.toggle("drawer-closing")) {
-    getComputedStyle(drawer).transform;
+    void getComputedStyle(drawer).transform;
     Promise.allSettled(drawer.getAnimations().map((animation) => animation.finished)).then(() => {
       if (
         pending.get(drawer) === attempt &&

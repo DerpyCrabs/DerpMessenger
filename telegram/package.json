@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "prepare": "effect-tsgo patch --no-typescript --oxlint --tsrs",
-    "check": "tsrs --noEmit && vp check",
+    "check": "tsrs --noEmit && effect-tsgo --tsrs-lint vp check",
     "fmt": "vp fmt",
     "fetch:telegram-tl": "node scripts/fetch-telegram-tl.mjs",
     "check:telegram-tl-sources": "node scripts/fetch-telegram-tl.mjs --check",
@@ -38,7 +38,7 @@
     "fake-indexeddb": "^6.2.9",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
-    "tsrs": "7.1.0-rc.1",
+    "tsrs": "7.1.0-rc.3",
     "typescript": "7.0.2",
     "vite-plus": "1.10.0"
   },

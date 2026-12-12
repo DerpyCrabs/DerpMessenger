@@ -19,30 +19,32 @@
     "test:ui:mixed": "vp build && DERP_TEST_MIXED_UI=1 python3 client/tests/production/telegram.py",
     "test:ui:telegram": "vp build && python3 client/tests/production/telegram.py",
     "prepare": "effect-tsgo patch --no-typescript --oxlint --tsrs",
-    "lint": "oxlint client server vite.config.ts"
+    "lint": "effect-tsgo --tsrs-lint oxlint client server demos src.ts vite.config.ts"
   },
   "dependencies": {
     "@effect/platform-browser": "4.2.1",
     "@effect/platform-node": "4.2.1",
-    "@effect/ui": "file:vendor/effect-ui-0.0.0.tgz",
     "@telegram/widget-sandbox": "file:telegram/vendor/telegram-widget-sandbox-0.6.0.tgz",
     "@telegram/widget-sandbox-quickjs": "file:telegram/vendor/telegram-widget-sandbox-quickjs-0.32.0-fork.tgz",
     "effect": "4.2.1",
+    "effectweb": "file:../EffectWeb/packages/runtime",
     "fflate": "^0.8.4",
     "lottie-web": "^5.13.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@effect/tsgo": "0.77.1",
+    "@effectweb/compiler": "file:../EffectWeb/packages/compiler",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "^26.6.12",
     "@types/qrcode": "^1.5.6",
     "fake-indexeddb": "6.2.9",
+    "happy-dom": "21.0.4",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
     "tailwindcss": "4.3.5",
-    "tsrs": "7.1.0-rc.1",
+    "tsrs": "7.1.0-rc.3",
     "vite-plus": "1.10.0"
   },
   "overrides": {

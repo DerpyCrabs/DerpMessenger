@@ -1,4 +1,3 @@
-import { Subscription } from "@effect/ui";
 import { Context, Effect, Layer, Queue, Stream } from "effect";
 import { WorkspaceMessage, type StreamChange, type WorkspaceMessageType } from "./model";
 
@@ -66,17 +65,20 @@ export class WorkspaceEventSource extends Context.Service<
                 if (!knownBuildId) knownBuildId = buildId;
                 else if (knownBuildId !== buildId) {
                   knownBuildId = buildId;
-                  Queue.offerUnsafe(queue, WorkspaceMessage.ClientUpdateAvailable({ buildId }));
+                  Queue.offerUnsafe(
+                    queue,
+                    WorkspaceMessage.create.ClientUpdateAvailable({ buildId }),
+                  );
                 }
               }
             } catch {
               /* Ignore non-JSON ready payloads. */
             }
-            Queue.offerUnsafe(queue, WorkspaceMessage.StreamReady());
+            Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamReady());
           };
 
           const onError = () => {
-            Queue.offerUnsafe(queue, WorkspaceMessage.StreamDisconnected());
+            Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamDisconnected());
             closeSource();
             scheduleReconnect(false);
           };
@@ -85,9 +87,9 @@ export class WorkspaceEventSource extends Context.Service<
             lastActivityAt = Date.now();
             try {
               const change = JSON.parse(String(event.data)) as StreamChange;
-              Queue.offerUnsafe(queue, WorkspaceMessage.StreamChange({ change }));
+              Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamChange({ change }));
             } catch {
-              Queue.offerUnsafe(queue, WorkspaceMessage.StreamMalformed());
+              Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamMalformed());
             }
           };
 
@@ -103,7 +105,7 @@ export class WorkspaceEventSource extends Context.Service<
               source.addEventListener("ping", onPing);
               source.addEventListener("error", onError);
             } catch {
-              Queue.offerUnsafe(queue, WorkspaceMessage.StreamDisconnected());
+              Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamDisconnected());
               scheduleReconnect(false);
             }
           };
@@ -113,7 +115,11 @@ export class WorkspaceEventSource extends Context.Service<
             if (source.readyState === EventSource.CONNECTING && now - connectStartedAt > 12_000) {
               return true;
             }
-            if (source.readyState === EventSource.OPEN && lastActivityAt > 0 && now - lastActivityAt > 50_000) {
+            if (
+              source.readyState === EventSource.OPEN &&
+              lastActivityAt > 0 &&
+              now - lastActivityAt > 50_000
+            ) {
               return true;
             }
             return false;
@@ -154,7 +160,7 @@ export class WorkspaceEventSource extends Context.Service<
           watchdogTimer = setInterval(() => {
             if (closed) return;
             if (isStale(Date.now())) {
-              Queue.offerUnsafe(queue, WorkspaceMessage.StreamDisconnected());
+              Queue.offerUnsafe(queue, WorkspaceMessage.create.StreamDisconnected());
               closeSource();
               scheduleReconnect(true);
             }
@@ -184,12 +190,12 @@ export class WorkspaceEventSource extends Context.Service<
     Layer.succeed(WorkspaceEventSource, { events });
 }
 
-export const workspaceEventsSubscription = Subscription.make(
-  "workspace-events",
-  Stream.unwrap(
+export const workspaceEventsSubscription = {
+  key: "workspace-events",
+  stream: Stream.unwrap(
     Effect.gen(function* () {
       const service = yield* WorkspaceEventSource;
       return service.events;
     }),
   ),
-);
+};

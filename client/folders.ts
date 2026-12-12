@@ -228,8 +228,8 @@ export function createFolders(
         pruneEmptyNotif();
       }
     },
-    view: (h: any) =>
-      folderDialog(h, {
+    view: () =>
+      folderDialog({
         page,
         draft,
         selection,

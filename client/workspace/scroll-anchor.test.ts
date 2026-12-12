@@ -403,7 +403,7 @@ describe("timeline scroll stability and anchoring", () => {
     let pending = captureScrollAnchor(tl.container, "chat-1");
     const m56Before = tl.visualTopOf("m56");
 
-    // User keeps wheel-scrolling UP (-140px) BEFORE @effect/ui patches the DOM!
+    // User keeps wheel-scrolling UP (-140px) BEFORE EffectWeb patches the DOM!
     tl.container.scrollTop = 120;
     const userDelta = 120 - 260; // -140
     pending = adjustScrollAnchorForUserScroll(pending, tl.container.scrollTop);

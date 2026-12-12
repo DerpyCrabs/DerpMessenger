@@ -1,4 +1,4 @@
-"""Verify the shipped Effect UI against the upstream Telegram fixture transport."""
+"""Verify the shipped EffectWeb against the upstream Telegram fixture transport."""
 
 import contextlib
 import json

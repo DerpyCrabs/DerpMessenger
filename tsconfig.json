@@ -1,6 +1,8 @@
 {
   "compilerOptions": {
     "target": "ES2023",
+    "jsx": "preserve",
+    "jsxImportSource": "effectweb",
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
@@ -19,5 +21,11 @@
       "@derpycrabs/ui/*": ["../DerpUI/src/*"]
     }
   },
-  "include": ["src.ts", "client/**/*.ts", "vite.config.ts"]
+  "include": [
+    "demos/bubbles/main.tsx",
+    "src.ts",
+    "client/**/*.ts",
+    "client/**/*.tsx",
+    "vite.config.ts"
+  ]
 }

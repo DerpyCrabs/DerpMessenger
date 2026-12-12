@@ -1,5 +1,6 @@
 {
   "extends": [
+    "./node_modules/@effectweb/compiler/dist/oxlint-preset.json",
     "./node_modules/@effect/tsgo/oxlint-presets/correctness.json",
     "./node_modules/@effect/tsgo/oxlint-presets/antipattern.json"
   ],
