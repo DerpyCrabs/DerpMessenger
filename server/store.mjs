@@ -485,6 +485,11 @@ export function createStore(directory) {
       }
       return { alreadyDelivered: false };
     },
+    uploadReceipt(chat, uploadId) {
+      const row = db.prepare("SELECT message FROM send_requests WHERE chat=? AND request=? AND status='delivered'")
+        .get(chat, "upload:" + uploadId);
+      return row?.message ? JSON.parse(row.message) : null;
+    },
     completeSend(chat, request, message) {
       const account = splitChatId(chat)[0];
       transaction(() => {

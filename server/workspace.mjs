@@ -6,6 +6,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { Schema } from "effect";
 import { accountKey, ApiError, isAuthError, publicChatId, splitChatId, decodeChatPatch } from "./store.mjs";
+import { createUploadDelivery } from "./upload-delivery.mjs";
 import { createOutbox } from "./outbox.mjs";
 import { connectRocket } from "./rocket-provider.mjs";
 import { formatMessagePreview } from "../shared/message-preview.mjs";
@@ -1060,8 +1061,10 @@ export function createWorkspace(
   const outbox = createOutbox(store, (chat, body) => workspace.chat(chat, "send", body), publish, {
     logger: rootLog,
   });
+  const uploads = createUploadDelivery(store);
   const workspace = {
     outbox,
+    cancelUpload: uploads.cancel,
     queue(chat, input) {
       const body = queueBody(input);
       const result = outbox.enqueue(chat, body);
@@ -1540,18 +1543,29 @@ export function createWorkspace(
         publish("upload-progress", id, { uploadId, progress: 0, stage: "uploading" });
         return onProgress;
       };
-      if (action === "upload" || action === "uploadAlbum") {
-        const progressIdx = action === "upload" ? 6 : 5;
-        const uploadId = typeof callArgs[progressIdx] === "string" ? callArgs[progressIdx] : undefined;
-        if (uploadId) {
-          callArgs[progressIdx] = makeUploadProgress(uploadId);
-        }
-      } else if (action === "edit" && callArgs[2] && typeof callArgs[2] === "object" && typeof callArgs[2].uploadId === "string") {
+      const uploadIndex = action === "upload" ? 6 : action === "uploadAlbum" ? 5 : -1;
+      const uploadId = uploadIndex >= 0 ? callArgs[uploadIndex] : undefined;
+      if (action === "edit" && callArgs[2] && typeof callArgs[2] === "object" && typeof callArgs[2].uploadId === "string") {
         const { uploadId, ...rest } = callArgs[2];
         callArgs[2] = { ...rest, onProgress: makeUploadProgress(uploadId) };
       }
       try {
-        if (kvCacheSpec) {
+        if (typeof uploadId === "string" && uploadId) {
+          const result = await uploads.run(id, action, args, uploadId, (delivery) => {
+            const progress = makeUploadProgress(uploadId);
+            callArgs[uploadIndex] = (fraction, stage) => {
+              if (stage === "sending") delivery.sending();
+              progress(fraction, stage);
+            };
+            return client[action](peer, ...callArgs, delivery);
+          });
+          value = result.value;
+          if (result.replay) {
+            return value?.messages
+              ? { ...value, messages: value.messages.map((m) => ({ ...m, chatId: id })) }
+              : { ...value, chatId: id };
+          }
+        } else if (kvCacheSpec) {
           value = await dedupedCachedRead(
             account,
             kvCacheSpec.scope,
@@ -1782,7 +1796,10 @@ export function createWorkspace(
                   deletedMessageIds: [String(args[0])],
                   ...(localDeletedTombstones.length ? { deletedMessages: localDeletedTombstones } : {}),
                 }
-              : undefined,
+              : action === "edit" && value?.id
+                ? { isUpdate: true, message: { ...value, chatId: id } }
+                : uploadId ? { uploadId }
+                : sendRequestId ? { requestId: sendRequestId } : undefined,
           );
         }
         publish("workspace", undefined, { accountId: account });

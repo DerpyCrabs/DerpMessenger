@@ -1194,6 +1194,7 @@ export async function openTelegramAccount(
       kind?: 'file' | 'media' | 'voice' | 'round-video',
       mentions?: Parameters<typeof mentionFormats>[1],
       onProgress?: (progress: number) => void,
+      delivery?: { randomIds: string[]; signal: AbortSignal },
     ) {
       await ensureConnected();
       const { target, reply } = await replyDestination(id, replyId);
@@ -1204,7 +1205,7 @@ export async function openTelegramAccount(
         transport.sendFile(target, prepared?.file ?? file, {
           caption,
           formats,
-          randomId: randomBytes(8).readBigInt64LE().toString(),
+          randomId: delivery?.randomIds[0] ?? randomBytes(8).readBigInt64LE().toString(),
           asSticker: false,
           sendAs:
             kind === 'file'
@@ -1216,6 +1217,7 @@ export async function openTelegramAccount(
           reply,
           ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
         }),
+        delivery ? { signal: delivery.signal } : undefined,
       );
     },
     async uploadAlbum(
@@ -1226,6 +1228,7 @@ export async function openTelegramAccount(
       mentions?: Parameters<typeof mentionFormats>[1],
       kind?: 'file' | 'media',
       onProgress?: (progress: number) => void,
+      delivery?: { randomIds: string[]; signal: AbortSignal },
     ) {
       if (files.length < 2 || files.length > 10)
         throw new RangeError('An album contains 2–10 items');
@@ -1234,9 +1237,9 @@ export async function openTelegramAccount(
       return Effect.runPromise(
         transport.sendAlbum(
           target,
-          files.map((file) => ({
+          files.map((file, index) => ({
             file,
-            randomId: randomBytes(8).readBigInt64LE().toString(),
+            randomId: delivery?.randomIds[index] ?? randomBytes(8).readBigInt64LE().toString(),
             sendAs:
               kind === 'file'
                 ? 'file'
@@ -1251,6 +1254,7 @@ export async function openTelegramAccount(
             ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
           },
         ),
+        delivery ? { signal: delivery.signal } : undefined,
       );
     },
     async topics(id: string, query?: string, offset?: TelegramForumOffset) {

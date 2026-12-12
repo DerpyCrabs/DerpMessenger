@@ -586,6 +586,10 @@ export function apiHandler(ws, options) {
           return reply(await ws.chat(id,"typing",active,threadId));
         }
         if (section === "unread" && !mid && post) return reply(await ws.chat(id, "unread"));
+        if (section === "attachments" && mid && !operation && get)
+          return reply({ result: ws.store.uploadReceipt(id, mid) });
+        if (section === "attachments" && mid && !operation && del)
+          return reply({ cancelled: ws.cancelUpload(id, mid) });
         if (section === "attachments" && !mid && post) {
           const result=await withUpload(req,async(files,{text,threadId,quoteMessageId,mediaKind,mentions,uploadId})=>
             files.length===1 ? ws.chat(id,"upload",files[0],text,threadId,mediaKind,mentions?.length?mentions:undefined,quoteMessageId,uploadId)

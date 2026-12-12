@@ -774,14 +774,16 @@ export async function connectRocket(account, { logger, store } = {}) {
       }
       return sent;
     },
-    async upload(id, file, text, threadId, _mediaKind, _mentions, quoteMessageId, onProgress) {
+    async upload(id, file, text, threadId, _mediaKind, _mentions, quoteMessageId, onProgress, delivery) {
       if (threadId) await verifyRoom(id, threadId);
       let finalText = text;
       if (quoteMessageId) {
         finalText = (await quotePrefix(id, quoteMessageId)) + (finalText || "");
       }
+      delivery?.signal.throwIfAborted();
       onProgress?.(-1, "uploading");
       const staged = await client.stageUpload(id, file, file.name);
+      delivery?.signal.throwIfAborted();
       onProgress?.(0.95, "sending");
       const sent = message(await client.confirmUpload(id, staged.id, { text: finalText, threadId }));
       if (threadId) {

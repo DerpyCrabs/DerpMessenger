@@ -53,10 +53,7 @@ test(
     assert.ok(address && typeof address !== "string");
     const origin = "http://127.0.0.1:" + address.port;
     const app = await createApplication({
-      ...serverConfig({ DERP_DATA_DIR: directory, DERP_SANDBOX: "1" }),
-      port: address.port,
-      directory,
-      origin,
+      ...serverConfig({ DERP_DATA_DIR: directory, DERP_SANDBOX: "1", DERP_PORT: String(address.port) }),
       rocketUrl: url,
       socketPath: join(directory, "mcp.sock"),
     });
@@ -99,12 +96,21 @@ test(
     assert.ok((await api(path)).messages.some((m: { id: string }) => m.id === incoming._id));
     const form = new FormData();
     form.set("file", new Blob(["test attachment"], { type: "text/plain" }), "contract.txt");
+    const uploadId = randomUUID();
+    form.set("uploadId", uploadId);
+    const attachments = "chats/" + encodeURIComponent(chat.id) + "/attachments";
     const upload = await fetch(
-      origin + "/api/chats/" + encodeURIComponent(chat.id) + "/attachments",
+      origin + "/api/" + attachments,
       { method: "POST", headers: { Origin: origin }, body: form },
     );
     assert.equal(upload.status, 201, "upload through the workspace");
     const uploaded = await upload.json();
+    assert.equal((await api(attachments + "/" + uploadId)).result.id, uploaded.id);
+    const replay = await fetch(origin + "/api/" + attachments, {
+      method: "POST", headers: { Origin: origin }, body: form,
+    });
+    assert.equal(replay.status, 201);
+    assert.equal((await replay.json()).id, uploaded.id, "retry returns the original Rocket.Chat message");
     const files = await api("chats/" + encodeURIComponent(chat.id) + "/search?kind=files");
     assert.ok(files.messages.some((m: {id:string}) => m.id === uploaded.id), "media-only search finds the uploaded document");
     assert.ok(files.messages.every((m: {kind:string}) => m.kind === "file"));

@@ -443,7 +443,7 @@ it('forwards deletedMessageIds on peer-scoped Telegram delete-messages updates',
     updates: [{ type: 'delete-messages', peerId: 'c:202', messageIds: [11, 12] }],
   });
   expect(events).toEqual([
-    { type: 'message', roomId: 'c:202', deletedMessageIds: ['11', '12'] },
+    { type: 'delete', roomId: 'c:202', deletedMessageIds: ['11', '12'] },
   ]);
   ac.abort();
 });

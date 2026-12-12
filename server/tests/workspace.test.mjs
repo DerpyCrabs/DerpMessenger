@@ -1901,3 +1901,80 @@ test("Telegram scoped, mixed-message, and unscoped delete-messages preserve dele
     ),
   );
 });
+
+test("upload receipts survive dropped replies, overlapping retries and workspace restart", async (t) => {
+  const dir = await fixture(t);
+  let store = createStore(dir);
+  store.saveAccount({ id: "tg-files", source: "Telegram", name: "Me", session: { userId: "1" } });
+  let calls = 0;
+  const gate = Promise.withResolvers();
+  const provider = {
+    async uploadAlbum(peer, files, text, thread, mentions, kind, progress, delivery) {
+      calls++;
+      assert.equal(new Set(delivery.randomIds).size, 2);
+      await gate.promise;
+      return { messages: files.map((file, i) => ({
+        id: String(100 + i), mine: true, fileName: file.name, timestamp: Date.now(),
+        author: "Me", kind: "photo", text: i ? "" : text, groupedId: "g",
+      })) };
+    },
+  };
+  const connect = async () => provider;
+  let ws = createWorkspace(store, { connect });
+  t.after(async () => { await ws.close(); store.close(); });
+  const chat = "tg-files:u:1";
+  const send = (content = "A") => ws.chat(chat, "uploadAlbum",
+    [new File([content], "one.jpg"), new File(["B"], "two.jpg")],
+    "caption", undefined, undefined, "media", "album-1");
+  const events = [];
+  ws.subscribe((ev) => events.push(ev));
+  const first = send();
+  const retry = send();
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  const delivered = await first;
+  assert.deepEqual(await retry, delivered);
+  assert.equal(calls, 1);
+  assert.equal(events.filter(e => e.kind === "messages" && e.uploadId === "album-1").length, 1);
+  assert.equal(store.uploadReceipt(chat, "album-1").messages.length, 2);
+  assert.equal(store.uploadReceipt("tg-files:u:2", "album-1"), null);
+  await ws.close();
+  store.close();
+  store = createStore(dir);
+  ws = createWorkspace(store, { connect });
+  assert.deepEqual(await send(), delivered);
+  await assert.rejects(send("X"), { status: 409 });
+  assert.equal(calls, 1);
+});
+
+test("cancel interrupts an upload and retry preserves the provider random ID", async (t) => {
+  const store = createStore(await fixture(t));
+  store.saveAccount(account("a"));
+  const started = Promise.withResolvers();
+  const attempts = [];
+  const ws = createWorkspace(store, { connect: async () => ({
+    async upload(peer, file, text, thread, kind, mentions, quote, progress, delivery) {
+      attempts.push(delivery.randomIds[0]);
+      if (attempts.length === 1) {
+        started.resolve();
+        await once(delivery.signal, "abort");
+        delivery.signal.throwIfAborted();
+      }
+      progress(1, "sending");
+      assert.equal(ws.cancelUpload("a:r", "up"), false);
+      return { id: "55", text, author: "Me", kind: "file", timestamp: Date.now(), mine: true };
+    },
+  }) });
+  t.after(async () => { await ws.close(); store.close(); });
+  const send = () => ws.chat("a:r", "upload", new File(["test"], "a.pdf"),
+    "", undefined, "file", undefined, undefined, "up");
+  const first = send();
+  await started.promise;
+  assert.equal(ws.cancelUpload("a:other", "up"), false);
+  assert.equal(ws.cancelUpload("a:r", "up"), true);
+  await assert.rejects(first, { name: "AbortError" });
+  assert.equal(store.uploadReceipt("a:r", "up"), null);
+  assert.deepEqual(await send(), await send());
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], attempts[1]);
+});

@@ -521,6 +521,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
       mentions?: { peerId: string; offset: number; length: number }[],
       _quoteMessageId?: string,
       onProgress?: (progress: number, stage?: string) => void,
+      delivery?: { randomIds: string[]; signal: AbortSignal },
     ) {
       return messageDto(
         (
@@ -532,6 +533,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
             kind,
             mentions,
             onProgress ? (p: number) => onProgress(p, p >= 1 ? "sending" : "uploading") : undefined,
+            delivery,
           )
         ).message,
       );
@@ -544,6 +546,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
       mentions?: { peerId: string; offset: number; length: number }[],
       kind?: "file" | "media",
       onProgress?: (progress: number, stage?: string) => void,
+      delivery?: { randomIds: string[]; signal: AbortSignal },
     ) {
       return {
         messages: (
@@ -555,6 +558,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
             mentions,
             kind,
             onProgress ? (p: number) => onProgress(p, p >= 1 ? "sending" : "uploading") : undefined,
+            delivery,
           )
         ).messages.map(messageDto),
       };
