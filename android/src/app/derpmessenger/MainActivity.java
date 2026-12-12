@@ -330,6 +330,17 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
+                // LAN WebViews may not expose getUserMedia. Use the system recorder for
+                // the dedicated audio capture input, keeping the regular picker unchanged.
+                if (params != null && params.isCaptureEnabled() && "audio/*".equals(intent.getType())) {
+                    try {
+                        startActivityForResult(new Intent(android.provider.MediaStore.Audio.Media.RECORD_SOUND_ACTION),
+                                REQ_FILE_CHOOSER);
+                        return true;
+                    } catch (android.content.ActivityNotFoundException unavailable) {
+                        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false);
+                    }
+                }
                 try {
                     startActivityForResult(Intent.createChooser(intent, "Choose file"), REQ_FILE_CHOOSER);
                     return true;
