@@ -37,6 +37,9 @@ function format(file: File) {
       return 'webp_pipe';
     case 'video/mp4':
     case 'audio/mp4':
+    case 'audio/x-m4a':
+    case 'audio/3gpp':
+    case 'video/3gpp':
     case 'video/quicktime':
       return 'mov';
     case 'video/webm':
@@ -49,6 +52,10 @@ function format(file: File) {
     case 'audio/wav':
     case 'audio/x-wav':
       return 'wav';
+    case 'audio/amr':
+      return 'amr';
+    case 'audio/aac':
+      return 'aac';
     case 'audio/mpeg':
       return 'mp3';
     default:

@@ -15,6 +15,23 @@ describe('FixtureTelegramTransport contracts', () => {
   const make = () => Effect.runPromise(Effect.scoped(createFixtureTelegramTransport()));
   const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
 
+  it('keeps voice duration and an empty caption when sending a recording', async () => {
+    const target = await make();
+    const peer = { id: 'u:101', kind: 'user' as const, accessHash: '1' };
+    const file = new File(['recording'], 'recording.ogg', { type: 'audio/ogg' });
+    const { message } = await run(
+      target.sendFile(peer, file, {
+        caption: '',
+        randomId: '51',
+        sendAs: 'media',
+        asSticker: false,
+        recording: { kind: 'voice', duration: 4.2 },
+      }),
+    );
+    expect(message.text).toBe('');
+    expect(message.media).toMatchObject({ kind: 'voice', duration: 5 });
+  });
+
   it('edits, pins and reacts without mutating messages already returned to callers', async () => {
     const target = await make();
     const peer = { id: 'u:101', kind: 'user' as const, accessHash: '1' };

@@ -202,6 +202,18 @@ export function apiHandler(ws, options) {
       if (tail.length || [id, section, mid, operation].includes(""))
         throw new ApiError(404, "Route not found");
       const reply = (data, status = 200) => sendJson(res, status, data);
+      if (resource === "voice" && id === "transcribe" && !section && post) {
+        if (!options.voiceTranscriber) throw new ApiError(503, "Voice transcription is unavailable");
+        return reply(await withUpload(req, async (files) => {
+          const [file] = files;
+          if (files.length !== 1 || !file.size || !file.type.startsWith("audio/"))
+            throw new ApiError(400, "Choose one audio recording");
+          const result = await options.voiceTranscriber.transcribeStream({
+            body: file.stream(), contentType: file.type,
+          });
+          return { text: result.text };
+        }, options.maxUploadBytes));
+      }
       if (resource === "config" && !id && get)
         return reply({ rocketUrl, rocketOAuth: hasRocketOAuth(options), telegramConfigured: telegram?.configured ?? false });
       if (resource === "search" && !id && get) {

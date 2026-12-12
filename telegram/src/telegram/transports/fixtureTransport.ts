@@ -1922,7 +1922,7 @@ export const createFixtureTelegramTransport = Effect.fn('telegram.fixtureTranspo
       if (options.onProgress) yield* options.onProgress(1);
       const result = yield* sendText(
         peer,
-        options.caption || file.name,
+        options.caption || (options.recording ? '' : file.name),
         options.randomId,
         options.reply,
         options.formats,
@@ -1940,6 +1940,7 @@ export const createFixtureTelegramTransport = Effect.fn('telegram.fixtureTranspo
           mimeType: file.type || 'application/octet-stream',
           size: file.size,
           ...dimensions,
+          ...(options.recording && { duration: Math.ceil(options.recording.duration) }),
         },
       };
       if (gallery)

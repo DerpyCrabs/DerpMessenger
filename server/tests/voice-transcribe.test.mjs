@@ -209,3 +209,32 @@ test("POST /api/chats/:chatId/messages/:mid/transcribe transcribes and caches in
   assert.equal(downloads, 2);
   assert.equal(transcriptions, 2);
 });
+
+test("draft dictation accepts only one audio file and never calls a chat provider", async t => {
+  let calls = 0;
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const voiceTranscriber = {
+    async transcribeStream({ key, body, contentType }) {
+      calls++;
+      assert.equal(key, undefined);
+      assert.equal(contentType, "audio/wav");
+      assert.equal(await new Response(body).text(), "sample");
+      return { text: "Черновик", language: "ru" };
+    },
+  };
+  const handler = apiHandler({ chat: assert.fail }, { origin, voiceTranscriber });
+  server.on("request", (req, res) => void handler(req, res, assert.fail));
+  const post = (...types) => {
+    const body = new FormData();
+    for (const type of types) body.append("file", new Blob(["sample"], { type }), "voice.wav");
+    return fetch(origin + "/api/voice/transcribe", { method: "POST", headers: { Origin: origin }, body });
+  };
+  assert.equal((await post("text/plain")).status, 400);
+  assert.equal((await post("audio/wav", "audio/wav")).status, 400);
+  assert.deepEqual(await (await post("audio/wav")).json(), { text: "Черновик" });
+  assert.equal(calls, 1);
+});
