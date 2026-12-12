@@ -1,3 +1,5 @@
+import { ApiRequestError } from "./api";
+
 export function uploadForm(
   url: string,
   form: FormData,
@@ -24,7 +26,7 @@ export function uploadForm(
       }
       let reason="Upload failed ("+request.status+")";
       try {reason=JSON.parse(request.responseText).error || reason;}catch{}
-      finish(new Error(reason));
+      finish(new ApiRequestError(request.status,reason));
     };
     if(signal.aborted){finish(new DOMException("Upload cancelled","AbortError"));return;}
     signal.addEventListener("abort",abort,{once:true});

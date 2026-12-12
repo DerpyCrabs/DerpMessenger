@@ -3285,7 +3285,7 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     const replacement = new File([new Uint8Array([137, 80, 78, 71])], "fixed.png", {
       type: "image/png",
     });
-    const mountComposer = (stagedFiles: File[], text: string) => {
+    const mountComposer = (stagedFiles: File[], text: string, album = false) => {
       const Host = Html.component({
         name: "EditMediaComposerHost",
         props: Schema.Struct({}),
@@ -3311,6 +3311,9 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
                 thumbUrl: "/api/chats/tg%3Au%3A1/messages/m-photo/attachment?v=1",
                 replaceable: true,
               },
+              editAlbum: album ? ["first", "second"].map((id) => ({
+                id, kind: "photo", thumbUrl: "/" + id, replaceable: true, selected: id === "second",
+              })) : undefined,
               emojiOpen: false,
               emojiView: false,
               stagedFiles,
@@ -3335,6 +3338,8 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
           replaceBtns: root.all(Locator.attr("data-action", "replace-edit-media")).length,
           addBtns: root.all(Locator.attr("data-action", "attach")).length,
           thumbSrc: thumb?.attrs?.src,
+          parts: root.all(Locator.attr("data-action", "select-edit-media"))
+            .map((node) => [node.attrs?.["data-value"], node.attrs?.["aria-pressed"]]),
           fileInputMultiple: fileInput?.attrs?.multiple,
           submitDisabled: submitBtn?.attrs?.disabled,
           cropBtns: root.all(Locator.attr("data-action", "edit-image")).length,
@@ -3342,10 +3347,18 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
     };
 
+    const albumEdit = await mountComposer([], "Caption", true);
+    expect(albumEdit.parts).toEqual([["first", "false"], ["second", "true"]]);
+    expect(albumEdit.text).toContain("Edit album");
+    expect(albumEdit.text).toContain("Replace photo 2");
+    expect(albumEdit.text).toContain("Photo 2 of 2");
+    expect(albumEdit.text).toContain("Save");
+    expect(albumEdit.replaceBtns).toBe(1);
+
     const beforeStage = await mountComposer([], "");
     expect(beforeStage.text).toContain("Edit photo");
     expect(beforeStage.text).toContain("Replace media");
-    expect(beforeStage.replaceBtns).toBe(2); // inline banner button + paperclip button
+    expect(beforeStage.replaceBtns).toBe(1);
     expect(beforeStage.thumbSrc).toBe("/api/chats/tg%3Au%3A1/messages/m-photo/attachment?v=1");
     expect(beforeStage.fileInputMultiple).toBeUndefined();
     expect(beforeStage.submitDisabled).toBeUndefined(); // empty caption allowed on media edit
@@ -3620,7 +3633,14 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       view: (h) =>
         h.div.children(
           ...renderTimeline(h, {
-            rows: [optimisticPhoto, optimisticFile],
+            rows: [
+              optimisticPhoto, optimisticFile,
+              ...[100, 25, undefined].map((uploadPercent, i) => ({
+                ...optimisticPhoto, id: "upload:album:" + i, groupedId: "album",
+                attachment: "blob:http://localhost/image-" + i, uploadPercent,
+                text: i === 0 ? "Caption" : "",
+              })),
+            ],
             scope: "chat",
             chat,
             allChats: [chat],
@@ -3632,9 +3652,13 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       const root = yield* TestHost.mount(Host, {});
       yield* TestHost.settle;
       const imgs = root.all(Locator.tag("img")).map((n) => n.attrs?.src);
-      return { text: root.text(), imgs };
+      const statuses = root.all(Locator.attr("role", "progressbar"))
+        .map((node) => node.attrs?.["aria-valuetext"]);
+      return { text: root.text(), imgs, statuses };
     }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
 
+    expect(result.statuses).toEqual(["Uploaded", "25%", "Waiting"]);
+    expect(result.imgs.slice(-3)).toEqual([0, 1, 2].map((i) => "blob:http://localhost/image-" + i));
     expect(result.imgs).toContain("blob:http://127.0.0.1:4288/test-preview");
     expect(result.text).toContain("look at this");
     expect(result.text).toContain("report.pdf");

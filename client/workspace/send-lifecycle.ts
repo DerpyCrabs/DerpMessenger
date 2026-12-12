@@ -651,7 +651,9 @@ export class SendLifecycle {
       byReq.set(requestId, { requestId, message, enqueuedOrder, baselineIds });
     };
     for (const [reqId, entry] of this.localSends) {
-      if (entry.message.chatId !== chatId || entry.message.delivery === "failed") continue;
+      // Media is confirmed by its upload receipt. Different albums often have identical captions.
+      if (entry.message.chatId !== chatId || entry.message.delivery === "failed" ||
+          entry.message.id.startsWith("upload:")) continue;
       push(reqId, entry.message, entry.enqueuedOrder, entry.baselineIds);
     }
     for (const m of this.getQueued(chatId)) {

@@ -657,3 +657,47 @@
     max-width: min(268px, calc(100vw - 44px));
   }
 }
+.workspace .composer .edit-album {
+  @apply flex items-center gap-2 min-w-0 w-full;
+}
+.workspace .composer .edit-album-items {
+  @apply flex gap-2 overflow-x-auto min-w-0 p-1;
+}
+.workspace .composer .edit-album-guide {
+  @apply flex flex-col gap-0.5;
+  min-width: 90px;
+  font-size: 13px;
+}
+.workspace .composer .edit-album-guide small {
+  color: var(--pref-muted);
+  font-size: 12px;
+}
+.workspace form.composer > button[type="submit"][aria-label="Save changes"] {
+  width: auto;
+  padding-inline: 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+@media (max-width: 560px) {
+  .workspace .composer .edit-album-guide small { display: none; }
+}
+.workspace .composer .edit-album button[aria-pressed="true"] > span:last-child {
+  background: var(--pref-focus);
+  color: var(--accent-fg, var(--pref-bg));
+}
+.workspace .composer .edit-album button {
+  @apply relative shrink-0 grid place-items-center size-14 p-0 rounded-lg overflow-hidden;
+  background: var(--pref-raised);
+}
+.workspace .composer .edit-album button[aria-pressed="true"] {
+  outline: 2px solid var(--pref-focus);
+  outline-offset: 1px;
+}
+.workspace .composer .edit-album img {
+  @apply w-full h-full object-cover;
+}
+.workspace .composer .edit-album button > span:last-child {
+  @apply absolute right-0.5 bottom-0.5 rounded-full text-white grid place-items-center size-4;
+  font-size: 10px;
+  background: #10141ccc;
+}

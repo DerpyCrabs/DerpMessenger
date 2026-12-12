@@ -792,6 +792,7 @@ export function renderInspectorPanel<Msg>(
       p.panel === "thread" &&
         h.div
           .class("thread-body")
+          .attr("data-thread", p.threadId)
           .children(
             p.threadCursor && !p.threadLoading && button(h, "More replies", "thread-more"),
             ...(p.threadTimeline as ReadonlyArray<View.Content<Msg, never>>),

@@ -921,7 +921,7 @@ export function messageBody(
 ) {
   const localBlobUrl =
     m.id.startsWith("upload:") &&
-    m.delivery === "sending" &&
+    (m.delivery === "sending" || m.delivery === "failed") &&
     typeof m.attachment === "string" &&
     m.attachment.startsWith("blob:")
       ? m.attachment
@@ -937,7 +937,7 @@ export function messageBody(
     : localBlobUrl
       ? undefined
       : telegramMedia?.body(h, m, scope);
-  if (!url && !media && !m.story && m.id.startsWith("upload:") && m.delivery === "sending") {
+  if (!url && !media && !m.story && m.id.startsWith("upload:") && (m.delivery === "sending" || m.delivery === "failed")) {
     const sizeBytes =
       typeof m.media?.size === "number" && m.media.size > 0 ? m.media.size : undefined;
     const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
@@ -950,7 +950,7 @@ export function messageBody(
             ? `${Math.round(sizeBytes / 1024)} KB`
             : `${sizeBytes} B`
         : "";
-    const subLabel = [ext, sizeLabel, "Uploading…"].filter(Boolean).join(" · ");
+    const subLabel = [ext, sizeLabel, m.delivery === "failed" ? "" : "Uploading…"].filter(Boolean).join(" · ");
     media = h.div
       .class("file")
       .children(
@@ -1559,6 +1559,7 @@ export function messageRow(
   const reactions = Object.entries(m.emojiCounts || {});
   const threadCount = scope === "chat" ? m.comments?.count || m.raw?.tcount || 0 : 0;
   const hasReactions = reactions.length > 0;
+  const canCancelUpload = m.id.startsWith("upload:") && m.delivery === "sending" && !!m.requestId && !m.uploadFinalizing;
   const hasFailedDelivery = Boolean(m.delivery === "failed" && m.requestId);
   const showMeta = hasBubbleMeta(m);
   const inlineMeta =
@@ -1568,7 +1569,7 @@ export function messageRow(
   const isMediaBubble = Boolean(
     (album && !album.every((p) => p.kind === "file")) ||
       (!album &&
-        ((m.id.startsWith("upload:") && m.delivery === "sending" && m.attachment?.startsWith("blob:")) ||
+        ((m.id.startsWith("upload:") && (m.delivery === "sending" || m.delivery === "failed") && m.attachment?.startsWith("blob:")) ||
           safeLink(m.attachment)) &&
         !m.linkPreview &&
         (isVisualPhoto(m) || isVisualVideo(m))),
@@ -1613,7 +1614,7 @@ export function messageRow(
           ),
       )
     : messageBody(h, m, telegramMedia, scope, album, inlineMeta, chat);
-  const needsBottomRow = !isRemoved && (hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed));
+  const needsBottomRow = !isRemoved && (canCancelUpload || hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed));
   const quoteThumb = parent ? replyQuoteThumb(parent, parentAlbum) : undefined;
   const quoteText =
     m.replyQuote || (parent ? messagePreview(parent, parentAlbum) : "") || "Replied message";
@@ -1657,6 +1658,7 @@ export function messageRow(
           m.botKeyboard?.kind === "inline" && keyboard(h, m),
           needsBottomRow &&
             h.div.class("actions bubble-bottom-row").children(
+              canCancelUpload && button(h, "Cancel upload", "cancel-upload", m.requestId!),
               hasFailedDelivery &&
                 h.small
                   .class("delivery-error")

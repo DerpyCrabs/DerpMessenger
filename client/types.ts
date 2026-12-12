@@ -138,6 +138,8 @@ export type Message = {
   author: string;
   senderId?: string;
   groupedId?: string;
+  uploadPercent?: number;
+  uploadFinalizing?: boolean;
   avatar?: string;
   formats?: import("../telegram/src/telegram/types").TelegramTextFormat[];
   links?: readonly import("../telegram/src/telegram/types").TelegramLink[];

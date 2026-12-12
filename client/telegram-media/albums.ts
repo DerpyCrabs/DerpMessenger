@@ -92,8 +92,10 @@ export function albumGrid(
           )
           .children(
             ...row.map((m) => {
+              const pending = (m.delivery === "sending" || m.delivery === "failed") && m.id.startsWith("upload:");
+              const pct = m.uploadPercent;
               const label = m.fileName || m.kind,
-                src = safeLink(m.attachment),
+                src = pending && m.attachment?.startsWith("blob:") ? m.attachment : safeLink(m.attachment),
                 preview = viewable(m);
               const content = files
                 ? [icon(h, preview ? "images" : "file-text"), h.span.children(label)]
@@ -103,7 +105,7 @@ export function albumGrid(
                           .attr("src", resolveVideoUrl(src))
                           .attr(
                             "poster",
-                            src && !/[?&]fileId=/.test(src) && m.chatId.startsWith("tg")
+                            !pending && src && !/[?&]fileId=/.test(src) && m.chatId.startsWith("tg")
                               ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
                               : undefined,
                           )
@@ -119,10 +121,12 @@ export function albumGrid(
                       : h.img
                           .attr("src", src)
                           .attr("alt", label)
-                          .attr("loading", eager ? "eager" : "lazy"),
-                    movie(m) && h.span.class("album-video-icon").children(icon(h, "play")),
+                          .attr("loading", pending || eager ? "eager" : "lazy"),
+                    !pending && movie(m) && h.span.class("album-video-icon").children(icon(h, "play")),
                   ];
-              const open = preview
+              const open = pending
+                ? h.div.class("album-item-trigger pending")
+                : preview
                 ? button(h, "", "image", m.id, "album-item-trigger")
                 : h.a
                     .class("album-item-trigger")
@@ -136,10 +140,18 @@ export function albumGrid(
                 .style({ flexGrow: String(ratio(m)) })
                 .children(
                   open
-                    .attr("aria-label", "Open " + label)
+                    .attr("aria-label", pending ? undefined : "Open " + label)
                     .attr("data-loaded", isLoaded?.(src) ? "true" : undefined)
                     .children(...content),
-                  m !== album[0] &&
+                  pending && m.delivery === "sending" && h.span
+                    .class("album-upload")
+                    .attr("role", "progressbar")
+                    .attr("aria-label", label)
+                    .attr("aria-valuenow", pct === undefined ? undefined : String(pct))
+                    .attr("aria-valuetext", pct === undefined ? "Waiting" : pct === 100 ? "Uploaded" : pct + "%")
+                    .style({ "--progress": (pct ?? 0) + "%" })
+                    .children(h.span.children(pct === undefined ? icon(h, "ellipsis") : pct === 100 ? icon(h, "check") : pct + "%")),
+                  !pending && m !== album[0] &&
                     tool(
                       h,
                       "ellipsis",

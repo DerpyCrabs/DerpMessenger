@@ -318,6 +318,7 @@ export interface ComposerRenderParams {
   readonly replyPreview: string;
   readonly editing: string;
   readonly editingMedia?: EditingMediaInfo;
+  readonly editAlbum?: readonly (EditingMediaInfo & { id: string; selected: boolean })[];
   readonly emojiOpen: boolean;
   readonly emojiView: unknown;
   readonly stagedFiles: readonly File[];
@@ -338,7 +339,7 @@ export interface ComposerRenderParams {
 }
 
 const filePreviewUrls = new Map<File, string>();
-function previewUrlFor(file: File): string | undefined {
+export function previewUrlFor(file: File): string | undefined {
   if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
   let url = filePreviewUrls.get(file);
   if (!url) {
@@ -428,7 +429,13 @@ export function renderComposer<Msg>(
         ? `Replacing ${singleKindWord}`
         : `1 ${singleKindWord}`
       : `${p.stagedFiles.length} attachments`;
+  const selectedIndex = p.editAlbum?.findIndex((part) => part.selected) ?? -1;
+  const selectedKind = p.editAlbum?.[selectedIndex]?.kind;
+  const mediaLabel = selectedKind === "photo" || selectedKind === "image" ? "Photo"
+    : selectedKind === "video" ? "Video" : "File";
+  const replaceLabel = selectedIndex >= 0 ? mediaLabel.toLowerCase() + " " + (selectedIndex + 1) : "media";
   const editKindLabel = (() => {
+    if (p.editAlbum) return "Edit album";
     const k = p.editingMedia?.kind?.toLowerCase() ?? "";
     if (k === "photo" || k === "image") return "Edit photo";
     if (k === "video") return "Edit video";
@@ -460,7 +467,7 @@ export function renderComposer<Msg>(
           .class("reply" + (canReplaceEditMedia ? " edit-media-banner" : ""))
           .children(
             icon(h, "pencil"),
-            p.editingMedia?.thumbUrl &&
+            !p.editAlbum && p.editingMedia?.thumbUrl &&
               h.img
                 .class("edit-media-thumb")
                 .attr("src", p.editingMedia.thumbUrl)
@@ -475,10 +482,28 @@ export function renderComposer<Msg>(
                 .attr("title", "Choose a new file, or paste / drop media here")
                 .children(
                   icon(h, "images"),
-                  h.span.children(hasFiles ? "Change media" : "Replace media"),
+                  h.span.children((hasFiles ? "Change " : "Replace ") + replaceLabel),
                 ),
             tool(h, "x", "Cancel edit", "cancel-edit"),
           ),
+      p.editing && p.editAlbum && h.div.class("edit-album").children(
+        h.div.class("edit-album-items").children(...p.editAlbum.map((part, i) => h.button
+          .key(part.id)
+          .attr("type", "button")
+          .attr("data-action", "select-edit-media")
+          .attr("data-value", part.id)
+          .attr("aria-label", "Select " + (part.name || part.kind) + " for replacement")
+          .attr("aria-pressed", String(part.selected))
+          .attr("disabled", hasFiles || !part.replaceable ? "" : undefined)
+          .children(
+            part.thumbUrl ? h.img.attr("src", part.thumbUrl).attr("alt", "") : icon(h, "file-text"),
+            h.span.children(String(i + 1)),
+          ))),
+        h.div.class("edit-album-guide").attr("aria-live", "polite").children(
+          h.strong.children(mediaLabel + " " + (selectedIndex + 1) + " of " + p.editAlbum.length),
+          h.small.children(hasFiles ? "Remove replacement to change selection" : "Select an attachment to replace it"),
+        ),
+      ),
       p.emojiOpen && (p.emojiView as View.Content<Msg, never>),
       p.stagedFiles.length > 0 &&
         h.div.class("composer-attach-dock").children(
@@ -740,13 +765,7 @@ export function renderComposer<Msg>(
             tool(h, "square", "Finish recording", "stop-recording"),
             tool(h, "x", "Discard recording", "cancel-recording"),
           ),
-      (!p.editing || canReplaceEditMedia) &&
-        tool(
-          h,
-          "paperclip",
-          canReplaceEditMedia ? "Replace media" : "Attach file",
-          canReplaceEditMedia ? "replace-edit-media" : "attach",
-        ),
+      !p.editing && tool(h, "paperclip", "Attach file", "attach"),
       (p.editing
         ? h.input.attr("name", "attachment").attr("type", "file").attr("hidden", "")
         : h.input
@@ -790,7 +809,7 @@ export function renderComposer<Msg>(
         : (sendDisabled ? h.button.attr("disabled", "") : h.button)
             .key("composer-send")
             .attr("type", "submit")
-            .attr("aria-label", "Send")
-            .children(icon(h, "send")),
+            .attr("aria-label", p.editing ? "Save changes" : "Send")
+            .children(p.editing ? "Save" : icon(h, "send")),
     );
 }

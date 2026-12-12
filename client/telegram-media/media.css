@@ -603,3 +603,30 @@
 .live-gallery .gallery-next {
   @apply right-3;
 }
+.live-app .album-item-trigger.pending {
+  cursor: default;
+}
+.album-upload {
+  @apply absolute grid place-items-center rounded-full pointer-events-none;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  width: 42px;
+  height: 42px;
+  background: conic-gradient(white var(--progress), #ffffff45 0);
+  box-shadow: 0 1px 5px #0003;
+}
+.album-upload > span {
+  @apply grid place-items-center rounded-full text-white font-semibold;
+  width: calc(100% - 5px);
+  height: calc(100% - 5px);
+  background: #10141cd9;
+  font-size: 11px;
+}
+.file-album .album-upload {
+  left: auto;
+  right: 4px;
+  translate: 0 -50%;
+  width: 32px;
+  height: 32px;
+}
