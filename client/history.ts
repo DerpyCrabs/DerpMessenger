@@ -217,6 +217,10 @@ export class Conversation {
       if (idx < 0) return null;
       const target = list[idx]!;
       const raw = target.raw && typeof target.raw === "object" ? target.raw : {};
+      // Rocket.Chat may send the updated root (with this reply already counted)
+      // immediately before it emits the reply itself.
+      if (replyTimestamp && typeof raw.tlm === "string" && Date.parse(raw.tlm) >= replyTimestamp)
+        return null;
       const nextCount = (typeof raw.tcount === "number" ? raw.tcount : 0) + 1;
       const updated: Message = {
         ...target,

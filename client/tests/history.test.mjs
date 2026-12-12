@@ -250,6 +250,10 @@ test("reload preserves unchanged message references and skips no-op renders; bum
   history.bumpThreadCount("rc:r1", "m1", 300);
   assert.equal(renders, 2);
   assert.equal(history.messages[0].raw.tcount, 2);
+  history.bumpThreadCount("rc:r1", "m1", 300);
+  history.bumpThreadCount("rc:r1", "m1", 250);
+  assert.equal(history.messages[0].raw.tcount, 2);
+  assert.equal(renders, 2);
   assert.equal(history.messages[1], secondRef);
   await history.close();
 });
