@@ -246,7 +246,12 @@ export function nativeTools(
             : unavailable();
         case 'install-sticker-pack':
           if (!transport.getStickerPack || !transport.setStickerPackInstalled) return unavailable();
-          await run(expressions().setStickerPackInstalled(await run(expressions().getStickerPack(a.shortName)), a.installed));
+          await run(
+            expressions().setStickerPackInstalled(
+              await run(expressions().getStickerPack(a.shortName)),
+              a.installed,
+            ),
+          );
           return { installed: true };
         case 'favorite-sticker':
           if (!transport.setStickerFavorite) return unavailable();
@@ -276,7 +281,9 @@ export function nativeTools(
           const changed = await run(eng.setMuted(target, a.selected));
           if (!changed) {
             const snap = eng.snapshot();
-            throw new Error(snap.operationError || snap.error || 'Could not update notification settings');
+            throw new Error(
+              snap.operationError || snap.error || 'Could not update notification settings',
+            );
           }
           return ok;
         }
@@ -515,7 +522,9 @@ export function nativeTools(
                   target,
                   known(a.stickerId),
                   randomId(),
-                  a.messageId ? { messageId: a.messageId, topMessageId: a.topMessageId } : undefined,
+                  a.messageId
+                    ? { messageId: a.messageId, topMessageId: a.topMessageId }
+                    : undefined,
                 ),
               )
             ).message,

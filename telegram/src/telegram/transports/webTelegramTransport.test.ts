@@ -1,6 +1,6 @@
 import { zlibSync, strToU8 } from 'fflate';
 import { SecureRandom, Digest, Kdf } from 'effect/crypto';
-import { Effect, Fiber, PubSub, Stream } from 'effect';
+import { Effect, Fiber, PubSub, type Scope, Stream } from 'effect';
 import * as Socket from 'effect/socket/Socket';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -21,12 +21,9 @@ const providePlatform = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.provideService(SecureRandom.SecureRandom, testCrypto),
     Effect.provide(Digest.layerWebCrypto),
     Effect.provide(Kdf.layerWebCrypto),
+    Effect.provide(Kdf.layerWebCrypto),
     Effect.provideService(Socket.WebSocketConstructor, unusedSocket),
-  ) as Effect.Effect<
-    A,
-    E,
-    Exclude<R, (SecureRandom.SecureRandom | Digest.Digest | Kdf.Kdf) | Socket.WebSocketConstructor>
-  >;
+  );
 
 const clientDouble = (overrides: Partial<MtprotoClient> = {}): MtprotoClient => ({
   apiId: 1,
@@ -50,7 +47,7 @@ const clientDouble = (overrides: Partial<MtprotoClient> = {}): MtprotoClient => 
 const withTransport = <A, E>(
   use: (
     transport: Effect.Success<ReturnType<typeof createWebTelegramTransport>>,
-  ) => Effect.Effect<A, E, never>,
+  ) => Effect.Effect<A, E, Scope.Scope>,
   createClient: (options: CreateMtprotoClientOptions) => Effect.Effect<MtprotoClient> = () =>
     Effect.succeed(clientDouble()),
 ) =>
@@ -1919,72 +1916,83 @@ describe('web Telegram transport', () => {
     },
   );
 
-  it('recovers a chat theme pattern absent from the account wallpaper catalog', () => {
-    const document = Api.Document({
-      id: 10n,
-      accessHash: 11n,
-      fileReference: new Uint8Array([1]),
-      date: 1,
-      mimeType: 'image/png',
-      size: 3n,
-      dcId: 2,
-      attributes: [],
-    });
-    const invoke = vi.fn((request: unknown) => {
-      if (Api.account.GetWallPapers.is(request)) {
-        return Effect.succeed(createTl('account.wallPapers', { hash: 0n, wallpapers: [] }));
-      }
-      if (Api.account.GetChatThemes.is(request)) {
-        return Effect.succeed(
-          createTl('account.themes', {
-            hash: 0n,
-            themes: [
-              Api.Theme({
-                id: 20n,
-                accessHash: 21n,
-                slug: '',
-                title: 'Chat theme',
-                forChat: true,
-                settings: [
-                  Api.ThemeSettings({
-                    baseTheme: Api.BaseThemeTinted(),
-                    accentColor: 0x123456,
-                    wallpaper: Api.WallPaper({
-                      id: 30n,
-                      accessHash: 31n,
-                      slug: '',
-                      pattern: true,
-                      document,
+  it.each(['image/png', 'application/x-tgwallpattern'])(
+    'fetches a missing theme pattern and reports malformed wallpaper data (%s)',
+    (mimeType) => {
+      const document = Api.Document({
+        id: 10n,
+        accessHash: 11n,
+        fileReference: new Uint8Array([1]),
+        date: 1,
+        mimeType,
+        size: 3n,
+        dcId: 2,
+        attributes: [],
+      });
+      const invoke = vi.fn((request: unknown) => {
+        if (Api.account.GetWallPapers.is(request)) {
+          return Effect.succeed(createTl('account.wallPapers', { hash: 0n, wallpapers: [] }));
+        }
+        if (Api.account.GetChatThemes.is(request)) {
+          return Effect.succeed(
+            createTl('account.themes', {
+              hash: 0n,
+              themes: [
+                Api.Theme({
+                  id: 20n,
+                  accessHash: 21n,
+                  slug: '',
+                  title: 'Chat theme',
+                  forChat: true,
+                  settings: [
+                    Api.ThemeSettings({
+                      baseTheme: Api.BaseThemeTinted(),
+                      accentColor: 0x123456,
+                      wallpaper: Api.WallPaper({
+                        id: 30n,
+                        accessHash: 31n,
+                        slug: '',
+                        pattern: true,
+                        document,
+                      }),
                     }),
-                  }),
-                ],
-              }),
-            ],
-          }),
-        );
-      }
-      return Effect.fail(createMtprotoError('protocol', 'Unexpected RPC'));
-    });
-    const download = vi.fn(() => Effect.succeed(new Uint8Array([1, 2, 3])));
-    return Effect.runPromise(
-      withTransport(
-        (target) =>
-          Effect.gen(function* () {
-            yield* target.connect({ apiId: 1, apiHash: 'hash' });
-            expect((yield* target.downloadWallpaper!('30')).size).toBe(3);
-            expect(download).toHaveBeenCalledWith(document, { workers: 1 });
-            expect(invoke).toHaveBeenCalledTimes(2);
-          }),
-        () =>
-          Effect.succeed(
-            clientDouble({
-              invoke: invoke as unknown as MtprotoClient['invoke'],
-              downloadMedia: download,
+                  ],
+                }),
+              ],
             }),
-          ),
-      ),
-    );
-  });
+          );
+        }
+        return Effect.fail(createMtprotoError('protocol', 'Unexpected RPC'));
+      });
+      const download = vi.fn(() => Effect.succeed(new Uint8Array([1, 2, 3])));
+      return Effect.runPromise(
+        withTransport(
+          (target) =>
+            Effect.gen(function* () {
+              yield* target.connect({ apiId: 1, apiHash: 'hash' });
+              const wallpaper = target.downloadWallpaper!('30');
+              if (mimeType === 'image/png') {
+                expect((yield* wallpaper).size).toBe(3);
+              } else {
+                expect(yield* Effect.result(wallpaper)).toMatchObject({
+                  _tag: 'Failure',
+                  failure: { message: 'Telegram returned an invalid TGV wallpaper pattern.' },
+                });
+              }
+              expect(download).toHaveBeenCalledWith(document, { workers: 1 });
+              expect(invoke).toHaveBeenCalledTimes(2);
+            }),
+          () =>
+            Effect.succeed(
+              clientDouble({
+                invoke: invoke as unknown as MtprotoClient['invoke'],
+                downloadMedia: download,
+              }),
+            ),
+        ),
+      );
+    },
+  );
 
   it.each([true, false])('preserves channel membership when fetching a dialog (left=%s)', (left) =>
     Effect.runPromise(
@@ -3399,20 +3407,14 @@ it('hydrates forwarded messageMediaStory via stories.getStoriesByID and marks de
               peerId: Api.PeerUser({ userId: 777n }),
               date: 1700000000,
               message: '',
-              media: Api.MessageMediaStory({
-                peer: Api.PeerUser({ userId: 777n }),
-                id: 12,
-              }),
+              media: Api.MessageMediaStory({ peer: Api.PeerUser({ userId: 777n }), id: 12 }),
             }),
             Api.Message({
               id: 502,
               peerId: Api.PeerUser({ userId: 777n }),
               date: 1700000010,
               message: '',
-              media: Api.MessageMediaStory({
-                peer: Api.PeerUser({ userId: 777n }),
-                id: 13,
-              }),
+              media: Api.MessageMediaStory({ peer: Api.PeerUser({ userId: 777n }), id: 13 }),
             }),
           ],
         }),
@@ -3455,12 +3457,7 @@ it('hydrates forwarded messageMediaStory via stories.getStoriesByID and marks de
           yield* target.connect({ apiId: 1, apiHash: 'test' });
           return yield* target.getHistory({ id: 'u:777', kind: 'user', accessHash: '99' }, 10);
         }),
-      () =>
-        Effect.succeed(
-          clientDouble({
-            invoke: invoke as unknown as MtprotoClient['invoke'],
-          }),
-        ),
+      () => Effect.succeed(clientDouble({ invoke: invoke as unknown as MtprotoClient['invoke'] })),
     ),
   );
 

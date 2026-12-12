@@ -145,7 +145,7 @@ describe('Telegram file transfers', () => {
           }),
         );
         const start = 133_514; // unaligned!
-        const end = 299_999;   // spans across 128 KiB / 256 KiB boundaries
+        const end = 299_999; // spans across 128 KiB / 256 KiB boundaries
         const result = yield* downloadFile(
           rpc,
           { _: 'inputDocumentFileLocation' },
@@ -154,7 +154,7 @@ describe('Telegram file transfers', () => {
         expect(result).toEqual(backing.subarray(start, end + 1));
         for (const req of requests) {
           expect(Number(req.offset) % req.limit).toBe(0);
-          expect((1_048_576 % req.limit)).toBe(0);
+          expect(1_048_576 % req.limit).toBe(0);
         }
       }),
     ));

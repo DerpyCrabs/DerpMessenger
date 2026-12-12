@@ -1350,7 +1350,8 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
           return invoke({ _: 'get_future_salts', num: FUTURE_SALTS_COUNT }).pipe(
             Effect.tapError((error) =>
               Effect.sync(() => {
-                futureSaltsCooldownUntil = (options.now ?? Date.now)() + FUTURE_SALTS_RETRY_COOLDOWN_MS;
+                futureSaltsCooldownUntil =
+                  (options.now ?? Date.now)() + FUTURE_SALTS_RETRY_COOLDOWN_MS;
                 console.warn(
                   `[mtproto] get_future_salts failed dc=${options.dcId}: ${errorMessage(error)}`,
                 );
@@ -1379,7 +1380,8 @@ export const createMtprotoSender = Effect.fn('mtproto.sender.make')(function* (
           }).pipe(
             Effect.timeoutOrElse({
               duration: pingTimeoutMs,
-              orElse: () => Effect.fail(createMtprotoError('transport', 'Telegram ping timed out.')),
+              orElse: () =>
+                Effect.fail(createMtprotoError('transport', 'Telegram ping timed out.')),
             }),
           );
           yield* refreshFutureSaltsIfNeeded();

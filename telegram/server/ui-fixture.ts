@@ -1,4 +1,9 @@
-import {commands, respond, title as studioName, botUsername} from "../../demos/derpdesign/telegram/studio-bot";
+import {
+  commands,
+  respond,
+  title as studioName,
+  botUsername,
+} from '../../demos/derpdesign/telegram/studio-bot';
 import { chats as galleryChats } from '../../demos/derpdesign/telegram/gallery-data';
 import { basename } from 'node:path';
 import { readFile, readdir } from 'node:fs/promises';
@@ -33,12 +38,14 @@ export function openFixture(directory: string, origin = 'http://localhost') {
         ],
         { type: 'image/webp' },
       );
-    const mediaDirectory = new URL('../server/fixture-media/',import.meta.url);
-    const designAssets = new Set(yield* Effect.promise(()=>readdir(mediaDirectory)));
+    const mediaDirectory = new URL('../server/fixture-media/', import.meta.url);
+    const designAssets = new Set(yield* Effect.promise(() => readdir(mediaDirectory)));
     const transport: import('../src/telegram/types').TelegramTransport =
       yield* createFixtureTelegramTransport({
         chats: [
-          ...(process.env.DERP_DESIGN_DEMO ? galleryChats : galleryChats.filter(chat=>chat.peer.id==="g:812")),
+          ...(process.env.DERP_DESIGN_DEMO
+            ? galleryChats
+            : galleryChats.filter((chat) => chat.peer.id === 'g:812')),
           {
             peer: bot,
             title: process.env.DERP_DESIGN_DEMO ? studioName : 'Fixture Helper Bot',
@@ -153,29 +160,52 @@ export function openFixture(directory: string, origin = 'http://localhost') {
         ],
         afterSend(message) {
           if (!process.env.DERP_DESIGN_DEMO) return;
-          if (message.peerId === bot.id) respond(message,origin);
-          if (message.peerId === 'g:813') window.__televechaFixture?.receiveMessage({
-            peerId:message.peerId, senderId:'u:101',senderName:'Alice',text:'Tracking acquired.',
-            outgoing:false,date:Math.floor(Date.now()/1000),
-          });
+          if (message.peerId === bot.id) respond(message, origin);
+          if (message.peerId === 'g:813')
+            window.__televechaFixture?.receiveMessage({
+              peerId: message.peerId,
+              senderId: 'u:101',
+              senderName: 'Alice',
+              text: 'Tracking acquired.',
+              outgoing: false,
+              date: Math.floor(Date.now() / 1000),
+            });
         },
         asset: (media, options) => {
-          if (media.kind === 'sticker' && media.mimeType === 'image/webp' && !designAssets.has(media.name))
+          if (
+            media.kind === 'sticker' &&
+            media.mimeType === 'image/webp' &&
+            !designAssets.has(media.name)
+          )
             return stickerAsset(media.name.includes('sticker-2'));
-          if (basename(media.name) !== media.name || !designAssets.has(media.name)) return undefined;
+          if (basename(media.name) !== media.name || !designAssets.has(media.name))
+            return undefined;
           const poster = options?.preview && media.mimeType.startsWith('video/');
           const name = poster ? media.name.replace(/\.webm$/, '-poster.jpg') : media.name;
-          return readFile(new URL(encodeURIComponent(name),mediaDirectory)).then(bytes=>{
-            const file = new Blob([new Uint8Array(bytes)],{type:poster?'image/jpeg':media.mimeType});
-            return options?.range ? file.slice(options.range.start,options.range.end+1,file.type) : file;
+          return readFile(new URL(encodeURIComponent(name), mediaDirectory)).then((bytes) => {
+            const file = new Blob([new Uint8Array(bytes)], {
+              type: poster ? 'image/jpeg' : media.mimeType,
+            });
+            return options?.range
+              ? file.slice(options.range.start, options.range.end + 1, file.type)
+              : file;
           });
         },
       });
     return {
       ...transport,
-      getBotCommands: (target: import("../src/telegram/types").TelegramPeer) => process.env.DERP_DESIGN_DEMO && target.id === bot.id
-        ? Effect.succeed(Object.entries(commands).map(([command, description])=>({command,description,botId:bot.id,botName:studioName,botUsername})))
-        : transport.getBotCommands!(target),
+      getBotCommands: (target: import('../src/telegram/types').TelegramPeer) =>
+        process.env.DERP_DESIGN_DEMO && target.id === bot.id
+          ? Effect.succeed(
+              Object.entries(commands).map(([command, description]) => ({
+                command,
+                description,
+                botId: bot.id,
+                botName: studioName,
+                botUsername,
+              })),
+            )
+          : transport.getBotCommands!(target),
       requestWebApp: (request: import('../src/telegram/types').TelegramWebAppRequest) =>
         transport.requestWebApp!(request).pipe(
           Effect.map((response) => ({

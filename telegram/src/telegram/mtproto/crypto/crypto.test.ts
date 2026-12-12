@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BrowserCrypto } from '@effect/platform-browser';
-import { Effect } from 'effect';
+import { type Layer, Effect } from 'effect';
 import { Digest, Kdf, SecureRandom } from 'effect/crypto';
 
 import { bytesToHex, hexToBytes, utf8Bytes } from '../bytes';
@@ -16,8 +16,8 @@ import {
 
 describe('MTProto cryptography', () => {
   it('matches SHA and PBKDF2 published vectors', async () => {
-    const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-      Effect.runPromise(effect.pipe(Effect.provide(BrowserCrypto.layer)) as Effect.Effect<A, E>);
+    const run = <A, E>(effect: Effect.Effect<A, E, Layer.Success<typeof BrowserCrypto.layer>>) =>
+      Effect.runPromise(effect.pipe(Effect.provide(BrowserCrypto.layer)));
     await expect(run(sha1(utf8Bytes('abc'))).then(bytesToHex)).resolves.toBe(
       'a9993e364706816aba3e25717850c26c9cd0d89d',
     );

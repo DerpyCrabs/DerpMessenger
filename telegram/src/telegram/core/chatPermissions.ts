@@ -103,11 +103,16 @@ export function permissionsForDialog(dialog: TelegramDialog): TelegramChatPermis
   );
 }
 
-export function isEditableContent(message: Pick<TelegramMessage,
-  'service' | 'forwardedFrom' | 'poll' | 'contact' | 'media'
->) {
-  return !message.service && !message.forwardedFrom && !message.poll && !message.contact &&
-    (!message.media || !['sticker', 'voice', 'round-video'].includes(message.media.kind));
+export function isEditableContent(
+  message: Pick<TelegramMessage, 'service' | 'forwardedFrom' | 'poll' | 'contact' | 'media'>,
+) {
+  return (
+    !message.service &&
+    !message.forwardedFrom &&
+    !message.poll &&
+    !message.contact &&
+    (!message.media || !['sticker', 'voice', 'round-video'].includes(message.media.kind))
+  );
 }
 
 export function messageCapabilities(
@@ -135,8 +140,7 @@ export function messageCapabilities(
   return {
     canPin: actionable && permissions.canPinMessages,
     canEdit:
-      actionable &&
-      isEditableContent(message) && (message.outgoing || permissions.canEditMessages),
+      actionable && isEditableContent(message) && (message.outgoing || permissions.canEditMessages),
     canDelete: actionable && canDelete,
     canDeleteForMe: actionable && canDeleteForMe,
     canDeleteForEveryone: actionable && canDeleteForEveryone,

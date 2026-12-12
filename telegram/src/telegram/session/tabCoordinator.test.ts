@@ -431,6 +431,39 @@ describe('tab coordinator request and hydration regressions', () => {
     );
   });
 
+  it('rejects a request if the channel cannot post it to the owner', () => {
+    installChannel();
+    return Effect.runPromise(
+      provideCoordinator(
+        Effect.gen(function* () {
+          const coordinator = yield* makeUnavailableCoordinator();
+          yield* coordinator.start({ apiId: 1, apiHash: 'fixture' });
+          const channel = RecordingChannel.latest;
+          yield* coordinator.receive({
+            type: 'owner',
+            from: 'owner',
+            version: channel.hello.version,
+            at: Date.now(),
+          });
+          vi.spyOn(channel, 'postMessage').mockImplementation((message) => {
+            if (message.type === 'request') throw new Error('Cannot clone request');
+            channel.sent.push(message);
+          });
+          const result = yield* coordinator.client
+            .refreshUpdates()
+            .pipe(Effect.result, Effect.timeout('1 second'));
+          expect(result).toMatchObject({
+            _tag: 'Failure',
+            failure: {
+              _tag: 'MessagingError',
+              message: expect.stringContaining('Cannot clone request') as unknown,
+            },
+          });
+        }),
+      ),
+    );
+  });
+
   it('rejects a pending request when its elected owner disappears', () => {
     installChannel();
     return Effect.runPromise(

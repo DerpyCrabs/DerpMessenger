@@ -85,25 +85,29 @@ it('exercises persistent login, media, bot buttons, folders and forum management
       results: {},
     },
   };
-  const create = Effect.fn(function* (s) {
-    window.location.search = (yield* s.loadTransportSession) ? '' : '?scenario=auth';
-    yield* s.saveTransportSession({ test: true });
-    return yield* createFixtureTelegramTransport({
-      chats: [
-        { peer, title: 'Fixture', color: '#445566', history: [attachment, poll] },
-        {
-          peer: { kind: 'channel', id: 'c:707', accessHash: '7' },
-          title: 'Public news',
-          color: '#445566',
-          history: [],
+  const create = Effect.fn(
+    function* (
+      /** @type {import('../src/telegram/persistence/store').TransportSessionStorage} */ s,
+    ) {
+      window.location.search = (yield* s.loadTransportSession) ? '' : '?scenario=auth';
+      yield* s.saveTransportSession({ test: true });
+      return yield* createFixtureTelegramTransport({
+        chats: [
+          { peer, title: 'Fixture', color: '#445566', history: [attachment, poll] },
+          {
+            peer: { kind: 'channel', id: 'c:707', accessHash: '7' },
+            title: 'Public news',
+            color: '#445566',
+            history: [],
+          },
+        ],
+        asset: async (_media, opts) => {
+          const blob = new Blob(['abcde'], { type: 'application/octet-stream' });
+          return opts?.range ? blob.slice(opts.range.start, opts.range.end + 1, blob.type) : blob;
         },
-      ],
-      asset: async (_media, opts) => {
-        const blob = new Blob(['abcde'], { type: 'application/octet-stream' });
-        return opts?.range ? blob.slice(opts.range.start, opts.range.end + 1, blob.type) : blob;
-      },
-    });
-  });
+      });
+    },
+  );
   const open = async (account) =>
     telegramProvider(
       await openTelegramAccount(

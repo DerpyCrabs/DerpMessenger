@@ -62,7 +62,7 @@ function usage() {
 function parseArguments(argv) {
   if (argv.length === 1 && ['--help', '-h'].includes(argv[0])) return { help: true };
   // Existing automation can still request noninteractive inspection explicitly.
-  const args = argv.filter(value => value !== '--headless');
+  const args = argv.filter((value) => value !== '--headless');
   if (args.length !== 1 || args[0].startsWith('-')) throw new TvBugInputError(usage());
   return { bundlePath: resolve(args[0]) };
 }
@@ -691,7 +691,9 @@ function isForbiddenField(key, value) {
 
 async function runInspection(options) {
   const bundle = await readBundle(options.bundlePath);
-  console.info(`Loaded ${terminalText(options.bundlePath)} with ${bundle.trace.length} trace events.`);
+  console.info(
+    `Loaded ${terminalText(options.bundlePath)} with ${bundle.trace.length} trace events.`,
+  );
   console.info('Snapshot status: valid.');
   return 0;
 }

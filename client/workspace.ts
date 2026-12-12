@@ -8789,6 +8789,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     void loadConfig();
     void restoreInbox();
     void refresh();
-    yield* Effect.never;
+    return yield* Effect.never;
   });
 }

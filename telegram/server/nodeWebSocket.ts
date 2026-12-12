@@ -23,9 +23,7 @@ interface UndiciWebSocketCloseMessage {
   readonly websocket?: globalThis.WebSocket | undefined;
 }
 
-export type TerminatableNodeWebSocket = globalThis.WebSocket & {
-  terminate(): void;
-};
+export type TerminatableNodeWebSocket = globalThis.WebSocket & { terminate(): void };
 
 const DEFAULT_CLOSE_GRACE_MS = 1_500;
 
@@ -124,7 +122,10 @@ export function createNodeWebSocket(
   const terminate = () => {
     clearForceTimer();
     destroyUnderlyingSocket();
-    if (ws.readyState === globalThis.WebSocket.CONNECTING || ws.readyState === globalThis.WebSocket.OPEN) {
+    if (
+      ws.readyState === globalThis.WebSocket.CONNECTING ||
+      ws.readyState === globalThis.WebSocket.OPEN
+    ) {
       try {
         nativeClose(1000);
       } catch {
@@ -146,7 +147,8 @@ export function createNodeWebSocket(
     if (ws.readyState === globalThis.WebSocket.CLOSED) return;
     if (
       forceCloseTimer === undefined &&
-      (ws.readyState === globalThis.WebSocket.OPEN || ws.readyState === globalThis.WebSocket.CLOSING)
+      (ws.readyState === globalThis.WebSocket.OPEN ||
+        ws.readyState === globalThis.WebSocket.CLOSING)
     ) {
       forceCloseTimer = setTimeout(() => {
         forceCloseTimer = undefined;
@@ -156,27 +158,27 @@ export function createNodeWebSocket(
       }, closeGraceMs);
       forceCloseTimer.unref?.();
     }
-    if (ws.readyState === globalThis.WebSocket.CONNECTING || ws.readyState === globalThis.WebSocket.OPEN) {
+    if (
+      ws.readyState === globalThis.WebSocket.CONNECTING ||
+      ws.readyState === globalThis.WebSocket.OPEN
+    ) {
       nativeClose(code, reason);
     }
   };
 
-  Object.defineProperty(ws, 'terminate', {
-    value: terminate,
-    configurable: true,
-    writable: true,
-  });
+  Object.defineProperty(ws, 'terminate', { value: terminate, configurable: true, writable: true });
 
   return ws;
 }
 
-export const layerNodeWebSocketConstructor = Layer.succeed(Socket.WebSocketConstructor)(
-  (url, options) => {
-    if (options !== undefined && typeof options !== 'string' && !Array.isArray(options)) {
-      throw new TypeError(
-        'WebSocket client options are not supported by the Node WebSocket constructor',
-      );
-    }
-    return createNodeWebSocket(url, options);
-  },
-);
+export const layerNodeWebSocketConstructor = Layer.succeed(Socket.WebSocketConstructor)((
+  url,
+  options,
+) => {
+  if (options !== undefined && typeof options !== 'string' && !Array.isArray(options)) {
+    throw new TypeError(
+      'WebSocket client options are not supported by the Node WebSocket constructor',
+    );
+  }
+  return createNodeWebSocket(url, options);
+});

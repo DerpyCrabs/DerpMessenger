@@ -266,7 +266,8 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       batch.seqStart === undefined
         ? Effect.void
         : PubSub.publish(updateHub, batch).pipe(Effect.asVoid);
-    if (unhydratedStories.length === 0 && unresolvedForwardMessages.length === 0) return publishBatch;
+    if (unhydratedStories.length === 0 && unresolvedForwardMessages.length === 0)
+      return publishBatch;
     return Effect.gen(function* () {
       yield* publishBatch;
       if (unhydratedStories.length > 0) {
@@ -2206,21 +2207,13 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
         createMtprotoError('protocol', 'Telegram returned no background image bytes.'),
       );
     if (document.mimeType === 'application/x-tgwallpattern') {
-      return yield* Effect.sync(() => {
-        return new Blob([gunzipSync(bytes)], { type: 'image/svg+xml' });
-      }).pipe(
-        Effect.catch((error) =>
-          Effect.gen(function* () {
-            return yield* Effect.fail(
-              createMtprotoError(
-                'protocol',
-                'Telegram returned an invalid TGV wallpaper pattern.',
-                { cause: error },
-              ),
-            );
+      return yield* Effect.try({
+        try: () => new Blob([gunzipSync(bytes)], { type: 'image/svg+xml' }),
+        catch: (cause) =>
+          createMtprotoError('protocol', 'Telegram returned an invalid TGV wallpaper pattern.', {
+            cause,
           }),
-        ),
-      );
+      });
     }
     return new Blob([bytes as BlobPart], { type: document.mimeType || 'image/jpeg' });
   });
@@ -5003,7 +4996,9 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       ];
     }
     if (Api.PageBlockCover.is(block)) {
-      return [{ kind: 'group', mode: 'cover', blocks: mapRichBlock(block.cover, documents, photos) }];
+      return [
+        { kind: 'group', mode: 'cover', blocks: mapRichBlock(block.cover, documents, photos) },
+      ];
     }
     if (Api.PageBlockCollage.is(block) || Api.PageBlockSlideshow.is(block)) {
       return [
@@ -5587,13 +5582,14 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     };
   }
   function extractUnhydratedStoryMessages(raw: unknown): Tl.Message[] {
-    const rawUpdates: Tl.TypeUpdate[] = Api.UpdatesCombined.is(raw) || Api.Updates.is(raw)
-      ? [...raw.updates]
-      : Api.UpdateShort.is(raw)
-        ? [raw.update]
-        : typeof raw === 'object' && raw !== null && '_' in raw
-          ? [raw as Tl.TypeUpdate]
-          : [];
+    const rawUpdates: Tl.TypeUpdate[] =
+      Api.UpdatesCombined.is(raw) || Api.Updates.is(raw)
+        ? [...raw.updates]
+        : Api.UpdateShort.is(raw)
+          ? [raw.update]
+          : typeof raw === 'object' && raw !== null && '_' in raw
+            ? [raw as Tl.TypeUpdate]
+            : [];
     const out: Tl.Message[] = [];
     for (const u of rawUpdates) {
       const msg =
@@ -5636,12 +5632,7 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
       if (!peer) continue;
       const ids = [...idSet];
       const fetched = yield* client
-        .invoke(
-          Api.stories.GetStoriesByID({
-            peer: toInputPeer(peer),
-            id: ids,
-          }),
-        )
+        .invoke(Api.stories.GetStoriesByID({ peer: toInputPeer(peer), id: ids }))
         .pipe(Effect.catch(() => Effect.succeed(undefined)));
       if (!fetched || !Api.stories.Stories.is(fetched)) continue;
       rememberEntities(fetched.users, fetched.chats);
@@ -5917,17 +5908,10 @@ export const createWebTelegramTransport = Effect.fn('telegram.webTransport.make'
     if (!Api.User.is(entity) && !Api.Channel.is(entity)) return undefined;
     if (entity.username) return entity.username;
     const list = entity.usernames;
-    if (!Array.isArray(list) || !list.length) return undefined;
-    const active = list.find(
-      (u): u is { active?: boolean; username: string } =>
-        Boolean(u && typeof u === 'object' && 'username' in u && typeof u.username === 'string' && u.username && 'active' in u && u.active),
+    if (!list?.length) return undefined;
+    return (
+      list.find((u) => u.active && u.username)?.username ?? list.find((u) => u.username)?.username
     );
-    if (active) return active.username;
-    const first = list.find(
-      (u): u is { username: string } =>
-        Boolean(u && typeof u === 'object' && 'username' in u && typeof u.username === 'string' && u.username),
-    );
-    return first?.username;
   }
   function entityTitle(entity: Tl.TypeUser | Tl.TypeChat | undefined) {
     if (Api.User.is(entity)) {

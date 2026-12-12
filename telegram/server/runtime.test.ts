@@ -26,13 +26,17 @@ it('runs two-factor login, dialog discovery, history, sending, gap recovery and 
     if (restored) window.location.search = '';
     const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
     yield* store.saveTransportSession({ fixtureSession: true });
-    return { ...transport, downloadSticker: (sticker: Parameters<typeof transport.downloadSticker>[0]) => {
-      stickerDownloads++;
-      return transport.downloadSticker(sticker);
-    }, deleteMessages: (...args: Parameters<typeof transport.deleteMessages>) => {
-      deletionScopes.push(args[2]);
-      return transport.deleteMessages(...args);
-    } };
+    return {
+      ...transport,
+      downloadSticker: (sticker: Parameters<typeof transport.downloadSticker>[0]) => {
+        stickerDownloads++;
+        return transport.downloadSticker(sticker);
+      },
+      deleteMessages: (...args: Parameters<typeof transport.deleteMessages>) => {
+        deletionScopes.push(args[2]);
+        return transport.deleteMessages(...args);
+      },
+    };
   });
   const options = { directory, apiId: 1, apiHash: 'fixture' };
   const runtime = await openTelegramAccount(options, fixture);
@@ -47,7 +51,10 @@ it('runs two-factor login, dialog discovery, history, sending, gap recovery and 
       userId: '900000001',
     });
     await provider.accountTools({ action: 'gifs' });
-    const previews = await Promise.all([provider.stickerAsset('gif-1'), provider.stickerAsset('gif-1')]);
+    const previews = await Promise.all([
+      provider.stickerAsset('gif-1'),
+      provider.stickerAsset('gif-1'),
+    ]);
     expect(await previews[0].text()).toEqual(await previews[1].text());
     expect(stickerDownloads).toBe(1);
     expect(provider.syncStatus()).toMatchObject({ phase: 'ready', online: true });
@@ -72,13 +79,18 @@ it('runs two-factor login, dialog discovery, history, sending, gap recovery and 
         (m) => m.id === sent.id && m.peerId === room.id,
       ),
     ).toBe(true);
-    await expect(provider.edit(room.id, '79', 'invalid edit')).rejects.toThrow('Editing is unavailable');
+    await expect(provider.edit(room.id, '79', 'invalid edit')).rejects.toThrow(
+      'Editing is unavailable',
+    );
     const edited = await provider.edit(room.id, sent.id, 'edited from server');
     expect(edited.text).toBe('edited from server');
-    expect((await provider.history(room.id, { count: 5 })).messages.find((m) => m.id === sent.id)?.text)
-      .toBe('edited from server');
+    expect(
+      (await provider.history(room.id, { count: 5 })).messages.find((m) => m.id === sent.id)?.text,
+    ).toBe('edited from server');
     await provider.react(room.id, sent.id, '👍');
-    expect((await provider.history(room.id, { count: 5 })).messages.at(-1)?.myEmoji).toContain('👍');
+    expect((await provider.history(room.id, { count: 5 })).messages.at(-1)?.myEmoji).toContain(
+      '👍',
+    );
     await provider.remove(room.id, sent.id, false);
     const revoke = await provider.send(room.id, 'remove for everyone', { randomId: '118' });
     const replied = await provider.send(room.id, 'reply in dm', {
@@ -89,7 +101,9 @@ it('runs two-factor login, dialog discovery, history, sending, gap recovery and 
     expect(replied.topicId).toBeUndefined();
     await provider.remove(room.id, revoke.id, true);
     expect(deletionScopes).toEqual([false, true]);
-    expect((await provider.history(room.id, { count: 5 })).messages.some((m) => m.id === sent.id)).toBe(false);
+    expect(
+      (await provider.history(room.id, { count: 5 })).messages.some((m) => m.id === sent.id),
+    ).toBe(false);
     await provider.read(room.id);
     const state = await provider.state();
     expect((await provider.sync(state)).type).toBe('complete');
@@ -120,13 +134,14 @@ it('shares first-page reads across callers, surfaces live updates and preserves 
     const original = transport.getHistory;
     return {
       ...transport,
-      getHistory: (peer, limit, before) => original(peer, limit, before).pipe(
-        Effect.map((page) => {
-          if (before || peer.id !== 'u:101') return page;
-          // MTProto can include unsupported messages with IDs but no renderable body.
-          return { ...page, messages: page.messages.slice(1) };
-        }),
-      ),
+      getHistory: (peer, limit, before) =>
+        original(peer, limit, before).pipe(
+          Effect.map((page) => {
+            if (before || peer.id !== 'u:101') return page;
+            // MTProto can include unsupported messages with IDs but no renderable body.
+            return { ...page, messages: page.messages.slice(1) };
+          }),
+        ),
     } satisfies import('../src/telegram/types').TelegramTransport;
   });
   const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
@@ -134,7 +149,10 @@ it('shares first-page reads across callers, surfaces live updates and preserves 
     const control = window.__televechaFixture!;
     const beforeReads = control.stats.readHistory;
     const beforeLoads = control.stats.getHistory;
-    const [full, short] = await Promise.all([runtime.history('u:101'), runtime.history('u:101', 4)]);
+    const [full, short] = await Promise.all([
+      runtime.history('u:101'),
+      runtime.history('u:101', 4),
+    ]);
     expect(control.stats.getHistory).toBe(beforeLoads + 1);
     expect(full.nextBeforeMessageId).toBeLessThan(full.messages[0]!.id);
     expect(short.messages).toEqual(full.messages.slice(-4));
@@ -146,7 +164,9 @@ it('shares first-page reads across callers, surfaces live updates and preserves 
     const loads = control.stats.getHistory;
     control.receiveMessage({ ...full.messages.at(-1)!, text: 'received after cache fill' });
     await vi.waitFor(async () => {
-      expect((await runtime.history('u:101', 4)).messages.at(-1)?.text).toBe('received after cache fill');
+      expect((await runtime.history('u:101', 4)).messages.at(-1)?.text).toBe(
+        'received after cache fill',
+      );
     });
     expect(control.stats.getHistory).toBe(loads);
     expect(control.stats.readHistory).toBe(beforeReads);
@@ -162,8 +182,7 @@ it('shares first-page reads across callers, surfaces live updates and preserves 
     const page = await offline.history('u:101', 4);
     expect(page.messages.at(-1)?.text).toBe('received after cache fill');
     expect(page.hasOlder).toBe(true);
-    expect((await offline.history('u:101', 4, page.nextBeforeMessageId)).messages)
-      .toHaveLength(4);
+    expect((await offline.history('u:101', 4, page.nextBeforeMessageId)).messages).toHaveLength(4);
     expect(window.__televechaFixture!.stats.getHistory).toBe(0);
   } finally {
     await offline.close();
@@ -195,7 +214,9 @@ it('rejects markRead when upstream readHistory fails instead of returning a fals
     ).rejects.toThrow(/Could not mark/);
     failRead = false;
     await runtime.markRead(unreadDialog!.peer.id, { maxMessageId: unreadDialog!.topMessageId });
-    const after = (await runtime.dialogs()).dialogs.find((d) => d.peer.id === unreadDialog!.peer.id);
+    const after = (await runtime.dialogs()).dialogs.find(
+      (d) => d.peer.id === unreadDialog!.peer.id,
+    );
     expect(after?.unreadCount).toBe(0);
   } finally {
     await runtime.close();
@@ -223,7 +244,12 @@ it('forwards recovered updates and engine-sync-recovered after disconnect/reconn
               cursor: { ...base.cursor, pts: base.cursor.pts + 1 },
               updates: [
                 ...base.updates,
-                { type: 'new-message' as const, message: msg, pts: base.cursor.pts + 1, ptsCount: 1 },
+                {
+                  type: 'new-message' as const,
+                  message: msg,
+                  pts: base.cursor.pts + 1,
+                  ptsCount: 1,
+                },
               ],
             };
           }
@@ -236,7 +262,9 @@ it('forwards recovered updates and engine-sync-recovered after disconnect/reconn
   const received: Array<{ type?: string; message?: { id?: number; text?: string } }> = [];
   const sub = runtime
     .updates((batch) => {
-      const updates = (batch as { updates?: Array<{ type?: string; message?: { id?: number; text?: string } }> })?.updates;
+      const updates = (
+        batch as { updates?: Array<{ type?: string; message?: { id?: number; text?: string } }> }
+      )?.updates;
       if (Array.isArray(updates)) received.push(...updates);
     }, controller.signal)
     .catch(() => {});
@@ -263,9 +291,9 @@ it('forwards recovered updates and engine-sync-recovered after disconnect/reconn
       { timeout: 4000 },
     );
     const after = await runtime.history(first.peer.id, 20);
-    expect(after.messages.some((m) => m.id === nextId && m.text === 'recovered after websocket drop')).toBe(
-      true,
-    );
+    expect(
+      after.messages.some((m) => m.id === nextId && m.text === 'recovered after websocket drop'),
+    ).toBe(true);
   } finally {
     controller.abort();
     await sub;
@@ -329,9 +357,7 @@ it('routes read-notifications, mute, archive, and leave through engine so dialog
           Effect.map((page) => ({
             ...page,
             dialogs: page.dialogs.map((d) =>
-              d.peer.id === 'u:101'
-                ? { ...d, unreadMentionsCount: 4, unreadReactionsCount: 2 }
-                : d,
+              d.peer.id === 'u:101' ? { ...d, unreadMentionsCount: 4, unreadReactionsCount: 2 } : d,
             ),
           })),
         ),
@@ -425,25 +451,17 @@ it('preserves story.forwardedFrom peerId, messageId, and username in telegramPro
 it('forwards deletedMessageIds on peer-scoped Telegram delete-messages updates', async () => {
   const { telegramAccounts } = await import('../../server/telegram-accounts.mjs');
   let emit: ((batch: unknown) => void) | undefined;
-  const manager = telegramAccounts(
-    {},
-    '',
-    () => {},
-    (async () => ({
-      updates: (listener: (batch: unknown) => void) => {
-        emit = listener;
-      },
-    })) as unknown as Parameters<typeof telegramAccounts>[3],
-  );
+  const manager = telegramAccounts({}, '', () => {}, (async () => ({
+    updates: (listener: (batch: unknown) => void) => {
+      emit = listener;
+    },
+  })) as unknown as Parameters<typeof telegramAccounts>[3]);
   const client = await manager.connect({ id: 'tg:1' });
   const events: unknown[] = [];
   const ac = new AbortController();
-  client.updates([], (ev: unknown) => events.push(ev), { signal: ac.signal });
-  emit!({
-    updates: [{ type: 'delete-messages', peerId: 'c:202', messageIds: [11, 12] }],
-  });
-  expect(events).toEqual([
-    { type: 'delete', roomId: 'c:202', deletedMessageIds: ['11', '12'] },
-  ]);
+  const listening = client.updates([], (ev: unknown) => events.push(ev), { signal: ac.signal });
+  emit!({ updates: [{ type: 'delete-messages', peerId: 'c:202', messageIds: [11, 12] }] });
+  expect(events).toEqual([{ type: 'delete', roomId: 'c:202', deletedMessageIds: ['11', '12'] }]);
   ac.abort();
+  await listening;
 });

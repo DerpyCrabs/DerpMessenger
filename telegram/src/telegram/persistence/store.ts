@@ -566,7 +566,9 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
       ({ transaction, request }) =>
         Effect.gen(function* () {
           const outbox = transaction.objectStore('outbox');
-          const pending = yield* request(outbox.getAll());
+          const pending = yield* request(
+            outbox.getAll() as IDBRequest<TeleVechaSchema['outbox']['value'][]>,
+          );
           yield* Effect.all([
             request(transaction.objectStore('meta').put(accountId, 'account-id')),
             ...pending
@@ -597,7 +599,9 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
                 key.startsWith(GROUP_MEMBERS_KEY_PREFIX) ||
                 key.startsWith(RESOURCE_METADATA_KEY_PREFIX)),
           );
-          const pending = yield* request(outbox.getAll());
+          const pending = yield* request(
+            outbox.getAll() as IDBRequest<TeleVechaSchema['outbox']['value'][]>,
+          );
           yield* Effect.all([
             request(transaction.objectStore('dialogs').clear()),
             request(transaction.objectStore('messages').clear()),
@@ -728,7 +732,7 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
         .openCursor(IDBKeyRange.only(peerId), 'prev'),
     );
     while (cursor && messages.length < requested) {
-      messages.push(cursor.value);
+      messages.push(cursor.value as CachedMessage);
       const current = cursor;
       cursor = yield* idbRequest(() => nextCursor(current));
     }
@@ -759,7 +763,7 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
         ),
     );
     while (cursor && messages.length < requested) {
-      messages.push(cursor.value);
+      messages.push(cursor.value as CachedMessage);
       const current = cursor;
       cursor = yield* idbRequest(() => nextCursor(current));
     }
@@ -919,7 +923,14 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
         Effect.gen(function* () {
           const outbox = transaction.objectStore('outbox');
           const drafts = transaction.objectStore('drafts');
-          const current = draft ? yield* idbRequest(() => drafts.get(draft.peerId)) : undefined;
+          const current = draft
+            ? yield* idbRequest(
+                () =>
+                  drafts.get(draft.peerId) as IDBRequest<
+                    TeleVechaSchema['drafts']['value'] | undefined
+                  >,
+              )
+            : undefined;
           yield* Effect.all(pending.map((send) => request(outbox.put(send))));
           if (
             draft &&
@@ -1070,7 +1081,11 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
       () => database.transaction('files', 'readwrite'),
       ({ transaction, request }) =>
         Effect.gen(function* () {
-          const records = yield* request(transaction.objectStore('files').getAll());
+          const records = yield* request(
+            transaction.objectStore('files').getAll() as IDBRequest<
+              TeleVechaSchema['files']['value'][]
+            >,
+          );
           records.sort((left, right) => left.savedAt - right.savedAt);
           yield* Effect.all(
             records
@@ -1086,7 +1101,11 @@ function makeIndexedDbCacheStoreModule(database: IDBDatabase) {
       () => database.transaction('files', 'readwrite'),
       ({ transaction, request }) =>
         Effect.gen(function* () {
-          const records = yield* request(transaction.objectStore('files').getAll());
+          const records = yield* request(
+            transaction.objectStore('files').getAll() as IDBRequest<
+              TeleVechaSchema['files']['value'][]
+            >,
+          );
           // Serialize save order with the write, including saves from other connections.
           // Wall-clock milliseconds alone tie frequently and can move backwards.
           const savedAt = records.reduce(

@@ -759,11 +759,9 @@ describe('MessagingEngine lifecycle regressions', () => {
         const downloadMedia = vi.fn(() =>
           Effect.succeed(new Blob(['fresh high-res preview'], { type: 'image/jpeg' })),
         );
-        const engine = yield* makeMessagingEngine(
-          { ...original, downloadMedia },
-          store,
-          { manageTabLease: false },
-        );
+        const engine = yield* makeMessagingEngine({ ...original, downloadMedia }, store, {
+          manageTabLease: false,
+        });
         yield* engine.start(credentials);
         const message = {
           id: 901,
@@ -781,7 +779,10 @@ describe('MessagingEngine lifecycle regressions', () => {
         };
         const assetKey = telegramMediaAssetKey(message);
         // Pre-populate stale low-res cache under old unversioned key
-        yield* store.saveBlob(`preview:${assetKey}`, new Blob(['stale 320px preview'], { type: 'image/jpeg' }));
+        yield* store.saveBlob(
+          `preview:${assetKey}`,
+          new Blob(['stale 320px preview'], { type: 'image/jpeg' }),
+        );
         const blob = yield* engine.downloadMedia(message, { preview: true });
         expect(yield* Effect.promise(() => blob.text())).toBe('fresh high-res preview');
         expect(downloadMedia).toHaveBeenCalledTimes(1);

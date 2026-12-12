@@ -727,7 +727,7 @@ function makeMessagingEngineModule(
   });
   const loadConversationView = Effect.fn('MessagingEngine.loadConversationView')(function* (
     peerId: string,
-    minimumCachedMessages = 1,
+    minimumCachedMessages: number = 1,
   ): Effect.fn.Return<ConversationViewSnapshot, unknown> {
     return yield* tryLoadConversationView(peerId, minimumCachedMessages).pipe(
       Effect.repeat({ while: (view) => view === undefined, schedule: Schedule.recurs(2) }),
@@ -772,7 +772,10 @@ function makeMessagingEngineModule(
       return undefined;
     }
     if (cacheRevision !== messageRevisions.capture()) return undefined;
-    if (cached.length > 0 && (!currentSnapshot().online || cached.length >= minimumCachedMessages)) {
+    if (
+      cached.length > 0 &&
+      (!currentSnapshot().online || cached.length >= minimumCachedMessages)
+    ) {
       const messages = sortMessages(cached);
       const oldestId = messages[0]?.id;
       if (oldestId !== undefined) histories.setOffset(peerId, oldestId);
@@ -6674,7 +6677,7 @@ function makeMessagingEngineModule(
     pending: PendingSend[],
     draftReservation?: { peerId: string; text: string; revision?: number },
   ) {
-    if (pending.length === 0) return Effect.void;
+    if (pending.length === 0) return;
     const blockedBy = sendQueue.blockedBy(pending[0]!.peer.id);
     if (blockedBy) {
       pending = pending.map((send) =>
@@ -7752,9 +7755,13 @@ function makeMessagingEngineModule(
     retrySync: retrySync,
     stop: stop,
     loadConversationView: loadConversationView,
-    reconcileMessageMutation: (batches: TransportUpdateBatch[] | undefined, updates: TransportUpdate[]) =>
+    reconcileMessageMutation: (
+      batches: TransportUpdateBatch[] | undefined,
+      updates: TransportUpdate[],
+    ) =>
       Effect.gen(function* () {
-        const session = sessionScope, accountId = activeAccountId;
+        const session = sessionScope,
+          accountId = activeAccountId;
         if (!isOperationCurrent(session, accountId)) return;
         yield* acceptMutationUpdateBatches(batches, session, accountId);
         if (updates.length && isOperationCurrent(session, accountId))

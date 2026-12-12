@@ -11,7 +11,7 @@ const providePlatform = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.provide(BrowserCrypto.layer),
     Effect.provide(BrowserSocket.layerWebSocketConstructor),
-  ) as Effect.Effect<A, E>;
+  );
 
 describe('MTProto client construction', () => {
   it('follows a Telegram DC redirect during connection initialization', async () => {
@@ -22,6 +22,7 @@ describe('MTProto client construction', () => {
         dcId,
         connected: Effect.succeed(true),
         events: Stream.empty,
+        close: Effect.void,
         invoke: <Result>() =>
           dcId === 2
             ? Effect.fail(
@@ -67,6 +68,7 @@ describe('MTProto client construction', () => {
           dcId,
           connected: Effect.succeed(true),
           events: Stream.empty,
+          close: Effect.void,
           invoke: <Result>(request: senderModule.TlObject) => {
             if (authKey)
               return Effect.fail(
@@ -187,28 +189,35 @@ describe('MTProto client construction', () => {
 
   it('reuses the main API sender for main-DC file downloads instead of opening a duplicate media socket', async () => {
     const opened: Array<{ purpose: string | undefined; dcId: number }> = [];
-    const create = vi.spyOn(senderModule, 'createMtprotoSender').mockImplementation(({ dcId, purpose }) => {
-      opened.push({ purpose, dcId });
-      return Effect.succeed({
-        dcId,
-        connected: Effect.succeed(true),
-        events: Stream.empty,
-        invoke: <Result>(request: senderModule.TlObject) => {
-          if (request._ === 'upload.getFile') {
-            return Effect.succeed({
-              _: 'upload.file',
-              type: { _: 'storage.filePartial' },
-              mtime: 0,
-              bytes: new Uint8Array([1, 2, 3]),
-            } as Result);
-          }
-          if (request._ === 'auth.exportAuthorization') {
-            return Effect.succeed({ _: 'auth.exportedAuthorization', id: 1n, bytes: new Uint8Array([9]) } as Result);
-          }
-          return Effect.succeed({} as Result);
-        },
+    const create = vi
+      .spyOn(senderModule, 'createMtprotoSender')
+      .mockImplementation(({ dcId, purpose }) => {
+        opened.push({ purpose, dcId });
+        return Effect.succeed({
+          dcId,
+          connected: Effect.succeed(true),
+          events: Stream.empty,
+          close: Effect.void,
+          invoke: <Result>(request: senderModule.TlObject) => {
+            if (request._ === 'upload.getFile') {
+              return Effect.succeed({
+                _: 'upload.file',
+                type: { _: 'storage.filePartial' },
+                mtime: 0,
+                bytes: new Uint8Array([1, 2, 3]),
+              } as Result);
+            }
+            if (request._ === 'auth.exportAuthorization') {
+              return Effect.succeed({
+                _: 'auth.exportedAuthorization',
+                id: 1n,
+                bytes: new Uint8Array([9]),
+              } as Result);
+            }
+            return Effect.succeed({} as Result);
+          },
+        });
       });
-    });
     try {
       await Effect.runPromise(
         Effect.scoped(
@@ -257,6 +266,7 @@ describe('MTProto client construction', () => {
             dcId,
             connected: Effect.succeed(true),
             events: Stream.empty,
+            close: Effect.void,
             invoke: <Result>(request: senderModule.TlObject) => {
               if (request._ === 'auth.exportAuthorization') {
                 return Effect.succeed({

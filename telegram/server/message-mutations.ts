@@ -1,5 +1,5 @@
-import { Effect } from "effect";
-import { createMtprotoError } from "../src/telegram/mtproto/errors";
+import { Effect } from 'effect';
+import { createMtprotoError } from '../src/telegram/mtproto/errors';
 import type {
   SendAlbumResult,
   SendTextResult,
@@ -9,7 +9,7 @@ import type {
   TransportMutationResult,
   TransportUpdate,
   TransportUpdateBatch,
-} from "../src/telegram/types";
+} from '../src/telegram/types';
 
 // Unlike unsolicited updates, RPC acknowledgements are delivered only to the caller.
 // Feed them into the engine before returning a successful server mutation to the client.
@@ -23,21 +23,21 @@ export function messageMutations(
   const reconcile = (batches: TransportUpdateBatch[] | undefined, updates: TransportUpdate[]) =>
     apply(batches, updates).pipe(
       Effect.mapError((cause) =>
-        createMtprotoError("session", "Could not apply the confirmed Telegram mutation.", {
+        createMtprotoError('session', 'Could not apply the confirmed Telegram mutation.', {
           cause,
         }),
       ),
     );
   const messageUpdate = (
     message: TelegramMessage,
-    type: "new-message" | "edit-message",
+    type: 'new-message' | 'edit-message',
   ): TransportUpdate => ({ type, message, pts: 0, ptsCount: 0 });
   const sent = <T extends SendTextResult | SendAlbumResult, E>(result: Effect.Effect<T, E>) =>
     result.pipe(
       Effect.tap((r) =>
         reconcile(
           r.updateBatches,
-          ("messages" in r ? r.messages : [r.message]).map((m) => messageUpdate(m, "new-message")),
+          ('messages' in r ? r.messages : [r.message]).map((m) => messageUpdate(m, 'new-message')),
         ),
       ),
     );
@@ -52,7 +52,7 @@ export function messageMutations(
         return raw.getHistory(peer, 1, id + 1).pipe(
           Effect.flatMap((page) => {
             const message = page.messages.find((m) => m.id === id && m.peerId === peer.id);
-            return reconcile(undefined, message ? [messageUpdate(message, "edit-message")] : []);
+            return reconcile(undefined, message ? [messageUpdate(message, 'edit-message')] : []);
           }),
         );
       }),
@@ -72,7 +72,7 @@ export function messageMutations(
       raw
         .editMessage(...args)
         .pipe(
-          Effect.tap((r) => reconcile(r.updateBatches, [messageUpdate(r.message, "edit-message")])),
+          Effect.tap((r) => reconcile(r.updateBatches, [messageUpdate(r.message, 'edit-message')])),
         ),
     deleteMessages: (peer, ids, revoke) =>
       raw
@@ -80,7 +80,7 @@ export function messageMutations(
         .pipe(
           Effect.tap((r) =>
             reconcile(r.updateBatches, [
-              { type: "delete-messages", peerId: peer.id, messageIds: ids, pts: 0, ptsCount: 0 },
+              { type: 'delete-messages', peerId: peer.id, messageIds: ids, pts: 0, ptsCount: 0 },
             ]),
           ),
         ),
@@ -91,7 +91,7 @@ export function messageMutations(
           Effect.tap((r) =>
             reconcile(r.updateBatches, [
               {
-                type: "read-message-contents",
+                type: 'read-message-contents',
                 peerId: peer.id,
                 messageIds: ids,
                 pts: 0,

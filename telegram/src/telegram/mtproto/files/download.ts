@@ -150,7 +150,10 @@ export const downloadFile = Effect.fn('mtproto.files.download')(function* (
     const untilMib = ONE_MIB - (offset % ONE_MIB);
     const requestLimit = powerOfTwoAligned
       ? preferred
-      : Math.max(MIN_PART_BYTES, Math.floor(Math.min(preferred, untilMib) / MIN_PART_BYTES) * MIN_PART_BYTES);
+      : Math.max(
+          MIN_PART_BYTES,
+          Math.floor(Math.min(preferred, untilMib) / MIN_PART_BYTES) * MIN_PART_BYTES,
+        );
     const chunkStart = Math.max(start, offset);
     const chunkEnd = Math.min(finalByte!, offset + requestLimit - 1);
     const sliceStart = chunkStart - offset;

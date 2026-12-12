@@ -31,17 +31,7 @@ const providePlatform = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
     Effect.provide(BrowserCrypto.layer),
     Effect.provideService(Socket.WebSocketConstructor, unusedSocket),
-  ) as Effect.Effect<
-    A,
-    E,
-    Exclude<
-      R,
-      | import('effect/crypto').SecureRandom.SecureRandom
-      | import('effect/crypto').Digest.Digest
-      | import('effect/crypto').Kdf.Kdf
-      | Socket.WebSocketConstructor
-    >
-  >;
+  );
 
 const connectionDouble = Effect.gen(function* () {
   const incoming = yield* PubSub.sliding<Uint8Array>(8);

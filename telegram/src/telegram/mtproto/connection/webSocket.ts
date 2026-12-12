@@ -114,9 +114,7 @@ export function createWebSocketPacketConnection(options: {
               Effect.sync(() => makeWs(options.url, 'binary') as TerminatableWebSocket),
               (ws) => closeWebSocket(ws, closeTimeoutMs),
             ),
-            {
-              openTimeout: options.connectTimeoutMs ?? 10_000,
-            },
+            { openTimeout: options.connectTimeoutMs ?? 10_000 },
           );
           return Stream.concat(
             Stream.succeed(codec.initialPacket()),

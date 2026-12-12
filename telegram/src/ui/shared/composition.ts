@@ -52,7 +52,6 @@ export function defineActions<Model, R = never>() {
           model: Model,
           ...args: unknown[]
         ) => ReturnType<Handlers[keyof Handlers]>;
-        // oxlint-disable-next-line typescript/no-unsafe-return -- The indexed handler and ReturnType refer to the same validated generic member.
         return handler(model, ...action.args);
       },
     };

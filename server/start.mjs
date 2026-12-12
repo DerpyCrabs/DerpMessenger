@@ -126,7 +126,7 @@ const program = Effect.scoped(
       maxFiles: logger.maxFiles,
       desktopNotifications: process.env.DERP_DESKTOP_NOTIFICATIONS !== "0",
     });
-    yield* Effect.never;
+    return yield* Effect.never;
   }),
 );
 const abort = new AbortController();

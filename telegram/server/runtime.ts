@@ -1,4 +1,4 @@
-import { messageCapabilities } from "../src/telegram/core/chatPermissions";
+import { messageCapabilities } from '../src/telegram/core/chatPermissions';
 import { preparePhoto, readVideoMetadata, prepareRecording } from './node-media';
 import { richControls } from '../../server/telegram/rich';
 import { Effect, Exit, Layer, Scope, Stream } from 'effect';
@@ -75,7 +75,7 @@ export async function openTelegramAccount(
         set('session', value);
       }),
   };
-  const scope = Effect.runSync(Scope.make());
+  const scope = Scope.makeUnsafe();
   const closeScope = () => Effect.runPromise(Scope.close(scope, Exit.void));
   let transport: TelegramTransport;
   let engine: Effect.Success<ReturnType<typeof makeMessagingEngine>>;
@@ -236,8 +236,7 @@ export async function openTelegramAccount(
     return { state: 'phone' as const };
   }
   function requireAccount() {
-    if (closed || !active || engine.snapshot().phase !== 'ready')
-      throw authRequiredError();
+    if (closed || !active || engine.snapshot().phase !== 'ready') throw authRequiredError();
   }
   const peerById = db.prepare('SELECT data FROM peers WHERE id=?');
   const savePeer = db.prepare('INSERT OR REPLACE INTO peers VALUES (?,?)');
@@ -369,7 +368,11 @@ export async function openTelegramAccount(
     }
     const existing = inFlightThumbs.get(cacheKey);
     if (existing) {
-      return withDeadline(existing, THUMB_DOWNLOAD_TIMEOUT_MS, 'Telegram thumbnail download timed out');
+      return withDeadline(
+        existing,
+        THUMB_DOWNLOAD_TIMEOUT_MS,
+        'Telegram thumbnail download timed out',
+      );
     }
     const deadlineAt = Date.now() + THUMB_DOWNLOAD_TIMEOUT_MS;
     const task = withThumbSlot(async () => {
@@ -382,12 +385,14 @@ export async function openTelegramAccount(
       const dlRemaining = Math.max(1_000, deadlineAt - Date.now());
       const blob = await withDeadline(
         Effect.runPromise(
-          engine.downloadMedia(message, { preview: true }).pipe(
-            Effect.timeoutOrElse({
-              duration: dlRemaining,
-              orElse: () => Effect.fail(new Error('Telegram thumbnail download timed out')),
-            }),
-          ),
+          engine
+            .downloadMedia(message, { preview: true })
+            .pipe(
+              Effect.timeoutOrElse({
+                duration: dlRemaining,
+                orElse: () => Effect.fail(new Error('Telegram thumbnail download timed out')),
+              }),
+            ),
         ),
         dlRemaining + 250,
         'Telegram thumbnail download timed out',
@@ -433,11 +438,14 @@ export async function openTelegramAccount(
       Boolean(message.story?.unavailable) ||
       Boolean(
         message.story?.authorHasAvatar &&
-          message.story.authorPeerId &&
-          !peerById.get(message.story.authorPeerId),
+        message.story.authorPeerId &&
+        !peerById.get(message.story.authorPeerId),
       ) ||
       hasUnresolvedPeerName(message.forwardedFrom?.name, message.forwardedFrom?.peerId) ||
-      hasUnresolvedPeerName(message.story?.forwardedFrom?.name, message.story?.forwardedFrom?.peerId)
+      hasUnresolvedPeerName(
+        message.story?.forwardedFrom?.name,
+        message.story?.forwardedFrom?.peerId,
+      )
     ) {
       return true;
     }
@@ -552,10 +560,10 @@ export async function openTelegramAccount(
       const key = `${message.peerId}:${message.id}`;
       const hasDownloadable = Boolean(
         message.media ||
-          message.story?.media ||
-          message.linkPreview?.media ||
-          message.linkPreview?.hasPhoto ||
-          message.richMessage,
+        message.story?.media ||
+        message.linkPreview?.media ||
+        message.linkPreview?.hasPhoto ||
+        message.richMessage,
       );
       if (!hasDownloadable) {
         verifiedMediaCache.delete(key);
@@ -590,7 +598,7 @@ export async function openTelegramAccount(
     const dialog = transport.getDialog
       ? await Effect.runPromise(transport.getDialog(target))
       : (await dialogs()).dialogs.find((item) => item.peer.id === id);
-    if (!dialog) throw new Error("Telegram chat not found");
+    if (!dialog) throw new Error('Telegram chat not found');
     const caps = messageCapabilities(dialog, message);
     return { target, message, caps };
   }
@@ -873,7 +881,11 @@ export async function openTelegramAccount(
         opts.maxMessageId > 0
           ? opts.maxMessageId
           : 0;
-      const knownMax = Math.max(dialog?.topMessageId ?? 0, latestPeerMessageId.get(id) ?? 0, requestedMax);
+      const knownMax = Math.max(
+        dialog?.topMessageId ?? 0,
+        latestPeerMessageId.get(id) ?? 0,
+        requestedMax,
+      );
       if (snapDialog) {
         if (knownMax > snapDialog.topMessageId) {
           const result = await Effect.runPromise(transport.readHistory(target, knownMax));
@@ -946,30 +958,37 @@ export async function openTelegramAccount(
     ) {
       await ensureConnected();
       const { target, message, caps } = await messageRights(id, mid);
-      if (!caps.canEdit) throw new Error("Editing is unavailable for this message");
+      if (!caps.canEdit) throw new Error('Editing is unavailable for this message');
       if (replacement && !message.media) {
-        throw new Error("Media can only be replaced on messages that already contain media");
+        throw new Error('Media can only be replaced on messages that already contain media');
       }
       if (!replacement && !message.media && !text.trim()) {
-        throw new Error("Enter a message");
+        throw new Error('Enter a message');
       }
       const replacementOpts = replacement
         ? {
             file: replacement.file,
-            sendAs: (
-              replacement.mediaKind === 'file'
-                ? 'file'
-                : replacement.mediaKind === 'media' || /^(image|video)\//.test(replacement.file.type)
-                  ? 'media'
-                  : 'file'
-            ) as 'file' | 'media',
+            sendAs: (replacement.mediaKind === 'file'
+              ? 'file'
+              : replacement.mediaKind === 'media' || /^(image|video)\//.test(replacement.file.type)
+                ? 'media'
+                : 'file') as 'file' | 'media',
             ...(replacement.onProgress
-              ? { onProgress: (progress: number) => Effect.sync(() => replacement.onProgress!(progress)) }
+              ? {
+                  onProgress: (progress: number) =>
+                    Effect.sync(() => replacement.onProgress!(progress)),
+                }
               : {}),
           }
         : undefined;
       const edited = await Effect.runPromise(
-        transport.editMessage(target, mid, text, await mentionFormats(text, mentions), replacementOpts),
+        transport.editMessage(
+          target,
+          mid,
+          text,
+          await mentionFormats(text, mentions),
+          replacementOpts,
+        ),
       );
       invalidateMessageMediaCaches(edited.message.peerId, edited.message.id);
       rememberVerifiedMedia([edited.message]);
@@ -977,9 +996,9 @@ export async function openTelegramAccount(
     },
     async remove(id: string, mid: number, revoke = true) {
       await ensureConnected();
-      const {target, caps} = await messageRights(id, mid);
+      const { target, caps } = await messageRights(id, mid);
       if (!caps.canDelete || !(revoke ? caps.canDeleteForEveryone : caps.canDeleteForMe))
-        throw new Error("This deletion option is unavailable for this message");
+        throw new Error('This deletion option is unavailable for this message');
       await Effect.runPromise(transport.deleteMessages(target, [mid], revoke));
     },
     async topicAction(id: string, action: TopicAction) {
@@ -1215,7 +1234,9 @@ export async function openTelegramAccount(
                 : 'file',
           recording: prepared?.recording,
           reply,
-          ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
+          ...(onProgress
+            ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) }
+            : {}),
         }),
         delivery ? { signal: delivery.signal } : undefined,
       );
@@ -1251,7 +1272,9 @@ export async function openTelegramAccount(
             caption,
             reply,
             formats: await mentionFormats(caption, mentions),
-            ...(onProgress ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) } : {}),
+            ...(onProgress
+              ? { onProgress: (progress: number) => Effect.sync(() => onProgress(progress)) }
+              : {}),
           },
         ),
         delivery ? { signal: delivery.signal } : undefined,
@@ -1326,7 +1349,9 @@ export async function openTelegramAccount(
     },
     async saved(id: string, limit: number, before?: number) {
       if (!transport.getSavedHistory) throw new Error('Saved history unavailable');
-      const page = await Effect.runPromise(transport.getSavedHistory(await peer(id), limit, before));
+      const page = await Effect.runPromise(
+        transport.getSavedHistory(await peer(id), limit, before),
+      );
       rememberVerifiedMedia(page.messages);
       return page;
     },
@@ -1338,7 +1363,7 @@ export async function openTelegramAccount(
     async pin(id: string, mid: number, selected: boolean) {
       await ensureConnected();
       const { target, caps } = await messageRights(id, mid);
-      if (!caps.canPin) throw new Error("Pinning is unavailable for this message");
+      if (!caps.canPin) throw new Error('Pinning is unavailable for this message');
       await Effect.runPromise(transport.setPinnedMessage(target, mid, selected));
     },
     async unread(id: string) {
@@ -1447,8 +1472,7 @@ export async function openTelegramAccount(
             markForwarded(key);
             noteLatestPeerMessage(msg.peerId, msg.id);
             rememberVerifiedMedia([msg]);
-            const isRecentNew =
-              !msg.editedAt && Date.now() / 1000 - msg.date < 180;
+            const isRecentNew = !msg.editedAt && Date.now() / 1000 - msg.date < 180;
             onUpdate({
               updates: [{ type: isRecentNew ? 'new-message' : 'edit-message', message: msg }],
             });
@@ -1469,9 +1493,7 @@ export async function openTelegramAccount(
             const key = `pin:${event.peerId}`;
             if (wasRecentlyForwarded(key)) return;
             markForwarded(key);
-            onUpdate({
-              updates: [{ type: 'pinned-messages', peerId: event.peerId }],
-            });
+            onUpdate({ updates: [{ type: 'pinned-messages', peerId: event.peerId }] });
             return;
           }
           if (event.type === 'history-reset') {
@@ -1506,40 +1528,32 @@ export async function openTelegramAccount(
           transport.updates.pipe(
             Stream.runForEach((batch) =>
               Effect.sync(() => {
-                const updates = (
-                  batch as {
-                    updates?: readonly {
-                      type?: string;
-                      peerId?: string;
-                      messageIds?: readonly number[];
-                      message?: TelegramMessage;
-                    }[];
-                  }
-                )?.updates;
-                if (Array.isArray(updates)) {
-                  for (const update of updates) {
-                    if (update?.type === 'new-message' && update.message?.peerId && update.message.id) {
-                      noteLatestPeerMessage(update.message.peerId, update.message.id);
-                      markForwarded(
-                        `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
-                      );
-                    } else if (
-                      update?.type === 'edit-message' &&
-                      update.message?.peerId &&
-                      update.message.id
-                    ) {
-                      invalidateMessageMediaCaches(update.message.peerId, update.message.id);
-                      rememberVerifiedMedia([update.message]);
-                      markForwarded(
-                        `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
-                      );
-                    } else if (update?.type === 'delete-messages') {
-                      markForwarded(
-                        `del:${update.peerId ?? ''}:${(update.messageIds ?? []).join(',')}`,
-                      );
-                    } else if (update?.type === 'pinned-messages' && update.peerId) {
-                      markForwarded(`pin:${update.peerId}`);
-                    }
+                for (const update of batch.updates) {
+                  if (
+                    update?.type === 'new-message' &&
+                    update.message?.peerId &&
+                    update.message.id
+                  ) {
+                    noteLatestPeerMessage(update.message.peerId, update.message.id);
+                    markForwarded(
+                      `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
+                    );
+                  } else if (
+                    update?.type === 'edit-message' &&
+                    update.message?.peerId &&
+                    update.message.id
+                  ) {
+                    invalidateMessageMediaCaches(update.message.peerId, update.message.id);
+                    rememberVerifiedMedia([update.message]);
+                    markForwarded(
+                      `msg:${update.message.peerId}:${update.message.id}:${update.message.editedAt ?? 0}`,
+                    );
+                  } else if (update?.type === 'delete-messages') {
+                    markForwarded(
+                      `del:${update.peerId ?? ''}:${(update.messageIds ?? []).join(',')}`,
+                    );
+                  } else if (update?.type === 'pinned-messages' && update.peerId) {
+                    markForwarded(`pin:${update.peerId}`);
                   }
                 }
                 onUpdate(batch);

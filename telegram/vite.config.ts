@@ -1,3 +1,5 @@
+import { antipattern, correctness } from '@effect/tsgo/oxlint-presets';
+import { effectwebLint } from '@effectweb/compiler/lint-preset';
 import { defineConfig } from 'vite-plus';
 
 export default defineConfig({
@@ -10,10 +12,20 @@ export default defineConfig({
     },
   },
   lint: {
-    ignorePatterns: ['coverage/**', 'dist/**', 'test-results/**'],
+    extends: [correctness, antipattern],
+    // Historical TeleVecha browser scenarios reference a client absent from this fork (UPSTREAM.md).
+    ignorePatterns: ['coverage/**', 'dist/**', 'dist-server/**', 'test-results/**', 'e2e/**'],
     plugins: ['typescript', 'unicorn', 'oxc', 'effecttsgo'],
-    options: { typeAware: true, typeCheck: true },
+    options: { ...effectwebLint.options, typeAware: true, typeCheck: true },
+    jsPlugins: effectwebLint.jsPlugins,
     rules: {
+      ...effectwebLint.rules,
+      'effecttsgo/experimental-api-usage': 'off',
+      'effecttsgo/unstable-api-usage': 'off',
+      'effecttsgo/global-error-in-effect-catch': 'off',
+      'effecttsgo/global-error-in-effect-failure': 'off',
+      'effecttsgo/unknown-in-effect-catch': 'off',
+      'effecttsgo/lazy-effect': 'off',
       'effecttsgo/missing-effect-context': 'error',
       'effecttsgo/missing-effect-error': 'error',
       'effecttsgo/missing-layer-context': 'error',

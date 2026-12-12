@@ -2690,22 +2690,22 @@ function errorMessage(error: unknown) {
     if (!activeOwnerId) return;
     request.sentTo = activeOwnerId;
     request.sentAt = Date.now();
-    yield* Effect.sync(() => {
-      post({
-        type: 'request',
-        version: PROTOCOL_VERSION,
-        from: thisClientId,
-        id: request.id,
-        method: request.method,
-        args: request.args,
-      });
+    yield* Effect.try({
+      try: () =>
+        post({
+          type: 'request',
+          version: PROTOCOL_VERSION,
+          from: thisClientId,
+          id: request.id,
+          method: request.method,
+          args: request.args,
+        }),
+      catch: (error) => new Error(errorMessage(error)),
     }).pipe(
       Effect.catch((error) =>
-        Effect.gen(function* () {
-          if (requestJournal.takePending(request.id)) {
-            yield* Deferred.fail(request.result, new Error(errorMessage(error)));
-          }
-        }),
+        requestJournal.takePending(request.id)
+          ? Deferred.fail(request.result, error).pipe(Effect.asVoid)
+          : Effect.void,
       ),
     );
   });

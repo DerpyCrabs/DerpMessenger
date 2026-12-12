@@ -533,9 +533,7 @@ export const createMtprotoClient = Effect.fn('mtproto.client.make')(function* (
     if (purpose === 'media' && dcId !== snapshot.mainDcId) {
       const exported = (yield* Effect.scoped(
         acquireSender(keyFor('api', snapshot.mainDcId)).pipe(
-          Effect.flatMap((source) =>
-            source.invoke(createTl('auth.exportAuthorization', { dcId })),
-          ),
+          Effect.flatMap((source) => source.invoke(createTl('auth.exportAuthorization', { dcId }))),
         ),
       )) as TlObject;
       yield* initialize(

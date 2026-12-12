@@ -1,5 +1,5 @@
 import { BrowserCrypto } from '@effect/platform-browser';
-import { Effect } from 'effect';
+import { type Layer, Effect } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import { bigIntToBytes, bytesToBigInt, bytesToHex, concatBytes, modPow } from '../bytes';
@@ -15,8 +15,8 @@ import {
   validateDhPublicValue,
 } from './index';
 
-const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-  Effect.runPromise(effect.pipe(Effect.provide(BrowserCrypto.layer)) as Effect.Effect<A, E>);
+const run = <A, E>(effect: Effect.Effect<A, E, Layer.Success<typeof BrowserCrypto.layer>>) =>
+  Effect.runPromise(effect.pipe(Effect.provide(BrowserCrypto.layer)));
 
 describe('MTProto authorization security', () => {
   it('factors bounded server semiprimes and rejects invalid values', () => {

@@ -1,5 +1,5 @@
 import { BrowserCrypto } from '@effect/platform-browser';
-import { Effect, Queue, Stream } from 'effect';
+import { type Layer, type Scope, Effect, Queue, Stream } from 'effect';
 import { TestClock } from 'effect/testing';
 import * as Socket from 'effect/socket/Socket';
 import { describe, expect, it, vi } from 'vitest';
@@ -97,14 +97,7 @@ function outgoingMessagesWithIds(
   }
   if (id === 0xb921bd04) {
     return [
-      {
-        messageId,
-        sequenceNumber,
-        body: {
-          _: 'get_future_salts',
-          num: readInt32Le(body, 4),
-        },
-      },
+      { messageId, sequenceNumber, body: { _: 'get_future_salts', num: readInt32Le(body, 4) } },
     ];
   }
   if (id !== containerId) return [{ messageId, sequenceNumber, body: decodeTl(body) as TlObject }];
@@ -214,7 +207,13 @@ const makeServerWithClock = (getNow: () => number) =>
 
 const makeServer = makeServerWithClock(() => now);
 
-const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+const run = <A, E>(
+  effect: Effect.Effect<
+    A,
+    E,
+    Layer.Success<typeof BrowserCrypto.layer> | Socket.WebSocketConstructor | Scope.Scope
+  >,
+) =>
   Effect.runPromise(
     Effect.scoped(effect).pipe(
       Effect.provide(BrowserCrypto.layer),
@@ -222,7 +221,7 @@ const run = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
       Effect.provideService(Socket.WebSocketConstructor, () => {
         throw new Error('Unexpected WebSocket');
       }),
-    ) as Effect.Effect<A, E>,
+    ),
   );
 
 describe('MTProto connection recovery', () => {

@@ -147,7 +147,10 @@ export const downloadMedia = Effect.fn('mtproto.files.downloadMedia')(function* 
   let selected = options.sizeType
     ? selectSize(
         options.sizeType === 'u' || options.sizeType === 'v'
-          ? [...((document.videoThumbs as unknown[]) ?? []), ...((document.thumbs as unknown[]) ?? [])]
+          ? [
+              ...((document.videoThumbs as unknown[]) ?? []),
+              ...((document.thumbs as unknown[]) ?? []),
+            ]
           : document.thumbs,
         options.sizeType,
       )

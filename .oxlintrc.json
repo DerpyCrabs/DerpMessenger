@@ -1,0 +1,29 @@
+{
+  "extends": [
+    "./node_modules/@effect/tsgo/oxlint-presets/correctness.json",
+    "./node_modules/@effect/tsgo/oxlint-presets/antipattern.json"
+  ],
+  "plugins": [
+    "effecttsgo"
+  ],
+  "options": {
+    "typeAware": true
+  },
+  "rules": {
+    "effecttsgo/floating-effect": "error",
+    "effecttsgo/missing-effect-context": "error",
+    "effecttsgo/missing-effect-error": "error",
+    "effecttsgo/missing-layer-context": "error",
+    "effecttsgo/missing-return-yield-star": "error",
+    "effecttsgo/missing-star-in-yield-effect-gen": "error",
+    "effecttsgo/class-self-mismatch": "error",
+    "effecttsgo/non-object-effect-service-type": "error",
+    "effecttsgo/any-unknown-in-error-context": "off",
+    "effecttsgo/experimental-api-usage": "off",
+    "effecttsgo/unstable-api-usage": "off",
+    "effecttsgo/global-error-in-effect-catch": "off",
+    "effecttsgo/global-error-in-effect-failure": "off",
+    "effecttsgo/unknown-in-effect-catch": "off",
+    "effecttsgo/lazy-effect": "off"
+  }
+}
