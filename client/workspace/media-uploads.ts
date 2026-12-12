@@ -6,7 +6,7 @@ import type { SendLifecycle } from "./send-lifecycle";
 interface Upload {
   parts: Message[];
   form: FormData;
-  release: () => void;
+  release: (confirmed?: Message[]) => void;
   delivered: (rows: Message[]) => void;
   controller?: AbortController;
   remote?: boolean;
@@ -105,10 +105,10 @@ export class MediaUploads {
     this.draw();
   }
 
-  private remove(id: string, entry: Upload) {
+  private remove(id: string, entry: Upload, confirmed?: Message[]) {
     this.entries.delete(id);
     this.sends.cancelLocal(id);
-    entry.release();
+    entry.release(confirmed);
   }
 
   private schedule(id: string, entry: Upload) {
@@ -149,7 +149,7 @@ export class MediaUploads {
         return;
       }
       if (!this.entries.has(id)) return;
-      this.remove(id, entry);
+      this.remove(id, entry, rows);
       this.recent.set(id, chat);
       if (this.recent.size > 100) this.recent.delete(this.recent.keys().next().value!);
       entry.delivered(rows);

@@ -31,3 +31,29 @@ test("switching chat during a camera permission prompt discards the late stream"
   capture.cancel();permission.resolve({getTracks:()=>[{stop:()=>stopped++}]});
   await start;assert.equal(stopped,1);assert.equal(capture.active,false);
 });
+
+test("Web Audio fallback preserves mono PCM and the input sample rate", async () => {
+  const { wavFile } = await import("../recording.ts");
+  const file = wavFile([new Int16Array([-123, 123]), new Int16Array([456])], 44100);
+  const bytes = Buffer.from(await file.arrayBuffer());
+  assert.equal(file.type, "audio/wav");
+  assert.equal(bytes.toString("ascii", 0, 4), "RIFF");
+  assert.equal(bytes.readUInt32LE(4), bytes.length - 8);
+  assert.equal(bytes.readUInt16LE(22), 1);
+  assert.equal(bytes.readUInt32LE(24), 44100);
+  assert.equal(bytes.readUInt32LE(40), 6);
+  assert.equal(bytes.readInt16LE(44), -123);
+  assert.equal(bytes.readInt16LE(48), 456);
+});
+
+test("cancel while finishing a voice note never stages or sends the file", async t => {
+  let stopped = 0;
+  device(t, async () => ({ getTracks: () => [{ stop: () => stopped++ }] }));
+  const capture = new Recording();
+  await capture.start("voice", () => assert.fail("staged cancelled file"), assert.fail);
+  capture.stop();
+  capture.cancel();
+  await Promise.resolve();
+  assert.equal(stopped, 1);
+  assert.equal(capture.active, false);
+});

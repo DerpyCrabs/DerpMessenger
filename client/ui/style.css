@@ -756,7 +756,7 @@ dialog img {
   box-shadow: 0 8px 32px #0005;
 }
 .expression-tabs {
-  @apply flex items-center gap-1 mb-2;
+  @apply flex items-center gap-1;
 }
 .expression-tabs .tool {
   @apply ml-auto;

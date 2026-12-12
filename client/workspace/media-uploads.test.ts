@@ -35,6 +35,7 @@ it("reconciles a lost response without submitting the album again", async () => 
   uploads.retry("u");
   expect(delivered).toHaveBeenCalledWith([{ id: "1", chatId: "c" }, { id: "2", chatId: "c" }]);
   expect(release).toHaveBeenCalledOnce();
+  expect(release).toHaveBeenCalledWith(delivered.mock.calls[0]![0]);
   expect(uploadForm).toHaveBeenCalledOnce();
   expect(uploads.owns("c", "u")).toBe(true);
 });

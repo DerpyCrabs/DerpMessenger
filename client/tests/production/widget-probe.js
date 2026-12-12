@@ -81,7 +81,7 @@ export function observeWidget(frame) {
     else delete frame.dataset.composerValue;
     if (jump && timeline && field) {
       const css = frame.contentWindow.getComputedStyle(field);
-      const send = field.form.querySelector('[type=submit], [data-action="record-menu"]').getBoundingClientRect();
+      const send = field.form.querySelector('[type=submit], [data-action="start-recording"][data-value="voice"]').getBoundingClientRect();
       const form = field.form.getBoundingClientRect();
       frame.dataset.draftLayout = field.clientHeight === parseFloat(css.minHeight) ? "single" :
         field.scrollHeight > field.clientHeight && css.overflowY === "auto" ? "scroll" : "grown";

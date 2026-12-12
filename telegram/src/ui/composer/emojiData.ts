@@ -46,6 +46,8 @@ const groups: Array<[string, string]> = [
   ],
 ];
 
+export const emojiGroups = groups.map(([values]) => values.split(' '));
+
 const keywordsByEmoji = new Map<string, string>();
 for (const [values, keywords] of groups)
   for (const value of values.split(' '))

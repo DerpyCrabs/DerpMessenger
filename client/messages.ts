@@ -159,6 +159,10 @@ export function rememberRocketCustomEmojis(accountId: string, emojis: readonly R
   messageRenderCacheEpoch++;
 }
 
+export function rocketEmojiNames(accountId: string) {
+  return [...new Set(cachedRocketCustomEmojis.get(accountId)?.byName.values())].map(name => ":" + name + ":");
+}
+
 export function hasFreshRocketCustomEmojis(accountId: string, maxAgeMs = 6 * 3600_000): boolean {
   const entry = cachedRocketCustomEmojis.get(accountId);
   return Boolean(entry && Date.now() - entry.fetchedAt < maxAgeMs);
@@ -799,6 +803,9 @@ function metaBadge(h: any, m: Message, chat?: Chat, cls = "bubble-meta") {
   );
 }
 const observedMediaDims = new Map<string, { width: number; height: number }>();
+export function observedImageSize(url: string) {
+  return observedMediaDims.get(url);
+}
 export function hasObservedMediaDims(url?: string): boolean {
   return Boolean(url && observedMediaDims.has(url));
 }
@@ -1845,57 +1852,37 @@ function messageMenu(h:any,m:Message,telegram:boolean,scope:string,chat?: Chat){
   const isRocketThreadRoot =
     !telegram &&
     (scope === "thread" ? !m.parent : Boolean(!m.parent && (m.comments?.count || m.raw?.tcount)));
-  return h.div
-              .class("actions menu live-message-menu")
-              .children(
-                h.div
-                  .class("quick-reactions")
-                  .children(
-                    ...quickEmoji.map((e) =>
-                      button(h, e, "reaction", JSON.stringify([m.id, e])).attr(
-                        "aria-label",
-                        "React " + e,
-                      ),
-                    ),
-                  ),
-                button(h, "", "open-reactions", m.id).children(icon(h, "smile"), "More reactions"),
-                (m.text || m.richMessage) && button(h, "", "copy-message", m.id).children(icon(h, "copy"), "Copy text"),
-                !telegram &&
-                  !m.delivery &&
-                  button(h, "", "copy-message-link", m.id).children(
-                    icon(h, "link"),
-                    isRocketThreadRoot ? "Copy thread link" : "Copy link",
-                  ),
-                !m.service && canSend && button(h, "", "reply", m.id).children(icon(h, "reply"), "Reply"),
-                scope === "chat" &&
-                  !m.service &&
-                  canSend &&
-                  button(h, "", "thread", m.id).children(icon(h, "messages-square"), "Reply in thread"),
-                (!telegram || (!m.service && chat?.permissions?.canPinMessages)) && button(h, "", "pin", m.id).children(
-                  icon(h, "pin"),
-                  m.pinned || m.raw?.pinned ? "Unpin" : "Pin",
-                ),
-                button(h, "", "star", m.id).children(
-                  icon(h, "bookmark"),
-                  m.starred ? "Remove from saved" : "Save message",
-                ),
-                telegram &&
-                  m.mine &&
-                  button(h, "", "tg-detail-receipts", m.id).children(
-                    icon(h, "check"),
-                    "Read receipts",
-                  ),
-                telegram &&
-                  Object.keys(m.emojiCounts || {}).length > 0 &&
-                  button(h, "", "tg-detail-reactors", m.id).children(icon(h, "heart"), "Reactions"),
-                telegram &&
-                  m.savedReactions &&
-                  button(h, "", "tg-detail-tags", m.id).children(
-                    icon(h, "bookmark"),
-                    "Message tags",
-                  ),
-                telegram && button(h, "", "forward", m.id).children(icon(h, "forward"), "Forward"),
-                canEditMessage(m, chat) && button(h, "", "edit", m.id).children(icon(h, "pencil"), "Edit"),
-                (telegram ? !m.service && (options?.self || options?.everyone) : m.mine) &&
-                  button(h, "", "delete-confirm", m.id, "menu-danger").children(icon(h, "trash-2"), "Delete"),
-              );}
+  const row = (action: string, glyph: string, title: string, cls = "") =>
+    button(h, "", action, m.id, cls).children(icon(h, glyph), title);
+  const thread = scope === "chat" && !m.service && canSend &&
+    row("thread", "messages-square", "Reply in thread");
+  const extra = [
+    telegram && thread,
+    (!telegram || (!m.service && chat?.permissions?.canPinMessages)) &&
+      row("pin", "pin", m.pinned || m.raw?.pinned ? "Unpin" : "Pin"),
+    telegram && m.mine && row("tg-detail-receipts", "check-check", "Read receipts"),
+    telegram && Object.keys(m.emojiCounts || {}).length > 0 &&
+      row("tg-detail-reactors", "heart", "Reactions"),
+    telegram && m.savedReactions && row("tg-detail-tags", "bookmark", "Message tags"),
+  ].filter(Boolean);
+  return h.div.key("menu:" + m.id).class("actions menu live-message-menu message-options").children(
+    h.div.class("quick-reactions").children(
+      ...quickEmoji.map(e => button(h, e, "reaction", JSON.stringify([m.id, e]))
+        .attr("aria-label", "React " + e).attr("aria-pressed", String(!!m.myEmoji?.includes(e)))),
+      tool(h, "plus", "More reactions", "open-reactions", m.id),
+    ),
+    !m.service && canSend && row("reply", "reply", "Reply"),
+    !telegram && thread,
+    canEditMessage(m, chat) && row("edit", "pencil", "Edit"),
+    (m.text || m.richMessage) && row("copy-message", "copy", "Copy text"),
+    !telegram && !m.delivery && row("copy-message-link", "link", isRocketThreadRoot ? "Copy thread link" : "Copy link"),
+    telegram && row("forward", "forward", "Forward"),
+    row("star", "bookmark", m.starred ? "Remove from saved" : "Save message"),
+    extra.length > 0 && h.details.class("message-extra").children(
+      h.summary.children(icon(h, "ellipsis"), "More actions", icon(h, "chevron-right")),
+      ...extra,
+    ),
+    (telegram ? !m.service && (options?.self || options?.everyone) : m.mine) &&
+      row("delete-confirm", "trash-2", "Delete", "menu-danger"),
+  );
+}

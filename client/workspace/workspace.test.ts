@@ -1517,6 +1517,36 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
     expect(text).not.toContain("Clipboard - 1 декабря 2026 г. 9:24.png");
   });
 
+  it("switches the microphone to Send and limits draft transcription to desktop", async () => {
+    const Host = Html.component({
+      name: "VoiceComposerHost",
+      props: Schema.Struct({ text: Schema.String, recording: Schema.Boolean, desktop: Schema.Boolean }),
+      model: Schema.Struct({}),
+      message: UiSchema.TaggedEnum({ Done: {} }),
+    }).make({
+      init: () => ({}),
+      update: ($) => $.model,
+      view: h => renderComposer(h, {
+        draftKey: "chat", text: h.props.text, panel: "", historyMessages: [], hiddenKeyboard: "",
+        replying: "", replyPreview: "", editing: "", emojiOpen: false, emojiView: false,
+        stagedFiles: [], mentionsView: false, busy: false, canRecord: !h.props.recording,
+        recordingActive: h.props.recording, recordingStarted: Date.now(), recordingKind: "voice",
+        canDictate: h.props.desktop,
+      }),
+    });
+    const check = (text: string, recording: boolean, desktop: boolean) => Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host, { text, recording, desktop });
+      yield* TestHost.settle;
+      const label = (name: string) => root.all(Locator.attr("aria-label", name)).length;
+      return [label("Record voice message"), label("Send"), label("Send voice message"),
+        root.all(Locator.attr("data-value", "text")).length];
+    }).pipe(Effect.scoped, Effect.provide(TestHost.layer()), Effect.runPromise);
+    expect(await check("", false, true)).toEqual([1, 0, 0, 0]);
+    expect(await check("Привет", false, true)).toEqual([0, 1, 0, 0]);
+    expect(await check("", true, true)).toEqual([0, 0, 1, 1]);
+    expect(await check("", true, false)).toEqual([0, 0, 1, 0]);
+  });
+
   it("renders per-file upload progress inside attachment chips without adding an extra progress bar row", async () => {
     const { renderComposer } = await import("./conversation");
     const activeFile = new File(["hello"], "report.pdf", { type: "application/pdf" });
@@ -1546,7 +1576,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
           stagedFiles: [activeFile, waitingFile],
           uploadPercent: 64,
           uploadingFiles: new Set([activeFile]),
-          recordMenu: false,
           recordingActive: false,
           mentionsView: false,
           busy: true,
@@ -1972,7 +2001,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
           stagedFiles: [f1, f2, f3],
           stagedFileModes: modes,
           supportsMediaToggle: true,
-          recordMenu: false,
           recordingActive: false,
           mentionsView: false,
           busy: false,
@@ -2271,7 +2299,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
       emojiOpen: false,
       emojiView: false,
       stagedFiles: [],
-      recordMenu: false,
       recordingActive: false,
       mentionsView: false,
       busy: false,
@@ -2538,7 +2565,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
               emojiOpen: false,
               emojiView: false,
               stagedFiles: [f1, f2],
-              recordMenu: false,
               recordingActive: false,
               mentionsView: false,
               busy: false,
@@ -3319,7 +3345,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
               stagedFiles,
               stagedFileModes: new Map(stagedFiles.map((f) => [f, "media" as const])),
               supportsMediaToggle: true,
-              recordMenu: false,
               recordingActive: false,
               mentionsView: false,
               busy: false,
@@ -4273,7 +4298,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
           emojiOpen: false,
           emojiView: false,
           stagedFiles: [],
-          recordMenu: false,
           recordingActive: false,
           mentionsView: false,
           busy: false,
@@ -4889,7 +4913,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
             emojiOpen: false,
             emojiView: false,
             stagedFiles: [],
-            recordMenu: false,
             recordingActive: false,
             mentionsView: false,
             busy: false,
@@ -4908,7 +4931,6 @@ describe("@effect/ui Workspace architecture (headless TestHost)", () => {
             emojiOpen: false,
             emojiView: false,
             stagedFiles: [],
-            recordMenu: false,
             recordingActive: false,
             mentionsView: false,
             busy: false,

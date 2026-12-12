@@ -19,7 +19,7 @@ import { ThreadPositions, visibleThreadTail } from "./workspace/thread-view";
 import { Composers, type ComposerScope } from "./workspace/composer-state";
 import { MediaUploads } from "./workspace/media-uploads";
 import { uploadForm } from "./transfer";
-import { Recording, type RecordingKind } from "./recording";
+import { canRecordVoice, Recording, type RecordingKind } from "./recording";
 import { RocketInteractions } from "./rocket-interactions";
 import { buildRocketLink, findRocketChatForLink, parseRocketLink } from "./rocket-links";
 import { ImageEditor } from "./image-editor/ImageEditor";
@@ -29,6 +29,7 @@ import { MiniApp } from "./mini-app";
 import { InteractiveWidget } from "./widget";
 import { AccountTools } from "./account-tools";
 import { BotDialogs } from "./bot-dialog";
+import { clearPreviewCache, hidePreview, showPreview, warmPreview } from "./ui/expression-preview";
 import { Expressions } from "./expressions";
 import { Topics } from "./topics";
 import { HistoryCache } from "./history-cache";
@@ -78,6 +79,7 @@ import {
 import {
   ConversationHeader,
   isMediaCapableFile,
+  recordingTime,
   renderComposer,
   renderTimeline,
   reorderStagedFiles,
@@ -119,6 +121,7 @@ import {
   isTimelineBehindChatHead,
   messagePreview,
   reconcileChatWithTimelineHead,
+  observedImageSize,
   rememberMediaDims,
   rememberReactionPeople,
   rememberRocketCustomEmojis,
@@ -258,8 +261,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     searchRevision = 0;
   const composers = new Composers();
   let activeComposerScope: ComposerScope = "main",
-    emojiScope: ComposerScope = "main",
-    recordMenuScope: ComposerScope = "main";
+    emojiScope: ComposerScope = "main";
   let threadRows: Message[] = [],
     threadRevision = 0,
     threadNearEnd = true;
@@ -359,9 +361,36 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     nearEnd = true;
   let unreadOnOpen: Chat | undefined;
   let imageEditKey = "";
-  let imageIndex = 0,
-    recordMenu = false;
+  let imageIndex = 0;
   const recording = new Recording();
+  const systemRecorder = !canRecordVoice() && ("DerpAndroid" in window || /Android/i.test(navigator.userAgent));
+  const desktopDictation = !("DerpAndroid" in window) &&
+    !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) &&
+    !window.matchMedia("(pointer: coarse)").matches;
+  type Capture = {
+    scope: ComposerScope;
+    key: string;
+    kind: RecordingKind;
+    started?: number;
+    timer?: ReturnType<typeof setInterval>;
+    intent?: "send" | "text" | "preview";
+  };
+  let capture: Capture | undefined;
+  const dictationErrors = new WeakMap<File, string>();
+  let dictation: { key: string; scope: ComposerScope; file: File; controller: AbortController } | undefined;
+  function cancelCapture() {
+    clearInterval(capture?.timer);
+    capture = undefined;
+    recording.cancel();
+  }
+  function cancelDictation() {
+    dictation?.controller.abort();
+    dictation = undefined;
+  }
+  function currentTarget(target: { key: string; scope: ComposerScope }) {
+    return !signal.aborted && (target.scope !== "thread" || panel === "thread") &&
+      draftKey(target.scope) === target.key && !isSelectedReadOnly();
+  }
   let transfer:
     | {
         key: string;
@@ -379,8 +408,59 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     | undefined;
   signal.addEventListener("abort", () => transfer?.controller.abort(), { once: true });
-  signal.addEventListener("abort", () => recording.cancel(), { once: true });
-  signal.addEventListener("abort", () => revokeAllFilePreviewUrls(), { once: true });
+  signal.addEventListener("abort", cancelCapture, { once: true });
+  signal.addEventListener("abort", cancelDictation, { once: true });
+  window.addEventListener("pagehide", () => { cancelCapture(); cancelDictation(); draw(); }, { signal });
+  // An upload receipt precedes the browser's first decoded frame of the remote image.
+  const deliveredPreviews = new Map<string, { blob: string; release: () => void }>();
+  function retainPhotoPreview(url: string, blob: string, file: File) {
+    deliveredPreviews.get(url)?.release();
+    const release = () => {
+      clearTimeout(expiry);
+      deliveredPreviews.delete(url);
+      for (const frame of root.querySelectorAll<HTMLElement>("[data-upload-preview]")) {
+        if (frame.dataset.uploadPreview !== url) continue;
+        delete frame.dataset.uploadPreview;
+        frame.style.removeProperty("--upload-preview");
+      }
+      revokeFilePreviewUrl(file);
+    };
+    // A user may leave the conversation before a lazy image ever mounts.
+    const expiry = setTimeout(release, 60_000);
+    deliveredPreviews.set(url, { blob, release });
+  }
+  function showPhotoPreview(img: HTMLImageElement) {
+    const url = img.src;
+    const preview = deliveredPreviews.get(url);
+    const frame = img.parentElement;
+    if (!preview || !frame || frame.dataset.uploadPreview === url) return;
+    if (frame.classList.contains("picture-pending")) {
+      const dims = observedImageSize(preview.blob);
+      if (dims) {
+        const box = fitMediaBox(dims.width, dims.height, 400, 380, 212);
+        if (box) {
+          frame.style.width = box.width + "px";
+          frame.style.aspectRatio = dims.width + "/" + dims.height;
+        }
+      }
+    }
+    frame.dataset.uploadPreview = url;
+    frame.style.setProperty("--upload-preview", 'url("' + preview.blob + '")');
+    const ready = () => {
+      if (img.isConnected && img.src === url && img.naturalWidth && deliveredPreviews.get(url) === preview)
+        preview.release();
+    };
+    const decode = () => {
+      if (typeof img.decode === "function") void img.decode().then(ready, ready);
+      else ready();
+    };
+    if (img.complete && img.naturalWidth) decode();
+    else img.addEventListener("load", decode, { once: true });
+  }
+  signal.addEventListener("abort", () => {
+    for (const preview of deliveredPreviews.values()) preview.release();
+    revokeAllFilePreviewUrls();
+  }, { once: true });
   const files = new Map<string, File[]>();
   const mediaKinds = new WeakMap<File, RecordingKind | StagedSendMode>();
   function effectiveFileMode(file: File): StagedSendMode {
@@ -751,6 +831,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   };
   let drawScheduled = false;
   const flushDraw = () => {
+    if (!emoji && expressions.busy) expressions.reset();
+    if (capture && (!currentTarget(capture) || files.has(capture.key))) cancelCapture();
+    if (dictation && (!currentTarget(dictation) || !files.get(dictation.key)?.includes(dictation.file)))
+      cancelDictation();
     const activeEl = document.activeElement;
     const focusedScope =
       activeEl instanceof HTMLTextAreaElement && activeEl.name === "message"
@@ -817,6 +901,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       composer,
       currentDraftKey: () => draftKey(composer?.scope === "thread" ? "thread" : composer?.scope === "main" ? "main" : undefined),
       layout: () => {
+        if (emoji) expressions.restorePosition(root);
         flushPendingScrollAnchors();
         layout();
       },
@@ -1060,7 +1145,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   let pendingUpdateReload = false;
   function maybeReloadForUpdate() {
     if (!pendingUpdateReload || signal.aborted) return;
-    if (sends.hasAnyPending() || transfer || mediaUploads.hasUploads || files.size) return;
+    if (sends.hasAnyPending() || transfer || capture || mediaUploads.hasUploads || files.size) return;
     const active = document.activeElement;
     if (
       (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) &&
@@ -1717,7 +1802,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     draw,
   );
   const expressions = new Expressions(selected, draw, report);
-  let expressionTimer = 0;
+  window.addEventListener("pagehide", () => expressions.flushPosition(), { signal });
+
   const nativeRail = new NativeFolders();
   const telegramManagement = createTelegramManagement(
     () => snapshot.chats,
@@ -1803,7 +1889,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   let openController: AbortController | undefined;
   signal.addEventListener("abort", () => {
     openController?.abort();
-    clearTimeout(expressionTimer);
+    expressions.flushPosition();
+    expressions.reset();
+    expressions.invalidate();
   }, { once: true });
   function loadPins(id: string) {
     if (selected()?.source !== "Telegram" || pinReads.peek(id)) return;
@@ -1962,11 +2050,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     chatAdmin.close();
     expressions.reset();
     imageEditKey = "";
-    recordMenu = false;
-    recording.cancel();
+    cancelCapture();
+    cancelDictation();
     activeComposerScope = "main";
     emojiScope = "main";
-    recordMenuScope = "main";
     threadNearEnd = true;
     menu = thread = image = botNotice = botUrl = "";
     imagePreview = null;
@@ -2783,6 +2870,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!composerDraftsReady) loadDrafts(history.id);
   }
   function handleStreamReady() {
+    expressions.invalidate();
     const wasLive = live;
     const hadError = Boolean(error);
     live = true;
@@ -3216,7 +3304,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const scopedEditing = composerState(scope).editing;
     const scopedReplying = composerState(scope).replying;
     const scopedEmoji = emoji && emojiScope === scope;
-    const scopedRecordMenu = recordMenu && recordMenuScope === scope;
+    const scopedCapture = capture?.scope === scope && capture.key === key ? capture : undefined;
+    const voice = stagedFiles.length === 1 && mediaKinds.get(stagedFiles[0]!) === "voice"
+      ? stagedFiles[0] : undefined;
     const edited = scopedEditing ? getMessage(scopedEditing) : undefined;
     const editingMedia = editingMediaFor(edited, selected());
     const editAlbum = edited?.groupedId ? albumForEdit(edited, scope) : [];
@@ -3245,14 +3335,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       uploadLabel: transfer?.key === key ? transfer.label : undefined,
       uploadIndeterminate: transfer?.key === key ? transfer.indeterminate : undefined,
       uploadingFiles: transfer?.key === key ? transfer.files : undefined,
-      recordMenu: scopedRecordMenu,
-      recordingActive: recording.active && recordMenuScope === scope,
+      recordingActive: !!scopedCapture,
+      recordingKind: scopedCapture?.kind,
+      recordingStarted: scopedCapture?.started,
+      recordingStopping: !!scopedCapture?.intent,
+      voice,
+      canDictate: desktopDictation && (!dictation || dictation.key === key),
+      transcribing: dictation?.key === key,
+      dictationError: voice && dictationErrors.get(voice),
+      canRecordVideo: !systemRecorder && typeof MediaRecorder !== "undefined",
       mentionsView: mentions.view(h, key),
       mentionsListId: mentions.listId(key),
       mentionsSelectedId: mentions.selectedId(key),
       busy,
       readOnly: isSelectedReadOnly(),
-      canRecord: typeof MediaRecorder !== "undefined" && Boolean(navigator.mediaDevices),
+      canRecord: !capture && (canRecordVoice() || systemRecorder),
     });
   };
   const sidebar = (h: ViewHelper<WorkspaceMessageType>) => {
@@ -4444,10 +4541,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     if (wasThread) {
       activeComposerScope = "main";
-      if (recordMenuScope === "thread") {
-        recordMenu = false;
-        recordMenuScope = "main";
-      }
       threadNearEnd = true;
     }
     thread = "";
@@ -4621,6 +4714,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             : currentComposerScope();
     activeComposerScope = scope;
     const key = draftKey(scope);
+    if (!isExplicitSend && (capture?.key === key || dictation?.key === key)) return;
     const activeField =
       submittedForm?.querySelector<HTMLTextAreaElement>("textarea[name=message]") ??
       composerTextarea(scope);
@@ -4867,9 +4961,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         mediaUploads.enqueue(requestId, {
           form: data,
           parts: [optMessage, ...parts.slice(1)],
-          release() {
-            for (const file of entry.items) {
-              revokeFilePreviewUrl(file);
+          release(confirmed) {
+            for (const [i, file] of entry.items.entries()) {
+              const url = safeLink(confirmed?.[i]?.attachment);
+              const part = parts[i]!;
+              if (url && history.id === cid && part.kind === "image" && part.attachment?.startsWith("blob:"))
+                retainPhotoPreview(url, part.attachment, file);
+              else revokeFilePreviewUrl(file);
               mediaKinds.delete(file);
             }
           },
@@ -5109,6 +5207,114 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (!threadCursor || threadLoading) return;
     await loadThread(true);
   }
+  async function dictate(scope: ComposerScope, file: File) {
+    if (!desktopDictation || dictation || mediaKinds.get(file) !== "voice") return;
+    const key = draftKey(scope);
+    const controller = new AbortController();
+    const target = { key, scope, file, controller };
+    dictationErrors.delete(file);
+    dictation = target;
+    draw();
+    try {
+      const data = new FormData();
+      data.set("file", file);
+      const result = await uploadForm("/api/voice/transcribe", data, controller.signal, () => {});
+      if (dictation !== target || !currentTarget(target) || !files.get(key)?.includes(file)) return;
+      const text = (result as { text?: string })?.text?.trim();
+      if (!text) throw new Error("No speech detected. You can listen to the recording or try again.");
+      const input = root.querySelector<HTMLTextAreaElement>(composerSelector(scope));
+      if (!input) return;
+      const { selectionStart: start, selectionEnd: end, value } = input;
+      const before = start && /\S/.test(value[start - 1]!) ? " " : "";
+      const after = end < value.length && /\S/.test(value[end]!) ? " " : "";
+      input.setRangeText(before + text + after, start, end, "end");
+      drafts.set(key, input.value);
+      const remaining = files.get(key)!.filter(f => f !== file);
+      if (remaining.length) files.set(key, remaining);
+      else files.delete(key);
+      revokeFilePreviewUrl(file);
+      if (currentComposerScope() === scope) focus(composerSelector(scope));
+    } catch (reason) {
+      if (!controller.signal.aborted) {
+        dictationErrors.set(file, reason instanceof Error && reason.message !== "Upload connection lost"
+          ? reason.message : "Transcription failed. Check the connection and try again.");
+      }
+    } finally {
+      if (dictation === target) dictation = undefined;
+      draw();
+    }
+  }
+
+  function stopCapture(intent: string) {
+    if (!capture || !recording.active || !currentTarget(capture)) return;
+    capture.intent = intent === "text" ? "text" : intent === "send" ? "send" : "preview";
+    clearInterval(capture.timer);
+    recording.stop();
+    draw();
+  }
+
+  async function startCapture(scope: ComposerScope, kind: RecordingKind) {
+    const key = draftKey(scope);
+    if (capture || !currentTarget({ scope, key }) || files.has(key) || composerState(scope).editing) return;
+    activeComposerScope = scope;
+    if (systemRecorder && kind === "voice") {
+      const picker = document.createElement("input");
+      picker.type = "file";
+      picker.accept = "audio/*";
+      picker.setAttribute("capture", "user");
+      picker.onchange = () => {
+        const file = picker.files?.[0];
+        if (!file || !currentTarget({ scope, key })) return;
+        if (!file.type.startsWith("audio/") && file.type !== "video/3gpp") {
+          report(new Error("Choose an audio recording"));
+          return;
+        }
+        mediaKinds.set(file, kind);
+        stage(key, [file]);
+      };
+      picker.click();
+      return;
+    }
+    const target: Capture = { scope, key, kind };
+    capture = target;
+    draw();
+    const failed = (reason: unknown) => {
+      if (capture !== target) return;
+      cancelCapture();
+      report(reason instanceof DOMException && reason.name === "NotAllowedError"
+        ? new Error("Allow microphone access in your browser to record a message.") : reason);
+      draw();
+    };
+    try {
+      await recording.start(kind, file => {
+        if (capture !== target) return;
+        cancelCapture();
+        if (!currentTarget(target)) return;
+        mediaKinds.set(file, kind);
+        stage(key, [file]);
+        if (target.intent === "text") void dictate(scope, file);
+        if (target.intent === "send" && files.get(key)?.[0] === file && files.get(key)?.length === 1) {
+          const form = root.querySelector<HTMLTextAreaElement>(composerSelector(scope))?.form;
+          if (form) void submitMessage(form).catch(report);
+        }
+      }, failed);
+      if (capture !== target || !recording.active) return;
+      const started = Date.now();
+      target.started = started;
+      target.timer = setInterval(() => {
+        if (Date.now() - started >= 10 * 60_000) {
+          stopCapture("preview");
+          return;
+        }
+        const clock = root.querySelector(".record-clock");
+        if (clock) clock.textContent = recordingTime(started);
+      }, 1000);
+      draw();
+    } catch (reason) {
+      failed(reason);
+    }
+  }
+
   async function doAction(action: string, v: string, b: HTMLElement) {
     const contextRoom = roomMenu;
     roomMenu = "";
@@ -6052,41 +6258,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (v) await mediaUploads.cancel(v);
         else transfer?.controller.abort();
         break;
-      case "record-menu": {
-        const scope = scopeFromElement(b);
-        activeComposerScope = scope;
-        if (recordMenu && recordMenuScope === scope) {
-          recordMenu = false;
-        } else {
-          recordMenu = true;
-          recordMenuScope = scope;
-        }
+      case "start-recording":
+        await startCapture(scopeFromElement(b), v === "round-video" ? "round-video" : "voice");
         break;
-      }
-      case "start-recording": {
-        const scope = scopeFromElement(b);
-        activeComposerScope = scope;
-        recordMenuScope = scope;
-        const key = draftKey(scope);
-        const kind: RecordingKind = v === "round-video" ? "round-video" : "voice";
-        recordMenu = false;
-        draw();
-        await recording.start(
-          kind,
-          (file) => {
-            mediaKinds.set(file, kind);
-            stage(key, [file]);
-          },
-          report,
-        );
-        break;
-      }
       case "stop-recording":
-        recording.stop();
+        stopCapture(v);
         break;
       case "cancel-recording":
-        recordMenu = false;
-        recording.cancel();
+        cancelCapture();
+        break;
+      case "voice-to-text": {
+        const scope = scopeFromElement(b);
+        const file = files.get(draftKey(scope))?.[0];
+        if (file) await dictate(scope, file);
+        break;
+      }
+      case "cancel-dictation":
+        cancelDictation();
         break;
       case "edit-image": {
         const scope = scopeFromElement(b);
@@ -6500,7 +6688,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         moreReactions = v;
         menu = "";
         expressions.reset();
-        void expressions.load("emoji");
         break;
       case "close-reactions":
         moreReactions = "";
@@ -6586,23 +6773,41 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         return;
       }
-      case "expression-source":
-        expressions.source = v;
-        expressions.query = expressions.pack = "";
-        await expressions.load("stickers");
+      case "expression-category":
+        expressions.selectCategory(Number(v));
+        break;
+      case "expression-clear":
+        expressions.search("");
+        focus('[name="expression-search"]');
+        break;
+      case "expression-jump": {
+        const feed = b.closest(".expression-picker")?.querySelector<HTMLElement>(".sticker-feed");
+        if (feed) expressions.jump(feed, Number(v));
+        return;
+      }
+      case "expression-search-mode":
+        await expressions.searchIn(v);
         return;
       case "expression-pack":
         expressions.pack = v;
         await expressions.load("stickers");
         return;
       case "expression-tab":
-        expressions.query = "";
-        await expressions.load(v);
+        if (expressions.tab === v) return;
+        await expressions.selectTab(v);
         return;
       case "expression-more":
         await expressions.load(expressions.tab, true);
         return;
       case "expression-send": {
+        if (!emoji || !expressions.assets.some(item => item.id === v)) return;
+        const loading = b.querySelector<HTMLVideoElement | HTMLImageElement>("[data-preview]:not([src]):not([poster])");
+        if (loading) {
+          if (loading.dataset.failed) showPreview(loading, () => {
+            if (loading instanceof HTMLVideoElement) syncGifPlayback();
+          });
+          return;
+        }
         const scope = emojiScope;
         const id = history.id;
         const topic = topics.active;
@@ -6615,14 +6820,23 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         focus(composerSelector(scope));
         draw();
         try {
-          await api(chatPath(id, "/telegram"), "POST", {
+          const { message } = await api<{ message?: Message }>(chatPath(id, "/telegram"), "POST", {
             action: "send-sticker", stickerId: v,
             ...(parent ? { messageId: Number(parent) } : {}),
             ...(topic ? { topMessageId: Number(topic) } : {}),
           });
-          history.invalidate(id);
-          if (history.id === id) await updateLists();
+          if (message?.id) {
+            const row = { ...message, chatId: id };
+            history.applyDelivered(id, row);
+            applyThreadMessage(id, row);
+            draw();
+          } else {
+            history.invalidate(id);
+          }
+          // The live stream already schedules history and sidebar refreshes.
+          if (!live && history.id === id) await updateLists();
         } catch (reason) {
+          expressions.invalidate();
           const state = composerState(scope);
           if (history.id === id && !state.replying && !state.editing && topics.active === topic && (scope !== "thread" || thread === parent)) {
             state.replying = reply;
@@ -6639,9 +6853,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         } else {
           emoji = true;
           emojiScope = scope;
-          focus(`.composer[data-composer-scope="${scope}"] [name=expression-search]`);
-          expressions.reset();
-          void expressions.load("emoji");
+          if (!window.matchMedia("(max-width: 640px), (pointer: coarse)").matches)
+            focus(`.composer[data-composer-scope="${scope}"] [name=expression-search]`);
+          void expressions.open();
+          const c = selected();
+          if (c?.source === "Rocket.Chat") loadRocketCustomEmojis(c.accountId);
         }
         break;
       }
@@ -6650,6 +6866,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         activeComposerScope = scope;
         const input = composerTextarea(scope);
         if (input) {
+          expressions.remember(v);
           input.setRangeText(v, input.selectionStart, input.selectionEnd, "end");
           drafts.set(draftKey(scope), input.value);
           emoji = false;
@@ -6943,6 +7160,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     draw();
     focus(".live-message-menu [role=menuitem]");
   }
+  root.addEventListener("toggle", (event) => {
+    if (event.target instanceof HTMLElement && event.target.matches(".message-extra")) draw();
+  }, { capture: true, signal });
   root.addEventListener("contextmenu", (event) => {
     const target = event.target;
     const folderBtn =
@@ -7001,6 +7221,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         draw();
         return;
       }
+      if ((e.target as Element).closest(".message-extra summary")) return;
       const b = (e.target as Element).closest<HTMLElement>("[data-action]");
       if (b?.dataset.euiAction) return;
       if (b) {
@@ -7096,10 +7317,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (el.name === "expression-search") {
-        expressions.query = el.value;
-        clearTimeout(expressionTimer);
-        if (expressions.tab === "emoji") { draw(); return; }
-        expressionTimer = window.setTimeout(() => void expressions.load(expressions.tab), 250);
+        expressions.search(el.value);
         return;
       }
       if (el.dataset.rocketInput)
@@ -7555,16 +7773,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       if (e.key === "Escape" && !root.querySelector("dialog[open]")) {
+        if (capture) {
+          e.preventDefault();
+          cancelCapture();
+          draw();
+          return;
+        }
         if (emoji && expressions.query && e.target instanceof HTMLInputElement && e.target.name === "expression-search") {
           e.preventDefault();
-          e.target.value = expressions.query = "";
-          if (expressions.tab !== "emoji") void expressions.load(expressions.tab);
+          e.target.value = "";
+          expressions.search("");
         } else if (emoji) {
           const scope = emojiScope;
           emoji = false;
           focus(`.composer[data-composer-scope="${scope}"] [data-action=emoji]`);
         } else if (folderMenu !== null) {
           folderMenu = null;
+        } else if (menu && root.querySelector(".message-extra[open]")) {
+          root.querySelector(".message-extra[open]")?.removeAttribute("open");
+          focus(".message-extra summary");
         } else if (roomMenu || menu) {
           if (roomMenu) focus('.room[data-value="' + CSS.escape(roomMenu) + '"]');
           roomMenu = menu = "";
@@ -8021,6 +8248,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
+  root.addEventListener("scroll", event => {
+    const target = event.target;
+    if (emoji && target instanceof HTMLElement && target.matches(".expression-scroll, .sticker-rail"))
+      expressions.trackScroll(target);
+  }, { capture: true, passive: true, signal });
+  root.addEventListener("wheel", event => {
+    const rail = (event.target as Element).closest<HTMLElement>(".sticker-rail");
+    if (!rail || !event.deltaY || event.deltaX || event.ctrlKey || rail.scrollWidth <= rail.clientWidth) return;
+    event.preventDefault();
+    rail.scrollLeft += event.deltaY * (event.deltaMode === 1 ? 16 : 1);
+  }, { passive: false, signal });
   const observedMediaNodes = new Set<Element>();
   const visibleGifVideos = new Set<HTMLVideoElement>();
   const reducedMotionQuery =
@@ -8034,12 +8272,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             const allowGifPlay = !document.hidden && !reducedMotionQuery?.matches;
             for (const entry of entries) {
               const target = entry.target;
-              if (target instanceof HTMLVideoElement) {
+              if (!observedMediaNodes.has(target) || !target.isConnected) continue;
+              if (target instanceof HTMLImageElement && target.dataset.preview) {
+                if (entry.isIntersecting) showPreview(target, () => {});
+                else hidePreview(target);
+              } else if (target instanceof HTMLVideoElement) {
                 if (entry.isIntersecting) {
                   visibleGifVideos.add(target);
-                  if (allowGifPlay) void target.play().catch(() => {});
+                  if (target.dataset.preview) {
+                    target.muted = true;
+                    target.preload = "auto";
+                    showPreview(target, () => {
+                      if (!document.hidden && !reducedMotionQuery?.matches && visibleGifVideos.has(target))
+                        void target.play().catch(() => {});
+                    });
+                  } else if (allowGifPlay) void target.play().catch(() => {});
                 } else {
                   visibleGifVideos.delete(target);
+                  if (target.dataset.preview) hidePreview(target);
                   if (!target.paused) target.pause();
                 }
               } else if (target instanceof HTMLElement) {
@@ -8083,15 +8333,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       ) {
         mediaVisibilityObserver.unobserve(node);
         observedMediaNodes.delete(node);
+        if ((node instanceof HTMLVideoElement || node instanceof HTMLImageElement) && node.dataset.preview)
+          hidePreview(node, true);
         if (node instanceof HTMLVideoElement) visibleGifVideos.delete(node);
         else if (node instanceof HTMLElement) delete node.dataset.mediaVisible;
       }
     }
     const candidates = root.querySelectorAll(
-      ".timeline .picture:not([data-loaded='true']):not(.gif-picture), .thread-body .picture:not([data-loaded='true']):not(.gif-picture), .timeline video.animation-video, .thread-body video.animation-video",
+      ".timeline .picture:not([data-loaded='true']):not(.gif-picture), .thread-body .picture:not([data-loaded='true']):not(.gif-picture), .timeline video.animation-video, .thread-body video.animation-video, .expression-assets [data-preview]",
     );
     for (const node of candidates) {
       if (observedMediaNodes.has(node)) continue;
+      if ((node instanceof HTMLImageElement || node instanceof HTMLVideoElement) && node.dataset.preview)
+        warmPreview(node);
       observedMediaNodes.add(node);
       mediaVisibilityObserver.observe(node);
     }
@@ -8102,6 +8356,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     "abort",
     () => {
       mediaVisibilityObserver?.disconnect();
+      for (const node of observedMediaNodes)
+        if ((node instanceof HTMLVideoElement || node instanceof HTMLImageElement) && node.dataset.preview)
+          hidePreview(node, true);
+      clearPreviewCache();
       observedMediaNodes.clear();
       visibleGifVideos.clear();
     },
@@ -8170,6 +8428,21 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal, capture: true },
   );
+  document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ||
+        e.code !== "KeyM" || !history.id || root.querySelector("dialog[open]") || searchOpen ||
+        image || creatingRoom || forwarding || panel === "accounts" || panel === "settings") return;
+    const active = document.activeElement;
+    if (active?.matches("input, select, textarea, [contenteditable=true]") && !active.closest("form.composer"))
+      return;
+    const scope = capture?.scope ?? scopeFromElement(active);
+    if (!capture && (!canRecordVoice() || isSelectedReadOnly() || composerState(scope).editing ||
+        files.has(draftKey(scope)) || !root.querySelector(composerSelector(scope)))) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    if (capture) stopCapture("preview");
+    else void startCapture(scope, "voice");
+  }, { signal });
   document.addEventListener(
     "keydown",
     (e) => {
@@ -8547,7 +8820,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     lastReportedActiveChat = null;
     void api("active-chat", "POST", { chatId: null }).catch(() => {});
   }, { signal });
-  window.addEventListener("resize", () => markVisibleHistoryRead(), { signal });
+  window.addEventListener("resize", () => {
+    if (emoji) expressions.restorePosition(root);
+    markVisibleHistoryRead();
+  }, { signal });
   window.addEventListener(
     "online",
     () => {
@@ -8595,6 +8871,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const touchedThread = recordTouches(threadBody);
     const hasAddedElements = records.some((r) => r.addedNodes.length > 0);
     const hasRemovedElements = records.some((r) => r.removedNodes.length > 0);
+    if (deliveredPreviews.size && hasAddedElements && (touchedTimeline || touchedThread)) {
+      for (const img of root.querySelectorAll<HTMLImageElement>(
+        ".picture img, .album-item-trigger img",
+      )) showPhotoPreview(img);
+    }
     // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
     // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
     if (hasAddedElements && (touchedTimeline || touchedThread)) {
@@ -8625,7 +8906,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
         });
     }
-    if ((hasAddedElements || hasRemovedElements) && (touchedTimeline || touchedThread)) {
+    if ((hasAddedElements || hasRemovedElements) && (touchedTimeline || touchedThread ||
+        recordTouches(root.querySelector(".expression-picker")) ||
+        (hasRemovedElements && [...observedMediaNodes].some(node => !node.isConnected)))) {
       syncMediaVisibility();
     }
     const shouldFlushTimeline = Boolean(

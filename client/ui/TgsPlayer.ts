@@ -1,3 +1,4 @@
+import { previewBlob } from './expression-preview';
 import { Component, Mount, UiSchema } from '@effect/ui';
 import { Html } from '@effect/ui/html';
 import { Effect, Schema } from 'effect';
@@ -11,6 +12,8 @@ const play = Mount.make(
       Effect.gen(function* () {
         let animation: { destroy(): void; pause(): void; play(): void } | undefined;
         let visible = false;
+        let allowLoad: () => void;
+        const firstFrame = new Promise<void>(resolve => { allowLoad = resolve; });
         const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
         const update = () => {
           if (visible && !motion.matches) animation?.play();
@@ -21,6 +24,7 @@ const play = Mount.make(
             ? new IntersectionObserver(
                 ([entry]) => {
                   visible = Boolean(entry?.isIntersecting);
+                  if (visible) allowLoad();
                   update();
                 },
                 { rootMargin: '80px' },
@@ -36,17 +40,33 @@ const play = Mount.make(
             element.replaceChildren();
           }),
         );
-        const data = yield* Effect.tryPromise(async (signal) => {
-          const response = await fetch(source, { signal });
-          if (!response.ok) throw new Error(`Animation HTTP ${response.status}`);
-          const bytes = await response.arrayBuffer();
-          if(bytes.byteLength>65536) throw new Error('Invalid Telegram sticker size');
-          const animationData = JSON.parse(strFromU8(gunzipSync(new Uint8Array(bytes),{out:new Uint8Array(4*1024*1024)})));
-          if(animationData.assets?.some((asset: {p?:string;u?:string})=>asset.p || asset.u))
-            throw new Error('External assets are unavailable for Telegram stickers');
-          const { default: lottie } = await import('lottie-web/build/player/lottie_light');
-          return { animationData, lottie };
-        }).pipe(
+        // Opening a pack should not download and parse every offscreen animation.
+        if (observer && element.closest('.expression-picker')) {
+          yield* Effect.promise(() => firstFrame);
+        }
+        const download = element.closest('.expression-picker')
+          ? previewBlob(source, !!element.closest('.sticker-rail'))
+          : Effect.tryPromise({
+              try: async (signal) => {
+                const response = await fetch(source, { signal });
+                if (!response.ok) throw new Error(`Animation HTTP ${response.status}`);
+                return response.blob();
+              },
+              catch: (cause) => new Error('Animation unavailable', { cause }),
+            });
+        const data = yield* download.pipe(
+          Effect.flatMap((response) => Effect.tryPromise({
+            try: async () => {
+              const bytes = await response.arrayBuffer();
+              if(bytes.byteLength>65536) throw new Error('Invalid Telegram sticker size');
+              const animationData = JSON.parse(strFromU8(gunzipSync(new Uint8Array(bytes),{out:new Uint8Array(4*1024*1024)})));
+              if(animationData.assets?.some((asset: {p?:string;u?:string})=>asset.p || asset.u))
+                throw new Error('External assets are unavailable for Telegram stickers');
+              const { default: lottie } = await import('lottie-web/build/player/lottie_light');
+              return { animationData, lottie };
+            },
+            catch: (cause) => new Error('Invalid animation', { cause }),
+          })),
           Effect.catch(() =>
             Effect.sync(() => {
               element.dataset.error = 'true';

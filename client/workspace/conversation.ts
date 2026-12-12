@@ -328,7 +328,14 @@ export interface ComposerRenderParams {
   readonly uploadLabel?: string;
   readonly uploadIndeterminate?: boolean;
   readonly uploadingFiles?: ReadonlySet<File>;
-  readonly recordMenu: boolean;
+  readonly recordingKind?: "voice" | "round-video";
+  readonly recordingStarted?: number;
+  readonly recordingStopping?: boolean;
+  readonly voice?: File;
+  readonly canDictate?: boolean;
+  readonly transcribing?: boolean;
+  readonly dictationError?: string;
+  readonly canRecordVideo?: boolean;
   readonly recordingActive: boolean;
   readonly mentionsView: unknown;
   readonly mentionsListId?: string;
@@ -386,6 +393,11 @@ function fileExtLabel(name: string) {
   return ext.slice(0, 5) || "FILE";
 }
 
+export function recordingTime(started: number) {
+  const seconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
+  return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+
 export function renderComposer<Msg>(
   h: ViewHelper<Msg>,
   p: ComposerRenderParams,
@@ -414,7 +426,9 @@ export function renderComposer<Msg>(
   const showOrder = p.stagedFiles.length > 1;
   const editingHasMedia = Boolean(p.editing && p.editingMedia);
   const canReplaceEditMedia = Boolean(p.editing && p.editingMedia?.replaceable);
-  const sendDisabled = !p.text.trim() && !hasFiles && !editingHasMedia;
+  const sendDisabled = p.transcribing || p.recordingActive || (!p.text.trim() && !hasFiles && !editingHasMedia);
+  const showMic = !p.editing && !hasFiles && p.canRecord && !p.text.trim();
+  const recording = !!p.recordingStarted && !p.recordingStopping;
   const singleKindWord =
     p.stagedFiles.length === 1
       ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"
@@ -448,7 +462,7 @@ export function renderComposer<Msg>(
   })();
   return h.form
     .key("composer:" + scope)
-    .class("composer")
+    .class(p.recordingActive ? "composer capturing" : "composer")
     .attr("data-form", "message")
     .attr("data-composer-scope", scope)
     .children(
@@ -505,7 +519,7 @@ export function renderComposer<Msg>(
         ),
       ),
       p.emojiOpen && (p.emojiView as View.Content<Msg, never>),
-      p.stagedFiles.length > 0 &&
+      !p.voice && p.stagedFiles.length > 0 &&
         h.div.class("composer-attach-dock").children(
           h.div.class("composer-attach-bar").children(
             h.div.class("composer-attach-summary").children(
@@ -749,22 +763,33 @@ export function renderComposer<Msg>(
               }),
             ),
         ),
-      p.recordMenu &&
-        h.div
-          .class("composer-actions")
-          .children(
-            button(h, "Voice message", "start-recording", "voice"),
-            button(h, "Video message", "start-recording", "round-video"),
-          ),
-      p.recordingActive &&
-        h.div
-          .class("reply")
-          .attr("role", "status")
-          .children(
-            h.span.class("reply-text").children("Recording"),
-            tool(h, "square", "Finish recording", "stop-recording"),
-            tool(h, "x", "Discard recording", "cancel-recording"),
-          ),
+      p.voice && p.dictationError &&
+        h.div.class("voice-error").attr("role", "alert").children(p.dictationError),
+      p.voice && h.div.class("voice-preview").children(
+        h.audio.attr("controls", "").attr("preload", "metadata").attr("aria-label", "Voice message preview")
+          .attr("src", previewUrlFor(p.voice) || ""),
+        p.transcribing
+          ? h.span.class("voice-progress").attr("role", "status").children("Transcribing…")
+          : p.canDictate && button(h, p.dictationError ? "Retry" : "To text", "voice-to-text", "", "voice-text"),
+        p.transcribing
+          ? tool(h, "x", "Cancel transcription", "cancel-dictation")
+          : tool(h, "trash-2", "Discard voice message", "unstage", "0"),
+      ),
+      p.recordingActive && h.div.class("voice-capture").children(
+        tool(h, "trash-2", "Discard recording", "cancel-recording"),
+        h.span.class("record-dot").attr("aria-hidden", "true"),
+        h.span.class("record-clock").children(p.recordingStarted ? recordingTime(p.recordingStarted) : ""),
+        h.span.class("record-label").attr("role", "status").children(
+          p.recordingStopping ? "Finishing…" : !p.recordingStarted ? "Waiting for permission…" : "Recording",
+        ),
+        recording && p.recordingKind === "voice" && p.canDictate &&
+          button(h, "To text", "stop-recording", "text", "voice-text"),
+        recording && tool(h, "square", "Stop and preview", "stop-recording", "preview")
+          .attr("title", p.canDictate ? "Stop and preview (Ctrl+M)" : "Stop and preview")
+          .attr("aria-keyshortcuts", "Control+M"),
+        recording && tool(h, "send", p.recordingKind === "voice" ? "Send voice message" : "Send video message",
+          "stop-recording", "send", "voice-send"),
+      ),
       !p.editing && tool(h, "paperclip", "Attach file", "attach"),
       (p.editing
         ? h.input.attr("name", "attachment").attr("type", "file").attr("hidden", "")
@@ -802,11 +827,13 @@ export function renderComposer<Msg>(
           keys.id,
         ),
       tool(h, "smile", "Emoji", "emoji"),
-      !p.text.trim() && !p.editing && !hasFiles && p.canRecord
-        ? tool(h, "mic", "Record a message", "record-menu")
-            .key("composer-record")
-            .attr("aria-expanded", String(p.recordMenu))
-        : (sendDisabled ? h.button.attr("disabled", "") : h.button)
+      showMic && p.canRecordVideo &&
+        tool(h, "video", "Record video message", "start-recording", "round-video"),
+      showMic && tool(h, "mic", "Record voice message", "start-recording", "voice", "composer-mic")
+        .attr("aria-keyshortcuts", "Control+M")
+        .attr("title", p.canDictate ? "Record voice message (Ctrl+M)" : "Record voice message")
+        .key("composer-record"),
+      !p.recordingActive && !showMic && (sendDisabled ? h.button.attr("disabled", "") : h.button)
             .key("composer-send")
             .attr("type", "submit")
             .attr("aria-label", p.editing ? "Save changes" : "Send")
