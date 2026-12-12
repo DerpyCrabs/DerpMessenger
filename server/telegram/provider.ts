@@ -500,6 +500,7 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
 
       return new Response(blob, {
         headers: {
+          ...(!avatar && !wallpaper && { "Cache-Control": "private, max-age=86400" }),
           "Content-Type": blob.type || "application/octet-stream",
           "Content-Length": String(blob.size),
           "X-Content-Type-Options": "nosniff",
@@ -660,5 +661,5 @@ export async function connectTelegram(account: TelegramAccount, options: { direc
   if (!Number.isSafeInteger(apiId) || apiId <= 0 || !apiHash || !/^[0-9a-f]{32}$/i.test(apiHash))
     throw new Error("Configure TELEGRAM_API_ID and TELEGRAM_API_HASH");
   const { openTelegramAccount } = await import("../../telegram/dist-server/runtime.mjs");
-  return telegramProvider(await openTelegramAccount({ directory, apiId, apiHash }), account.id);
+  return telegramProvider(await openTelegramAccount({ directory, apiId, apiHash, stickerModels: process.env.DERP_STICKER_MODELS }), account.id);
 }

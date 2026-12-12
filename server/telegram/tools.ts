@@ -121,6 +121,7 @@ export const accountTools = S.Union([
     query: S.optionalKey(text),
     offset: S.optionalKey(S.Int.check(S.isGreaterThanOrEqualTo(0))),
   }),
+  S.Struct({ action: S.Literal("local-stickers"), query: text.check(S.isMinLength(1)) }),
   S.Struct({ action: S.Literal("sticker-packs"), query: S.optionalKey(text) }),
   S.Struct({ action: S.Literal("sticker-pack"), shortName }),
   S.Struct({ action: S.Literal("install-sticker-pack"), shortName, installed: S.Boolean }),

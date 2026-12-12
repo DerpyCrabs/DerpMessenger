@@ -1,3 +1,4 @@
+import { ExpressionCache } from '../../shared/expression-cache';
 import { Effect } from 'effect';
 import { randomBytes } from 'node:crypto';
 import type {
@@ -17,29 +18,47 @@ export function nativeTools(
   remember: (p: TelegramPeer) => void,
   requireAccount: () => void,
   rememberMessages?: (messages: readonly TelegramMessage[]) => void,
+  index?: ReturnType<typeof import('./sticker-index').stickerIndex>,
 ) {
   const stickers = new Map<string, TelegramSticker>();
-  function item(s: TelegramSticker) {
-    stickers.delete(s.id);
-    stickers.set(s.id, s);
-    if (stickers.size > 10000) stickers.delete(stickers.keys().next().value!);
-    const { id, emoji, mimeType, size, title } = s;
+  // An installed collection may itself exceed the transient search cache.
+  const installed = new Map<string, TelegramSticker>();
+  function describe(s: TelegramSticker, id: string) {
+    const { emoji, mimeType, size, title } = s;
     return { id, emoji, mimeType, size, title };
   }
+  function installedItem(s: TelegramSticker) {
+    installed.set(s.id, s);
+    return describe(s, s.id);
+  }
+  function item(s: TelegramSticker) {
+    // Inline results for the same document can refer to different bot searches.
+    const id = s.inlineQueryId ? s.id + ':' + s.inlineQueryId : s.id;
+    stickers.delete(id);
+    stickers.set(id, s);
+    if (stickers.size > 10000) stickers.delete(stickers.keys().next().value!);
+    return describe(s, id);
+  }
   function known(id: string) {
-    const found = stickers.get(id);
+    const found = stickers.get(id) ?? installed.get(id);
     if (!found) throw new Error('Open the sticker catalog to load this document');
     return found;
   }
-  const pack = (p: TelegramStickerPack) => ({
+  const pack = (p: TelegramStickerPack, mapSticker = item) => ({
     id: p.id,
     title: p.title,
     shortName: p.shortName,
     installed: p.installed,
     count: p.count,
-    stickers: p.stickers.map(item),
+    stickers: p.stickers.map(mapSticker),
   });
   const run = Effect.runPromise;
+  // Recent stickers and saved GIFs already have a persistent index in the engine.
+  // Keep the remaining catalogs local to this account, including peer-scoped GIF searches.
+  const catalogs = new ExpressionCache<unknown>(48, 60_000);
+  function catalog<T>(key: unknown[], load: () => Promise<T>) {
+    return catalogs.read(JSON.stringify(key), load) as Promise<T>;
+  }
   const unavailable = () => {
     throw new Error('Telegram operation unavailable');
   };
@@ -224,25 +243,44 @@ export function nativeTools(
         case 'stickers': {
           if (a.source === 'favorites')
             return transport.getFavoriteStickers
-              ? { stickers: (await run(expressions().getFavoriteStickers())).map(item) }
+              ? {
+                  stickers: (
+                    await catalog(['favorites'], () => run(expressions().getFavoriteStickers()))
+                  ).map(item),
+                }
               : unavailable();
           if (a.source === 'search' || a.query) {
             if (!transport.searchStickers) return unavailable();
-            const r = await run(expressions().searchStickers(a.query ?? '', a.offset));
+            const r = await catalog(['search', a.query, a.offset], () =>
+              run(expressions().searchStickers(a.query ?? '', a.offset)),
+            );
             return { ...r, stickers: r.stickers.map(item) };
           }
           return { stickers: (await run(expressions().getRecentStickers())).map(item) };
         }
-        case 'sticker-packs':
-          return {
-            packs: (a.query && transport.searchStickerPacks
-              ? await run(expressions().searchStickerPacks(a.query))
-              : await run(expressions().getStickerPacks())
-            ).map(pack),
-          };
+        case 'local-stickers': {
+          if (!index || !a.query.trim()) return { stickers: [] };
+          const result = await index.search(a.query);
+          return { ...result, stickers: result.stickers.map(item) };
+        }
+        case 'sticker-packs': {
+          if (a.query && transport.searchStickerPacks) {
+            const matches = await catalog(['packs', a.query], () =>
+              run(expressions().searchStickerPacks(a.query!)),
+            );
+            return { packs: matches.map((p) => pack(p)) };
+          }
+          const packs = await catalog(['installed'], () => run(expressions().getStickerPacks()));
+          installed.clear();
+          return { packs: packs.map((p) => pack(p, installedItem)), index: index?.status() };
+        }
         case 'sticker-pack':
           return transport.getStickerPack
-            ? pack(await run(expressions().getStickerPack(a.shortName)))
+            ? pack(
+                await catalog(['pack', a.shortName], () =>
+                  run(expressions().getStickerPack(a.shortName)),
+                ),
+              )
             : unavailable();
         case 'install-sticker-pack':
           if (!transport.getStickerPack || !transport.setStickerPackInstalled) return unavailable();
@@ -252,10 +290,13 @@ export function nativeTools(
               a.installed,
             ),
           );
+          catalogs.clear();
+          index?.refresh();
           return { installed: true };
         case 'favorite-sticker':
           if (!transport.setStickerFavorite) return unavailable();
           await run(expressions().setStickerFavorite(known(a.stickerId), a.favorite));
+          catalogs.clear();
           return { favorite: true };
         case 'gifs':
           return { stickers: (await run(expressions().getSavedGifs())).map(item) };
@@ -512,7 +553,13 @@ export function nativeTools(
           return ok;
         case 'gifs':
           return transport.searchGifs
-            ? { stickers: (await run(expressions().searchGifs(target, a.query))).map(item) }
+            ? {
+                stickers: (
+                  await catalog(['gifs', target.id, a.query], () =>
+                    run(expressions().searchGifs(target, a.query)),
+                  )
+                ).map(item),
+              }
             : unavailable();
         case 'send-sticker':
           return {

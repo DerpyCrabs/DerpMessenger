@@ -29,12 +29,19 @@ import type {
 
 import { makeMessagingEngine, MessagingEngineLayer } from '../src/telegram/core/engine';
 import { messageMutations } from './message-mutations';
+import { stickerModel } from './sticker-model';
+import { stickerIndex } from './sticker-index';
 import { nativeTools } from './native-tools';
 import { accountCache } from './cache';
 
 const platform = Layer.merge(BrowserCrypto.layer, layerNodeWebSocketConstructor);
 export async function openTelegramAccount(
-  options: { directory: string; apiId: number; apiHash: string },
+  options: {
+    directory: string;
+    apiId: number;
+    apiHash: string;
+    stickerModels?: string | undefined;
+  },
   factory: (
     store: TransportSessionStorage,
   ) => Effect.Effect<
@@ -80,6 +87,22 @@ export async function openTelegramAccount(
   let transport: TelegramTransport;
   let engine: Effect.Success<ReturnType<typeof makeMessagingEngine>>;
   let active: Promise<void> | undefined;
+  const models = options.stickerModels;
+  const index = models
+    ? stickerIndex(db, {
+        model: stickerModel(models, filename),
+        online: () => engine.snapshot().online,
+        packs: () => engine.getStickerPacks(),
+        download: (sticker) =>
+          cacheStore
+            .loadBlob('sticker:' + sticker.id)
+            .pipe(
+              Effect.flatMap((blob) =>
+                blob ? Effect.succeed(blob) : transport.downloadSticker(sticker),
+              ),
+            ),
+      })
+    : undefined;
   function authRequiredError(message = 'Telegram login required') {
     const error = new Error(message) as Error & { status?: number };
     error.status = 401;
@@ -93,6 +116,7 @@ export async function openTelegramAccount(
           if (snapshot.phase === 'unauthorized') throw authRequiredError();
           if (snapshot.phase !== 'ready')
             throw new Error(snapshot.error ?? 'Telegram sync could not start');
+          index?.start();
         })
         .catch((error) => {
           active = undefined;
@@ -208,6 +232,7 @@ export async function openTelegramAccount(
   async function close() {
     if (closed) return;
     closed = true;
+    await index?.close();
     apps.clear();
     refreshedRichMessages.clear();
     verifiedMediaCache.clear();
@@ -712,6 +737,7 @@ export async function openTelegramAccount(
       },
       requireAccount,
       rememberVerifiedMedia,
+      index,
     ),
     avatar: async (id: string, version?: string) =>
       Effect.runPromise(engine.downloadAvatar(await peer(id), version)),
@@ -1529,6 +1555,8 @@ export async function openTelegramAccount(
             Stream.runForEach((batch) =>
               Effect.sync(() => {
                 for (const update of batch.updates) {
+                  if (update.type === 'expression-index-changed' && update.kind !== 'gifs')
+                    index?.refresh();
                   if (
                     update?.type === 'new-message' &&
                     update.message?.peerId &&
@@ -1569,6 +1597,7 @@ export async function openTelegramAccount(
     },
     async logout() {
       await Effect.runPromise(transport.logOut());
+      await index?.close();
       try {
         if (active) {
           await Effect.runPromise(engine.stop());

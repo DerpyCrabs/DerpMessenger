@@ -3,6 +3,9 @@ import { Effect } from 'effect';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nativeTools } from './native-tools';
+import type { MessagingEngine } from '../src/telegram/core/engine';
+import type { TelegramSticker, TelegramTransport } from '../src/telegram/types';
 import { openTelegramAccount } from './runtime';
 import { createMtprotoError } from '../src/telegram/mtproto/errors';
 import { createFixtureTelegramTransport } from '../src/telegram/transports/fixtureTransport';
@@ -57,9 +60,17 @@ it('runs two-factor login, dialog discovery, history, sending, gap recovery and 
     ]);
     expect(await previews[0].text()).toEqual(await previews[1].text());
     expect(stickerDownloads).toBe(1);
+    expect(previews[0].headers.get('cache-control')).toContain('private');
     expect(provider.syncStatus()).toMatchObject({ phase: 'ready', online: true });
     const room = (await provider.rooms()).find((r) => r.id === 'u:101')!;
     expect(room.name).toBeTruthy();
+    const search = () => provider.chatTools('u:101', { action: 'gifs', query: 'otter' });
+    await Promise.all([search(), search()]);
+    await search();
+    expect(window.__televechaFixture?.stats.searchGifs).toBe(1);
+    await provider.chatTools('g:303', { action: 'gifs', query: 'otter' });
+    expect(window.__televechaFixture?.stats.searchGifs).toBe(2);
+
     expect(JSON.stringify(room)).not.toContain('accessHash');
     expect((await provider.history(room.id, { count: 5 })).messages).toHaveLength(5);
     const sent = await provider.send(room.id, 'hello from server', { randomId: '117' });
@@ -464,4 +475,31 @@ it('forwards deletedMessageIds on peer-scoped Telegram delete-messages updates',
   expect(events).toEqual([{ type: 'delete', roomId: 'c:202', deletedMessageIds: ['11', '12'] }]);
   ac.abort();
   await listening;
+});
+
+it('keeps early installed stickers available beyond the transient document limit', async () => {
+  const stickers = Array.from({ length: 10_001 }, (_, i) => ({
+    id: String(i),
+    accessHash: '1',
+    fileReference: new Uint8Array(),
+    emoji: '⭐',
+    mimeType: 'image/webp',
+  }));
+  const getStickerPacks = vi.fn(() => Effect.succeed([{ id: 'pack', title: 'Stars', stickers }]));
+  const engine = {
+    getStickerPacks,
+    downloadSticker: (sticker: TelegramSticker) => Effect.succeed(new Blob([sticker.id])),
+  };
+  const tools = nativeTools(
+    {} as TelegramTransport,
+    () => engine as unknown as MessagingEngine,
+    vi.fn(),
+    vi.fn(),
+    vi.fn(),
+  );
+  const load = () => tools.accountTools({ action: 'sticker-packs' });
+  await Promise.all([load(), load()]);
+  expect(getStickerPacks).toHaveBeenCalledOnce();
+  expect(await (await tools.stickerAsset('0')).text()).toBe('0');
+  expect(await (await tools.stickerAsset('10000')).text()).toBe('10000');
 });

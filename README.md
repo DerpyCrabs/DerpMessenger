@@ -57,3 +57,24 @@ uv pip install --python .venv-asr/bin/python faster-whisper nvidia-cublas-cu12 n
 ```
 
 Переменные окружения (необязательно): `DERP_TRANSCRIBE_PYTHON`, `DERP_TRANSCRIBE_MODEL`, `DERP_TRANSCRIBE_DEVICE` (`auto`/`cuda`/`cpu`), `DERP_TRANSCRIBE_COMPUTE_TYPE`, `DERP_TRANSCRIBE_LANGUAGE`, `DERP_TRANSCRIBE_IDLE_MS`.
+
+## Локальный поиск стикеров Telegram
+
+Для Linux с NVIDIA CUDA, Tesseract и Python 3.12. Без `DERP_STICKER_MODELS` остаётся обычный поиск Telegram. Для включения установите окружение из корня проекта и задайте серверу абсолютный путь к моделям.
+
+```sh
+uv venv --python 3.12 .venv-stickers
+uv pip install --python .venv-stickers/bin/python --index https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match torch==2.10.0+cu128 torchvision==0.25.0+cu128
+uv pip install --python .venv-stickers/bin/python -r scripts/sticker-search/requirements.txt
+export DERP_STICKER_MODELS=/mnt/data/DerpMessenger/models
+```
+
+В каталоге моделей нужны три подкаталога.
+
+- `qwen/` содержит веса, токенизатор, шаблон и конфигурации `Qwen/Qwen3-VL-Embedding-2B` из ревизии `9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda`.
+- `wd/` содержит `model.onnx` и `selected_tags.csv` из `SmilingWolf/wd-eva02-large-tagger-v3`, ревизия `b25b82a03f7282e41aa2f257a52c7583b710bd1c`.
+- `tessdata/` содержит `rus.traineddata` и `eng.traineddata` для Tesseract.
+
+После перезапуска сервер обходит установленные наборы и сохраняет векторы, теги и распознанный текст в таблице `sticker_embeddings` в `transport.sqlite` каждого аккаунта. Режим Mine ищет локально, в том числе по фильтру `nsfw` или `18+`. Рейтинг определяет модель, возможны ошибки. При выборе Telegram или Packs запрос уходит в Telegram.
+
+Перед загрузкой моделей и каждой операцией проверяется расчётный остаток CPU, GPU, RAM и VRAM. При остатке меньше 10% обработчик выгружает модели, очередь ждёт 30 секунд. Это оценка нагрузки, кратковременные пики возможны. Свободное место на диске в проверку не входит.

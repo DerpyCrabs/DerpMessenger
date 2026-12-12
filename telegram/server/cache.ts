@@ -19,7 +19,11 @@ import type {
 export function accountCache(db: DatabaseSync): CacheStore & { currentEpoch(): number } {
   db.exec(`CREATE TABLE IF NOT EXISTS cache (bucket TEXT, id TEXT, value BLOB NOT NULL, PRIMARY KEY(bucket,id));
     CREATE TABLE IF NOT EXISTS history (peer TEXT,id INTEGER,value BLOB NOT NULL, PRIMARY KEY(peer,id));
-    CREATE INDEX IF NOT EXISTS history_ids ON history(id);`);
+    CREATE INDEX IF NOT EXISTS history_ids ON history(id);
+    CREATE TABLE IF NOT EXISTS sticker_embeddings (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT, document_id TEXT NOT NULL UNIQUE,
+      version TEXT NOT NULL, embedding BLOB NOT NULL, tags TEXT NOT NULL,
+      ocr TEXT NOT NULL, rating TEXT NOT NULL);`);
   const read = db.prepare('SELECT value FROM cache WHERE bucket=? AND id=?');
   const entries = db.prepare('SELECT id,value FROM cache WHERE bucket=? ORDER BY rowid');
   const insert = db.prepare('INSERT OR REPLACE INTO cache VALUES (?,?,?)');
@@ -90,7 +94,9 @@ export function accountCache(db: DatabaseSync): CacheStore & { currentEpoch(): n
     currentEpoch: epoch,
     clearAccountData: () =>
       mutate(() => {
-        db.exec('DELETE FROM cache; DELETE FROM history; DELETE FROM peers; DELETE FROM state');
+        db.exec(
+          'DELETE FROM cache; DELETE FROM history; DELETE FROM peers; DELETE FROM state; DELETE FROM sticker_embeddings',
+        );
       }),
     clearCacheData: () => mutate(clearCache),
     prepareOutboxWrite: () => Effect.void,
@@ -106,7 +112,7 @@ export function accountCache(db: DatabaseSync): CacheStore & { currentEpoch(): n
         const old = get<string>('account', 'id');
         clearCache();
         clear.run('drafts');
-        db.exec('DELETE FROM peers');
+        db.exec('DELETE FROM peers; DELETE FROM sticker_embeddings');
         for (const [key, s] of all<PendingSend>('outbox'))
           if (!s.accountId)
             put('outbox', key, {
