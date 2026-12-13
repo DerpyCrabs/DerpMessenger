@@ -1410,7 +1410,8 @@ export function createWorkspace(
         return dedupedCachedRead(id, "folders", "all", 60_000, () => client.folders());
       }
       const value = await client[action](...args);
-      if (action === "folderAction") {
+      if (action === "folderAction" || (action === "accountTools" &&
+          ["join-folder-invite", "join-folder-updates"].includes(args[0]?.action))) {
         dropCachedValues(id, "folders");
       }
       if (["createRoom", "join", "folderAction", "openDirectMessage"].includes(action) ||

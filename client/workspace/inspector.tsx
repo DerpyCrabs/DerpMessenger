@@ -629,6 +629,8 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
               {c.source === "Telegram" &&
                 navRow("bookmark", "Saved chats", "tg-detail-open", "saved")}
               {c.source === "Telegram" &&
+                navRow("sliders-horizontal", "Chat appearance", "tg-detail-open", "appearance")}
+              {c.source === "Telegram" &&
                 ["Direct message", "Bot"].includes(c.type) &&
                 navRow("user-round", "Profile", "tg-detail-open", "profile")}
               {c.type === "Bot" && navRow("message-circle", "Bot commands", "bot-commands")}

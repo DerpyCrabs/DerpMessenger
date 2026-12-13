@@ -530,6 +530,7 @@ test("server caches pinned, folders, avatars, and patches live history without w
         return [{ id: 1, title: "Work" }];
       },
       folderAction: async () => ({}),
+      accountTools: async () => ({}),
       updates: (_ids, cb) => {
         emit = cb;
       },
@@ -570,6 +571,12 @@ test("server caches pinned, folders, avatars, and patches live history without w
   await ws.accountAction("rc-cache", "folderAction", { action: "delete", id: 1 });
   await ws.accountAction("rc-cache", "folders");
   assert.equal(folderCalls, 2);
+  for (const action of ["join-folder-invite", "join-folder-updates"]) {
+    const before = folderCalls;
+    await ws.accountAction("rc-cache", "accountTools", { action });
+    await ws.accountAction("rc-cache", "folders");
+    assert.equal(folderCalls, before + 1);
+  }
 });
 
 test("snapshot soft timeout returns cached rooms immediately when a slow provider hangs, without blocking other accounts", async (t) => {

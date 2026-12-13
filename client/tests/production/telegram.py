@@ -16,6 +16,21 @@ sys.dont_write_bytecode = True
 from run import ROOT, HERE, HARNESS, capture_root, action, api, click, dom, exists, port, run, write
 
 
+def badge_contribution(chat):
+    if chat.get("muted") or chat.get("archived"):
+        return 0
+    unread = chat.get("unread", 0)
+    if chat["source"] == "Telegram":
+        return unread or int(bool(chat.get("unreadMark")))
+    threads = len(chat.get("unreadThreads", []))
+    if chat.get("type") == "Direct message":
+        return unread + threads or int(bool(chat.get("unreadMark")))
+    # Rocket.Chat rooms badge mentions and threads, not general traffic.
+    direct = chat.get("userMentions", chat.get("unreadMentions", 0))
+    group = 0 if chat.get("muteGroupMentions") else chat.get("groupMentions", 0)
+    return direct + group + threads
+
+
 def verify():
     with (
         tempfile.TemporaryDirectory(prefix="dm-telegram-ui-") as work,
@@ -183,9 +198,9 @@ def verify():
                 exists('[aria-label="Fixture Helper Bot, Telegram"]'),
             ],
         )
-        badge_count = sum(chat.get("unread", 0) for chat in api(origin + "/api/workspace")["chats"])
-        assert badge_count > 0
-        sequence("Publish all unread messages to the application badge", [
+        badge_count = sum(badge_contribution(chat) for chat in api(origin + "/api/workspace")["chats"])
+        assert badge_count == 4  # Alice and Fixture Group have two each. Release Channel is muted.
+        sequence("Exclude muted chats from the application badge", [
             dict(action="assert", selector=f'iframe[data-app-badge="{badge_count}"]'),
         ])
         if os.environ.get("DERP_TEST_MIXED_UI") == "1":
@@ -200,7 +215,7 @@ def verify():
             bot = next(c for c in chats if c["name"] == "Fixture Helper Bot")
             folder = api(origin + "/api/folders", "POST", {"name":"Both", "include":{
                 "types":[], "chats":[rocket["id"],bot["id"]]}, "exclude":{"types":[],"chats":[]}}, headers)
-            combined_count = sum(chat.get("unread", 0) for chat in chats)
+            combined_count = sum(badge_contribution(chat) for chat in chats)
             room = '[aria-label="product-team, Rocket.Chat"]'
             bot_room = '[aria-label="Fixture Helper Bot, Telegram"]'
             sequence("Open conversations from a mixed folder", [
@@ -231,6 +246,7 @@ def verify():
             exists(bot_row), dom("click", alice, button="right"), exists(alice_menu),
             click(alice_menu + ' [data-value=muted]'),
             exists(alice + '[aria-description*="Muted"] .unread-count.muted', text="2"),
+            dict(action="assert", selector='iframe[data-app-badge="2"]'),
             exists(alice + " strong .icon", styles={"width":"12px","height":"12px"}),
             dict(action="assert", selector='iframe[data-readable-badge="dark"]'),
             click(action("panel", "settings")), exists(".settings-dialog[open]"), click(action("setting", "theme")),
@@ -242,12 +258,45 @@ def verify():
             click('[aria-label="Archived chats"]'), exists(alice + " .unread-count.muted", text="2"),
             click('[aria-label="Resize chat list"]'), dict(action="key", key="Home"),
             exists(".avatar-list " + alice + " .unread-count.muted", text="2",
-                   styles={"min-width":"24px","height":"24px"}),
+                   styles={"position":"absolute","min-width":"20px","height":"20px"}),
             dict(action="key", key="End"), dom("click", alice, button="right"), exists(alice_menu),
             click(alice_menu + ' [data-value=archived]'), exists(alice, exists=False),
             click('[aria-label="Back to chats"]'), dom("click", alice, button="right"), exists(alice_menu),
             click(alice_menu + ' [data-value=muted]'), exists(alice + " .unread-count:not(.muted)", text="2"),
+            dict(action="assert", selector='iframe[data-app-badge="4"]'),
         ])
+        # Opening the bot in the manual unread test clears its initial notifications.
+        attention = bot_row + " .room-attention"
+        sequence("Unread indicators follow the inbox width", [
+            exists(attention + ' [title="1 unread reply or mention"]'),
+            exists(attention + ' [title="1 unread reaction"]'),
+            click('[aria-label="Resize chat list"]'), dict(action="key", key="Home"),
+            exists(".avatar-list " + attention, styles={"position":"absolute","display":"flex"}),
+            exists(".avatar-list " + alice + " .room-identity"),
+            dict(action="assert", selector='iframe[data-attention-clear="true"]'),
+            {"action":"capture", "label":"compact-attention"},
+            click('[aria-label="Resize chat list"]'),
+            dict(action="key", key="End"),
+            exists(attention, styles={"position":"static"}),
+        ])
+        # The short bot history fits on screen. Hold its automatic read receipt
+        # while exercising the two explicit notification actions.
+        receipt = work / "offline.hold-read"
+        receipt.touch()
+        sequence("Unread mentions and reactions", [
+            click('[aria-label="Fixture Helper Bot, Telegram"]'),
+            exists(action("tg-notification", "mention")),
+            click(action("tg-notification", "mention")),
+            exists(".timeline [data-message='1'].jump-highlight"),
+            exists(action("tg-notification", "mention"), exists=False),
+            dom("click", action("tg-notification", "reaction"), button="right"),
+            exists('[role=menuitem][data-action=tg-notification-all]'),
+            {"action": "capture", "label":"unread-options"},
+            click(action("tg-notification-all")),
+            exists(".tg-notifications", exists=False), exists(attention, exists=False),
+            click(alice), exists(".chat-title", contains="Alice Fixture"),
+        ])
+        receipt.unlink()
         unread_folder = api(origin + "/api/folders", "POST", {
             "name": "Unread", "include": {"types": ["Bots"], "chats": []},
             "exclude": {"types": ["Read"], "chats": []},
@@ -264,8 +313,12 @@ def verify():
             exists(bot_row, exists=False), click(action("folder", "")),
 
             exists(bot_row + ' .unread-indicator', exists=False),
-            click(bot_row), dict(action="key", key="F10", modifiers=["shift"]),
+            # Selecting a chat focuses its composer. Dismiss the context menu to focus the row.
+            dom("click", bot_row, button="right"), exists(room_menu + ' [data-action=unread]:focus'),
+            dict(action="key", key="Escape"), exists(bot_row + ":focus"),
+            dict(action="key", key="F10", modifiers=["shift"]),
             exists(room_menu + ' [data-action=unread]:focus'),
+            dict(action="key", key="ArrowDown"), exists(room_menu + ' [data-value=pinned]:focus'),
             dict(action="key", key="ArrowDown"), exists(room_menu + ' [data-value=muted]:focus'),
             dict(action="key", key="Escape"), exists(bot_row + ":focus"),
             dict(action="key", key="F10", modifiers=["shift"]), exists(room_menu + ' [data-action=unread]:focus'),
@@ -274,9 +327,11 @@ def verify():
             click(room_menu + ' [data-action=read]'), exists(bot_row + ' .unread-indicator', exists=False),
         ])
         api(origin + "/api/folders/" + unread_folder["id"], "DELETE", headers={"Origin": origin})
+        peer = next(c for c in api(origin + "/api/workspace")["chats"] if c["name"] == "Alice Fixture")
+        alice_api = origin + "/api/chats/" + quote(peer["id"], safe="")
         sequence("Cache both conversations", [click(channel), exists(".timeline [data-message]"), click(action("topics-close")),
                                                click(alice), exists(".timeline [data-message]"),
-                                               exists(".conversation > .top",styles={"padding-top":"8px","padding-bottom":"8px","padding-right":"8px","padding-left":"8px","column-gap":"8px"}),
+                                               exists(".conversation > .top",styles={"padding-top":"0px","padding-bottom":"0px","padding-right":"8px","padding-left":"8px","column-gap":"8px"}),
                                                exists('[aria-label="Chat details"]',styles={"width":"32px","height":"32px"})])
         header_status = ".conversation > header [role=status]"
         for kind, label in [("typing", "typing…"), ("uploading", "uploading…"),
@@ -344,7 +399,6 @@ def verify():
             ])
         finally:
             offline.unlink()
-        peer = next(c for c in api(origin + "/api/workspace")["chats"] if c["name"] == "Alice Fixture")
         for _ in range(100):
             history = api(origin + "/api/chats/" + quote(peer["id"], safe="") + "/messages?count=50")
             confirmed = next((m for m in history["messages"] if m["text"] == pending_text), None)
@@ -363,7 +417,7 @@ def verify():
             exists(field + ":focus"), composer_value(""),
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(action("reply", confirmed["id"])), exists(action("cancel-reply")),
+            click(".live-message-menu " + action("reply", confirmed["id"])), exists(action("cancel-reply")),
             dict(action="key", key="ArrowUp"), exists(action("cancel-edit"), exists=False),
             dict(action="key", key="Escape"), exists(action("cancel-reply"), exists=False),
             exists(field + ":focus"), composer_value(""),
@@ -402,7 +456,7 @@ def verify():
             dom("type", field, text="GIF draft"),
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(action("reply", confirmed["id"])), click(action("emoji")),
+            click(".live-message-menu " + action("reply", confirmed["id"])), click(action("emoji")),
             click(action("expression-tab", "gifs")), exists(action("expression-send", "gif-1")),
             dom("type", '[name="expression-search"]', text="otter"),
             exists(action("expression-send", "gif-search-otter")),
@@ -447,14 +501,14 @@ def verify():
         sequence("Pin, jump to and unpin a Telegram message", [
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(".message-extra summary"),
+            click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             click(action("pin", confirmed["id"])),
             exists(".pinned-bar button", contains=pending_text),
             exists('article[data-message="' + confirmed["id"] + '"] [title=Pinned]'),
             click(".pinned-bar " + action("jump-quote", confirmed["id"])),
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(".message-extra summary"),
+            click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             exists(action("pin", confirmed["id"]), contains="Unpin"),
             click(action("pin", confirmed["id"])),
             exists(".pinned-bar", exists=False),
@@ -466,9 +520,10 @@ def verify():
             exists('dialog[open] button[data-action=confirm]:not([data-value])', contains="Delete for everyone"),
             click(action("confirm", "self")),
             exists("dialog.confirm-dialog", exists=False),
-            exists('article[data-message="' + confirmed["id"] + '"]', exists=False),
+            exists('article.removed-message[data-message="' + confirmed["id"] + '"] .deleted-message-head',
+                   contains="Message removed"),
+            exists('article[data-message="' + confirmed["id"] + '"] .deleted-saved-box', exists=False),
         ])
-        alice_api = origin + "/api/chats/" + quote(peer["id"], safe="")
         draft_url = alice_api + "/drafts"
         api(draft_url, "PUT", {"text":"Draft from another client"}, {"Origin":origin})
         sequence("Remote draft changes are applied on entry", [
@@ -484,32 +539,47 @@ def verify():
             time.sleep(0.05)
         else:
             raise AssertionError("Edited draft never reached persistent storage")
-        for message_id in ["5", "79"]:
-            api(alice_api + "/messages/" + message_id + "/pin", "PUT", {"selected": True},{"Origin": origin})
+        def set_pins(selected):
+            for message_id in ["5", "79"]:
+                api(alice_api + "/messages/" + message_id + "/pin", "PUT",
+                    {"selected": selected}, {"Origin": origin})
+
+        set_pins(True)
         pins = api(alice_api + "/pinned")["messages"]
         old_index = next(i for i, item in enumerate(pins) if item["id"] == "5")
+        # A live pin update includes the message itself. Open a new client after pinning
+        # so the first history page does not already contain the jump target.
+        demo_config["panes"][0]["route"] = "/check.html?pins=1"
+        call("demo_put", demo_config)
         sequence("Open a pinned message outside loaded history", [
+            click(alice), exists('article[data-message="80"]'),
             exists('article[data-message="5"]', exists=False),
             exists('[aria-label="Next pinned message"]'),
             click('[aria-label="Next pinned message"]'),
             *([] if old_index == 1 else [click('[aria-label="Previous pinned message"]')]),
             click(".pinned-bar " + action("jump-quote", "5")),
             exists('article[data-message="5"]', contains="Fixture message 5"),
+            click('.jump-latest.anchored'), exists('article[data-message="80"]'),
         ])
         offline.touch()
         try:
-            sequence("Restore multiple pins from IndexedDB while disconnected", [
-                click(field), dict(action="key", key="F5"),
-                dict(action="assert", selector="iframe[data-reloaded=true]", timeoutMs=15000),
-                exists(".pinned-bar button", contains="1 of 2"),
+            sequence("Reopen the chat with cached pins while disconnected", [
+                exists(".connection-status", contains="Reconnecting"),
+                click(bot_row), exists(".chat-title", contains="Fixture Helper Bot"),
+                click(alice), exists(".pinned-bar button", contains="1 of 2"),
                 click('[aria-label="Next pinned message"]'),
                 exists(".pinned-bar button", contains="2 of 2"),
                 {"action": "capture", "label": "offline-pins"},
             ])
         finally:
             offline.unlink()
-        for message_id in ["5", "79"]:
-            api(alice_api + "/messages/" + message_id + "/pin", "PUT", {"selected": False},{"Origin": origin})
+        # A reload needs the local server, which owns the durable SQLite cache.
+        sequence("Reload pinned messages from the local server", [
+            click(field), dict(action="key", key="F5"),
+            dict(action="assert", selector="iframe[data-reloaded=true]", timeoutMs=15000),
+            exists(".pinned-bar button", contains="1 of 2"),
+        ])
+        set_pins(False)
         sequence("Restore the persisted composer after reload and reconnect", [
             composer_value('Local draft survives'), click(field),
             dict(action="key", key="a", modifiers=["control"]), dict(action="key", key="Backspace"),
@@ -554,36 +624,15 @@ def verify():
         mention_group = next(c for c in api(origin + "/api/workspace")["chats"] if c["name"] == "Fixture Group")
         sent = next(m for m in api(origin + "/api/chats/" + quote(mention_group["id"],safe="") + "/messages")["messages"] if m["text"] == "Another Member ping")
         assert any(f.get("kind") == "mentionName" and f.get("userId") == "u:405" and f.get("offset") == 0 and f.get("length") == 14 for f in sent.get("formats", [])), sent
-        bot = '[aria-label="Fixture Helper Bot, Telegram"]'
-        attention = bot + " .room-attention"
-        sequence("Unread indicators follow the inbox width", [
-            exists(attention + ' [title="1 unread reply or mention"]'),
-            exists(attention + ' [title="1 unread reaction"]'),
+        sequence("Search from the compact chat list", [
             click('[aria-label="Resize chat list"]'), dict(action="key", key="Home"),
-            exists(".avatar-list " + attention, styles={"position":"absolute","display":"flex"}),
             exists(".avatar-list " + alice + " .room-identity"),
-            dict(action="assert", selector='iframe[data-attention-clear="true"]'),
-            {"action":"capture", "label":"compact-attention"},
             click(action("search")), exists("[name=term]:focus"),
             exists(".searching .sidebar", styles={"width":"320px"}),
             dom("type", "[name=term]", text="Another Member ping"),
             dict(action="key", key="Enter"), exists(".search-hits", contains="Another Member ping"),
             click(action("close-search")), exists(".avatar-list " + alice + " .room-identity"),
-            click('[aria-label="Resize chat list"]'),
-            dict(action="key", key="End"),
-            exists(attention, styles={"position":"static"}),
-        ])
-        sequence("Unread mentions and reactions", [
-            click('[aria-label="Fixture Helper Bot, Telegram"]'),
-            exists(action("tg-notification", "mention")),
-            click(action("tg-notification", "mention")),
-            exists(".timeline [data-message='1'].jump-highlight"),
-            exists(action("tg-notification", "mention"), exists=False),
-            dom("click", action("tg-notification", "reaction"), button="right"),
-            exists('[role=menuitem][data-action=tg-notification-all]'),
-            {"action": "capture", "label":"unread-options"},
-            click(action("tg-notification-all")),
-            exists(".tg-notifications", exists=False), exists(attention, exists=False),
+            click('[aria-label="Resize chat list"]'), dict(action="key", key="End"),
         ])
         sequence("Telegram detail panels", [
             click('[aria-label="Fixture Helper Bot, Telegram"]'),
@@ -593,10 +642,10 @@ def verify():
             click(action("tg-detail-edit-contact")), exists("[name=firstName]"),
             click(action("close-panel")), ready,
             click(action("tg-detail-open", "shared")),
-            ready, exists(".tg-details [data-action=tg-detail-media-kind]"),
+            ready, exists(".shared-media-dialog[open] [data-value=files] .sm-tab-count", text="3"),
             click(action("tg-detail-media-kind", "files")),
             exists('.tg-details [data-action=tg-detail-media-kind][data-value=files][aria-pressed="true"]'),
-            click(action("close-panel")), ready,
+            click(action("shared-media-close")), exists(".shared-media-dialog", exists=False), ready,
             click(action("tg-detail-open", "saved")),
             exists(".tg-details", contains="My Notes"),
             click(action("tg-detail-saved-source", "u:101")),
@@ -702,7 +751,7 @@ def verify():
             exists('[data-album=documents].file-album [href*="attachment"]'),
             click('[data-album=mixed] [data-album-item="20"] [data-action=image]'),
             exists('dialog[aria-label="Image viewer"] [role=status]',contains="3 / 5"),
-            exists('.live-gallery > .top',styles={"height":"48px","padding-top":"8px","padding-bottom":"8px","padding-left":"8px","padding-right":"8px","column-gap":"8px"}),
+            exists('.live-gallery > .top',styles={"height":"48px","padding-top":"0px","padding-bottom":"0px","padding-left":"8px","padding-right":"8px","column-gap":"8px"}),
             exists('.live-gallery [aria-label="Close image"]',styles={"width":"32px","height":"32px"}),
             exists('.live-gallery img[alt="tower.jpg"]'),click('[aria-label="Previous image"]'),
             exists('.live-gallery video[aria-label="crew.webm"]'),
@@ -719,8 +768,8 @@ def verify():
                 exists(".timeline [data-message]"),
                 click(action("emoji")),
                 click(action("expression-tab", "stickers")),
-                exists(action("expression-send", "sticker-1")),
-                click(action("expression-send", "sticker-1")),
+                exists(".sticker-section:first-child " + action("expression-send", "sticker-1")),
+                click(".sticker-section:first-child " + action("expression-send", "sticker-1")),
                 exists(".timeline [data-action=image]"),
                 click(action("panel", "details")),
                 ready,
@@ -755,7 +804,7 @@ def verify():
         sequence("Reader and reaction profiles", [
             click(action("message-menu", mid)),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(".message-extra summary"),
+            click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             click(action("tg-detail-receipts", mid)),
             exists(".tg-details", contains="Fixture Author"),
             {"action": "capture", "label": "readers"},
@@ -768,12 +817,12 @@ def verify():
             exists(".timeline [data-message='" + mid + "'] [data-action=reaction]"),
             click(action("message-menu", mid)),
             exists(".live-message-menu[data-positioned]", styles={"opacity": "1"}),
-            click(".message-extra summary"),
+            click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             click(action("tg-detail-reactors", mid)),
             exists(".tg-details", contains="You"),
             {"action": "capture", "label": "reactors"},
         ])
-        sequence("Native folder editor and account rail", [
+        sequence("Native folder editor and single-account folder rail", [
             click(action("panel","settings")),exists(".settings-dialog[open]"),
             click(".settings-dialog "+action("panel","accounts")),
             exists(".accounts-dialog[open]"), click(".accounts-dialog "+action("account-tools")),
@@ -799,10 +848,10 @@ def verify():
             exists('[aria-label="Folder invitation link"]',exists=False),
             click('[aria-label="Close dialog"]'), exists('.accounts-dialog[open]'),
             click('.accounts-dialog '+action("close-panel")), exists(".settings-dialog[open]"), click('.settings-dialog '+action("close-panel")),
-            exists('.inspector',exists=False), click('[data-action=account-filter]:not([data-value=""])'),
+            exists('.inspector',exists=False),
             exists('[aria-label="QA groups"]'),click('[aria-label="QA groups"]'),
             exists('[aria-label="Fixture Group, Telegram"]'),exists('[aria-label="Fixture Helper Bot, Telegram"]',exists=False),
-            click(action("account-filter","")),click('[aria-label="Fixture Group, Telegram"]'),
+            click(action("folder","")),click('[aria-label="Fixture Group, Telegram"]'),
         ])
         sequence("Native group management", [
             exists('.room[aria-label="Release Channel, Telegram"] .telegram-avatar-image:not([hidden])'),

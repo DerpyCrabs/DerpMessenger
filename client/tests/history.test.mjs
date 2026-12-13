@@ -1,6 +1,6 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {Conversation} from "../history.ts";
+import {Conversation, reconcileMessages} from "../history.ts";
 const response=(messages,cursor=null)=>Response.json({messages,cursor});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 test("a delayed snapshot cannot replace the chat selected afterward",async t=>{
@@ -256,4 +256,15 @@ test("reload preserves unchanged message references and skips no-op renders; bum
   assert.equal(renders, 2);
   assert.equal(history.messages[1], secondRef);
   await history.close();
+});
+
+test("playback receipts update voice and round video messages without replacing unchanged rows", () => {
+  const voice = { id: "4", kind: "voice", mediaUnread: true };
+  const video = { id: "5", kind: "round-video", mediaUnread: true };
+  const played = [voice, video].map(message => ({ ...message, mediaUnread: false }));
+  const text = { id: "6", kind: "text" };
+  const result = reconcileMessages([voice, video, text], [...played, { ...text }]);
+  assert.equal(result.changed, true);
+  assert.deepEqual(result.messages.slice(0, 2), played);
+  assert.equal(result.messages[2], text);
 });

@@ -25,6 +25,7 @@ export function sameMessage(a: Message, b: Message): boolean {
     a.timestamp !== b.timestamp ||
     Boolean(a.mine) !== Boolean(b.mine) ||
     a.kind !== b.kind ||
+    a.mediaUnread !== b.mediaUnread ||
     a.attachment !== b.attachment ||
     a.fileName !== b.fileName ||
     a.parent !== b.parent ||

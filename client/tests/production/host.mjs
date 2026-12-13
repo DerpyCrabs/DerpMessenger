@@ -54,6 +54,7 @@ const server = createServer(async (req, res) => {
     return;
   }
   const hold = req.method === "POST" && pathname.endsWith("/attachments") ? ".hold-upload"
+    : req.method === "POST" && pathname.endsWith("/read") ? ".hold-read"
     : req.method === "DELETE" && pathname.startsWith("/api/accounts/") ? ".hold-disconnect" : "";
   while (hold && await access(offlineFlag + hold).then(() => true, () => false)) {
     if (res.destroyed) return;

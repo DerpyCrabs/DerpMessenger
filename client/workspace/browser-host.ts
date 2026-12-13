@@ -20,6 +20,7 @@ export interface AfterRenderParams {
   readonly layout: () => void;
   readonly markVisibleRead: () => void;
   readonly popupOpen: boolean;
+  readonly focusMenu: boolean;
   readonly menuAnchor: DOMRect | undefined;
   readonly measureInbox: (nav: HTMLElement | null) => void;
 }
@@ -288,6 +289,7 @@ export interface WorkspaceHostAdapter {
 export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapter {
   const measuredDrafts = new WeakMap<HTMLTextAreaElement, string>();
   let afterRenderRaf = 0;
+  let focusedMenuAnchor: DOMRect | undefined;
 
   function resizeComposer(field: HTMLTextAreaElement) {
     measuredDrafts.set(field, field.value);
@@ -388,6 +390,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
     },
     scheduleAfterRender(params) {
       if (afterRenderRaf) cancelAnimationFrame(afterRenderRaf);
+      const origin = document.activeElement;
       afterRenderRaf = requestAnimationFrame(() => {
         afterRenderRaf = 0;
         const { composer } = params;
@@ -420,6 +423,14 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
           root.style.setProperty("--menu-x", x + "px");
           root.style.setProperty("--menu-y", y + "px");
           popup.dataset.positioned = "true";
+          // Hidden menus cannot take focus. Focus once per opening, never on a redraw.
+          if (params.focusMenu && focusedMenuAnchor !== anchor) {
+            focusedMenuAnchor = anchor;
+            const active = document.activeElement;
+            if (active === origin || (origin && !origin.isConnected && active === document.body)) {
+              popup.querySelector<HTMLElement>("[role=menuitem]")?.focus({ preventScroll: true });
+            }
+          }
         }
         params.measureInbox(root.querySelector<HTMLElement>('nav[aria-label="Chat list"]'));
         root.querySelectorAll<HTMLDialogElement>("dialog:not([open])").forEach((d) => d.showModal());

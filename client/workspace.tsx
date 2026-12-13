@@ -964,6 +964,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       markVisibleRead: markVisibleHistoryRead,
       popupOpen: Boolean(menu || roomMenu || folderMenu !== null),
       menuAnchor,
+      focusMenu: Boolean(roomMenu || folderMenu !== null),
       measureInbox: (nav) => {
         inboxWindow.measure(nav);
         tgWindow.measure(
@@ -1894,12 +1895,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     (page) => void chatAdmin.open(page),
   );
+  const railAccount = () =>
+    account || (snapshot.accounts.length === 1 ? snapshot.accounts[0]!.id : "");
   const railFolders = () => [
     ...snapshot.folders,
-    ...(account && account === nativeRail.account ? nativeRail.rail() : []),
+    ...(nativeRail.account && railAccount() === nativeRail.account ? nativeRail.rail() : []),
   ];
   async function loadNativeRail(force = false) {
-    const id = account;
+    const id = railAccount();
     const entry = snapshot.accounts.find((a) => a.id === id && a.source === "Telegram");
     if (!entry || entry.error === "Sign in again" || entry.error === "Permission denied") {
       nativeRail.close();
@@ -1907,12 +1910,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     try {
       await nativeRail.load(id, force ? { force: true } : undefined);
-      if (account === id) {
+      if (railAccount() === id) {
         if (folder && !railFolders().some((f) => f.id === folder)) folder = "";
         draw();
       }
     } catch (e) {
-      if (account === id) report(e);
+      if (railAccount() === id) report(e);
     }
   }
   const folders = createFolders(
@@ -2181,6 +2184,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     history.select(id);
     {
       const chosenChat = selected();
+      void telegramDetails.appearance.select(chosenChat, draw);
       const headId = chosenChat?.lastMessage?.id ?? "";
       if (
         chosenChat &&
@@ -2650,9 +2654,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         persistViewState();
       }
       const awaitingNativeRail =
-        Boolean(account) &&
-        account !== nativeRail.account &&
-        next.accounts.some((a) => a.id === account && a.source === "Telegram");
+        railAccount() !== nativeRail.account &&
+        next.accounts.some((a) => a.id === railAccount() && a.source === "Telegram");
+      if (awaitingNativeRail) void loadNativeRail();
       if (
         folder &&
         next.accounts.length > 0 &&
@@ -3634,7 +3638,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           actions={{
             Close: () => {
               closeSearch();
-              dispatch(WorkspaceMessage.create.SetSearchOpen({ open: false }));
+              draw();
             },
             ToggleFilters: () => {
               filtersOpen = !filtersOpen;
@@ -4177,6 +4181,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               c.id,
               <div
                 class="timeline"
+                style={c.source === "Telegram" ? telegramDetails.appearance.style(snapshot.settings.theme === "dark") : ""}
                 aria-busy={String(history.showLoading)}
                 data-read-chat={history.hasConfirmedHead && !topics.active ? c.id : ""}
                 data-read-head={history.hasConfirmedHead ? history.messages.at(-1)?.id || "" : ""}
@@ -4905,6 +4910,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   function focus(selector: string, caretToEnd = false) {
     const origin = document.activeElement;
     requestAnimationFrame(() => {
+      // A context menu can open before the chat's deferred composer focus runs.
+      if (roomMenu || folderMenu !== null) return;
       const active = document.activeElement;
       const originWasRemoved = origin && !origin.isConnected && active === document.body;
       if (!signal.aborted && (active === origin || originWasRemoved)) {
@@ -7480,7 +7487,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     roomMenu = id;
     menuAnchor = anchor;
     draw();
-    focus(".live-message-menu [role=menuitem]");
   }
   function openFolderMenu(id: string, anchor: DOMRect) {
     menu = "";
@@ -7488,7 +7494,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     folderMenu = id;
     menuAnchor = anchor;
     draw();
-    focus(".live-message-menu [role=menuitem]");
   }
   root.addEventListener(
     "toggle",

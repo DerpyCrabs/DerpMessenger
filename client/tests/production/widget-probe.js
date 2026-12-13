@@ -45,11 +45,19 @@ export function observeWidget(frame) {
     }
   });
   const markers = new Map();
+  let previousExtra;
+  let previousTop;
   function inspect() {
     const doc = frame.contentDocument;
     if (!doc?.documentElement) return;
     if (documentBeforeReload && doc !== documentBeforeReload && doc.querySelector(".workspace"))
       frame.dataset.reloaded = "true";
+    // Opening More changes the menu height. Wait for its new position before clicking.
+    const extra = doc.querySelector(".live-message-menu .message-extra[open]");
+    const top = extra?.getBoundingClientRect().top;
+    if (extra && previousExtra === extra && previousTop === top) extra.dataset.settled = "true";
+    previousExtra = extra;
+    previousTop = top;
     const widget = doc.querySelector(".widget-shadow")?.shadowRoot;
     const output = doc.documentElement.dataset;
     const search = doc.querySelector('input[name="search"]');
@@ -71,8 +79,8 @@ export function observeWidget(frame) {
     const compactRoom = doc.querySelector(".avatar-list .room:has(.room-attention)");
     if (compactRoom) {
       const attention = compactRoom.querySelector(".room-attention").getBoundingClientRect();
-      const brand = compactRoom.querySelector(".source-mark").getBoundingClientRect();
-      frame.dataset.attentionClear = String(attention.width > 0 && brand.bottom <= attention.top);
+      const brand = compactRoom.querySelector(".source-mark")?.getBoundingClientRect();
+      frame.dataset.attentionClear = String(attention.width > 0 && (!brand || brand.bottom <= attention.top));
     } else delete frame.dataset.attentionClear;
     const jump = doc.querySelector(".jump-latest");
     const timeline = doc.querySelector(".timeline");
