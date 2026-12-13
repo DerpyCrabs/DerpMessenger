@@ -13,7 +13,13 @@ import {
 import { WorkspaceEventSource, workspaceEventsSubscription } from "./events";
 import { ConfirmDialog, NoticeBanner, PinnedBar } from "./components";
 import { CreateRoomDialog, ForwardDialog, ReactionPickerDialog, RoomContextMenu } from "./modals";
-import { ConversationHeader, renderComposer, renderTimeline } from "./conversation";
+import {
+  ConversationHeader,
+  isMediaCapableFile,
+  isVideoFile,
+  renderComposer,
+  renderTimeline,
+} from "./conversation";
 import {
   buildHighlightedSnippet,
   chatImportantUnreadCount,
@@ -4710,5 +4716,49 @@ describe("EffectWeb workspace", () => {
     ]);
     expect(out.chatImgs).toEqual(["lazy", "lazy"]);
     expect(out.threadImgs).toEqual(["eager", "eager"]);
+  });
+
+  it("renders .mov file attachments as inline video and detects .mov as media-capable", async () => {
+    const { messageBody } = await import("../messages");
+    const movFile = new File([new Uint8Array([0, 0, 0, 20])], "1D49BF41-C573-4206-A2B3-19B098819566.mov", {
+      type: "",
+    });
+    expect(isVideoFile(movFile)).toBe(true);
+    expect(isMediaCapableFile(movFile)).toBe(true);
+
+    const movMsg: Message = {
+      id: "m-mov",
+      chatId: "tg:1",
+      author: "You",
+      text: "",
+      timestamp: 1_700_000_000_000,
+      mine: true,
+      kind: "file",
+      fileName: "1D49BF41-C573-4206-A2B3-19B098819566.mov",
+      attachment: "/api/chats/tg%3A1/messages/m-mov/attachment",
+      media: {
+        kind: "file",
+        name: "1D49BF41-C573-4206-A2B3-19B098819566.mov",
+        mimeType: "video/quicktime",
+        size: 531003,
+      },
+    };
+    const Host = () => <div class="mov-wrap">{messageBody(movMsg, undefined, "chat")}</div>;
+
+    const out = await Effect.gen(function* () {
+      const root = yield* TestHost.mount(Host());
+      yield* TestHost.settle;
+      const videos = root.all(Locator.inside(Locator.attr("class", "mov-wrap"), Locator.tag("video")));
+      const links = root.all(Locator.inside(Locator.attr("class", "mov-wrap"), Locator.tag("a")));
+      return {
+        videoCount: videos.length,
+        videoSrc: videos[0]?.attrs?.src ?? "",
+        linkCount: links.length,
+      };
+    }).pipe(Effect.scoped, Effect.runPromise);
+
+    expect(out.videoCount).toBe(1);
+    expect(out.videoSrc).toContain("/api/chats/tg%3A1/messages/m-mov/attachment");
+    expect(out.linkCount).toBe(0);
   });
 });

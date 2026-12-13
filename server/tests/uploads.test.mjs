@@ -31,3 +31,37 @@ test("multipart keeps file order, UTF-8 filenames, contents and caption on disk 
   data.set("mediaKind","bad");assert.equal((await fetch(url,{method:"POST",body:data})).status,400);
   data.set("file",new Blob(["x".repeat(10000)]),"large");assert.equal((await fetch(url,{method:"POST",body:data})).status,413);
 });
+
+test("multipart infers video/quicktime for .mov when browser sends empty or octet-stream type", async (t) => {
+  const server = createServer(async (req, res) => {
+    try {
+      const result = await withUpload(
+        req,
+        async (files) => files.map((f) => ({ name: f.name, type: f.type })),
+        8192,
+      );
+      res.end(JSON.stringify(result));
+    } catch (e) {
+      res.writeHead(e.status ?? 400);
+      res.end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((r) => server.close(r));
+  });
+  const url = "http://127.0.0.1:" + server.address().port;
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob(["mov-bytes"], { type: "application/octet-stream" }),
+    "1D49BF41-C573-4206-A2B3-19B098819566.mov",
+  );
+  const response = await fetch(url, { method: "POST", body: form });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), [
+    { name: "1D49BF41-C573-4206-A2B3-19B098819566.mov", type: "video/quicktime" },
+  ]);
+});

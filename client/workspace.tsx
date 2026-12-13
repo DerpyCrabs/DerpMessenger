@@ -73,7 +73,9 @@ import {
 } from "./workspace/modals";
 import {
   ConversationHeader,
+  isImageFile,
   isMediaCapableFile,
+  isVideoFile,
   recordingTime,
   renderComposer,
   renderTimeline,
@@ -5162,9 +5164,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                 ? "round"
                 : entry.kind === "file"
                   ? "file"
-                  : file.type.startsWith("image/")
+                  : isImageFile(file)
                     ? "image"
-                    : file.type.startsWith("video/")
+                    : isVideoFile(file)
                       ? "video"
                       : "file";
           return {

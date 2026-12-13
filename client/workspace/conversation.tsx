@@ -131,8 +131,20 @@ export function renderTimeline(params: TimelineRenderParams): ReadonlyArray<Cont
 
 export type StagedSendMode = "media" | "file";
 
+export function isImageFile(file: File): boolean {
+  if (/^image\//i.test(file.type)) return true;
+  if (file.type && file.type !== "application/octet-stream") return false;
+  return /\.(jpe?g|png|gif|webp|avif|bmp)$/i.test(file.name);
+}
+
+export function isVideoFile(file: File): boolean {
+  if (/^video\//i.test(file.type)) return true;
+  if (file.type && file.type !== "application/octet-stream") return false;
+  return /\.(mp4|m4v|mov|webm|ogv|mkv|3gp)$/i.test(file.name);
+}
+
 export function isMediaCapableFile(file: File): boolean {
-  return /^(image|video)\//i.test(file.type);
+  return isImageFile(file) || isVideoFile(file);
 }
 
 export function reorderStagedFiles<T>(
@@ -301,7 +313,7 @@ export function renderComposer(p: ComposerRenderParams): Content {
   const singleKindWord =
     p.stagedFiles.length === 1
       ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"
-        ? p.stagedFiles[0]!.type.startsWith("video/")
+        ? isVideoFile(p.stagedFiles[0]!)
           ? "video"
           : "photo"
         : "file"
@@ -465,8 +477,8 @@ export function renderComposer(p: ComposerRenderParams): Content {
               p.stagedFiles,
               (file) => fileKey(file),
               (file, index) => {
-                const isImg = file.type.startsWith("image/");
-                const isVid = file.type.startsWith("video/");
+                const isImg = isImageFile(file);
+                const isVid = isVideoFile(file);
                 const sendMode = effectiveMode(file);
                 const sendAsFile = sendMode === "file";
                 const previewUrl = isImg || isVid ? previewUrlFor(file) : undefined;

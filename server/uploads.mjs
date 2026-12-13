@@ -7,6 +7,29 @@ import { tmpdir } from "node:os";
 import { encodedMentions, validateMentionRanges } from "./message-body.mjs";
 import { ApiError } from "./store.mjs";
 
+const FALLBACK_MEDIA_TYPES = {
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".png": "image/png",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".3gp": "video/3gpp",
+  ".ogv": "video/ogg",
+};
+
+function normalizeUploadType(contentType, fileName) {
+  const clean = typeof contentType === "string" ? contentType.trim() : "";
+  if (clean && clean.toLowerCase() !== "application/octet-stream") return clean;
+  const match = /\.[a-z0-9]+$/i.exec(fileName);
+  return (match && FALLBACK_MEDIA_TYPES[match[0].toLowerCase()]) || clean;
+}
+
 const decodeOptions = Schema.decodeUnknownSync(Schema.Struct({
   text: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(65536))),
   threadId: Schema.optionalKey(Schema.NonEmptyString.check(Schema.isMaxLength(1024))),
@@ -42,7 +65,8 @@ export async function withUpload(req, send, maxBytes = 64 * 1024 * 1024) {
       if (files.length === 10) throw new ApiError(413, "Too many attachment parts");
       if (info.name !== "file" || !info.filename) throw new ApiError(400, "Expected a named file");
       const path = join(directory, String(files.length));
-      const file = { path, name: win32.basename(info.filename), type: info.contentType, handle: undefined };
+      const name = win32.basename(info.filename);
+      const file = { path, name, type: normalizeUploadType(info.contentType, name), handle: undefined };
       files.push(file);
       writes.push(async () => { file.handle = await open(path, "wx", 0o600); });
       return chunk => {

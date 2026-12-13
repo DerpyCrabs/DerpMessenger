@@ -886,7 +886,16 @@ function isVisualPhoto(m: Message) {
 }
 function isVisualVideo(m: Message) {
   const kind = m.kind.toLowerCase();
-  return kind === "video" || kind === "animation";
+  if (kind === "sticker" || kind === "voice" || kind === "audio" || kind === "preview")
+    return false;
+  const name = m.fileName || (typeof m.raw?.file?.name === "string" ? m.raw.file.name : "");
+  const mime = m.media?.mimeType || "";
+  return (
+    kind === "video" ||
+    kind === "animation" ||
+    mime.startsWith("video/") ||
+    /\.(mp4|m4v|mov|webm|ogv|mkv|3gp)$/i.test(name)
+  );
 }
 export function messagePreview(m?: Message, album?: readonly Message[]): string {
   return formatMessagePreview(m, album);
@@ -1145,7 +1154,7 @@ export function messageBody(
           </span>
         </button>
       );
-    } else if (["video", "round"].includes(kind)) {
+    } else if (["video", "round"].includes(kind) || isVisualVideo(m)) {
       const dims =
         m.media?.width && m.media?.height
           ? { width: m.media.width, height: m.media.height }
@@ -1161,7 +1170,9 @@ export function messageBody(
           playsinline
           src={resolveVideoUrl(url)}
           poster={
-            chat?.source === "Telegram" && !/[?&]fileId=/.test(url)
+            chat?.source === "Telegram" &&
+            ["video", "round"].includes(kind) &&
+            !/[?&]fileId=/.test(url)
               ? url + (url.includes("?") ? "&" : "?") + "fileId=thumb"
               : undefined
           }

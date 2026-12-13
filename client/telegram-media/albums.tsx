@@ -7,7 +7,11 @@ import { resolveVideoUrl, safeLink } from "../ui/safe-link";
 const movie = (m: Message) =>
   m.kind === "video" ||
   m.kind === "animation" ||
-  m.media?.mimeType?.startsWith("video/") ||
+  (m.kind !== "sticker" &&
+    m.kind !== "voice" &&
+    m.kind !== "audio" &&
+    (Boolean(m.media?.mimeType?.startsWith("video/")) ||
+      /\.(mp4|m4v|mov|webm|ogv|mkv|3gp)$/i.test(m.fileName || ""))) ||
   m.story?.media?.kind === "video" ||
   m.story?.media?.kind === "animation" ||
   Boolean(m.story?.media?.mimeType?.startsWith("video/"));
