@@ -11,7 +11,6 @@ import type {
   SharedMediaCounts,
   SharedMediaKind,
   TelegramTheme,
-  TelegramWallpaper,
 } from "../telegram/src/telegram/types";
 import type { SavedDialog, SavedTags } from "../telegram/src/telegram/savedMessages";
 const kinds: SharedMediaKind[] = ["photos", "videos", "files", "audio", "links", "voice", "gifs"];
@@ -43,7 +42,6 @@ export class TelegramDetails {
   tagEdit = "";
   contactEdit = false;
   confirmContact = false;
-  tab: "theme" | "wallpaper" = "theme";
   rows: Message[] = [];
   dialogs: SavedDialog[] = [];
   tags: SavedTags = { tags: [], recommended: [] };
@@ -52,7 +50,6 @@ export class TelegramDetails {
   profile?: TelegramUserDetails;
   people?: TelegramReadReceipts | TelegramReactionPeople | TelegramPollVotes;
   themes: TelegramTheme[] = [];
-  wallpapers: TelegramWallpaper[] = [];
   appearance = new TelegramAppearance();
   private countsByChat = new Map<string, SharedMediaCounts>();
   private countsInFlight = new Set<string>();
@@ -103,7 +100,6 @@ export class TelegramDetails {
     this.copiedLinkTimer = undefined;
     this.tagEdit = "";
     this.kind = "photos";
-    this.tab = "theme";
     this.selectedTags = [...(message?.savedReactions ?? [])];
     this.counts = this.countsByChat.get(chat.id);
     await this.load();
@@ -227,14 +223,8 @@ export class TelegramDetails {
         );
         if (r === this.revision) this.people = p;
       } else {
-        const [t, w] = await Promise.all([
-          this.account<{ themes: TelegramTheme[] }>("themes"),
-          this.account<{ wallpapers: TelegramWallpaper[] }>("wallpapers"),
-        ]);
-        if (r === this.revision) {
-          this.themes = t.themes;
-          this.wallpapers = w.wallpapers;
-        }
+        const { themes } = await this.account<{ themes: TelegramTheme[] }>("themes");
+        if (r === this.revision) this.themes = themes;
       }
     } catch (e) {
       if (r === this.revision) this.error = (e as Error).message;
@@ -354,11 +344,8 @@ export class TelegramDetails {
       this.message.savedReactions = [...this.selectedTags];
       await this.load();
     }
-    if (name === "appearance-tab") this.tab = value === "theme" ? "theme" : "wallpaper";
     if (name === "appearance-choice") {
-      if (this.tab === "theme")
-        this.appearance.set({ theme: this.themes.find((t) => t.id === value) });
-      else this.appearance.set({ wallpaper: this.wallpapers.find((w) => w.id === value) });
+      this.appearance.setTheme(this.themes.find((t) => t.id === value));
     }
     this.draw();
   }
@@ -643,28 +630,16 @@ export class TelegramDetails {
                 ? "Reactions are anonymous"
                 : "No reactions",
           )}
-        {this.page === "appearance" &&
-          tabs(["theme", "wallpaper"], this.tab, "appearance-tab", (x) =>
-            x === "theme" ? "Themes" : "Wallpapers",
-          )}
         {this.page === "appearance" && b("Use chat default", "appearance-choice", "")}
         {this.page === "appearance" &&
-          list<TelegramTheme | TelegramWallpaper>(
-            this.tab === "theme" ? this.themes : this.wallpapers,
+          list<TelegramTheme>(
+            this.themes,
             (v) => v.id,
             (v) => {
-              const settings = "title" in v ? v.settings[0] : undefined;
-              const shades = (
-                "title" in v
-                  ? [settings?.accentColor, ...(settings?.messageColors || [])]
-                  : v.settings.backgroundColors
-              ).filter((color): color is string => !!color && /^#[0-9a-f]{6}$/i.test(color));
-              const label =
-                "title" in v
-                  ? v.title
-                  : v.settings.emoticon ||
-                    v.slug?.replace(/[-_]+/g, " ") ||
-                    (v.pattern ? "Pattern" : "Wallpaper");
+              const settings = v.settings[0];
+              const shades = [settings?.accentColor, ...(settings?.messageColors || [])].filter(
+                (color): color is string => !!color && /^#[0-9a-f]{6}$/i.test(color),
+              );
               const preview =
                 shades.length > 1
                   ? "linear-gradient(135deg," + shades.join(",") + ")"
@@ -675,19 +650,14 @@ export class TelegramDetails {
                   data-action="tg-detail-appearance-choice"
                   data-value={v.id}
                   class="tg-appearance-choice"
-                  aria-pressed={
-                    v.id ===
-                    (this.tab === "theme"
-                      ? this.appearance.local.theme?.id
-                      : this.appearance.local.wallpaper?.id)
-                  }
+                  aria-pressed={v.id === this.appearance.localTheme?.id}
                 >
                   <span
                     class="tg-appearance-swatch"
                     aria-hidden="true"
                     style={{ background: preview }}
                   />
-                  {label}
+                  {v.title}
                 </button>
               );
             },

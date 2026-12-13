@@ -114,10 +114,6 @@ export function nativeTools(
           return ok;
         case 'themes':
           return transport.getThemes ? { themes: await run(transport.getThemes()) } : unavailable();
-        case 'wallpapers':
-          return transport.getWallpapers
-            ? { wallpapers: await run(transport.getWallpapers()) }
-            : unavailable();
         case 'saved-dialogs': {
           if (!transport.getSavedDialogs) return unavailable();
           const r = await run(

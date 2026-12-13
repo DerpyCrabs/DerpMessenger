@@ -741,10 +741,6 @@ export async function openTelegramAccount(
     ),
     avatar: async (id: string, version?: string) =>
       Effect.runPromise(engine.downloadAvatar(await peer(id), version)),
-    wallpaper: async (id: string) => {
-      requireAccount();
-      return Effect.runPromise(engine.downloadWallpaper(id));
-    },
     customEmoji: async (id: string) => {
       requireAccount();
       return Effect.runPromise(engine.downloadCustomEmoji(id));

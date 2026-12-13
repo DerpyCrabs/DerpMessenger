@@ -62,7 +62,6 @@ export const accountTools = S.Union([
     ),
   }),
   S.Struct({ action: S.Literal("themes") }),
-  S.Struct({ action: S.Literal("wallpapers") }),
   S.Struct({
     action: S.Literal("search-peers"),
     query: text,

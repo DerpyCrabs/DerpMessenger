@@ -487,20 +487,17 @@ export function telegramProvider(runtime: Runtime, accountId?: string) {
     },
     async stickerAsset(id: string) {
       const avatar = /^avatar:([ugc]:\d+)@([\w:-]{0,100})$/.exec(id);
-      const wallpaper = /^wallpaper:([\w-]{1,100})$/.exec(id);
       const emoji = /^emoji:([0-9]{1,20})$/.exec(id);
       const blob = avatar
         ? await runtime.avatar(avatar[1]!, avatar[2])
-        : wallpaper
-          ? await runtime.wallpaper(wallpaper[1]!)
-          : emoji
-            ? await runtime.customEmoji(emoji[1]!)
-            : await runtime.stickerAsset(id);
+        : emoji
+          ? await runtime.customEmoji(emoji[1]!)
+          : await runtime.stickerAsset(id);
       if (!blob) return new Response(null, { status: 404 });
 
       return new Response(blob, {
         headers: {
-          ...(!avatar && !wallpaper && { "Cache-Control": "private, max-age=86400" }),
+          ...(!avatar && { "Cache-Control": "private, max-age=86400" }),
           "Content-Type": blob.type || "application/octet-stream",
           "Content-Length": String(blob.size),
           "X-Content-Type-Options": "nosniff",

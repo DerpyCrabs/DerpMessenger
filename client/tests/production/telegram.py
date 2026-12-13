@@ -152,7 +152,7 @@ def verify():
                 target = Path(os.environ["DERP_UI_ARTIFACTS"])
                 target.mkdir(parents=True, exist_ok=True)
                 for shot in report.get("captures", []):
-                    if shot["label"] in {"mention-picker", "saved-chat", "wallpaper", "readers", "reactors", "unread-options", "poll-results", "offline-pins", "emoji-search", "compact-attention"}:
+                    if shot["label"] in {"mention-picker", "saved-chat", "chat-theme", "readers", "reactors", "unread-options", "poll-results", "offline-pins", "emoji-search", "compact-attention"}:
                         shutil.copy(shot["screenshotPath"], target / (shot["label"] + ".png"))
             if report["status"] != "passed":
                 if name == "Topics and bot callback":
@@ -504,6 +504,7 @@ def verify():
             click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             click(action("pin", confirmed["id"])),
             exists(".pinned-bar button", contains=pending_text),
+            exists(".pinned-copy span", styles={"white-space": "nowrap", "text-overflow": "ellipsis", "overflow": "hidden"}),
             exists('article[data-message="' + confirmed["id"] + '"] [title=Pinned]'),
             click(".pinned-bar " + action("jump-quote", confirmed["id"])),
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
@@ -657,11 +658,11 @@ def verify():
             {"action": "capture", "label": "saved-chat"},
             click(action("close-panel")), ready,
             click(action("tg-detail-open", "appearance")),
-            click(action("tg-detail-appearance-tab", "wallpaper")),
-            exists(action("tg-detail-appearance-choice", "wallpaper-fixture-lagoon")),
-            click(action("tg-detail-appearance-choice", "wallpaper-fixture-lagoon")),
-            exists('.timeline[style*="wallpaper-fixture-lagoon"]'),
-            {"action": "capture", "label": "wallpaper"},
+            click(action("tg-detail-appearance-choice", "theme-fixture-ocean")),
+            exists('.timeline[style*="--tg-chat-accent"]'),
+            exists('.timeline[style*="background-image"]', exists=False),
+            exists(action("tg-detail-appearance-tab", "wallpaper"), exists=False),
+            {"action": "capture", "label": "chat-theme"},
         ])
         if os.environ.get("DERP_TEST_LARGE_INBOX") == "1":
             inspected = work / "rows.json"
@@ -876,7 +877,7 @@ def verify():
             for m in rows
         )
         print(
-            "PASS Telegram production UI: QR, forum, bot callback, QuickJS widget interaction and query, Mini App bridge, sticker, poll, shared media, saved tags, wallpaper, contact profile, reader and reaction lists, unread navigation, poll voters (fixture transport).",
+            "PASS Telegram production UI: QR, forum, bot callback, QuickJS widget interaction and query, Mini App bridge, sticker, poll, shared media, saved tags, chat theme, contact profile, reader and reaction lists, unread navigation, poll voters (fixture transport).",
             flush=True,
         )
 
