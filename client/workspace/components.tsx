@@ -49,7 +49,7 @@ export const PinnedBar = view<{
         <span class="pinned-accent" aria-hidden="true" />
         <span class="pinned-copy">
           <strong>{label}</strong>
-          <span class="truncate">{current.summary}</span>
+          <span>{current.summary}</span>
         </span>
       </button>
       {pins.length > 1 && (

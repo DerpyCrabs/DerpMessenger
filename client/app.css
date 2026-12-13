@@ -1667,8 +1667,7 @@
   padding: 4px 10px;
 }
 .live-app .pinned-bar > button:first-child {
-  height: auto;
-  min-height: 36px;
+  height: 36px;
   padding: 3px 6px;
   border-radius: 8px;
 }
@@ -1682,6 +1681,11 @@
 .live-app .pinned-copy {
   @apply flex flex-col min-w-0 flex-1;
   line-height: 1.25;
+}
+.live-app .pinned-copy > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .live-app .pinned-copy strong {
   font-size: 11.5px;
