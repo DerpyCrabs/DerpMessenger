@@ -3,28 +3,31 @@
 Pinned upstream: [TelegramMessenger/widget-sandbox v0.6.0](https://github.com/TelegramMessenger/widget-sandbox/tree/d6f39f3bc9a126aa418a1ac74825d84d6144183e),
 commit `d6f39f3bc9a126aa418a1ac74825d84d6144183e`.
 
-Upstream packages are private workspace packages. The two npm archives retain the official
-QuickJS worker, DOM shim, validator, renderer and WASM. The core package is mechanically
-transpiled to ES2022 JavaScript so Node can load its Vite plugin; explicit `.ts` import paths
-are changed to `.js`, and the workspace QuickJS dependency is assigned its package version.
-No sandbox behavior is patched. Parser versions are pinned to the upstream lockfile because
-its bundle transformations depend on their source layout.
+DerpMessenger packages the private upstream workspace with
+[widget-sandbox-rolldown.patch](./widget-sandbox-rolldown.patch). The patch uses
+Rolldown from the project's Vite+ alias (`vite/rolldown`) to build the sandbox,
+renderer and validator. It preserves the CSS selector shim and lazy HTML entity
+tables. Keep parser versions pinned because the transforms match their source code.
+The QuickJS WASM archive is unchanged.
 
-Rebuild after `npm ci` with `node scripts/vendor-widget-sandbox.mjs`, then `npm install`.
-The script fetches the immutable revision into a temporary directory and packs both packages.
+From the DerpMessenger root, run `npm ci` and then
+`node telegram/scripts/vendor-widget-sandbox.mjs`. The script checks out the pinned
+commit, applies the patch, transpiles TypeScript with Oxc and packs both archives.
+When changing the patch, bump the local package suffix and update the archive path
+in the root package.json before running `npm install`. Verify with
+`node --test client/tests/widget-sandbox.test.mjs` and `npm run build`.
+
 The accompanying upstream third-party notices are retained; the QuickJS package includes its
 license texts. The application license does not replace upstream notices.
 
 SHA-256:
 
-- `telegram-widget-sandbox-0.6.0.tgz`: `b63a58e275c9f2dce95237c7bcc1fad180cdda4f2ec92145d720a919d0c1e2cb`
+- `telegram-widget-sandbox-0.6.0-rolldown.1.tgz`: `63ebd3b4e4e336933d2ebadc96e7e43cbbdd5979dcb824dbd749995ed81db168`
 - `telegram-widget-sandbox-quickjs-0.32.0-fork.tgz`: `07139ed24038e6f02ddb5eb02fa053390da279e5797959c8f96a74c4c10c2353`
 
-The viewer runs at `/widget.html` in a separate COOP/COEP-isolated window. This supplies
-SharedArrayBuffer to the official runtime without isolating the messenger or breaking embedded
-bot Mini Apps. Widget code runs inside QuickJS, not in the app's JavaScript context. Only
-message-scoped bot data queries and validated external links are bridged. Wallet calls are
-unavailable. Widget HTML and bot data are excluded from tvbug exports.
+DerpMessenger opens the widget in a dialog using the shadow DOM renderer.
+The isolated page supplies SharedArrayBuffer to the QuickJS worker. The fixture
+in `client/tests/production/telegram.py` exercises the counter and bot query.
 
 Reference checkouts refreshed for the layer 233 implementation:
 

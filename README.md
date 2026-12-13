@@ -4,7 +4,7 @@
 
 ## Локальный запуск
 
-Для разработки нужны Node.js 24.11+ из ветки 24 или Node.js 26+ и Vite+ CLI (`vp`). Рядом с DerpMessenger нужны каталоги DerpUI и EffectWeb с собранными пакетами runtime и compiler. Из корня проекта установите зависимости и соберите Telegram transport.
+Для разработки нужны Node.js 24.11+ из ветки 24 или Node.js 26+ и Vite+ CLI (`vp`). Рядом с DerpMessenger нужен каталог DerpUI. Пакеты effectweb и @effectweb/compiler версии 0.18.0 устанавливаются из npm. Из корня проекта установите зависимости и соберите Telegram transport.
 
 ```sh
 vp install --frozen-lockfile

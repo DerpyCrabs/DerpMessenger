@@ -44,11 +44,7 @@ export default defineConfig({
     strictPort: true,
     cors: false,
     fs: {
-      allow: [
-        import.meta.dirname,
-        derpUiDir,
-        resolve(import.meta.dirname, "../EffectWeb/packages/runtime"),
-      ],
+      allow: [import.meta.dirname, derpUiDir],
     },
   },
   plugins: [

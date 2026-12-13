@@ -1,0 +1,297 @@
+diff --git a/packages/core/package.json b/packages/core/package.json
+index 1bcb346..e217892 100644
+--- a/packages/core/package.json
++++ b/packages/core/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "@telegram/widget-sandbox",
+-  "version": "0.6.0",
++  "version": "0.6.0-rolldown.1",
+   "description": "No-network sandbox for untrusted HTML widgets: QuickJS worker, DOM shim, validator and renderer core (the web host; the same bundles ship to the native packages)",
+   "private": true,
+   "type": "module",
+@@ -24,7 +24,6 @@
+   "dependencies": {
+     "@telegram/widget-sandbox-quickjs": "workspace:*",
+     "css-tree": "^3.2.1",
+-    "esbuild": "^0.28.2",
+     "linkedom": "^0.18.13",
+     "parse5": "^8.0.0",
+     "quickjs-emscripten-core": "^0.32.0"
+@@ -37,7 +36,7 @@
+     "vite": "^8.3.3"
+   },
+   "peerDependencies": {
+-    "vite": ">=6"
++    "vite": ">=8.4.0"
+   },
+   "peerDependenciesMeta": {
+     "vite": {
+diff --git a/packages/core/scripts/build-native-bundles.ts b/packages/core/scripts/build-native-bundles.ts
+index 465bdf0..e6ad223 100644
+--- a/packages/core/scripts/build-native-bundles.ts
++++ b/packages/core/scripts/build-native-bundles.ts
+@@ -13,12 +13,11 @@
+ //        pnpm build:desktop
+ //        tsx scripts/build-native-bundles.ts <target> --out <dir>   (writes only the bundles to <dir>; used by the freshness test)
+ 
+-import { build } from 'esbuild';
+ import { execFileSync } from 'node:child_process';
+ import fs from 'node:fs';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+-import { rendererBuildOptions, sandboxBuildOptions, validatorBuildOptions } from './sandbox-build.ts';
++import { bundleIife, rendererBuildOptions, sandboxBuildOptions, validatorBuildOptions } from './sandbox-build.ts';
+ import { assertVersionsAgree, bundleStamp, platformConstants, readVersion } from './version.ts';
+ 
+ /** The repo root; the native packages are siblings of this one under packages/. */
+@@ -56,9 +55,8 @@ const version = readVersion();
+ assertVersionsAgree(version);
+ const stamp = bundleStamp(version);
+ 
+-async function emit(name: string, options: Parameters<typeof build>[0]) {
+-  const out = await build({ ...options, banner: { js: stamp } });
+-  const text = out.outputFiles![0].text;
++async function emit(name: string, options: Parameters<typeof bundleIife>[0]) {
++  const text = stamp + '\n' + await bundleIife(options);
+   fs.writeFileSync(path.join(res, name), text);
+   console.log(`${name}: ${(text.length / 1024).toFixed(0)} KB`);
+ }
+diff --git a/packages/core/scripts/gesture-run.ts b/packages/core/scripts/gesture-run.ts
+index a4a4043..4c6a87f 100644
+--- a/packages/core/scripts/gesture-run.ts
++++ b/packages/core/scripts/gesture-run.ts
+@@ -5,13 +5,12 @@
+ // element under it, its claim (`touch-action`), the shared policy's outcome (gesture-policy.ts), what the widget
+ // received, and a hint for the author. Layout queries of the sandbox still get the harness's canned answers.
+ 
+-import { build } from 'esbuild';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { buildSrcdoc, makeNonce } from '../src/renderer/srcdoc.ts';
+ import { DOUBLE_TAP_MS, EDGE_STRIP_PX, GestureArbiter, HOLD_MS, type GestureClaim, type GestureVerdict, type PointerKind } from '../src/shared/gesture-policy.ts';
+ import type { HostToRenderer } from '../src/shared/protocol.ts';
+-import { rendererBuildOptions } from './sandbox-build.ts';
++import { bundleIife, rendererBuildOptions } from './sandbox-build.ts';
+ 
+ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+ 
+@@ -68,7 +67,7 @@ export interface RendererPage {
+ /** Opens the renderer core in a page `width` CSS px wide; `onMessage` gets each renderer → host message (parsed). */
+ export async function openRenderer(width: number, onMessage: (msg: any) => void): Promise<RendererPage> {
+   const { chromium } = await import('@playwright/test');
+-  const out = await build(rendererBuildOptions(root, 'webkit'));
++  const renderer = await bundleIife(rendererBuildOptions(root, 'webkit'));
+   const browser = await chromium.launch();
+   const page = await browser.newPage({ viewport: { width, height: 900 } });
+   page.on('pageerror', (e) => console.error('[renderer]', e.message));
+@@ -77,7 +76,7 @@ export async function openRenderer(width: number, onMessage: (msg: any) => void)
+   // A string, not a function: tsx's name-keeping helper would not exist in the page.
+   await page.addInitScript({ content: 'window.webkit = { messageHandlers: { tw: { postMessage: function (s) { window.__twOut(s); } } } };' });
+   // Served by a route, not setContent: init scripts run on a navigation only. Nothing else is reachable from the page.
+-  const doc = buildSrcdoc(out.outputFiles![0].text, makeNonce());
++  const doc = buildSrcdoc(renderer, makeNonce());
+   await page.route('**/*', (route) => (route.request().url() === RENDERER_URL ? route.fulfill({ body: doc, contentType: 'text/html' }) : route.abort()));
+   await page.goto(RENDERER_URL);
+   await page.waitForFunction(() => typeof (window as any).__twReceive === 'function');
+diff --git a/packages/core/scripts/sandbox-build.ts b/packages/core/scripts/sandbox-build.ts
+index 3e72d16..0795f80 100644
+--- a/packages/core/scripts/sandbox-build.ts
++++ b/packages/core/scripts/sandbox-build.ts
+@@ -1,8 +1,7 @@
+-// esbuild options for the in-sandbox bundle, shared by the Vite plugin
++// Rolldown options for the in-sandbox bundle, shared by the Vite plugin
+ // (packages/core/vite.ts) and the Node harness (scripts/sandbox-node.ts).
+ 
+-import type { BuildOptions, Plugin } from 'esbuild';
+-import fs from 'node:fs';
++import { build, type BuildOptions, type Plugin } from 'vite/rolldown';
+ import { createRequire } from 'node:module';
+ import path from 'node:path';
+ import { pathToFileURL } from 'node:url';
+@@ -20,8 +19,8 @@ function cssSelectShim(root: string): Plugin {
+   const real = require.resolve('css-select', { paths: [linkedomDir] });
+   return {
+     name: 'css-select-shim',
+-    setup(build) {
+-      build.onResolve({ filter: /^css-select$/ }, (args) => ({ path: args.importer === shim ? real : shim }));
++    resolveId(id, importer) {
++      if (id === 'css-select') return importer === shim ? real : shim;
+     },
+   };
+ }
+@@ -90,33 +89,39 @@ export function lazyEntityTables(): Plugin {
+   ];
+   return {
+     name: 'lazy-entity-tables',
+-    setup(build) {
+-      build.onLoad({ filter: /[\\/]entities[\\/]dist[\\/](esm[\\/])?generated[\\/]decode-data-html\.js$/ }, async (args) => {
+-        const tree: unknown = (await import(pathToFileURL(args.path).href)).htmlDecodeTree;
+-        if (!(tree instanceof Uint16Array)) throw new Error(`lazy-entity-tables: ${args.path}: htmlDecodeTree is not a Uint16Array`);
+-        return { contents: utf16TreeModule(tree), loader: 'js' };
+-      });
+-      build.onLoad({ filter: /[\\/](entities|htmlparser2|parse5)[\\/].*\.js$/ }, (args) => {
+-        const t = transforms.find(([re]) => re.test(args.path));
+-        if (!t) return undefined;
+-        return { contents: t[1](fs.readFileSync(args.path, 'utf8'), args.path), loader: 'js' };
+-      });
++    async load(id) {
++      if (!/[\\/]entities[\\/]dist[\\/](esm[\\/])?generated[\\/]decode-data-html\.js$/.test(id)) return;
++      const tree: unknown = (await import(pathToFileURL(id).href)).htmlDecodeTree;
++      if (!(tree instanceof Uint16Array)) throw new Error(`lazy-entity-tables: ${id}: htmlDecodeTree is not a Uint16Array`);
++      return utf16TreeModule(tree);
++    },
++    transform(code, id) {
++      const match = transforms.find(([re]) => re.test(id));
++      if (match) return match[1](code, id);
+     },
+   };
+ }
+ 
++export async function bundleIife(options: BuildOptions): Promise<string> {
++  const { output } = await build({
++    ...options,
++    write: false,
++    tsconfig: false,
++    output: { format: 'iife', codeSplitting: false, minify: true },
++  });
++  if (output.length !== 1 || output[0].type !== 'chunk') throw new Error('Expected one widget bundle');
++  return output[0].code;
++}
++
+ export function sandboxBuildOptions(root: string): BuildOptions {
+   return {
+-    entryPoints: [path.join(root, 'src/sandbox/index.ts')],
+-    bundle: true,
+-    format: 'iife',
+-    write: false,
+-    minify: true,
++    input: path.join(root, 'src/sandbox/index.ts'),
+     platform: 'neutral',
+-    mainFields: ['module', 'main'],
+-    target: 'es2022',
+-    logLevel: 'warning',
+-    alias: { canvas: path.join(root, 'src/sandbox/canvas-stub.cjs') },
++    resolve: {
++      mainFields: ['module', 'main'],
++      alias: { canvas: path.join(root, 'src/sandbox/canvas-stub.cjs') },
++    },
++    transform: { target: 'es2022' },
+     plugins: [cssSelectShim(root), lazyEntityTables()],
+   };
+ }
+@@ -124,29 +129,18 @@ export function sandboxBuildOptions(root: string): BuildOptions {
+ /** `transport`: 'port' for the web host (MessageChannel), 'webkit' for WKWebView hosts, 'android' for android.webkit.WebView hosts. */
+ export function rendererBuildOptions(root: string, transport: 'port' | 'webkit' | 'android' = 'port'): BuildOptions {
+   return {
+-    entryPoints: [path.join(root, 'src/renderer/renderer.ts')],
+-    bundle: true,
+-    format: 'iife',
+-    write: false,
+-    minify: true,
++    input: path.join(root, 'src/renderer/renderer.ts'),
+     platform: 'neutral',
+-    target: 'es2022',
+-    logLevel: 'warning',
+-    define: { __TW_TRANSPORT__: JSON.stringify(transport) },
++    transform: { target: 'es2022', define: { __TW_TRANSPORT__: JSON.stringify(transport) } },
+   };
+ }
+ 
+ /** The validator as an IIFE for a trusted QuickJS context on native hosts (see src/host/validator-bundle.ts). */
+ export function validatorBuildOptions(root: string): BuildOptions {
+   return {
+-    entryPoints: [path.join(root, 'src/host/validator-bundle.ts')],
+-    bundle: true,
+-    format: 'iife',
+-    write: false,
+-    minify: true,
+-    // 'browser' picks css-tree's prebuilt data/version modules (its lib/ uses node's createRequire).
++    input: path.join(root, 'src/host/validator-bundle.ts'),
++    // Use css-tree's prebuilt data/version modules instead of Node's createRequire.
+     platform: 'browser',
+-    target: 'es2022',
+-    logLevel: 'warning',
++    transform: { target: 'es2022' },
+   };
+ }
+diff --git a/packages/core/scripts/sandbox-node.ts b/packages/core/scripts/sandbox-node.ts
+index 05e2f11..9887381 100644
+--- a/packages/core/scripts/sandbox-node.ts
++++ b/packages/core/scripts/sandbox-node.ts
+@@ -8,7 +8,6 @@
+ // Mirrors the worker glue (src/host/worker.ts) closely enough to debug the shim
+ // and to drive unit tests of the mutation protocol.
+ 
+-import { build } from 'esbuild';
+ import { newQuickJSWASMModuleFromVariant, newVariant, type QuickJSContext, type QuickJSHandle } from 'quickjs-emscripten-core';
+ import variant from '@telegram/widget-sandbox-quickjs';
+ import fs from 'node:fs';
+@@ -33,7 +32,7 @@ import { formatIntl } from '../src/shared/intl.ts';
+ import { decodeBinaryOps } from '../src/shared/binary-ops-decode.ts';
+ import { Validator } from '../src/host/validator.ts';
+ import { LIMIT_DEFAULTS, MAX_ANIM_BATCH_BYTES, MAX_TIMER_DELAY_MS, WASM_INITIAL_PAGES, WASM_PAGE_BYTES, type BridgeEvent, type RenderOp } from '../src/shared/protocol.ts';
+-import { sandboxBuildOptions } from './sandbox-build.ts';
++import { bundleIife, sandboxBuildOptions } from './sandbox-build.ts';
+ 
+ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+ 
+@@ -152,8 +151,7 @@ export function decodeCanvasWords(all: number[], joined: string): any[][] {
+ }
+ 
+ export async function bundleSandbox(): Promise<string> {
+-  const out = await build(sandboxBuildOptions(root));
+-  return out.outputFiles![0].text;
++  return bundleIife(sandboxBuildOptions(root));
+ }
+ 
+ let cachedBundle: string | null = null;
+diff --git a/packages/core/src/types.d.ts b/packages/core/src/types.d.ts
+index 85fae34..3e776b5 100644
+--- a/packages/core/src/types.d.ts
++++ b/packages/core/src/types.d.ts
+@@ -1,4 +1,4 @@
+-// Bundles produced by the Vite plugin in vite.ts (esbuild IIFE builds).
++// Bundles produced by the Vite plugin in vite.ts (Rolldown IIFE builds).
+ declare module 'virtual:sandbox-bundle' {
+   const code: string;
+   export default code;
+@@ -11,5 +11,5 @@ declare module 'virtual:renderer-bundle' {
+ // scripts/sandbox-build.ts (not a direct dependency, hence no types).
+ declare module 'css-select';
+ 
+-// Renderer transport, set by esbuild `define` (scripts/sandbox-build.ts).
++// Renderer transport, set by Rolldown `define` (scripts/sandbox-build.ts).
+ declare const __TW_TRANSPORT__: 'port' | 'webkit';
+diff --git a/packages/core/vite.ts b/packages/core/vite.ts
+index b9cebb2..78db96a 100644
+--- a/packages/core/vite.ts
++++ b/packages/core/vite.ts
+@@ -5,12 +5,12 @@
+ // SharedArrayBuffer bridge needs. Dev-only middleware (corpus, reference
+ // mode, native renderer prototypes) belongs to the app, see apps/web/vite.config.ts.
+ 
+-import { build, type BuildOptions } from 'esbuild';
++import type { BuildOptions } from 'vite/rolldown';
+ import path from 'node:path';
+ import fs from 'node:fs';
+ import { fileURLToPath } from 'node:url';
+ import type { Plugin } from 'vite';
+-import { rendererBuildOptions, sandboxBuildOptions } from './scripts/sandbox-build.ts';
++import { bundleIife, rendererBuildOptions, sandboxBuildOptions } from './scripts/sandbox-build.ts';
+ 
+ const pkgRoot = path.dirname(fileURLToPath(import.meta.url));
+ 
+@@ -26,12 +26,6 @@ const VIRTUAL: Record<string, () => BuildOptions> = {
+   'virtual:renderer-bundle': () => rendererBuildOptions(pkgRoot),
+ };
+ 
+-async function bundleIife(options: BuildOptions): Promise<string> {
+-  const out = await build(options);
+-  return out.outputFiles![0].text;
+-}
+-
+-
+ export function widgetSandbox(): Plugin {
+   return {
+     name: 'widget-sandbox',
