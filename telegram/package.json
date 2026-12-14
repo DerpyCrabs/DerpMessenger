@@ -24,13 +24,13 @@
     "@effect/platform-browser": "4.2.1",
     "@noble/ciphers": "^2.5.0",
     "effect": "4.2.1",
-    "effectweb": "0.19.0",
+    "effectweb": "0.20.0",
     "fflate": "^0.8.4"
   },
   "devDependencies": {
     "@effect/tsgo": "0.77.1",
-    "@effectweb/compiler": "0.19.0",
-    "@effectweb/query": "0.19.0",
+    "@effectweb/compiler": "0.20.0",
+    "@effectweb/query": "0.20.0",
     "@playwright/test": "^1.66.0",
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "^5.1.2",
