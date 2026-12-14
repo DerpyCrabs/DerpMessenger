@@ -4159,7 +4159,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             dispatch(WorkspaceMessage.create.Sync());
           },
           OpenThreads: () => {
-            if (panel === "threads") closePanel();
+            if (panel === "threads") closePanel(true);
             else openPanel("threads");
             dispatch(WorkspaceMessage.create.SetPanel({ panel }));
           },
@@ -4168,7 +4168,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             dispatch(WorkspaceMessage.create.Sync());
           },
           OpenDetails: () => {
-            if (panel === "details") closePanel();
+            if (panel === "details") closePanel(true);
             else openPanel("details");
             dispatch(WorkspaceMessage.create.SetPanel({ panel }));
           },
@@ -4756,7 +4756,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     list = false;
     focus('[data-action="search"]');
   }
-  function closePanel() {
+  function closePanel(toggle = false) {
     if (
       panel &&
       panel !== "settings" &&
@@ -4766,7 +4766,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const closing = panel;
       dismissDrawer(root, () => {
         if (panel === closing) finishClosePanel();
-      });
+      }, toggle);
       return;
     }
     finishClosePanel();
@@ -6231,7 +6231,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             return;
           }
         }
-        if (panel === v) closePanel();
+        if (panel === v) closePanel(true);
         else openPanel(v as Panel);
         return;
       case "close-panel":
@@ -8520,7 +8520,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const splitter = (e.target as Element | null)?.closest<HTMLElement>(
         '[data-action="resize-split"]',
       );
-      if (!splitter) return;
+      if (!splitter || splitDragging || !e.isPrimary || e.button !== 0) return;
       const container = splitter.closest<HTMLElement>(".stacked-sections");
       if (!container) return;
       e.preventDefault();
@@ -8535,13 +8535,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const step = 1 / intervals;
       const snapToStep = (r: number) => snapSplitRatio(r, intervals);
 
-      const startRaw = Math.max(
-        0,
-        Math.min(1, (e.clientY - rect.top - headH - splitterH / 2) / available),
-      );
-      let currentDetent = snapToStep(startRaw);
-      let targetRatio = currentDetent;
-      let displayRatio = startRaw;
+      const initialRatio = splitRatio;
+      let currentDetent = initialRatio;
+      let displayRatio = initialRatio;
       let isDragging = true;
       let isSnapped = true;
       let rafId = 0;
@@ -8568,37 +8564,19 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
 
       applyDragFrame();
 
-      const tick = () => {
-        if (signal.aborted) {
-          rafId = 0;
-          return;
-        }
-        const diff = targetRatio - displayRatio;
-        if (Math.abs(diff) < 0.0005) {
-          displayRatio = targetRatio;
-          if (!isDragging) persistSidebarSplit();
-          applyDragFrame();
-          rafId = 0;
-          return;
-        }
-        displayRatio += diff * 0.24;
-        applyDragFrame();
-        rafId = requestAnimationFrame(tick);
-      };
-
-      const schedule = () => {
-        if (!rafId) rafId = requestAnimationFrame(tick);
-      };
-
       const onMove = (ev: PointerEvent) => {
+        if (ev.pointerId !== e.pointerId) return;
+        if (!rafId) rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (!signal.aborted) applyDragFrame();
+        });
         const raw = (ev.clientY - rect.top - headH - splitterH / 2) / available;
         const clamped = Math.max(0, Math.min(1, raw));
 
         if (ev.altKey) {
           currentDetent = clamped;
-          targetRatio = clamped;
+          displayRatio = clamped;
           isSnapped = false;
-          schedule();
           return;
         }
 
@@ -8607,31 +8585,46 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
 
         if (Math.abs(delta) >= switchThreshold) {
           currentDetent = snapToStep(clamped);
-          targetRatio = currentDetent;
+          displayRatio = currentDetent;
           isSnapped = true;
         } else {
           const progress = delta / switchThreshold;
           const maxElastic = Math.min(step * 0.14, 10 / available);
           const elastic = Math.sign(delta) * Math.pow(Math.abs(progress), 1.5) * maxElastic;
-          targetRatio = Math.max(0, Math.min(1, currentDetent + elastic));
+          displayRatio = Math.max(0, Math.min(1, currentDetent + elastic));
           isSnapped = true;
         }
-        schedule();
       };
 
-      const onUp = () => {
-        isDragging = false;
-        isSnapped = false;
-        targetRatio = currentDetent;
-        schedule();
+      const finish = (commit: boolean) => {
+        cancelAnimationFrame(rafId);
         window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("pointerup", release);
+        window.removeEventListener("pointercancel", release);
+        splitter.removeEventListener("lostpointercapture", release);
+        window.removeEventListener("blur", cancel);
+        window.removeEventListener("keydown", onKey, true);
+        isDragging = false;
+        displayRatio = commit ? currentDetent : initialRatio;
+        applyDragFrame();
+        if (commit) persistSidebarSplit();
       };
-
+      const release = (ev: PointerEvent) => {
+        if (ev.pointerId === e.pointerId) finish(ev.type === "pointerup");
+      };
+      const cancel = () => finish(false);
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape") return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancel();
+      };
       window.addEventListener("pointermove", onMove, { signal });
-      window.addEventListener("pointerup", onUp, { signal });
-      window.addEventListener("pointercancel", onUp, { signal });
+      window.addEventListener("pointerup", release, { signal });
+      window.addEventListener("pointercancel", release, { signal });
+      splitter.addEventListener("lostpointercapture", release, { signal });
+      window.addEventListener("blur", cancel, { signal });
+      window.addEventListener("keydown", onKey, { capture: true, signal });
     },
     { signal },
   );

@@ -66,6 +66,11 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     return Math.min(maximum[side], root.clientWidth - MIN_CONVERSATION_WIDTH - reserve);
   };
   function layout(priority: Side = "sidebar") {
+    const covered = root.clientWidth <= 640 && !!root.querySelector("#inspector-pane");
+    for (const pane of root.querySelectorAll<HTMLElement>(".workspace > .conversation, #sidebar-pane")) {
+      if (pane.inert !== covered) pane.inert = covered;
+    }
+    if (!inspectorDocked()) root.style.removeProperty("--inspector-width");
     if (root.clientWidth <= 940) {
       for (const side of sides) {
         const handle = root.querySelector<HTMLElement>('[data-resize="' + side + '"]');
@@ -78,33 +83,31 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     const dockInspector = inspectorDocked();
-    if (!dockInspector) {
-      const inspectorPane = root.querySelector<HTMLElement>(
-        '[data-resize="inspector"]',
-      )?.parentElement;
-      if (inspectorPane) inspectorPane.style.removeProperty("--inspector-width");
-    }
     let room = root.clientWidth - MIN_CONVERSATION_WIDTH;
     const activeSides: Side[] = dockInspector
       ? [priority, priority === "sidebar" ? "inspector" : "sidebar"]
       : ["sidebar"];
     for (const side of activeSides) {
       const handle = root.querySelector<HTMLElement>('[data-resize="' + side + '"]');
-      if (!handle) continue;
+      // Seed the inherited width before the drawer mounts and @starting-style runs.
       const max = available(side);
       let width = Math.round(Math.min(room, max, widthFor(side)));
+      if (side === "inspector") {
+        width = Math.max(width, minimum.inspector);
+        if (root.style.getPropertyValue("--inspector-width") !== width + "px")
+          root.style.setProperty("--inspector-width", width + "px");
+      }
+      if (!handle) continue;
       if (side === "sidebar") {
         const needsList = root.querySelector(".workspace-search, .forum-navigation");
-        if (needsList) width = Math.min(room, max, Math.max(width, minimumFor(side)));
+        width = Math.min(room, max, Math.max(width, minimumFor(side)));
         const narrow = width < 248 && !needsList;
-        if (narrow) width = minimumFor(side);
-        handle.parentElement!.classList.toggle("avatar-list", narrow);
+        const pane = handle.parentElement!;
+        pane.classList.toggle("avatar-list", narrow);
+        if (pane.style.getPropertyValue("--sidebar-width") !== width + "px")
+          pane.style.setProperty("--sidebar-width", width + "px");
       }
       room -= width;
-      const pane = handle.parentElement!;
-      const property = "--" + side + "-width";
-      if (pane.style.getPropertyValue(property) !== width + "px")
-        pane.style.setProperty(property, width + "px");
       const minText = String(minimumFor(side));
       const maxText = String(max);
       const nowText = String(width);
@@ -120,7 +123,7 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     }
   }
   let priority: Side = "sidebar";
-  let drag: { side: Side; x: number; width: number; id: number } | undefined;
+  let drag: { side: Side; x: number; width: number; id: number; previous: number | undefined; priority: Side } | undefined;
   const handleFor = (e: Event) =>
     e.target instanceof Element ? e.target.closest<HTMLElement>("[data-resize]") : null;
   const setWidth = (side: Side, value: number) => {
@@ -148,6 +151,8 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
         x: e.clientX,
         width: handle.parentElement!.getBoundingClientRect().width,
         id: e.pointerId,
+        previous: preferred.get(side),
+        priority,
       };
       handle.dataset.pointerFocus = "";
       handle.focus({ preventScroll: true });
@@ -165,18 +170,32 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  const finish = () => {
-    if (drag) persist(drag.side);
+  const finish = (commit: boolean) => {
+    if (!drag) return;
+    const { side, previous, priority: oldPriority } = drag;
     drag = undefined;
     root.classList.remove("resizing-pane");
+    if (commit) persist(side);
+    else {
+      if (previous === undefined) preferred.delete(side);
+      else preferred.set(side, previous);
+      priority = oldPriority;
+      layout(priority);
+    }
   };
   const release = (event: PointerEvent) => {
-    if (drag?.id === event.pointerId) finish();
+    if (drag?.id === event.pointerId) finish(event.type === "pointerup");
   };
   window.addEventListener("pointerup", release, { signal });
   window.addEventListener("pointercancel", release, { signal });
   root.addEventListener("lostpointercapture", release, { signal });
-  window.addEventListener("blur", finish, { signal });
+  window.addEventListener("blur", () => finish(false), { signal });
+  window.addEventListener("keydown", (e) => {
+    if (!drag || e.key !== "Escape") return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish(false);
+  }, { capture: true, signal });
   root.addEventListener(
     "keydown",
     (e) => {
@@ -211,6 +230,6 @@ export function installPaneSizing(root: HTMLElement, signal: AbortSignal) {
     { signal },
   );
   window.addEventListener("resize", () => layout(priority), { signal });
-  signal.addEventListener("abort", finish, { once: true });
+  signal.addEventListener("abort", () => finish(false), { once: true });
   return () => layout(priority);
 }

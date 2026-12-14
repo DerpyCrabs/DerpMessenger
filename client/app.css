@@ -4601,6 +4601,11 @@
 }
 
 @media (min-width: 941px) {
+  .live-app .sidebar.avatar-list .stacked-room {
+    justify-content: center;
+    padding-inline: 4px;
+    gap: 0;
+  }
   .live-app .avatar-list .stacked-section-title,
   .live-app .avatar-list .stacked-chevron,
   .live-app .avatar-list .stacked-archive-btn {

@@ -36,7 +36,10 @@ test("opening again mid-exit cancels unmount, including rapid triple toggles", a
   };
   const root = { dataset: {}, querySelector: () => drawer };
   const calls = [];
-  for (const n of [1, 2, 3]) dismissDrawer(root, () => calls.push(n));
+  dismissDrawer(root, () => calls.push(1));
+  dismissDrawer(root, () => calls.push(99));
+  assert.equal(closing, true, "repeated close must not reopen the drawer");
+  for (const n of [2, 3]) dismissDrawer(root, () => calls.push(n), true);
   animations[0].resolve();
   await new Promise(setImmediate);
   assert.deepEqual(calls, []);

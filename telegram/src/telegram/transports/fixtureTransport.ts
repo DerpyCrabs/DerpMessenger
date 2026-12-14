@@ -1324,6 +1324,20 @@ export const createFixtureTelegramTransport = Effect.fn('telegram.fixtureTranspo
         pendingSharedMediaCountReleases.add(pending);
         yield* Deferred.await(pending);
       }
+      if (gallery) {
+        const history = messages.get(peer.id) ?? [];
+        const count = (kind: SharedMediaKind) =>
+          history.filter((message) => matchesMediaKind(message, kind)).length;
+        return {
+          photos: count('photos'),
+          videos: count('videos'),
+          files: count('files'),
+          audio: count('audio'),
+          links: count('links'),
+          voice: count('voice'),
+          gifs: count('gifs'),
+        };
+      }
       return peer.id === peers[0]!.id
         ? { photos: 128, videos: 9, files: 16, audio: 5, links: 44, voice: 11, gifs: 6 }
         : { photos: 7, videos: 2, files: 3, audio: 1, links: 12, voice: 4, gifs: 2 };

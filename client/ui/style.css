@@ -666,12 +666,8 @@ dialog img {
   @apply grid w-full gap-1;
 }
 @media (max-width: 640px) {
-  .inspector-open .conversation,
-  .inspector-open .sidebar {
-    @apply hidden;
-  }
   .inspector-open .inspector {
-    @apply static flex-1;
+    @apply absolute inset-0;
     box-shadow: none;
   }
 }
@@ -1224,19 +1220,32 @@ dialog header span:first-child {
     transition: margin-right 180ms cubic-bezier(0.23, 1, 0.32, 1);
   }
   .workspace .inspector.drawer-closing {
-    margin-right: calc(-1 * var(--inspector-width, clamp(280px, 28vw, 400px)));
+    margin-right: calc(-1 * var(--inspector-width, clamp(280px, 26vw, 400px)));
     opacity: 1;
     transform: none;
   }
   @starting-style {
     .workspace .inspector {
-      margin-right: calc(-1 * var(--inspector-width, clamp(280px, 28vw, 400px)));
+      margin-right: calc(-1 * var(--inspector-width, clamp(280px, 26vw, 400px)));
       opacity: 1;
       transform: none;
     }
   }
 }
 @media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
+  .workspace .inspector {
+    transition: transform 180ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .workspace .inspector.drawer-closing {
+    opacity: 1;
+    transform: translateX(100%);
+  }
+  @starting-style {
+    .workspace .inspector {
+      opacity: 1;
+      transform: translateX(100%);
+    }
+  }
   .workspace.list-open .sidebar {
     animation: inbox-enter 180ms ease-out;
   }
@@ -1428,7 +1437,7 @@ dialog header span:first-child {
   }
 }
 @media (min-width: 941px) {
-  .avatar-list .list-controls {
+  .live-app .sidebar.avatar-list .list-controls {
     @apply hidden;
   }
   .workspace .avatar-list > nav {

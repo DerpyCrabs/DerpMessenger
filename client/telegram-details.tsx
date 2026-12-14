@@ -153,7 +153,7 @@ export class TelegramDetails {
           },
         );
         if (r === this.revision) {
-          this.rows.push(...result.messages);
+          this.rows = [...this.rows, ...result.messages];
           this.offset = result.nextOffset;
         }
       } else if (this.page === "saved") {
@@ -163,7 +163,7 @@ export class TelegramDetails {
           nextOffset?: Offset;
         }>("saved-dialogs", this.offset ? { offset: this.offset } : {});
         if (r === this.revision) {
-          this.dialogs.push(...result.dialogs);
+          this.dialogs = [...this.dialogs, ...result.dialogs];
           this.offset = result.nextOffset;
           this.selfId = result.selfPeerId || "";
         }
@@ -179,7 +179,7 @@ export class TelegramDetails {
           },
         );
         if (r === this.revision) {
-          this.rows.push(...result.messages);
+          this.rows = [...this.rows, ...result.messages];
           this.offset = result.nextOffset;
         }
       } else if (this.page === "savedRows") {
@@ -190,7 +190,7 @@ export class TelegramDetails {
           chatPath(id, (this.source ? "/starred" : "/messages") + "?" + params),
         );
         if (r === this.revision) {
-          this.rows.push(...result.messages);
+          this.rows = [...this.rows, ...result.messages];
           this.cursor = result.cursor;
         }
       } else if (this.page === "tags") {

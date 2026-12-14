@@ -164,7 +164,7 @@
 }
 @media (min-width: 1141px) {
   .workspace .inspector {
-    width: var(--inspector-width, clamp(280px, 28vw, 400px));
+    width: var(--inspector-width, clamp(280px, 26vw, 400px));
     @apply flex-none relative;
   }
   .workspace .inspector .pane-separator {

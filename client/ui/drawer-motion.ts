@@ -2,7 +2,7 @@ const pending = new WeakMap<HTMLElement, object>();
 
 // Keep the drawer mounted until its exit transition finishes. A second toggle
 // reverses the same transition from its current position.
-export function dismissDrawer(root: HTMLElement, finish: () => void) {
+export function dismissDrawer(root: HTMLElement, finish: () => void, toggle = false) {
   const drawer = root.querySelector<HTMLElement>(".inspector");
   if (
     !drawer ||
@@ -12,6 +12,7 @@ export function dismissDrawer(root: HTMLElement, finish: () => void) {
     finish();
     return;
   }
+  if (!toggle && drawer.classList.contains("drawer-closing")) return;
   const attempt = {};
   pending.set(drawer, attempt);
   if (drawer.classList.toggle("drawer-closing")) {

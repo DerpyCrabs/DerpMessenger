@@ -225,6 +225,20 @@ def verify():
                 click(room), exists(".chat-title",contains="product-team"), exists(".timeline [data-message]"),
                 click(bot_room), exists(".chat-title",contains="Fixture Helper Bot"), exists(".timeline [data-message]"),
             ])
+            split = dict(selector=".stacked-splitter", framePath=["iframe"])
+            sequence("Cancel a provider split and keep compact chats visible", [
+                click('[aria-label="All chats"]'), exists(".stacked-splitter"),
+                dict(action="pointerDown", at=split),
+                dict(action="pointerMove", at=dict(x=160, y=630)),
+                exists(".stacked-tg", styles={"flex-grow": "0.8"}),
+                dict(action="key", key="Escape"),
+                dict(action="pointerUp", at=dict(x=160, y=630)),
+                exists(".stacked-tg", styles={"flex-grow": "0.5"}),
+                click('[aria-label="Resize chat list"]'), dict(action="key", key="Home"),
+                exists(".avatar-list .list-controls", styles={"display": "none"}),
+                dom("assertVisible", ".avatar-list .stacked-tg .room:first-child .room-identity"),
+                dom("assertVisible", ".avatar-list .stacked-rc .room:first-child .room-identity"),
+            ])
             print("PASS mixed production UI: shared folder and both message histories", flush=True)
             return
         field = "textarea[name=message]"
@@ -504,7 +518,7 @@ def verify():
             click(".message-extra summary"), exists(".message-extra[open][data-settled]"),
             click(action("pin", confirmed["id"])),
             exists(".pinned-bar button", contains=pending_text),
-            exists(".pinned-copy span", styles={"white-space": "nowrap", "text-overflow": "ellipsis", "overflow": "hidden"}),
+            exists(".pinned-copy span", styles={"white-space-collapse": "collapse", "text-wrap-mode": "nowrap", "text-overflow": "ellipsis", "overflow-x": "hidden", "overflow-y": "hidden"}),
             exists('article[data-message="' + confirmed["id"] + '"] [title=Pinned]'),
             click(".pinned-bar " + action("jump-quote", confirmed["id"])),
             dom("click", 'article[data-message="' + confirmed["id"] + '"] p', button="right"),
@@ -643,9 +657,10 @@ def verify():
             click(action("tg-detail-edit-contact")), exists("[name=firstName]"),
             click(action("close-panel")), ready,
             click(action("tg-detail-open", "shared")),
-            ready, exists(".shared-media-dialog[open] [data-value=files] .sm-tab-count", text="3"),
+            ready, exists(".shared-media-dialog[open] [data-value=files] .sm-tab-count", text="0"),
             click(action("tg-detail-media-kind", "files")),
-            exists('.tg-details [data-action=tg-detail-media-kind][data-value=files][aria-pressed="true"]'),
+            exists('.shared-media-dialog[open] [data-action=tg-detail-media-kind][data-value=files][aria-pressed="true"]'),
+            exists('.shared-media-dialog[open] .sm-empty', contains='No files shared'),
             click(action("shared-media-close")), exists(".shared-media-dialog", exists=False), ready,
             click(action("tg-detail-open", "saved")),
             exists(".tg-details", contains="My Notes"),
@@ -658,6 +673,7 @@ def verify():
             {"action": "capture", "label": "saved-chat"},
             click(action("close-panel")), ready,
             click(action("tg-detail-open", "appearance")),
+            exists(action("tg-detail-appearance-choice", "theme-fixture-ocean")),
             click(action("tg-detail-appearance-choice", "theme-fixture-ocean")),
             exists('.timeline[style*="--tg-chat-accent"]'),
             exists('.timeline[style*="background-image"]', exists=False),
