@@ -27,14 +27,14 @@
     "@telegram/widget-sandbox": "file:telegram/vendor/telegram-widget-sandbox-0.6.0-rolldown.1.tgz",
     "@telegram/widget-sandbox-quickjs": "file:telegram/vendor/telegram-widget-sandbox-quickjs-0.32.0-fork.tgz",
     "effect": "4.2.1",
-    "effectweb": "0.20.0",
+    "effectweb": "0.21.0",
     "fflate": "^0.8.4",
     "lottie-web": "^5.13.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@effect/tsgo": "0.77.1",
-    "@effectweb/compiler": "0.20.0",
+    "@effectweb/compiler": "0.21.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@tailwindcss/vite": "4.3.5",
     "@types/node": "^26.6.12",
