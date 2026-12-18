@@ -359,6 +359,44 @@ describe("timeline scroll stability and anchoring", () => {
     expect(shouldLoadOlderTimeline({ ...base, suppressedCursor: "chat-1:c0" })).toBe(true);
   });
 
+  it("does not restore the old reading position over a search jump during render", () => {
+    const tl = createVirtualTimeline(makeMessages(1, 150), 500);
+    tl.container.scrollTop = 3000;
+    const pending = captureScrollAnchor(tl.container, "chat");
+    tl.container.scrollTop = 6650;
+    expect(restoreScrollAnchor(pending, "chat")).toBe(0);
+    expect(tl.container.scrollTop).toBe(6650);
+  });
+
+  it("keeps a search jump when an image loads before the scroll event", () => {
+    const tl = createVirtualTimeline(makeMessages(1, 30), 500);
+    let nearEnd = true;
+    const pin = createTimelinePinController((value) => { nearEnd = value; });
+    pin.sync(tl.container, { chatId: "chat", anchored: false, nearEnd });
+    tl.container.scrollTop = 320;
+    tl.dispatchLoad({ tagName: "IMG" } as HTMLElement);
+    expect(tl.container.scrollTop).toBe(320);
+    expect(nearEnd).toBe(false);
+    pin.disconnect();
+  });
+
+  it("preserves wheel movement during a prepend and subsequent media load before scroll fires", () => {
+    const tl = createVirtualTimeline(makeMessages(51, 30), 500);
+    const pin = createTimelinePinController(() => {});
+    const opts = { chatId: "chat", anchored: false, nearEnd: false };
+    tl.container.scrollTop = 310;
+    pin.sync(tl.container, opts);
+    tl.container.scrollTop -= 80;
+    const before = tl.visualTopOf("m56");
+    tl.prepend(makeMessages(1, 50));
+    pin.sync(tl.container, opts);
+    expect(tl.visualTopOf("m56")).toBe(before);
+    tl.container.scrollTop -= 60;
+    tl.dispatchLoad({ tagName: "IMG" } as HTMLElement);
+    expect(tl.visualTopOf("m56")).toBe(before + 60);
+    pin.disconnect();
+  });
+
   it("createTimelinePinController pins to bottom when nearEnd, unlocks on scroll-up, and compensates off-screen media loads", () => {
     const tl = createVirtualTimeline(makeMessages(1, 30, 60), 500);
     let nearEnd = true;

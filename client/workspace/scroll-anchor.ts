@@ -200,6 +200,12 @@ export function restoreScrollAnchor(
 ): number {
   if (!anchor || anchor.chatId !== currentChatId || !anchor.container.isConnected) return 0;
   const { container } = anchor;
+  // A jump can land between the render request and its layout callback, before
+  // the scroll event refreshes this anchor. Keep the new position in that case.
+  if (
+    container.scrollHeight === anchor.prevScrollHeight &&
+    Math.abs(container.scrollTop - anchor.prevScrollTop) >= 1
+  ) return 0;
   const containerTop = container.getBoundingClientRect().top;
 
   const list: readonly ScrollAnchorCandidate[] =

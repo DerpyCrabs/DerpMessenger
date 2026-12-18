@@ -1,4 +1,5 @@
 import {
+  adjustScrollAnchorForUserScroll,
   captureScrollAnchor,
   compensateAboveViewportResize,
   restoreScrollAnchor,
@@ -54,7 +55,7 @@ export function createTimelinePinController(
   let resizeObserver: ResizeObserver | undefined;
 
   const refreshLiveAnchor = (el: HTMLElement) => {
-    if (!currentNearEnd && !currentAnchored && activeChatId) {
+    if (!currentNearEnd && activeChatId) {
       liveAnchor = captureScrollAnchor(el, activeChatId);
     } else {
       liveAnchor = undefined;
@@ -74,21 +75,35 @@ export function createTimelinePinController(
     liveAnchor = undefined;
   };
 
+  // Wheel input and scrollIntoView change scrollTop before the scroll event arrives.
+  // A media load or observer running in that gap must not undo the movement.
+  const adoptPendingScroll = (el: HTMLElement) => {
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const expected = Math.min(prevScrollTop, maxTop);
+    if (Math.abs(el.scrollTop - expected) < 1) return;
+    lastProgrammaticScrollTop = null;
+    const atBottom = !currentAnchored && maxTop - el.scrollTop <= 40;
+    if (atBottom !== currentNearEnd) {
+      currentNearEnd = atBottom;
+      onNearEndChange(atBottom);
+    }
+    if (liveAnchor && !atBottom) {
+      liveAnchor = adjustScrollAnchorForUserScroll(liveAnchor, el.scrollTop);
+    } else {
+      refreshLiveAnchor(el);
+    }
+    prevScrollTop = el.scrollTop;
+  };
+
   const compensateLayoutShift = (el?: HTMLElement | null): number => {
     const target = el ?? activeEl;
     if (!target || !target.isConnected) return 0;
+    if (target === activeEl) adoptPendingScroll(target);
     if (currentNearEnd && !currentAnchored) {
       if (target.scrollHeight !== prevScrollHeight || target.clientHeight !== prevClientHeight) {
         pinElement(target);
         onLayoutPinned?.();
       }
-      return 0;
-    }
-    if (currentAnchored) {
-      prevScrollTop = target.scrollTop;
-      prevScrollHeight = target.scrollHeight;
-      prevClientHeight = target.clientHeight;
-      liveAnchor = undefined;
       return 0;
     }
     let shift = 0;
@@ -111,10 +126,11 @@ export function createTimelinePinController(
     const target = event.target as HTMLElement | null;
     if (!target || typeof target.tagName !== "string") return;
     if (target.tagName !== "IMG" && target.tagName !== "VIDEO") return;
+    adoptPendingScroll(activeEl);
     if (currentNearEnd && !currentAnchored) {
       pinElement(activeEl);
       onLayoutPinned?.();
-    } else if (!currentAnchored) {
+    } else {
       if (liveAnchor && liveAnchor.container === activeEl && liveAnchor.chatId === activeChatId) {
         compensateLayoutShift(activeEl);
       } else {
@@ -152,6 +168,7 @@ export function createTimelinePinController(
     if (typeof ResizeObserver !== "undefined") {
       resizeObserver = new ResizeObserver(() => {
         if (!activeEl || !activeEl.isConnected) return;
+        adoptPendingScroll(activeEl);
         if (currentNearEnd && !currentAnchored) {
           pinElement(activeEl);
           onLayoutPinned?.();
@@ -172,7 +189,7 @@ export function createTimelinePinController(
       const switchedChat = chatId !== activeChatId;
       activeChatId = chatId;
       currentAnchored = anchored;
-      currentNearEnd = nearEnd;
+      currentNearEnd = nearEnd && !anchored;
       if (switchedChat) {
         liveAnchor = undefined;
         lastProgrammaticScrollTop = null;
@@ -183,11 +200,12 @@ export function createTimelinePinController(
       }
       const mountedNew = timeline !== activeEl;
       if (mountedNew) attach(timeline);
+      else if (!switchedChat) adoptPendingScroll(timeline);
       const geometryChanged =
         timeline.scrollHeight !== prevScrollHeight || timeline.clientHeight !== prevClientHeight;
       if ((switchedChat || mountedNew || geometryChanged) && currentNearEnd && !currentAnchored) {
         pinElement(timeline);
-      } else if (!switchedChat && !mountedNew && geometryChanged && !currentNearEnd && !currentAnchored) {
+      } else if (!switchedChat && !mountedNew && geometryChanged && !currentNearEnd) {
         compensateLayoutShift(timeline);
       } else {
         prevScrollTop = timeline.scrollTop;
@@ -203,7 +221,7 @@ export function createTimelinePinController(
     },
     noteScroll(timeline, { anchored, nearEnd, anchor }) {
       currentAnchored = anchored;
-      currentNearEnd = nearEnd;
+      currentNearEnd = nearEnd && !anchored;
       if (timeline !== activeEl) attach(timeline);
 
       if (isProgrammaticScroll(timeline)) {
@@ -226,14 +244,13 @@ export function createTimelinePinController(
       prevScrollTop = timeline.scrollTop;
       prevScrollHeight = timeline.scrollHeight;
       prevClientHeight = timeline.clientHeight;
-      const atBottom = timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 40;
+      const atBottom = !anchored && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight <= 40;
       if (atBottom !== currentNearEnd) {
         currentNearEnd = atBottom;
         onNearEndChange(atBottom);
       }
       if (
         !currentNearEnd &&
-        !currentAnchored &&
         anchor &&
         anchor.container === timeline &&
         anchor.chatId === activeChatId &&
