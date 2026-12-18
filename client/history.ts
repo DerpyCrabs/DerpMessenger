@@ -116,6 +116,7 @@ export class Conversation {
   cursor: string | null = null;
   anchor = "";
   anchorParent: string | null = null;
+  newerError = "";
   loading = false;
   error = "";
   private revision = 0;
@@ -394,6 +395,7 @@ export class Conversation {
     this.id = id;
     this.anchor = "";
     this.anchorParent = null;
+    this.newerError = "";
     clearTimeout(this.loadingTimer);
     this.showLoading = false;
     const cached = this.cache.peek(id);
@@ -451,18 +453,21 @@ export class Conversation {
   async around(mid: string) {
     this.anchor = mid;
     this.anchorParent = null;
+    this.newerError = "";
     this.pages = 1;
-    await this.reload();
+    this.loading = true;
+    await this.reload(true);
     return { anchorParent: this.anchorParent };
   }
   async latest() {
     this.anchor = "";
     this.anchorParent = null;
+    this.newerError = "";
     this.pages = 1;
     await this.reload();
   }
-  async reload() {
-    if (!this.id) return;
+  async reload(openingAnchor = false) {
+    if (!this.id || (this.anchor && this.loading && !openingAnchor)) return;
     this.abortActive();
     const controller = new AbortController();
     this.controller = controller;
@@ -497,7 +502,21 @@ export class Conversation {
         );
         if (version !== this.revision) return;
         if (i === 0 && !this.anchor) newest = page;
-        if (i === 0 && this.anchor) anchorParent = page.anchorParent ?? null;
+        if (i === 0 && this.anchor) {
+          anchorParent = page.anchorParent ?? null;
+          // Telegram returns only messages for around. Its history cursor is the
+          // oldest message ID. Rocket.Chat supplies its own opaque cursor or null.
+          const ordered = mergeMessages(page.messages);
+          const first = ordered[0]?.id;
+          if (page.cursor === undefined && first && /^\d+$/.test(first)) page.cursor = first;
+          // A background refresh of the original window must retain pages read
+          // toward the present, without carrying them into a different search.
+          if (!openingAnchor) {
+            const lastId = ordered.at(-1)?.id;
+            const end = this.messages.findIndex(m => m.id === lastId);
+            if (end >= 0) all.push(...this.messages.slice(end + 1));
+          }
+        }
         offline ||= !!page.offline;
         all.push(...page.messages);
         if (!page.cursor || page.cursor === cursor) {
@@ -539,8 +558,9 @@ export class Conversation {
       this.anchorParent = anchorParent;
       if (this.anchor && !offline) {
         const cachedTailId = this.cache.peek(this.id)?.messages.at(-1)?.id;
-        if (cachedTailId && this.messages.some((m) => m.id === cachedTailId)) {
+        if (wasFresh && cachedTailId && this.messages.some((m) => m.id === cachedTailId)) {
           this.anchor = "";
+          this.pages = Math.max(this.pages, Math.ceil(this.messages.length / 50));
           newest = { messages: this.messages, cursor };
         }
       }
@@ -572,34 +592,88 @@ export class Conversation {
         clearTimeout(this.loadingTimer);
         this.showLoading = this.loading = false;
         if (shouldRender) this.render();
-        if (staleInvalidation) void this.reload();
+        if (staleInvalidation) void this.reload(openingAnchor);
       }
     }
   }
-  async older() {
-    if (!this.cursor || this.loading) return;
+  older() {
+    return this.extend("older");
+  }
+  newer() {
+    return this.extend("newer");
+  }
+  private async extend(direction: "older" | "newer") {
+    const forward = direction === "newer";
+    const boundary = this.messages.at(-1);
+    const cursor = forward ? boundary?.id : this.cursor;
+    if (!cursor || this.loading || (forward && !this.anchor)) return;
     this.abortActive();
     const controller = new AbortController();
     this.controller = controller;
     this.loading = true;
+    if (forward) this.newerError = "";
     const version = ++this.revision;
-    const cursor = this.cursor;
     this.render();
     try {
       const page: History = await api(
-        chatPath(this.id, "/messages?" + new URLSearchParams({ count: "50", cursor })),
+        chatPath(
+          this.id,
+          forward
+            ? "/messages/" + encodeURIComponent(cursor) + "/around?count=100"
+            : "/messages?" + new URLSearchParams({ count: "50", cursor }),
+        ),
         "GET",
         undefined,
         controller.signal,
       );
       if (version !== this.revision) return;
-      this.messages = mergeMessages([...page.messages, ...this.messages]);
-      this.cursor = page.cursor === cursor ? null : page.cursor;
-      this.pages++;
+      if (forward && boundary) {
+        // Around is centered on the last rendered message. Append only the
+        // newer half, leaving the older cursor and existing rows untouched.
+        const rows = mergeMessages(page.messages);
+        const edge = rows.findIndex(m => m.id === cursor);
+        const next = edge >= 0
+          ? rows.slice(edge + 1)
+          : rows.filter(m => compareMessages(m, boundary) > 0);
+        let head = this.fresh.has(this.id) ? this.cache.peek(this.id)?.messages : undefined;
+        if (!head || !next.length) {
+          const latest = await api<History>(
+            chatPath(this.id, "/messages?count=50"), "GET", undefined, controller.signal,
+          );
+          if (version !== this.revision) return;
+          if (!latest.offline) {
+            head = mergeMessages(latest.messages);
+            this.cache.remember({ ...latest, messages: head, id: this.id, savedAt: Date.now() });
+            this.fresh.add(this.id);
+          }
+        }
+        const merged = mergeMessages([...this.messages, ...next]);
+        const ids = new Set(merged.map(m => m.id));
+        const overlap = head?.findIndex(m => ids.has(m.id)) ?? -1;
+        if (head && overlap >= 0) {
+          this.messages = mergeMessages([...merged, ...head.slice(overlap)]);
+          this.anchor = "";
+          this.anchorParent = null;
+          this.pages = Math.max(this.pages, Math.ceil(this.messages.length / 50));
+        } else {
+          this.messages = merged;
+          if (!next.length) throw new Error("Could not load newer messages.");
+        }
+      } else {
+        this.messages = mergeMessages([...page.messages, ...this.messages]);
+        this.cursor = page.cursor === cursor ? null : page.cursor;
+        this.pages++;
+      }
       this.rememberView();
       this.error = "";
     } catch (e) {
-      if (version === this.revision) this.failed(e);
+      if (version === this.revision) {
+        this.failed(e);
+        if (forward && this.messages.length) {
+          this.newerError = this.error;
+          this.error = "";
+        }
+      }
     } finally {
       if (this.controller === controller) this.controller = undefined;
       if (version === this.revision) {

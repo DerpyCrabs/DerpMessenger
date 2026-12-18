@@ -58,6 +58,7 @@ import {
 } from "./workspace/browser-host";
 import {
   AUTO_OLDER_RESET_PX,
+  AUTO_OLDER_THRESHOLD_PX,
   adjustScrollAnchorForUserScroll,
   captureScrollAnchor,
   restoreScrollAnchor,
@@ -898,7 +899,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (
       timelineEl &&
       !nearEnd &&
-      !history.anchor &&
       history.id &&
       renderedTimelineChatId === history.id
     ) {
@@ -962,6 +962,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (emoji) expressions.restorePosition(root);
         flushPendingScrollAnchors();
         layout();
+        // Short search windows and direction changes during a request may
+        // leave us at the lower edge without another scroll event.
+        const timeline = history.anchor && root.querySelector<HTMLElement>(".timeline");
+        if (timeline && timeline.scrollHeight - timeline.clientHeight - timeline.scrollTop <= 1)
+          loadNewerIfNeeded(timeline);
       },
       markVisibleRead: markVisibleHistoryRead,
       popupOpen: Boolean(menu || roomMenu || folderMenu !== null),
@@ -1043,6 +1048,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
   let widgetMessage = "";
   const sends = new SendLifecycle();
   const history = new Conversation(() => {
+    if (history.anchor) nearEnd = false;
     if (history.id) sends.reconcileWithHistory(history.id, history.messages);
     draw();
   });
@@ -2112,7 +2118,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (history.id && history.id !== id) {
       manuallyUnreadChats.delete(history.id);
       const prevTimeline = root.querySelector<HTMLElement>(".timeline");
-      if (prevTimeline) {
+      if (prevTimeline && !history.anchor) {
         savedScrolls.set(history.id, { nearEnd, scrollTop: prevTimeline.scrollTop });
         if (savedScrolls.size > 100) {
           savedScrolls.delete(savedScrolls.keys().next().value!);
@@ -4232,6 +4238,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                       ),
                   "chat",
                 )}
+                {history.anchor && history.newerError && (
+                  <p class="empty" role="alert">
+                    {history.newerError} {button("Retry", "retry-newer")}
+                  </p>
+                )}
               </div>,
             )
           ) : (
@@ -5465,6 +5476,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     activeComposerScope = scope;
     drafts.set(draftKey(scope), message.text, messageMentions(message));
     focus(composerSelector(scope), true);
+  }
+  function loadNewerIfNeeded(el: HTMLElement) {
+    if (
+      history.anchor && !topics.active && !history.loading && !history.newerError && !history.error &&
+      el.clientHeight > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= AUTO_OLDER_THRESHOLD_PX
+    ) {
+      void history.newer();
+    }
   }
   let loadingOlder = false;
   let lastAutoOlderCursor = "";
@@ -6947,6 +6966,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
       case "older":
         await loadOlderTimeline(false);
+        return;
+      case "retry-newer":
+        await history.newer();
         return;
       case "retry-history":
         if (history.id) {
@@ -9161,6 +9183,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           nearEnd,
           anchor: pendingTimelineAnchor,
         });
+        loadNewerIfNeeded(el);
         if (el.scrollTop > AUTO_OLDER_RESET_PX) lastAutoOlderCursor = "";
         const activeCursor = topics.active ? topics.cursor : history.cursor;
         if (

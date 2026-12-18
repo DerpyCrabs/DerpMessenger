@@ -268,3 +268,86 @@ test("playback receipts update voice and round video messages without replacing 
   assert.deepEqual(result.messages.slice(0, 2), played);
   assert.equal(result.messages[2], text);
 });
+
+test("search history extends in both directions, survives refresh and joins the live page without gaps", async t => {
+  const rows = (...ids) => ids.map(id => ({ id: String(id), timestamp: id }));
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    requests.push(url);
+    if (url.includes("/4/around?")) return Response.json({ messages: rows(5, 4, 3) });
+    if (url.includes("cursor=3")) return response(rows(1, 2), null);
+    if (url.includes("/5/around?")) return response(rows(7, 6, 5, 4));
+    if (url.includes("/7/around?")) return response(rows(9, 8, 7, 6));
+    return response(rows(9, 10, 11), "9");
+  });
+  const history = new Conversation(() => {});
+  history.select("tg:room");
+  await tick();
+  await history.around("4");
+  assert.equal(history.cursor, "3");
+  await history.older();
+  await Promise.all([history.newer(), history.newer()]);
+  assert.equal(requests.filter(url => url.includes("/5/around?")).length, 1);
+  assert.equal(history.hasConfirmedHead, false);
+  assert.equal(history.cursor, null);
+  await history.reload();
+  assert.deepEqual(history.messages, rows(1, 2, 3, 4, 5, 6, 7));
+  await history.newer();
+  assert.deepEqual(history.messages, rows(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
+  assert.equal(history.anchor, "");
+  assert.equal(history.hasConfirmedHead, true);
+  const count = requests.length;
+  await history.newer();
+  assert.equal(requests.length, count);
+});
+
+test("late forward pages cannot overwrite a second search or a different chat", async t => {
+  const pending = [];
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes("count=100")) return new Promise(resolve => pending.push(resolve));
+    const id = url.match(/messages\/([^/]+)\/around/)?.[1] ?? "recent";
+    return response([{ id, timestamp: 1 }], "opaque");
+  });
+  const history = new Conversation(() => {});
+  history.select("a:room");
+  await tick();
+  await history.around("first");
+  const old = history.newer();
+  await history.around("second");
+  pending.shift()(response([{ id: "stale", timestamp: 3 }]));
+  await old;
+  assert.equal(history.anchor, "second");
+  assert.equal(history.cursor, "opaque");
+  assert.deepEqual(history.messages.map(m => m.id), ["second"]);
+  const other = history.newer();
+  history.select("b:room");
+  pending.shift()(response([{ id: "stale", timestamp: 3 }]));
+  await other;
+  await tick();
+  assert.deepEqual(history.messages.map(m => m.id), ["recent"]);
+  assert.equal(history.loading, false);
+});
+
+test("a failed forward page can be retried without losing the reading window or its older cursor", async t => {
+  let attempts = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    if (url.includes("count=100")) {
+      if (++attempts === 1) throw Error("offline");
+      return response([{ id: "before", timestamp: 1 }, { id: "current", timestamp: 2 }]);
+    }
+    if (url.includes("/around?")) return response([{ id: "before", timestamp: 1 }], "opaque");
+    return response([{ id: "current", timestamp: 2 }]);
+  });
+  const history = new Conversation(() => {});
+  history.select("rc:room");
+  await tick();
+  await history.around("before");
+  await history.newer();
+  assert.equal(history.newerError, "offline");
+  assert.equal(history.messages.length, 1);
+  assert.equal(history.anchor, "before");
+  await history.newer();
+  assert.equal(history.cursor, "opaque");
+  assert.equal(history.newerError, "");
+  assert.equal(history.hasConfirmedHead, true);
+});
