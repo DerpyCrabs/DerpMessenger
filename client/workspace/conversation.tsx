@@ -3,7 +3,7 @@ import { list } from "effectweb";
 export { ConversationHeader } from "./header";
 import { albumRows } from "../telegram-media/albums";
 import { keyboard, latestKeyboard } from "../bot";
-import { messageRow } from "../messages";
+import { messageRow, observedImageSize, rememberMediaDims } from "../messages";
 import { button, icon, tool } from "../ui/controls";
 import type { Chat, Message } from "../types";
 
@@ -218,6 +218,10 @@ export interface ComposerRenderParams {
 }
 
 const filePreviewUrls = new Map<File, string>();
+const fileMediaDimProbes = new WeakMap<
+  File,
+  Promise<{ width: number; height: number } | undefined>
+>();
 export function previewUrlFor(file: File): string | undefined {
   if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return undefined;
   let url = filePreviewUrls.get(file);
@@ -230,6 +234,67 @@ export function previewUrlFor(file: File): string | undefined {
     }
   }
   return url;
+}
+export function probeFileMediaDims(
+  file: File,
+): Promise<{ width: number; height: number } | undefined> {
+  const url = previewUrlFor(file);
+  if (!url) return Promise.resolve(undefined);
+  const cached = observedImageSize(url);
+  if (cached) return Promise.resolve(cached);
+  const existing = fileMediaDimProbes.get(file);
+  if (existing) return existing;
+  const isImg = isImageFile(file);
+  const isVid = !isImg && isVideoFile(file);
+  if (!isImg && !isVid) return Promise.resolve(undefined);
+  if (typeof createImageBitmap !== "function") return Promise.resolve(undefined);
+  const record = (width: number, height: number) => {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return undefined;
+    }
+    rememberMediaDims(url, width, height);
+    return { width, height };
+  };
+  const promise = (async () => {
+    if (isImg) {
+      try {
+        const bitmap = await createImageBitmap(file);
+        const dims = record(bitmap.width, bitmap.height);
+        bitmap.close?.();
+        if (dims) return dims;
+      } catch {}
+      if (typeof Image !== "function") return undefined;
+      return await new Promise<{ width: number; height: number } | undefined>((resolve) => {
+        const img = new Image();
+        const finish = (dims?: { width: number; height: number }) => {
+          img.onload = null;
+          img.onerror = null;
+          resolve(dims);
+        };
+        img.onload = () => finish(record(img.naturalWidth, img.naturalHeight));
+        img.onerror = () => finish(undefined);
+        img.src = url;
+      });
+    }
+    if (typeof document === "undefined") return undefined;
+    return await new Promise<{ width: number; height: number } | undefined>((resolve) => {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.muted = true;
+      const finish = (dims?: { width: number; height: number }) => {
+        video.onloadedmetadata = null;
+        video.onerror = null;
+        video.removeAttribute("src");
+        video.load();
+        resolve(dims);
+      };
+      video.onloadedmetadata = () => finish(record(video.videoWidth, video.videoHeight));
+      video.onerror = () => finish(undefined);
+      video.src = url;
+    });
+  })();
+  fileMediaDimProbes.set(file, promise);
+  return promise;
 }
 export function revokeFilePreviewUrl(file: File): void {
   const url = filePreviewUrls.get(file);

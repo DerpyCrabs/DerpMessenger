@@ -1,10 +1,11 @@
 import { ApiRequestError, api, chatPath } from "../api";
 import { uploadForm } from "../transfer";
 import type { Message } from "../types";
-import type { SendLifecycle } from "./send-lifecycle";
+import { normalizedComparableText, uploadCaption, type SendLifecycle } from "./send-lifecycle";
 
 interface Upload {
   parts: Message[];
+  baselineIds?: ReadonlySet<string>;
   form: FormData;
   release: (confirmed?: Message[]) => void;
   delivered: (rows: Message[]) => void;
@@ -42,14 +43,85 @@ export class MediaUploads {
     signal.addEventListener("abort", () => {
       for (const entry of this.entries.values()) entry.controller?.abort();
       this.entries.clear();
+      for (const preview of this.previews.values()) preview.release();
+      this.previews.clear();
     }, { once: true });
   }
 
+  // The provider URL remains authoritative for downloads and the viewer. Keep the
+  // decoded local source only in the rendered timeline, until its last node leaves.
+  private previews = new Map<string, { part: Message; release: () => void }>();
+
+  retainPreview(url: string, part: Message, release: () => void) {
+    this.previews.get(url)?.release();
+    this.previews.set(url, { part, release });
+  }
+
+  releaseDetachedPreviews(root: HTMLElement) {
+    if (!this.previews.size) return;
+    const mounted = new Set(
+      Array.from(root.querySelectorAll(".message [src^='blob:']"), (node) =>
+        node.getAttribute("src"),
+      ),
+    );
+    for (const [url, preview] of this.previews) {
+      if (mounted.has(preview.part.attachment!)) continue;
+      this.previews.delete(url);
+      preview.release();
+    }
+  }
+
   expand(rows: Message[]) {
-    return this.entries.size
-      ? rows.flatMap((row) => row.id.startsWith("upload:") && row.requestId
-          ? this.entries.get(row.requestId)?.parts ?? row : row)
-      : rows;
+    if (!this.entries.size && !this.previews.size) return rows;
+    // A provider echo can arrive before the POST receipt. Keep it in history,
+    // but defer showing a possible duplicate until we know the actual IDs.
+    const active = rows.flatMap((row) => {
+      if (!row.id.startsWith("upload:") || !row.requestId) return [];
+      const entry = this.entries.get(row.requestId);
+      return entry?.controller ? [entry] : [];
+    });
+    return rows.flatMap((row) => {
+      if (row.id.startsWith("upload:") && row.requestId)
+        return this.entries.get(row.requestId)?.parts ?? row;
+      if (
+        row.mine &&
+        row.attachment &&
+        !row.linkPreview &&
+        !row.editedAt &&
+        !row.uploadKey &&
+        active.some(
+          (entry) =>
+            entry.baselineIds &&
+            !entry.baselineIds.has(row.id) &&
+            entry.parts.some(
+              (part) =>
+                part.chatId === row.chatId &&
+                row.timestamp >= Math.floor(part.timestamp / 1000) * 1000 &&
+                (part.parent || "") === (row.parent || "") &&
+                (part.kind === row.kind || (part.kind === "image" && row.kind === "photo")) &&
+                normalizedComparableText(part.text) === normalizedComparableText(uploadCaption(row, part)),
+            ),
+        )
+      )
+        return [];
+      const part = row.attachment && this.previews.get(row.attachment)?.part;
+      if (!part || part.chatId !== row.chatId || row.editedAt || row.kind === "removed") return row;
+      return {
+        ...row,
+        // An uploaded GIF may come back as a transcoded video. Its original
+        // blob still needs the image renderer while this preview is mounted.
+        kind: part.kind === "image" ? part.kind : row.kind,
+        uploadPreview: part.attachment,
+        fileName: row.fileName || part.fileName,
+        media: {
+          ...part.media,
+          ...row.media,
+          kind: row.kind,
+          width: part.media?.width ?? row.media?.width,
+          height: part.media?.height ?? row.media?.height,
+        },
+      };
+    });
   }
 
   progress(id: string, fraction: number, sending: boolean) {
@@ -117,7 +189,7 @@ export class MediaUploads {
     entry.parts = entry.parts.map((part) => ({
       ...part, delivery: "sending", error: undefined, uploadPercent: undefined, uploadFinalizing: false,
     }));
-    this.sends.enqueueLocal(id, entry.parts[0]!, {});
+    this.sends.enqueueLocal(id, entry.parts[0]!, {}, entry.baselineIds);
     const job = (this.queue.get(chat) ?? Promise.resolve()).then(async () => {
       if (!this.entries.has(id)) return;
       const controller = new AbortController();
@@ -149,6 +221,7 @@ export class MediaUploads {
         return;
       }
       if (!this.entries.has(id)) return;
+      this.sends.confirmUpload(id, entry.parts, rows);
       this.remove(id, entry, rows);
       this.recent.set(id, chat);
       if (this.recent.size > 100) this.recent.delete(this.recent.keys().next().value!);

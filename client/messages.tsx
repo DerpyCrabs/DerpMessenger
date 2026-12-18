@@ -525,6 +525,7 @@ function providerDocument(
               <span class="file-meta">
                 <span class="file-name">{fileName}</span>
                 <span class="file-sub">{subLabel}</span>
+        {!url && m.delivery === "sending" && <span class="file-upload-status">Uploading…</span>}
               </span>
               {icon("download", "file-dl-icon")}
             </a>
@@ -563,12 +564,19 @@ function providerDocument(
               type="button"
               data-action="image-url"
               data-value={JSON.stringify({ url: imageUrl, name: a.title || "Image" })}
-              class="picture rc-attachment-picture"
+              class={
+                imageBox
+                  ? "picture rc-attachment-picture"
+                  : "picture rc-attachment-picture picture-pending"
+              }
               aria-label={"Open " + (a.title || "image")}
               data-loaded={observedMediaDims.has(imageUrl) ? "true" : undefined}
               style={
                 imageBox && imageDims
-                  ? { width: imageBox.width, aspectRatio: imageDims.width + "/" + imageDims.height }
+                  ? {
+                      width: imageBox.width,
+                      aspectRatio: mediaAspectRatio(imageDims, imageBox, 320),
+                    }
                   : undefined
               }
             >
@@ -830,6 +838,18 @@ function metaBadge(m: Message, chat?: Chat, cls = "bubble-meta") {
             title={m.delivery === "sending" ? "Sending…" : "Queued"}
           >
             {icon("loader-circle", "delivery-spinner")}
+            {m.id.startsWith("upload:") && m.delivery === "sending" && m.requestId && !m.uploadFinalizing && (
+              <button
+                type="button"
+                class="upload-cancel"
+                data-action="cancel-upload"
+                data-value={m.requestId}
+                aria-label="Cancel upload"
+                title="Cancel upload"
+              >
+                {icon("x")}
+              </button>
+            )}
           </span>
         ) : (
           !m.delivery && (
@@ -846,8 +866,8 @@ function metaBadge(m: Message, chat?: Chat, cls = "bubble-meta") {
   );
 }
 const observedMediaDims = new Map<string, { width: number; height: number }>();
-export function observedImageSize(url: string) {
-  return observedMediaDims.get(url);
+export function observedImageSize(url?: string) {
+  return url ? observedMediaDims.get(url) : undefined;
 }
 export function hasObservedMediaDims(url?: string): boolean {
   return Boolean(url && observedMediaDims.has(url));
@@ -877,6 +897,17 @@ export function fitMediaBox(width: number, height: number, maxW = 400, maxH = 38
     h = Math.round(h * up);
   }
   return { width: Math.max(88, Math.min(maxW, w)), height: Math.max(64, Math.min(maxH, h)) };
+}
+export function mediaAspectRatio(
+  dims: { width: number; height: number } | undefined,
+  box: { width: number; height: number },
+  maxH: number,
+  minH = 64,
+): string {
+  if (!dims) return `${box.width}/${box.height}`;
+  const naturalH = (box.width * dims.height) / dims.width;
+  if (naturalH > maxH + 1 || naturalH < minH - 1) return `${box.width}/${box.height}`;
+  return `${dims.width}/${dims.height}`;
 }
 function isVisualPhoto(m: Message) {
   const kind = m.kind.toLowerCase();
@@ -967,6 +998,39 @@ function mergeFormatsAndLinks(
   }
   return merged;
 }
+function fileCard(m: Message, name: string, url?: string) {
+  const sizeBytes =
+    typeof m.media?.size === "number" && m.media.size > 0
+      ? m.media.size
+      : typeof m.raw?.file?.size === "number" && m.raw.file.size > 0
+        ? m.raw.file.size
+        : undefined;
+  const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
+  const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
+  const sizeLabel =
+    sizeBytes !== undefined
+      ? sizeBytes >= 1024 * 1024
+        ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
+        : sizeBytes >= 1024
+          ? `${Math.round(sizeBytes / 1024)} KB`
+          : `${sizeBytes} B`
+      : "";
+  const subLabel = [ext, sizeLabel].filter(Boolean).join(" · ") || "Download";
+  const dlHref = url ? url + (url.includes("?") ? "&" : "?") + "download=1" : undefined;
+  return (
+    <a class="file" href={dlHref} download={url ? name : undefined}>
+      <span class="file-icon-badge" aria-hidden="true">
+        {icon("file-text")}
+      </span>
+      <span class="file-meta">
+        <span class="file-name">{name}</span>
+        <span class="file-sub">{subLabel}</span>
+        {!url && m.delivery === "sending" && <span class="file-upload-status">Uploading…</span>}
+      </span>
+      {icon("download", "file-dl-icon")}
+    </a>
+  );
+}
 export function messageBody(
   m: Message,
   telegramMedia?: TelegramMedia,
@@ -975,13 +1039,9 @@ export function messageBody(
   inlineMeta?: { placed: boolean; render: () => Content },
   chat?: Chat,
 ) {
-  const localBlobUrl =
-    m.id.startsWith("upload:") &&
-    (m.delivery === "sending" || m.delivery === "failed") &&
-    typeof m.attachment === "string" &&
-    m.attachment.startsWith("blob:")
-      ? m.attachment
-      : undefined;
+  const uploading = m.id.startsWith("upload:") && !!m.delivery;
+  const preview = uploading ? m.attachment : m.uploadPreview;
+  const localBlobUrl = preview?.startsWith("blob:") ? preview : undefined;
   const url = localBlobUrl || safeLink(m.attachment);
   const name =
     m.fileName || (typeof m.raw?.file?.name === "string" ? m.raw.file.name : "Attachment");
@@ -989,46 +1049,15 @@ export function messageBody(
   const photo = kind === "sticker" || isVisualPhoto(m);
   const eagerMedia = scope === "thread";
   let media = album
-    ? albumGrid(album, hasObservedMediaDims, eagerMedia)
-    : localBlobUrl
-      ? undefined
-      : telegramMedia?.body(m, scope);
-  if (
-    !url &&
-    !media &&
-    !m.story &&
-    m.id.startsWith("upload:") &&
-    (m.delivery === "sending" || m.delivery === "failed")
-  ) {
-    const sizeBytes =
-      typeof m.media?.size === "number" && m.media.size > 0 ? m.media.size : undefined;
-    const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
-    const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
-    const sizeLabel =
-      sizeBytes !== undefined
-        ? sizeBytes >= 1024 * 1024
-          ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
-          : sizeBytes >= 1024
-            ? `${Math.round(sizeBytes / 1024)} KB`
-            : `${sizeBytes} B`
-        : "";
-    const subLabel = [ext, sizeLabel, m.delivery === "failed" ? "" : "Uploading…"]
-      .filter(Boolean)
-      .join(" · ");
-    media = (
-      <div class="file">
-        <span class="file-icon-badge" aria-hidden="true">
-          {icon("file-text")}
-        </span>
-        <span class="file-meta">
-          <span class="file-name">{name}</span>
-          <span class="file-sub">{subLabel}</span>
-        </span>
-      </div>
-    );
-  }
-  if (url && !media && !m.story) {
-    if (kind === "sticker" && (m.media?.mimeType?.includes("tgsticker") || /\.tgs$/i.test(name)))
+    ? albumGrid(album, hasObservedMediaDims, eagerMedia, observedImageSize)
+    : telegramMedia?.body(m, scope);
+  if (!media && !m.story && (url || uploading)) {
+    if (!url) {
+      media = fileCard(m, name);
+    } else if (
+      kind === "sticker" &&
+      (m.media?.mimeType?.includes("tgsticker") || /\.tgs$/i.test(name))
+    )
       media = <TgsPlayer data={{ source: url, label: name }} />;
     else if (
       kind === "sticker" &&
@@ -1056,7 +1085,7 @@ export function messageBody(
           style={
             box && {
               width: box.width,
-              aspectRatio: dims ? dims.width + "/" + dims.height : box.width + "/" + box.height,
+              aspectRatio: mediaAspectRatio(dims, box, 176),
             }
           }
         />
@@ -1080,7 +1109,7 @@ export function messageBody(
           ? "picture"
           : "picture picture-pending";
       const picStyle = box
-        ? `width:${box.width}px;aspect-ratio:${dims ? `${dims.width}/${dims.height}` : `${box.width}/${box.height}`}`
+        ? `width:${box.width}px;aspect-ratio:${mediaAspectRatio(dims, box, isSticker ? 176 : 380)}`
         : undefined;
       const img = (
         <img
@@ -1113,7 +1142,7 @@ export function messageBody(
           ? { width: m.media.width, height: m.media.height }
           : observedMediaDims.get(url);
       const box = dims
-        ? fitMediaBox(dims.width, dims.height, 360, 340, 180)
+        ? fitMediaBox(dims.width, dims.height, 400, 380, 212)
         : { width: 280, height: 210 };
       let vid = keyedContent(
         url,
@@ -1144,7 +1173,7 @@ export function messageBody(
           style={
             box && {
               width: box.width,
-              aspectRatio: dims ? dims.width + "/" + dims.height : box.width + "/" + box.height,
+              aspectRatio: mediaAspectRatio(dims, box, 380),
             }
           }
         >
@@ -1170,6 +1199,7 @@ export function messageBody(
           playsinline
           src={resolveVideoUrl(url)}
           poster={
+            !localBlobUrl &&
             chat?.source === "Telegram" &&
             ["video", "round"].includes(kind) &&
             !/[?&]fileId=/.test(url)
@@ -1177,6 +1207,7 @@ export function messageBody(
               : undefined
           }
           data-duration={m.media?.duration && m.media.duration > 0 ? m.media.duration : undefined}
+          data-video-pending={!dims ? "true" : undefined}
           style={box && { width: box.width, aspectRatio: box.width + "/" + box.height }}
         />,
       );
@@ -1187,38 +1218,7 @@ export function messageBody(
           {m.raw?.attachments?.[0]?.title || new URL(url).hostname}
         </a>
       );
-    else {
-      const sizeBytes =
-        typeof m.media?.size === "number" && m.media.size > 0
-          ? m.media.size
-          : typeof m.raw?.file?.size === "number" && m.raw.file.size > 0
-            ? m.raw.file.size
-            : undefined;
-      const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
-      const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
-      const sizeLabel =
-        sizeBytes !== undefined
-          ? sizeBytes >= 1024 * 1024
-            ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
-            : sizeBytes >= 1024
-              ? `${Math.round(sizeBytes / 1024)} KB`
-              : `${sizeBytes} B`
-          : "";
-      const subLabel = [ext, sizeLabel].filter(Boolean).join(" · ") || "Download";
-      const dlHref = url + (url.includes("?") ? "&" : "?") + "download=1";
-      media = (
-        <a class="file" href={dlHref} download={name}>
-          <span class="file-icon-badge" aria-hidden="true">
-            {icon("file-text")}
-          </span>
-          <span class="file-meta">
-            <span class="file-name">{name}</span>
-            <span class="file-sub">{subLabel}</span>
-          </span>
-          {icon("download", "file-dl-icon")}
-        </a>
-      );
-    }
+    else media = fileCard(m, name, safeLink(m.attachment));
   }
   const voted = m.poll?.results.answers?.some((answer) => answer.chosen);
   const showResults =
@@ -1255,7 +1255,9 @@ export function messageBody(
     visualMedia &&
     !m.text &&
     !hasRichAfterText &&
-    (album ? album.every((p) => isVisualPhoto(p)) : isVisualPhoto(m)),
+    (album
+      ? album.every((p) => isVisualPhoto(p) || p.kind === "animation")
+      : isVisualPhoto(m) || m.kind === "animation"),
   );
   const renderedVisualMedia = canOverlayPhotoMeta
     ? ((inlineMeta!.placed = true),
@@ -1720,8 +1722,6 @@ export function messageRow(
   const reactions = Object.entries(m.emojiCounts || {});
   const threadCount = scope === "chat" ? m.comments?.count || m.raw?.tcount || 0 : 0;
   const hasReactions = reactions.length > 0;
-  const canCancelUpload =
-    m.id.startsWith("upload:") && m.delivery === "sending" && !!m.requestId && !m.uploadFinalizing;
   const hasFailedDelivery = Boolean(m.delivery === "failed" && m.requestId);
   const showMeta = hasBubbleMeta(m);
   const inlineMeta =
@@ -1783,7 +1783,7 @@ export function messageRow(
   );
   const needsBottomRow =
     !isRemoved &&
-    (canCancelUpload || hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed));
+    (hasReactions || hasFailedDelivery || (showMeta && !inlineMeta?.placed));
   const quoteThumb = parent ? replyQuoteThumb(parent, parentAlbum) : undefined;
   const quoteText =
     m.replyQuote || (parent ? messagePreview(parent, parentAlbum) : "") || "Replied message";
@@ -1827,7 +1827,6 @@ export function messageRow(
         {m.botKeyboard?.kind === "inline" && keyboard(m)}
         {needsBottomRow && (
           <div class="actions bubble-bottom-row">
-            {canCancelUpload && button("Cancel upload", "cancel-upload", m.requestId!)}
             {hasFailedDelivery && (
               <small class="delivery-error" role="status">
                 {m.error || "Delivery failed"}

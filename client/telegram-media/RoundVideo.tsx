@@ -180,7 +180,7 @@ export function createRoundVideo(markPlayed: ReturnType<typeof createPlayedRecei
             data-round-video={input.playerKey}
             src={resolveVideoUrl(input.url)}
             poster={
-              input.url && !/[?&]fileId=/.test(input.url)
+              input.url && !input.url.startsWith("blob:") && !/[?&]fileId=/.test(input.url)
                 ? input.url + (input.url.includes("?") ? "&" : "?") + "fileId=thumb"
                 : undefined
             }

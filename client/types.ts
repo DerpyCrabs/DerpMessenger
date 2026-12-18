@@ -138,6 +138,8 @@ export type Message = {
   author: string;
   senderId?: string;
   groupedId?: string;
+  uploadKey?: string;
+  uploadPreview?: string;
   uploadPercent?: number;
   uploadFinalizing?: boolean;
   avatar?: string;

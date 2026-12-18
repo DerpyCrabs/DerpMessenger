@@ -21,16 +21,16 @@ export function createTelegramMedia(ctx: MediaContext) {
     player: <voice.component identity="voice-player" data={{}} />,
     body(m: Message, scope: string) {
       if (m.kind === "voice" && m.attachment)
-        return <voice.component identity={m.chatId + ":" + m.id} data={{ source: m }} />;
+        return <voice.component identity={m.chatId + ":" + (m.uploadKey ?? m.id)} data={{ source: m }} />;
       if (m.kind === "round-video" && m.attachment)
         return (
           <Round
-            identity={m.chatId + ":" + m.id}
+            identity={m.chatId + ":" + (m.uploadKey ?? m.id)}
             data={{
               id: m.id,
               peerId: m.chatId,
               playerKey: scope + ":" + m.chatId + ":" + m.id,
-              url: m.attachment,
+              url: m.uploadPreview?.startsWith("blob:") ? m.uploadPreview : m.attachment,
               duration: m.media?.duration || 0,
               unread: m.mediaUnread,
             }}

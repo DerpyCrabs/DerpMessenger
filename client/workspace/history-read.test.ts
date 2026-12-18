@@ -32,3 +32,12 @@ it("drops a pending read retry when leaving a conversation or disposing", () => 
   vi.advanceTimersByTime(2100);
   expect(retry).not.toHaveBeenCalled();
 });
+
+it("reads another reaction with the same count and head during the cooldown", () => {
+  const requests = new ReadRequests(new AbortController().signal);
+  const chat = { id: "c", unreadReactions: 1 } as Chat;
+  expect(requests.begin(chat, "1", false, 1)).toBeTruthy();
+  requests.finish("c");
+  expect(requests.begin(chat, "1", false, 1)).toBeUndefined();
+  expect(requests.begin(chat, "1", false, 2)).toBeTruthy();
+});

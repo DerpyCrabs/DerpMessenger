@@ -69,11 +69,27 @@ function tileRows(album: Message[]) {
   }
   return result;
 }
-const ratio = (m: Message) =>
-  m.media?.width && m.media.height
-    ? Math.max(0.67, Math.min(2, m.media.width / m.media.height))
+const tileKey = (m: Message) => m.uploadKey ?? m.id;
+type ObservedSize = (url?: string) => { width: number; height: number } | undefined;
+const tileSrc = (m: Message) => {
+  const pending =
+    (m.delivery === "sending" || m.delivery === "failed") && m.id.startsWith("upload:");
+  const local = pending ? m.attachment : m.uploadPreview;
+  return local?.startsWith("blob:") ? local : safeLink(m.attachment);
+};
+const ratio = (m: Message, observedSize?: ObservedSize) => {
+  const dims =
+    m.media?.width && m.media.height ? m.media : observedSize?.(tileSrc(m));
+  return dims?.width && dims.height
+    ? Math.max(0.67, Math.min(2, dims.width / dims.height))
     : 1;
-export function albumGrid(album: Message[], isLoaded?: (url?: string) => boolean, eager = false) {
+};
+export function albumGrid(
+  album: Message[],
+  isLoaded?: (url?: string) => boolean,
+  eager = false,
+  observedSize?: ObservedSize,
+) {
   const files = album.every((m) => m.kind === "file");
   return (
     <div
@@ -85,30 +101,29 @@ export function albumGrid(album: Message[], isLoaded?: (url?: string) => boolean
     >
       {list(
         tileRows(album),
-        (row) => row[0].id,
+        (row) => tileKey(row[0]),
         (row) => (
           <div
             class="message-album-row"
             style={
               files || album.length === 3
                 ? {}
-                : { aspectRatio: String(row.reduce((sum, m) => sum + ratio(m), 0)) }
+                : { aspectRatio: String(row.reduce((sum, m) => sum + ratio(m, observedSize), 0)) }
             }
           >
             {list(
               row,
-              (m) => m.id,
+              (m) => tileKey(m),
               (m) => {
                 const pending =
                   (m.delivery === "sending" || m.delivery === "failed") &&
                   m.id.startsWith("upload:");
                 const pct = m.uploadPercent;
                 const label = m.fileName || m.kind,
-                  src =
-                    pending && m.attachment?.startsWith("blob:")
-                      ? m.attachment
-                      : safeLink(m.attachment),
-                  preview = viewable(m);
+                  local = pending ? m.attachment : m.uploadPreview,
+                  remote = safeLink(m.attachment),
+                  src = local?.startsWith("blob:") ? local : remote,
+                  preview = pending ? Boolean(photo(m) || movie(m)) : viewable(m);
                 const content = files
                   ? [icon(preview ? "images" : "file-text"), <span>{label}</span>]
                   : [
@@ -116,7 +131,11 @@ export function albumGrid(album: Message[], isLoaded?: (url?: string) => boolean
                         <video
                           src={resolveVideoUrl(src)}
                           poster={
-                            !pending && src && !/[?&]fileId=/.test(src) && m.chatId.startsWith("tg")
+                            !pending &&
+                            !m.uploadPreview &&
+                            src &&
+                            !/[?&]fileId=/.test(src) &&
+                            m.chatId.startsWith("tg")
                               ? src + (src.includes("?") ? "&" : "?") + "fileId=thumb"
                               : undefined
                           }
@@ -138,36 +157,39 @@ export function albumGrid(album: Message[], isLoaded?: (url?: string) => boolean
                   "aria-label": pending ? undefined : "Open " + label,
                   "data-loaded": isLoaded?.(src) ? "true" : undefined,
                 };
-                const open = pending ? (
-                  <div class="album-item-trigger pending" {...attrs}>
-                    {content}
-                  </div>
-                ) : preview ? (
-                  <button
-                    type="button"
-                    data-action="image"
-                    data-value={m.id}
-                    class="album-item-trigger"
-                    {...attrs}
-                  >
-                    {content}
-                  </button>
-                ) : (
-                  <a
-                    class="album-item-trigger"
-                    {...attrs}
-                    href={src ? src + (src.includes("?") ? "&" : "?") + "download=1" : src}
-                    download={label}
-                  >
-                    {content}
-                  </a>
-                );
+                const open =
+                  preview || (pending && !files) ? (
+                    <button
+                      type="button"
+                      aria-disabled={pending ? "true" : undefined}
+                      tabindex={pending ? -1 : undefined}
+                      data-action={pending ? undefined : "image"}
+                      data-value={m.id}
+                      class={pending ? "album-item-trigger pending" : "album-item-trigger"}
+                      {...attrs}
+                    >
+                      {content}
+                    </button>
+                  ) : (
+                    <a
+                      class="album-item-trigger"
+                      {...attrs}
+                      href={
+                        remote
+                          ? remote + (remote.includes("?") ? "&" : "?") + "download=1"
+                          : undefined
+                      }
+                      download={label}
+                    >
+                      {content}
+                    </a>
+                  );
                 return (
                   <div
                     class="album-item"
                     data-album-item={m.id}
                     data-message={m === album[0] ? undefined : m.id}
-                    style={{ flexGrow: String(ratio(m)) }}
+                    style={{ flexGrow: String(ratio(m, observedSize)) }}
                   >
                     {open}
                     {pending && m.delivery === "sending" && (

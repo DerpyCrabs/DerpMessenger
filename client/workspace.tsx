@@ -82,6 +82,7 @@ import {
   renderTimeline,
   reorderStagedFiles,
   previewUrlFor,
+  probeFileMediaDims,
   revokeAllFilePreviewUrls,
   revokeFilePreviewUrl,
   type EditingMediaInfo,
@@ -111,6 +112,7 @@ import { selectedButton } from "./bot";
 import {
   canEditMessage,
   fitMediaBox,
+  mediaAspectRatio,
   hasFreshReactionPeople,
   hasFreshRocketCustomEmojis,
   hasFreshRocketUserProfile,
@@ -184,7 +186,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     archive = savedView.archive,
     unreadOnly = savedView.unreadOnly;
   const persistViewState = (chatId = history.id) =>
-    host.saveViewState({ chatId, account, folder, archive, unreadOnly });
+    host.saveViewState({
+      chatId,
+      dialogs: !chatId && host.isNarrowViewport(),
+      account,
+      folder,
+      archive,
+      unreadOnly,
+    });
   const SPLIT_STORAGE_KEY = "derpmessenger:sidebar-split";
   let splitRatio = 0.5,
     splitDragging = false,
@@ -430,65 +439,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     },
     { signal },
   );
-  // An upload receipt precedes the browser's first decoded frame of the remote image.
-  const deliveredPreviews = new Map<string, { blob: string; release: () => void }>();
-  function retainPhotoPreview(url: string, blob: string, file: File) {
-    deliveredPreviews.get(url)?.release();
-    const release = () => {
-      clearTimeout(expiry);
-      deliveredPreviews.delete(url);
-      for (const frame of root.querySelectorAll<HTMLElement>("[data-upload-preview]")) {
-        if (frame.dataset.uploadPreview !== url) continue;
-        delete frame.dataset.uploadPreview;
-        frame.style.removeProperty("--upload-preview");
-      }
-      revokeFilePreviewUrl(file);
-    };
-    // A user may leave the conversation before a lazy image ever mounts.
-    const expiry = setTimeout(release, 60_000);
-    deliveredPreviews.set(url, { blob, release });
-  }
-  function showPhotoPreview(img: HTMLImageElement) {
-    const url = img.src;
-    const preview = deliveredPreviews.get(url);
-    const frame = img.parentElement;
-    if (!preview || !frame || frame.dataset.uploadPreview === url) return;
-    if (frame.classList.contains("picture-pending")) {
-      const dims = observedImageSize(preview.blob);
-      if (dims) {
-        const box = fitMediaBox(dims.width, dims.height, 400, 380, 212);
-        if (box) {
-          frame.style.width = box.width + "px";
-          frame.style.aspectRatio = dims.width + "/" + dims.height;
-        }
-      }
-    }
-    frame.dataset.uploadPreview = url;
-    frame.style.setProperty("--upload-preview", 'url("' + preview.blob + '")');
-    const ready = () => {
-      if (
-        img.isConnected &&
-        img.src === url &&
-        img.naturalWidth &&
-        deliveredPreviews.get(url) === preview
-      )
-        preview.release();
-    };
-    const decode = () => {
-      if (typeof img.decode === "function") void img.decode().then(ready, ready);
-      else ready();
-    };
-    if (img.complete && img.naturalWidth) decode();
-    else img.addEventListener("load", decode, { once: true });
-  }
-  signal.addEventListener(
-    "abort",
-    () => {
-      for (const preview of deliveredPreviews.values()) preview.release();
-      revokeAllFilePreviewUrls();
-    },
-    { once: true },
-  );
+  signal.addEventListener("abort", revokeAllFilePreviewUrls, { once: true });
   const files = new Map<string, File[]>();
   const mediaKinds = new WeakMap<File, RecordingKind | StagedSendMode>();
   function effectiveFileMode(file: File): StagedSendMode {
@@ -546,6 +497,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     files.set(key, [...current, ...added]);
+    for (const file of added) void probeFileMediaDims(file);
     draw();
   }
   const drafts = new Drafts(api, report);
@@ -1062,7 +1014,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     return out;
   }
   function restoreChat() {
-    if (history.id) return;
+    if (history.id || (savedView.dialogs && host.isNarrowViewport())) return;
     const id = savedView.chatId || host.readSavedChatId();
     if (id && snapshot.chats.some((chat) => chat.id === id)) choose(id);
   }
@@ -2113,6 +2065,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (inFlightOpens.get(id) === entry) inFlightOpens.delete(id);
       });
   }
+  function showDialogs() {
+    if (host.isNarrowViewport() && history.id) {
+      choose("");
+      return;
+    }
+    list = true;
+  }
   function choose(id: string) {
     saveThreadPosition();
     if (history.id && history.id !== id) {
@@ -2168,7 +2127,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     cancelSearch();
     searchOpen = false;
     panel = "";
-    list = false;
+    list = !id && host.isNarrowViewport();
     error = "";
     collection = [];
     collectionError = "";
@@ -2343,7 +2302,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       /* Retried automatically on reconnect. */
     }
   }
+  const reactionsDuringRefresh = new Set<string>();
   async function runRefreshOnce(accountId?: string) {
+    reactionsDuringRefresh.clear();
+    const startedAt = Date.now();
     const version = ++revision;
     try {
       const path = accountId ? "workspace?accountId=" + encodeURIComponent(accountId) : "workspace";
@@ -2462,7 +2424,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (staleWindow && sameOrOlderHead) {
             nextChat.unread = 0;
             nextChat.unreadMark = false;
-            nextChat.unreadReactions = 0;
+            // Reactions can arrive on an unchanged head. Only suppress a response
+            // that was already in flight when we marked this chat read.
+            if (startedAt <= readGuard.at) nextChat.unreadReactions = 0;
             nextChat.unreadMentions = 0;
             nextChat.userMentions = 0;
             nextChat.groupMentions = 0;
@@ -2599,6 +2563,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       for (let i = 0; i < next.chats.length; i++) {
         const incomingChat = next.chats[i]!;
         const existingChat = prevChatsById.get(incomingChat.id);
+        if (
+          existingChat &&
+          (reactionsDuringRefresh.has(incomingChat.id) ||
+            (accountId && incomingChat.accountId !== accountId))
+        ) {
+          incomingChat.unreadReactions = existingChat.unreadReactions ?? 0;
+        }
         if (existingChat && sameChat(existingChat, incomingChat)) {
           next.chats[i] = existingChat;
         } else {
@@ -2619,7 +2590,29 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         JSON.stringify(snapshot.folders) !== JSON.stringify(next.folders) ||
         JSON.stringify(snapshot.settings) !== JSON.stringify(next.settings);
       if (initialized && orderChanged) captureSidebarFlip();
+      const recoveredAccountIds = new Set<string>();
+      for (const nextAcc of next.accounts) {
+        const prevAcc = snapshot.accounts.find((a) => a.id === nextAcc.id);
+        if ((!prevAcc || prevAcc.error) && !nextAcc.error) {
+          recoveredAccountIds.add(nextAcc.id);
+        }
+      }
       snapshot = next;
+      if (recoveredAccountIds.size > 0) {
+        for (const img of root.querySelectorAll<HTMLImageElement>(
+          "img.telegram-avatar-image[hidden]",
+        )) {
+          const src = img.getAttribute("src");
+          if (!src) continue;
+          const matches = [...recoveredAccountIds].some((id) =>
+            src.includes("/api/accounts/" + encodeURIComponent(id) + "/"),
+          );
+          if (!matches) continue;
+          img.hidden = false;
+          img.removeAttribute("src");
+          img.setAttribute("src", src);
+        }
+      }
       for (const nextChat of next.chats) {
         if (nextChat.id === history.id || !history.hasCached(nextChat.id)) continue;
         const prevChat = prevChatsById.get(nextChat.id);
@@ -3027,6 +3020,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     scheduleSync(true, history.id);
   }
   function handleStreamChange(change: StreamChange) {
+    if (change.kind === "dialog-reactions") {
+      const { chatId, unreadReactions } = change;
+      if (!chatId || unreadReactions === undefined) return;
+      const chat = snapshot.chats.find((c) => c.id === chatId);
+      if (!chat) return;
+      if (activeRefresh) reactionsDuringRefresh.add(chatId);
+      if (unreadReactions === (chat.unreadReactions ?? 0)) return;
+      if (unreadReactions > 0) {
+        chatUnreadRevision.set(chatId, (chatUnreadRevision.get(chatId) ?? 0) + 1);
+      }
+      snapshot.chats = snapshot.chats.map((c) => (c === chat ? { ...c, unreadReactions } : c));
+      updateTab(snapshot.chats);
+      draw();
+      if (unreadReactions && history.id === chatId) markVisibleHistoryRead();
+      return;
+    }
     if (change.kind === "upload-progress") {
       const raw =
         typeof change.progress === "number" && Number.isFinite(change.progress)
@@ -3216,7 +3225,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         change.message as Message,
         change.requestId,
       );
-      const resolvedReqId = change.requestId || sends.requestIdForConfirmed(delivered.id);
+      const resolvedReqId = change.requestId || sends.requestIdForConfirmed(delivered.id, delivered.chatId);
       if (resolvedReqId) {
         removePendingSend(resolvedReqId);
         clearLocalRetryTimer(resolvedReqId);
@@ -3444,7 +3453,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       activeMenuId: menu,
       telegramMedia,
       renderKeyFor: (id) => {
-        const fromSend = sends.renderKeyFor(id);
+        const fromSend = sends.renderKeyFor(id, history.id);
         return fromSend !== id ? fromSend : history.renderKeyFor(id);
       },
       expandedDeleted,
@@ -3518,6 +3527,14 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       (chatId, message) =>
         !message.parent || snapshot.chats.find((c) => c.id === chatId)?.source === "Telegram",
     );
+    for (const [chatId, pending] of pendingPreviews) {
+      if (!pending.text && pending.id.startsWith("upload:")) {
+        pendingPreviews.set(chatId, {
+          ...pending,
+          text: messagePreview(pending, mediaUploads.expand([pending])),
+        });
+      }
+    }
     if (
       transfer &&
       (!transfer.parent ||
@@ -4157,7 +4174,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         } as const,
         actions: {
           OpenList: () => {
-            list = !list;
+            showDialogs();
             dispatch(WorkspaceMessage.create.SetListOpen({ open: list }));
           },
           OpenTopics: () => {
@@ -4643,6 +4660,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
                     imageEditKey,
                     list.map((item, index) => (index === imageIndex ? file : item)),
                   );
+                  void probeFileMediaDims(file);
                   imageEditKey = "";
                   focus("[data-action=edit-image]");
                   dispatch(WorkspaceMessage.create.Sync());
@@ -5055,6 +5073,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         timestamp,
         kind: "text",
         delivery: "queued",
+        topicId: topics.active || undefined,
         parent,
         ...(replyQuote ? { replyQuote } : {}),
         ...(entities.length
@@ -5133,10 +5152,33 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     };
 
     if (savedAttachments && !id) {
+      // Clear composer synchronously so user can immediately type/send the next message.
+      files.delete(key);
+      clearActiveComposer();
+      composerState(scope).replying = "";
+      if (typeof createImageBitmap === "function") {
+        const pendingProbes: Promise<unknown>[] = [];
+        for (const file of savedAttachments) {
+          if (!isImageFile(file) && !isVideoFile(file)) continue;
+          const preview = previewUrlFor(file);
+          if (preview && !observedImageSize(preview)) {
+            pendingProbes.push(probeFileMediaDims(file));
+          }
+        }
+        if (pendingProbes.length) {
+          await Promise.race([
+            Promise.all(pendingProbes),
+            new Promise((resolve) => setTimeout(resolve, 200)),
+          ]);
+          if (signal.aborted) return;
+        }
+      }
       const isTelegram = selected()?.source === "Telegram";
       const isRocketThreadUpload = Boolean(parent && selected()?.source === "Rocket.Chat");
       const uploadPreview = text || savedAttachments[0]?.name || "Attachment";
-      const lastKnownTs = currentConfirmedMessages(cid).reduce(
+      const confirmedBeforeUpload = currentConfirmedMessages(cid);
+      const baselineIds = new Set(confirmedBeforeUpload.map((m) => m.id));
+      const lastKnownTs = confirmedBeforeUpload.reduce(
         (max, m) => (m.timestamp > max ? m.timestamp : max),
         0,
       );
@@ -5172,14 +5214,25 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             entry.kind === "voice"
               ? "voice"
               : entry.kind === "round-video"
-                ? "round"
+                ? "round-video"
                 : entry.kind === "file"
                   ? "file"
                   : isImageFile(file)
                     ? "image"
                     : isVideoFile(file)
                       ? "video"
-                      : "file";
+                      : file.type.startsWith("audio/")
+                        ? "audio"
+                        : "file";
+          const attachment =
+            kind !== "file" ||
+            entry.items.length > 1 ||
+            isImageFile(file) ||
+            isVideoFile(file) ||
+            file.type.startsWith("audio/")
+              ? previewUrlFor(file)
+              : undefined;
+          const dims = attachment ? observedImageSize(attachment) : undefined;
           return {
             id: "upload:" + requestId + (partIndex ? ":" + partIndex : ""),
             requestId,
@@ -5191,11 +5244,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             timestamp: uploadStartedAt + index,
             kind,
             fileName: file.name,
-            attachment:
-              kind !== "voice" && (kind !== "file" || entry.items.length > 1)
-                ? previewUrlFor(file)
-                : undefined,
-            media: { kind, name: file.name, mimeType: file.type || undefined, size: file.size },
+            attachment,
+            topicId: topics.active || undefined,
+            media: {
+              kind,
+              name: file.name,
+              mimeType: file.type || undefined,
+              size: file.size,
+              ...dims,
+            },
             delivery: "sending",
             parent,
           };
@@ -5237,24 +5294,52 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         if (entry.kind) data.set("mediaKind", entry.kind);
         data.set("uploadId", requestId);
         mediaUploads.enqueue(requestId, {
+          baselineIds,
           form: data,
           parts: [optMessage, ...parts.slice(1)],
           release(confirmed) {
             for (const [i, file] of entry.items.entries()) {
-              const url = safeLink(confirmed?.[i]?.attachment);
+              const row = confirmed?.[i];
               const part = parts[i]!;
+              const localDims =
+                (part.media?.width && part.media?.height
+                  ? { width: part.media.width, height: part.media.height }
+                  : undefined) ??
+                (part.attachment ? observedImageSize(part.attachment) : undefined);
+              if (row?.attachment && localDims) {
+                rememberMediaDims(
+                  safeLink(row.attachment) || row.attachment,
+                  localDims.width,
+                  localDims.height,
+                );
+              }
+              const retainedPart =
+                localDims && (!part.media?.width || !part.media?.height)
+                  ? {
+                      ...part,
+                      media: {
+                        kind: part.media?.kind ?? part.kind,
+                        ...part.media,
+                        width: localDims.width,
+                        height: localDims.height,
+                      },
+                    }
+                  : part;
               if (
-                url &&
+                row?.attachment &&
                 history.id === cid &&
-                part.kind === "image" &&
+                part.kind !== "voice" &&
                 part.attachment?.startsWith("blob:")
-              )
-                retainPhotoPreview(url, part.attachment, file);
-              else revokeFilePreviewUrl(file);
+              ) {
+                mediaUploads.retainPreview(row.attachment, retainedPart, () =>
+                  revokeFilePreviewUrl(file),
+                );
+              } else revokeFilePreviewUrl(file);
               mediaKinds.delete(file);
             }
           },
           delivered(rows) {
+            requestAnimationFrame(() => mediaUploads.releaseDetachedPreviews(root));
             const chat = snapshot.chats.find((c) => c.id === cid);
             for (const message of rows) {
               if (!isRocketThreadOnly(chat, message)) history.applyDelivered(cid, message);
@@ -5280,10 +5365,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         });
       });
 
-      // Clear composer synchronously so user can immediately type/send the next message.
-      files.delete(key);
-      clearActiveComposer();
-      composerState(scope).replying = "";
       if (scope === "thread") threadNearEnd = true;
       else nearEnd = true;
       // Pending previews come from the send queue and disappear on cancellation.
@@ -5408,6 +5489,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           }
           if (savedAttachments) {
             for (const file of savedAttachments) {
+              const preview = previewUrlFor(file);
+              const localDims = preview ? observedImageSize(preview) : undefined;
+              if (edited?.attachment && localDims) {
+                rememberMediaDims(
+                  safeLink(edited.attachment) || edited.attachment,
+                  localDims.width,
+                  localDims.height,
+                );
+              }
               revokeFilePreviewUrl(file);
               mediaKinds.delete(file);
             }
@@ -6121,7 +6211,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         choose(v);
         return;
       case "list":
-        list = true;
+        showDialogs();
         panel = "";
         cancelSearch();
         searchOpen = false;
@@ -6130,7 +6220,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         topics.reset();
         folder = v;
         archive = false;
-        list = true;
+        showDialogs();
         persistViewState();
         break;
       case "archive-list":
@@ -7435,6 +7525,33 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     (event) => {
       const target = event.target;
       if (!(target instanceof HTMLVideoElement)) return;
+      if (target.videoWidth > 0 && target.videoHeight > 0) {
+        rememberMediaDims(
+          target.getAttribute("src") || target.currentSrc || target.src,
+          target.videoWidth,
+          target.videoHeight,
+        );
+        if (target.dataset.videoPending === "true") {
+          const threadBody = target.closest<HTMLElement>(".thread-body");
+          const threadAnchor =
+            threadBody &&
+            thread &&
+            !threadNearEnd &&
+            threadBody.scrollHeight - threadBody.scrollTop - threadBody.clientHeight > 40
+              ? captureScrollAnchor(threadBody, thread)
+              : undefined;
+          const box = fitMediaBox(target.videoWidth, target.videoHeight, 400, 360, 240);
+          if (box) {
+            target.style.width = box.width + "px";
+            target.style.aspectRatio = `${box.width}/${box.height}`;
+          }
+          delete target.dataset.videoPending;
+          if (threadAnchor) {
+            const shift = restoreScrollAnchor(threadAnchor, thread);
+            if (threadBody) threadPin.markProgrammaticScroll(threadBody, Math.abs(shift) >= 0.5);
+          }
+        }
+      }
       if (target.dataset.autoMuted === "1") {
         target.muted = true;
         target.defaultMuted = true;
@@ -7966,7 +8083,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           });
           login = "";
           panel = "";
-          list = true;
+          showDialogs();
           await refresh();
         });
         return;
@@ -8216,7 +8333,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           focus(composerSelector(scope));
         } else if (searchOpen) closeSearch();
         else if (panel) closePanel();
-        else list = true;
+        else showDialogs();
         draw();
       }
     },
@@ -8257,10 +8374,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       }
     }
     if (!force && !nearEnd) return;
-    const key = readRequests.begin(chat, headId, force);
+    const unreadRev = chatUnreadRevision.get(chat.id) ?? 0;
+    const key = readRequests.begin(chat, headId, force, unreadRev);
     if (!key) return;
     const targetId = chat.id;
-    const unreadRev = chatUnreadRevision.get(targetId) ?? 0;
     const readPayload =
       chat.source === "Rocket.Chat"
         ? { readThreads: false }
@@ -8849,6 +8966,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     (e) => {
       const img = e.target;
       if (!(img instanceof HTMLImageElement)) return;
+      if (img.classList.contains("telegram-avatar-image")) img.hidden = false;
+      if (img.closest(".composer-thumb")) rememberMediaDims(img.src, img.naturalWidth, img.naturalHeight);
       const pic = img.closest<HTMLElement>(".picture, .album-item-trigger");
       if (pic) {
         pic.dataset.loaded = "true";
@@ -8870,10 +8989,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               threadBody.scrollHeight - threadBody.scrollTop - threadBody.clientHeight > 40
                 ? captureScrollAnchor(threadBody, thread)
                 : undefined;
-            const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
+            const isRcAttach = pic.classList.contains("rc-attachment-picture");
+            const box = isRcAttach
+              ? fitMediaBox(img.naturalWidth, img.naturalHeight, 360, 320, 140)
+              : fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
             if (box) {
               pic.style.width = box.width + "px";
-              pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
+              pic.style.aspectRatio = mediaAspectRatio(
+                { width: img.naturalWidth, height: img.naturalHeight },
+                box,
+                isRcAttach ? 320 : 380,
+              );
             }
             pic.classList.remove("picture-pending");
             if (threadAnchor) {
@@ -9289,7 +9415,13 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const onViewportFoldChange = (ev: MediaQueryListEvent) => {
       if (signal.aborted) return;
       if (!ev.matches) {
-        if (list) list = false;
+        if (list) {
+          list = false;
+          const lastChat = host.readSavedChatId();
+          if (!history.id && lastChat && snapshot.chats.some((chat) => chat.id === lastChat)) {
+            choose(lastChat);
+          }
+        }
       } else if (!history.id) {
         list = true;
       }
@@ -9375,12 +9507,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const touchedThread = recordTouches(threadBody);
     const hasAddedElements = records.some((r) => r.addedNodes.length > 0);
     const hasRemovedElements = records.some((r) => r.removedNodes.length > 0);
-    if (deliveredPreviews.size && hasAddedElements && (touchedTimeline || touchedThread)) {
-      for (const img of root.querySelectorAll<HTMLImageElement>(
-        ".picture img, .album-item-trigger img",
-      ))
-        showPhotoPreview(img);
-    }
+    if (hasRemovedElements || records.some(r => r.attributeName === "src"))
+      mediaUploads.releaseDetachedPreviews(root);
     // Resize any already-complete cached images BEFORE restoring scroll anchors so both the
     // DOM prepend and cached media aspect-ratio locks settle in one atomic scroll adjustment.
     if (hasAddedElements && (touchedTimeline || touchedThread)) {
@@ -9395,10 +9523,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               pic.dataset.loaded = "true";
               delete pic.dataset.mediaVisible;
               if (pic.classList.contains("picture-pending")) {
-                const box = fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
+                const isRcAttach = pic.classList.contains("rc-attachment-picture");
+                const box = isRcAttach
+                  ? fitMediaBox(img.naturalWidth, img.naturalHeight, 360, 320, 140)
+                  : fitMediaBox(img.naturalWidth, img.naturalHeight, 400, 380, 212);
                 if (box) {
                   pic.style.width = box.width + "px";
-                  pic.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
+                  pic.style.aspectRatio = mediaAspectRatio(
+                    { width: img.naturalWidth, height: img.naturalHeight },
+                    box,
+                    isRcAttach ? 320 : 380,
+                  );
                 }
                 pic.classList.remove("picture-pending");
               }
@@ -9470,7 +9605,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["class", "data-read-chat", "data-read-head"],
+    attributeFilter: ["class", "src", "data-read-chat", "data-read-head"],
   });
   signal.addEventListener(
     "abort",
@@ -9535,7 +9670,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           authState = "phone";
           login = "";
           panel = "";
-          list = true;
+          showDialogs();
           await refresh();
         } else cancelQr();
         draw();
@@ -9567,7 +9702,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           authState = "phone";
           login = "";
           panel = "";
-          list = true;
+          showDialogs();
           await refresh();
         }
       } catch (e) {

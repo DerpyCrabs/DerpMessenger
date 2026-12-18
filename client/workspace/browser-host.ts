@@ -279,6 +279,7 @@ export function createTimelinePinController(
 }
 
 export interface SavedViewState {
+  readonly dialogs: boolean;
   readonly chatId: string;
   readonly account: string;
   readonly folder: string;
@@ -330,7 +331,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
     },
     readSavedViewState(): SavedViewState {
       const params = new URLSearchParams(location.search);
-      const hasUrlState = ["chat", "account", "folder", "archive", "unread"].some((k) =>
+      const hasUrlState = ["chat", "dialogs", "account", "folder", "archive", "unread"].some((k) =>
         params.has(k),
       );
       let stored: Partial<SavedViewState> = {};
@@ -345,6 +346,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
         sessionStorage.getItem("derp-active-chat") ?? localStorage.getItem("derp-last-chat") ?? "";
       if (hasUrlState) {
         return {
+          dialogs: !params.has("chat") && params.get("dialogs") === "1",
           chatId: params.get("chat") ?? stored.chatId ?? fallbackChat,
           account: params.get("account") ?? "",
           folder: params.get("folder") ?? "",
@@ -353,6 +355,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
         };
       }
       return {
+        dialogs: stored.dialogs === true,
         chatId: typeof stored.chatId === "string" ? stored.chatId : fallbackChat,
         account: typeof stored.account === "string" ? stored.account : "",
         folder: typeof stored.folder === "string" ? stored.folder : "",
@@ -382,6 +385,7 @@ export function createBrowserHostAdapter(root: HTMLElement): WorkspaceHostAdapte
         setOrDelete("folder", state.folder);
         setOrDelete("archive", state.archive ? "1" : "");
         setOrDelete("unread", state.unreadOnly ? "1" : "");
+        setOrDelete("dialogs", state.dialogs ? "1" : "");
         setOrDelete("chat", state.chatId);
         const next = url.pathname + (url.searchParams.toString() ? "?" + url.searchParams.toString() : "") + url.hash;
         if (next !== location.pathname + location.search + location.hash) {

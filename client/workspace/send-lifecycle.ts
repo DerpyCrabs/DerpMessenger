@@ -45,6 +45,21 @@ export function stripRocketQuotePrefix(text: string): string {
   return text.replace(ROCKET_QUOTE_PREFIX_RE, "");
 }
 
+// Some providers echo the filename as the caption of an uncaptioned upload, or place
+// an uploaded caption only in raw.attachments[0].description.
+export function uploadCaption(row: Message, local: Message) {
+  if (!local.text && (row.text === local.fileName || row.text === row.fileName)) return "";
+  if (
+    !row.text &&
+    local.text &&
+    Array.isArray(row.raw?.attachments) &&
+    row.raw.attachments[0]?.description === local.text
+  ) {
+    return local.text;
+  }
+  return row.text;
+}
+
 export function normalizedComparableText(text?: string): string {
   return stripRocketQuotePrefix(text || "").trim();
 }
@@ -62,7 +77,8 @@ function parsePositiveIntId(id: string): number | null {
 }
 
 export function preserveVisualFields(incoming: Message, reference?: Message): Message {
-  if (!reference) return incoming;
+  if (!reference || incoming.kind === "removed" || incoming.raw?.t === "rm" || incoming.editedAt)
+    return incoming;
   let next = incoming;
   const copy = () => {
     if (next === incoming) next = { ...incoming };
@@ -71,6 +87,7 @@ export function preserveVisualFields(incoming: Message, reference?: Message): Me
   if (isPendingMessage(incoming) && Number.isFinite(reference.timestamp)) {
     copy().timestamp = reference.timestamp;
   }
+  if (!incoming.topicId && reference.topicId) copy().topicId = reference.topicId;
   if (!incoming.parent && reference.parent) {
     copy().parent = reference.parent;
   }
@@ -199,17 +216,19 @@ export class SendLifecycle {
     trimMap(this.requestByConfirmedId, MAX_TRACKED);
   }
 
-  requestIdForConfirmed(messageId: string): string | undefined {
-    return this.requestByConfirmedId.get(messageId);
+  requestIdForConfirmed(messageId: string, chatId?: string): string | undefined {
+    const key = this.requestByConfirmedId.get(messageId);
+    if (key && chatId && this.visualSnapshots.get(key)?.message.chatId !== chatId) return undefined;
+    return key;
   }
 
   confirmedIdForRequest(requestId: string): string | undefined {
     return this.confirmedIdByRequest.get(requestId);
   }
 
-  renderKeyFor(messageId: string): string {
-    const reqId = this.requestByConfirmedId.get(messageId);
-    return reqId ? "outbox:" + reqId : messageId;
+  renderKeyFor(messageId: string, chatId?: string): string {
+    const reqId = this.requestIdForConfirmed(messageId, chatId);
+    return reqId ? this.visualSnapshots.get(reqId)?.message.id ?? "outbox:" + reqId : messageId;
   }
 
   getQueued(chatId: string): Message[] {
@@ -299,6 +318,22 @@ export class SendLifecycle {
     });
     trimMap(this.visualSnapshots, MAX_TRACKED);
     return entry;
+  }
+
+  confirmUpload(requestId: string, parts: readonly Message[], rows: readonly Message[]) {
+    const snapshot = this.visualSnapshots.get(requestId);
+    if (!snapshot) return;
+    // The receipt, not the caption, identifies each album part. Give all parts
+    // the same enqueue order so an adjacent send cannot split the album.
+    rows.forEach((row, index) => {
+      const part = parts[index];
+      if (!part) return;
+      const key = index ? part.id : requestId;
+      this.visualSnapshots.set(key, { ...snapshot, message: part });
+      this.bindConfirmedId(row.id, key);
+      this.rememberConfirmedMessage(row.chatId, preserveVisualFields(row, part));
+    });
+    trimMap(this.visualSnapshots, MAX_TRACKED);
   }
 
   cancelLocal(requestId: string) {
@@ -402,7 +437,7 @@ export class SendLifecycle {
   }
 
   onMessageDelivered(chatId: string, delivered: Message, requestId?: string, now = Date.now()): Message {
-    const existingReqForMsg = this.requestByConfirmedId.get(delivered.id);
+    const existingReqForMsg = this.requestIdForConfirmed(delivered.id, delivered.chatId);
     let resolvedReqId: string | undefined;
     if (existingReqForMsg) {
       resolvedReqId = existingReqForMsg;
@@ -428,7 +463,7 @@ export class SendLifecycle {
     now = Date.now(),
   ): { readonly matchedRequestId?: string; readonly message: Message } {
     if (!incoming.mine) return { message: incoming };
-    const existingReqId = this.requestByConfirmedId.get(incoming.id);
+    const existingReqId = this.requestIdForConfirmed(incoming.id, incoming.chatId);
     if (existingReqId) {
       const snap = this.visualSnapshots.get(existingReqId);
       const enriched = snap ? preserveVisualFields(incoming, snap.message) : incoming;
@@ -612,10 +647,10 @@ export class SendLifecycle {
     const needle = normalizedComparableText(pending.text);
     const pendingParent = pending.parent || "";
     for (const m of confirmedMessages) {
-      if (isPendingMessage(m)) continue;
+      if (isPendingMessage(m) || (m.attachment && !m.linkPreview)) continue;
       if (!m.mine || m.chatId !== pending.chatId) continue;
       if (baselineIds.has(m.id)) continue;
-      if (this.requestByConfirmedId.has(m.id)) continue;
+      if (this.requestIdForConfirmed(m.id, m.chatId)) continue;
       if ((m.parent || "") !== pendingParent) continue;
       if (normalizedComparableText(m.text) !== needle) continue;
       return m;
@@ -678,6 +713,7 @@ export class SendLifecycle {
   }
 
   private matchPendingRequest(chatId: string, incoming: Message): string | undefined {
+    if (incoming.attachment && !incoming.linkPreview) return undefined;
     const needle = normalizedComparableText(incoming.text);
     const incomingParent = incoming.parent || "";
     const candidates = this.orderedPendingCandidates(chatId, /* includeSettling */ true);
@@ -749,16 +785,43 @@ export class SendLifecycle {
   compareContext(): CompareContext {
     return {
       orderFor: (m: Message) => {
-        const reqId = extractRequestId(m) || this.requestByConfirmedId.get(m.id);
+        const reqId = extractRequestId(m) || this.requestIdForConfirmed(m.id, m.chatId);
         if (!reqId) return undefined;
         return this.visualSnapshots.get(reqId)?.enqueuedOrder;
       },
       baselineIdsFor: (m: Message) => {
-        const reqId = extractRequestId(m) || this.requestByConfirmedId.get(m.id);
+        const reqId = extractRequestId(m) || this.requestIdForConfirmed(m.id, m.chatId);
         if (!reqId) return undefined;
         return this.visualSnapshots.get(reqId)?.baselineIds;
       },
     };
+  }
+
+  private timelineMessage(row: Message): Message {
+    const key = this.requestIdForConfirmed(row.id, row.chatId);
+    const local = key && this.visualSnapshots.get(key)?.message;
+    if (!local) return row;
+    const message = { ...preserveVisualFields(row, local), timestamp: local.timestamp };
+    if (local.id.startsWith("upload:") && !row.editedAt && row.kind !== "removed") {
+      message.uploadKey = local.id;
+      message.fileName ||= local.fileName;
+      message.text = uploadCaption(row, local);
+      const missingSize = Boolean(local.media?.size && !message.media?.size);
+      const missingDims = Boolean(
+        local.media?.width &&
+          local.media?.height &&
+          (!message.media?.width || !message.media?.height),
+      );
+      if (missingSize || missingDims) {
+        message.media = {
+          kind: row.kind,
+          ...row.media,
+          ...(missingSize ? { size: local.media!.size } : {}),
+          ...(missingDims ? { width: local.media!.width, height: local.media!.height } : {}),
+        };
+      }
+    }
+    return message;
   }
 
   /**
@@ -777,10 +840,8 @@ export class SendLifecycle {
     let idx = 0;
 
     for (const raw of confirmedMessages) {
-      if (filter && !filter(raw)) continue;
-      const reqId = this.requestByConfirmedId.get(raw.id);
-      const snap = reqId ? this.visualSnapshots.get(reqId) : undefined;
-      const m = snap ? preserveVisualFields(raw, snap.message) : raw;
+      const m = this.timelineMessage(raw);
+      if (filter && !filter(m)) continue;
       const prev = byId.get(m.id);
       if (prev && prev.parent && !m.parent) {
         const merged: Message = {
@@ -804,9 +865,10 @@ export class SendLifecycle {
         continue;
       }
       if (entry.chatId !== chatId || byId.has(id)) continue;
-      if (filter && !filter(entry.message)) continue;
-      byId.set(id, entry.message);
-      indexMap.set(entry.message, idx++);
+      const m = this.timelineMessage(entry.message);
+      if (filter && !filter(m)) continue;
+      byId.set(id, m);
+      indexMap.set(m, idx++);
     }
 
     const pending = this.displayedQueue(chatId, [...byId.values()]);

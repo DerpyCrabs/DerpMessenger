@@ -1,13 +1,17 @@
 // @vitest-environment happy-dom
 import { mount, program, view } from "effectweb";
 import { keyedContent } from "../ui/component";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { Locator, TestHost } from "../tests/dom";
 import { Effect } from "effect";
 import type { Chat, Message } from "../types";
 import { mergeMessages } from "../history";
-import { renderTimeline } from "./conversation";
+import { observedImageSize, rememberMediaDims } from "../messages";
+import { createTelegramMedia } from "../telegram-media";
+import { safeLink } from "../ui/safe-link";
+import { MediaUploads } from "./media-uploads";
+import { previewUrlFor, probeFileMediaDims, renderTimeline, revokeFilePreviewUrl } from "./conversation";
 import {
   SendLifecycle,
   isPendingMessage,
@@ -119,6 +123,404 @@ function makeServerPending(
 }
 
 describe("SendLifecycle targeted regressions", () => {
+  it.each([
+    "photo",
+    "album",
+    "video",
+    "file",
+    "caption",
+    "round-video",
+    "voice",
+    "rocket",
+  ] as const)(
+    "keeps mounted %s content through upload, receipt and history refresh",
+    async (kind) => {
+      const chat = makeChat(kind === "rocket" ? "Rocket.Chat" : "Telegram", "room");
+      const sends = new SendLifecycle();
+      const controller = new AbortController();
+      const uploads = new MediaUploads(
+        sends,
+        new Map(),
+        () => {},
+        () => {},
+        () => {},
+        controller.signal,
+      );
+      const parts = Array.from({ length: kind === "album" ? 2 : 1 }, (_, index) =>
+        makeOptimistic(chat.id, "u", kind === "caption" ? "Caption" : "", 1700000000000, {
+          id: "upload:u" + (index ? ":" + index : ""),
+          kind: ["video", "round-video", "voice", "file"].includes(kind) ? kind : "image",
+          fileName:
+            kind === "file"
+              ? "report.pdf"
+              : kind.endsWith("video")
+                ? "clip.mp4"
+                : kind === "voice"
+                  ? "voice.ogg"
+                  : "photo.jpg",
+          groupedId: kind === "album" ? "u" : undefined,
+          attachment: kind === "file" ? undefined : "blob:local-" + index,
+          media: { kind, width: 800, height: 420, size: 8192 },
+          delivery: "sending",
+        }),
+      );
+      sends.enqueueLocal("u", parts[0]!, {});
+      const confirmed = parts.map((part, index) =>
+        makeConfirmed({
+          ...part,
+          id: String(20 + index),
+          text: part.text || part.fileName!,
+          requestId: undefined,
+          delivery: undefined,
+          timestamp: part.timestamp + 300000,
+          attachment: "/asset/" + index,
+          groupedId: part.groupedId && "remote",
+          kind: part.kind === "image" ? "photo" : part.kind,
+          media: { kind, width: 600, height: 320, size: 8192 },
+        }),
+      );
+      let rows = parts;
+      const telegramMedia = createTelegramMedia({
+        messages: () => rows,
+        title: () => "Chat",
+        signal: controller.signal,
+      });
+      const app = program({
+        initial: parts,
+        update: (_previous, messages: Message[]) => ({ model: messages }),
+      });
+      const root = document.createElement("div");
+      const mounted = mount(
+        root,
+        view((messages: Message[]) => (
+          <section>
+            {renderTimeline({
+              scope: "chat",
+              rows: messages,
+              chat,
+              telegramMedia,
+              allChats: [chat],
+              activeMenuId: "",
+              renderKeyFor: (id) => sends.renderKeyFor(id, chat.id),
+            })}
+          </section>
+        )),
+        app,
+      );
+      try {
+        const article = root.querySelector("article")!;
+        const media = Array.from(article.querySelectorAll("img, video, .file, .voice-player"));
+        const styles = () =>
+          Array.from(
+            article.querySelectorAll(".picture, .album-item, .message-album-row, video"),
+            (n) => n.getAttribute("style"),
+          );
+        const before = styles();
+        expect(media.length).toBe(parts.length);
+        const cancel = article.querySelector('.read-ticks [data-action="cancel-upload"]');
+        expect(cancel?.getAttribute("data-value")).toBe("u");
+        const initialClass = article.className;
+        app.send(parts.map((part) => ({ ...part, uploadFinalizing: true })));
+        expect(article.querySelector('[data-action="cancel-upload"]')).toBeNull();
+        expect(article.className).toBe(initialClass);
+        expect(styles()).toEqual(before);
+        const bottomRows = article.querySelectorAll(".bubble-bottom-row").length;
+        let released = 0;
+        sends.confirmUpload("u", parts, confirmed);
+        sends.cancelLocal("u");
+        confirmed.forEach((row, i) => {
+          if (kind !== "voice" && parts[i]!.attachment)
+            uploads.retainPreview(row.attachment!, parts[i]!, () => released++);
+        });
+        for (const history of [confirmed, [], confirmed.map((row) => ({ ...row }))]) {
+          rows = sends.composeTimeline(chat.id, history);
+          expect(rows.map((row) => row.text)).toEqual(parts.map((part) => part.text));
+          app.send(uploads.expand(rows));
+          expect(root.querySelectorAll("article").length).toBe(1);
+          expect(root.querySelector("article")).toBe(article);
+          expect(article.dataset.message).toBe("20");
+          expect(article.querySelector('[data-action="cancel-upload"]')).toBeNull();
+          expect(article.querySelectorAll(".bubble-bottom-row").length).toBe(bottomRows);
+          expect(styles()).toEqual(before);
+          const current = article.querySelectorAll("img, video, .file, .voice-player");
+          media.forEach((node, i) => {
+            expect(current[i] === node).toBe(true);
+            if (kind !== "file" && kind !== "voice")
+              expect(node.getAttribute("src")).toBe(parts[i]!.attachment);
+          });
+          uploads.releaseDetachedPreviews(root);
+          expect(released).toBe(0);
+        }
+        rows = [];
+        app.send(uploads.expand(rows));
+        uploads.releaseDetachedPreviews(root);
+        expect(released).toBe(kind === "file" || kind === "voice" ? 0 : parts.length);
+      } finally {
+        controller.abort();
+        await Effect.runPromise(mounted.close());
+        await Effect.runPromise(app.close());
+      }
+    },
+  );
+  it("probes local image dimensions before optimistic render and preserves album/GIF/extreme-ratio sizing", async () => {
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", vi.fn(async () => ({ width: 1200, height: 600, close })));
+    const file = new File([new Uint8Array([1, 2, 3])], "wide.png", { type: "image/png" });
+    try {
+      const dims = await probeFileMediaDims(file);
+      const url = previewUrlFor(file)!;
+      expect(dims).toEqual({ width: 1200, height: 600 });
+      expect(observedImageSize(url)).toEqual({ width: 1200, height: 600 });
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      revokeFilePreviewUrl(file);
+      vi.unstubAllGlobals();
+    }
+
+    const chat = makeChat("Telegram", "room");
+    const blobA = "blob:album-observed-a";
+    const blobB = "blob:album-observed-b";
+    rememberMediaDims(blobA, 1600, 800);
+    rememberMediaDims(blobB, 600, 900);
+    const albumPending = [
+      makeOptimistic(chat.id, "alb", "", 1700000000000, {
+        id: "upload:alb",
+        kind: "image",
+        fileName: "a.jpg",
+        groupedId: "alb",
+        attachment: blobA,
+        media: { kind: "image", size: 1000 },
+        delivery: "sending",
+      }),
+      makeOptimistic(chat.id, "alb", "", 1700000000000, {
+        id: "upload:alb:1",
+        kind: "image",
+        fileName: "b.jpg",
+        groupedId: "alb",
+        attachment: blobB,
+        media: { kind: "image", size: 1000 },
+        delivery: "sending",
+      }),
+    ];
+    const albumConfirmed = [
+      makeConfirmed({
+        ...albumPending[0]!,
+        id: "101",
+        requestId: undefined,
+        delivery: undefined,
+        groupedId: "remote-alb",
+        kind: "photo",
+        attachment: "/api/chats/tg/messages/101/attachment",
+        media: { kind: "photo", width: 1600, height: 800, size: 1000 },
+      }),
+      makeConfirmed({
+        ...albumPending[1]!,
+        id: "102",
+        requestId: undefined,
+        delivery: undefined,
+        groupedId: "remote-alb",
+        kind: "photo",
+        attachment: "/api/chats/tg/messages/102/attachment",
+        media: { kind: "photo", width: 600, height: 900, size: 1000 },
+      }),
+    ];
+    const gifPending = makeOptimistic(chat.id, "gif", "", 1700000001000, {
+      id: "upload:gif",
+      kind: "image",
+      fileName: "cat.gif",
+      attachment: "blob:gif-local",
+      media: { kind: "image", width: 800, height: 400, size: 2048 },
+      delivery: "sending",
+    });
+    const gifConfirmed = makeConfirmed({
+      id: "103",
+      chatId: chat.id,
+      text: "",
+      mine: true,
+      timestamp: gifPending.timestamp,
+      kind: "animation",
+      fileName: "cat.gif.mp4",
+      attachment: "/api/chats/tg/messages/103/attachment",
+      media: { kind: "animation", width: 800, height: 400, size: 2048 },
+    });
+    const tallPhoto = makeConfirmed({
+      id: "104",
+      chatId: chat.id,
+      text: "",
+      mine: true,
+      timestamp: 1700000002000,
+      kind: "photo",
+      fileName: "tall.png",
+      attachment: "/api/chats/tg/messages/104/attachment",
+      media: { kind: "photo", width: 50, height: 500, size: 1000 },
+    });
+    const rcNoDimsUrl = "/api/chats/rc/messages/105/attachment?fileId=f1";
+    rememberMediaDims(safeLink(rcNoDimsUrl)!, 1200, 800);
+    const rcNoDims = makeConfirmed({
+      id: "105",
+      chatId: chat.id,
+      text: "",
+      mine: true,
+      timestamp: 1700000003000,
+      kind: "photo",
+      fileName: "rc.png",
+      attachment: rcNoDimsUrl,
+    });
+
+    const app = program({
+      initial: [...albumPending, gifPending, tallPhoto, rcNoDims] as Message[],
+      update: (_prev, next: Message[]) => ({ model: next }),
+    });
+    const root = document.createElement("div");
+    const mounted = mount(
+      root,
+      view((messages: Message[]) => (
+        <section>
+          {renderTimeline({
+            scope: "chat",
+            rows: messages,
+            chat,
+            allChats: [chat],
+            activeMenuId: "",
+          })}
+        </section>
+      )),
+      app,
+    );
+    try {
+      const albumRowStyleBefore = root.querySelector(".message-album-row")?.getAttribute("style");
+      const gifElBefore = root.querySelector<HTMLElement>('[data-message="upload:gif"] .picture')!;
+      const gifStyleBefore = {
+        width: gifElBefore.style.width,
+        aspectRatio: gifElBefore.style.aspectRatio,
+        bottomRows: root.querySelectorAll('[data-message="upload:gif"] .bubble-bottom-row').length,
+      };
+      const tallStyle = root.querySelector('[data-message="104"] .picture')?.getAttribute("style");
+      expect(tallStyle).toContain("width:88px");
+      expect(tallStyle).toContain("aspect-ratio:88/380");
+
+      const rcPic = root.querySelector('[data-message="105"] .picture');
+      expect(rcPic?.classList.contains("picture-pending")).toBe(false);
+      expect(rcPic?.getAttribute("style")).toContain("width:400px");
+
+      app.send([...albumConfirmed, gifConfirmed, tallPhoto, rcNoDims]);
+      expect(root.querySelector(".message-album-row")?.getAttribute("style")).toBe(
+        albumRowStyleBefore,
+      );
+      const gifElAfter = root.querySelector<HTMLElement>('[data-message="103"] .picture')!;
+      expect({
+        width: gifElAfter.style.width,
+        aspectRatio: gifElAfter.style.aspectRatio,
+        bottomRows: root.querySelectorAll('[data-message="103"] .bubble-bottom-row').length,
+      }).toEqual(gifStyleBefore);
+    } finally {
+      await Effect.runPromise(mounted.close());
+      await Effect.runPromise(app.close());
+    }
+  });
+  it("preserves Rocket.Chat attachment captions, missing server dimensions, and pending video/quote placeholders", async () => {
+    const rcChat = makeChat("Rocket.Chat", "room");
+    const sends = new SendLifecycle();
+    const pending = makeOptimistic(rcChat.id, "rc-cap", "Photo caption", 1700000000000, {
+      id: "upload:rc-cap",
+      kind: "image",
+      fileName: "shot.png",
+      attachment: "blob:rc-cap",
+      media: { kind: "image", width: 1000, height: 500, size: 4096 },
+      delivery: "sending",
+    });
+    sends.enqueueLocal("rc-cap", pending, {});
+    const confirmed = makeConfirmed({
+      id: "rc-201",
+      chatId: rcChat.id,
+      text: "",
+      mine: true,
+      timestamp: pending.timestamp + 2000,
+      kind: "photo",
+      fileName: "shot.png",
+      attachment: "/api/chats/rc/messages/rc-201/attachment?fileId=f1",
+      raw: {
+        attachments: [
+          {
+            title: "shot.png",
+            description: "Photo caption",
+            image_url: "/api/chats/rc/messages/rc-201/attachment?fileId=f1",
+          },
+        ],
+      },
+    });
+    sends.confirmUpload("rc-cap", [pending], [confirmed]);
+    sends.cancelLocal("rc-cap");
+    const [composed] = sends.composeTimeline(rcChat.id, [confirmed]);
+    expect(composed?.text).toBe("Photo caption");
+    expect(composed?.media?.width).toBe(1000);
+    expect(composed?.media?.height).toBe(500);
+
+    const pendingVideo = makeConfirmed({
+      id: "rc-202",
+      chatId: rcChat.id,
+      text: "",
+      mine: true,
+      timestamp: 1700000004000,
+      kind: "video",
+      fileName: "clip.mp4",
+      attachment: "/api/chats/rc/messages/rc-202/attachment?fileId=v1",
+    });
+    const quoteWithoutDims = makeConfirmed({
+      id: "rc-203",
+      chatId: rcChat.id,
+      text: "Look",
+      mine: true,
+      timestamp: 1700000005000,
+      kind: "text",
+      raw: {
+        attachments: [
+          {
+            author_name: "Alice",
+            title: "quoted.png",
+            image_url: "/api/chats/rc/messages/rc-200/attachment?fileId=q1",
+          },
+        ],
+      },
+    });
+    const app = program({
+      initial: [composed!, pendingVideo, quoteWithoutDims] as Message[],
+      update: (_prev, next: Message[]) => ({ model: next }),
+    });
+    const root = document.createElement("div");
+    const mounted = mount(
+      root,
+      view((messages: Message[]) => (
+        <section>
+          {renderTimeline({
+            scope: "chat",
+            rows: messages,
+            chat: rcChat,
+            allChats: [rcChat],
+            activeMenuId: "",
+          })}
+        </section>
+      )),
+      app,
+    );
+    try {
+      expect(root.querySelectorAll('[data-message="rc-201"] .bubble-bottom-row').length).toBe(0);
+      expect(root.querySelector('[data-message="rc-201"] .picture')?.getAttribute("style")).toContain(
+        "width:400px",
+      );
+      expect(root.querySelector('[data-message="rc-202"] video')?.getAttribute("data-video-pending")).toBe(
+        "true",
+      );
+      expect(
+        root
+          .querySelector('[data-message="rc-203"] .rc-attachment-picture')
+          ?.classList.contains("picture-pending"),
+      ).toBe(true);
+    } finally {
+      await Effect.runPromise(mounted.close());
+      await Effect.runPromise(app.close());
+    }
+  });
   it.each(["Telegram", "Rocket.Chat"] as const)(
     "updates one mounted %s history while the chat and queue keep their identities",
     async (source) => {

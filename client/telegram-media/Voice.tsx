@@ -365,6 +365,7 @@ export function createVoice(
         >
           <button
             class="voice-play"
+            disabled={!!p.delivery}
             aria-label={
               failed
                 ? "Retry voice message"
@@ -418,7 +419,7 @@ export function createVoice(
             aria-label={trLabel}
             title={trLabel}
             aria-busy={String(trLoading)}
-            disabled={trLoading}
+            disabled={trLoading || !!p.delivery}
             onClick={() => {
               dispatch(Msg.create.Transcribe());
             }}

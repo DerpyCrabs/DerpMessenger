@@ -49,12 +49,12 @@ export class ReadRequests {
     if (this.retryChat && this.retryChat !== chat) this.reset();
   }
 
-  begin(chat: Chat, head: string, force: boolean) {
+  begin(chat: Chat, head: string, force: boolean, unreadRevision = 0) {
     if (this.active.has(chat.id)) {
       if (force) this.forced.add(chat.id);
       return;
     }
-    const key = JSON.stringify([chat.id, head, chat.unread ?? 0, !!chat.unreadMark,
+    const key = JSON.stringify([chat.id, head, unreadRevision, chat.unread ?? 0, !!chat.unreadMark,
       chat.unreadReactions ?? 0, chat.unreadMentions ?? 0, chat.userMentions ?? 0, chat.groupMentions ?? 0]);
     if (this.key === key && Date.now() - this.at < 2000) return;
     if (this.retryChat === chat.id) {
