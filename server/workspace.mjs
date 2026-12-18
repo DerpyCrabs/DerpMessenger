@@ -714,6 +714,12 @@ export function createWorkspace(
               return;
             }
             const rid = event.roomId ?? event.message?.rid;
+            if (rid && event.type === "dialog-reactions") {
+              publish("dialog-reactions", publicChatId(account.id, rid), {
+                unreadReactions: event.unreadReactions,
+              });
+              return;
+            }
             if (rid && event.type === "pins") {
               dropCachedValues(account.id, "pinned:" + rid);
               publish("pins", publicChatId(account.id, rid));
@@ -1121,9 +1127,10 @@ export function createWorkspace(
       clients.delete(id);
       bump(id);
       if(previous)await previous.then(client=>client.close?.(),()=>{});
-      if (shouldWatch()) {
-        const account = store.accounts().find((a) => a.id === id);
-        if (account) ensureAccountWatch(account);
+      const account = store.accounts().find((a) => a.id === id);
+      if (account) {
+        if (shouldWatch()) ensureAccountWatch(account);
+        outbox.retryAuthFailed?.(id);
       }
     },
     subscribe(callback) {

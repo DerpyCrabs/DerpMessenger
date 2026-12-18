@@ -664,6 +664,56 @@ export async function openTelegramAccount(
       reply: includeTop ? { messageId: root, topMessageId: root } : { messageId: root },
     };
   }
+  // Telegram can send the reaction totals without recentReactions (and thus
+  // without the unread flag). Check the actual inbox before treating it as read.
+  const seenReactions = new Map<string, string>();
+  const checkingReactions = new Set<string>();
+  const pendingReactions = new Set<string>();
+  function reconcileReactions(id: string, messages: readonly TelegramMessage[]) {
+    if (closed || !transport.getUnreadNotifications || !engine.snapshot().online) return;
+    let changed = false;
+    for (const message of messages) {
+      if (!message.outgoing || message.reactionsAsTags) continue;
+      const key = id + ':' + message.id;
+      const incoming = message.reactions?.filter((r) => r.count > Number(r.chosen));
+      if (!incoming?.length) {
+        seenReactions.delete(key);
+        continue;
+      }
+      const signature = JSON.stringify(incoming.map((r) => [
+        r.customEmojiId ?? r.emoji, r.count - Number(r.chosen),
+      ]));
+      if (seenReactions.get(key) === signature) continue;
+      seenReactions.set(key, signature);
+      if (seenReactions.size > 2000) seenReactions.delete(seenReactions.keys().next().value!);
+      changed = true;
+    }
+    if (!changed) return;
+    const dialog = engine.snapshot().dialogs.find((d) => d.peer.id === id);
+    if (!dialog || dialog.unreadReactionsCount) return;
+    if (checkingReactions.has(id)) {
+      pendingReactions.add(id);
+      return;
+    }
+    checkingReactions.add(id);
+    const check = async () => {
+      try {
+        do {
+          pendingReactions.delete(id);
+          await Effect.runPromise(engine.getUnreadNotifications(dialog.peer, 'reaction'));
+        } while (!closed && pendingReactions.has(id));
+      } catch {
+        // Allow a later history load to retry a failed inbox lookup.
+        for (const key of seenReactions.keys()) {
+          if (key.startsWith(id + ':')) seenReactions.delete(key);
+        }
+      } finally {
+        checkingReactions.delete(id);
+        pendingReactions.delete(id);
+      }
+    };
+    void check();
+  }
   const firstPageLoads = new Map<string, Promise<ConversationViewSnapshot>>();
   function firstPage(id: string) {
     const pending = firstPageLoads.get(id);
@@ -786,6 +836,7 @@ export async function openTelegramAccount(
           !view.messages.some((message) => message.id === dialog.topMessageId);
         if (!missingTop) {
           const messages = await refreshStaleRichMessages(id, view.messages.slice(-limit));
+          reconcileReactions(id, messages);
           return {
             messages,
             hasOlder: truncated || view.hasOlderMessages,
@@ -824,6 +875,7 @@ export async function openTelegramAccount(
           cacheStore.putMessages(page.messages.map((m) => ({ ...m, cacheEpoch: epoch }))),
         );
       const messages = await refreshStaleRichMessages(id, page.messages);
+      reconcileReactions(id, messages);
       return { ...page, messages };
     },
     async send(
@@ -884,10 +936,26 @@ export async function openTelegramAccount(
       rememberVerifiedMedia(page.messages);
       return { ...page, peerId: target.id, rootId: String(reply!.messageId) };
     },
-    typing: async (id: string, active: boolean, topicId?: number) =>
-      Effect.runPromise(
-        transport.setTyping(await peer(id), active ? 'typing' : undefined, topicId),
-      ),
+    typing: (() => {
+      const lastTypingSent = new Map<string, number>();
+      const typingInFlight = new Set<string>();
+      return async (id: string, active: boolean, topicId?: number) => {
+        // Telegram auto-expires typing actions after ~5s and clears them on sendMessage.
+        // Sending cancel actions on pauses/sends adds unnecessary RPC load.
+        if (!active) return;
+        const key = topicId ? `${id}:${topicId}` : id;
+        const now = Date.now();
+        if (typingInFlight.has(key) || now - (lastTypingSent.get(key) ?? 0) < 4500) return;
+        typingInFlight.add(key);
+        lastTypingSent.set(key, now);
+        if (lastTypingSent.size > 200) lastTypingSent.delete(lastTypingSent.keys().next().value!);
+        try {
+          await Effect.runPromise(transport.setTyping(await peer(id), 'typing', topicId));
+        } finally {
+          typingInFlight.delete(key);
+        }
+      };
+    })(),
     markRead: async (id: string, opts?: { maxMessageId?: number }) => {
       const target = await peer(id);
       const snapDialog = engine.snapshot().dialogs.find((d) => d.peer.id === id);
@@ -1489,6 +1557,7 @@ export async function openTelegramAccount(
           if (signal.aborted) return;
           if (event.type === 'message-upsert') {
             const msg = event.message;
+            reconcileReactions(msg.peerId, [msg]);
             const key = `msg:${msg.peerId}:${msg.id}:${msg.editedAt ?? 0}`;
             if (wasRecentlyForwarded(key)) return;
             markForwarded(key);
@@ -1529,12 +1598,31 @@ export async function openTelegramAccount(
           }
         }),
       );
+      // A reaction changes neither the message ID nor editedAt, so the message
+      // deduplication above cannot be used to deliver its unread state.
+      let prevDialogs = engine.snapshot().dialogs;
+      const reactionCounts = new Map<string, number>();
+      for (const dialog of prevDialogs) {
+        if (dialog.unreadReactionsCount)
+          reactionCounts.set(dialog.peer.id, dialog.unreadReactionsCount);
+      }
       let prevSync = engine.snapshot().sync;
       let prevOnline = engine.snapshot().online;
       const unsubscribeSnap = Effect.runSync(
         engine.subscribe(() => {
           if (signal.aborted) return;
           const snap = engine.snapshot();
+          if (snap.dialogs !== prevDialogs) {
+            prevDialogs = snap.dialogs;
+            for (const dialog of snap.dialogs) {
+              const peerId = dialog.peer.id;
+              const unreadReactions = dialog.unreadReactionsCount ?? 0;
+              if ((reactionCounts.get(peerId) ?? 0) === unreadReactions) continue;
+              if (unreadReactions) reactionCounts.set(peerId, unreadReactions);
+              else reactionCounts.delete(peerId);
+              onUpdate({ updates: [{ type: 'dialog-reactions', peerId, unreadReactions }] });
+            }
+          }
           const recovered =
             (prevSync === 'recovering' && snap.sync === 'current') ||
             (!prevOnline && snap.online && snap.sync === 'current');

@@ -319,6 +319,18 @@ export function createOutbox(
       void deliver(chat).catch(() => {});
     },
     resume,
+    retryAuthFailed(accountId) {
+      const chats = store.retryAuthFailed?.(accountId) ?? [];
+      for (const chat of chats) {
+        rateLimitedUntil.delete(chat);
+        publish("outbox", chat, {
+          action: "retry",
+          pendingCount: store.outbox(chat).length,
+        });
+        void deliver(chat).catch(() => {});
+      }
+      return chats.length;
+    },
     async close() {
       stopping = true;
       clearInterval(timer);

@@ -351,6 +351,10 @@ export function telegramAccounts(
             const unscopedDeleted = new Set();
             const hasNewByPeer = new Set();
             for (const update of batch.updates) {
+              if (update.type === "dialog-reactions") {
+                cb({ type: "dialog-reactions", roomId: update.peerId, unreadReactions: update.unreadReactions });
+                continue;
+              }
               if (update.type === "presence-changed") continue;
               if (update.type === "connection-state" && !update.connected) continue;
               if (update.type === "engine-sync-recovered") {

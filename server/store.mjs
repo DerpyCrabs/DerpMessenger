@@ -551,6 +551,17 @@ export function createStore(directory) {
         .prepare("UPDATE outbox SET error=NULL WHERE chat=? AND request=?")
         .run(chat, request).changes;
     },
+    retryAuthFailed(accountId) {
+      const rows = db
+        .prepare("SELECT DISTINCT chat FROM outbox WHERE account=? AND error=?")
+        .all(accountId, "Sign in again");
+      if (!rows.length) return [];
+      db.prepare("UPDATE outbox SET error=NULL WHERE account=? AND error=?").run(
+        accountId,
+        "Sign in again",
+      );
+      return rows.map((row) => row.chat);
+    },
     clearQueued(chat, request) {
       return db.prepare("DELETE FROM outbox WHERE chat=? AND request=?").run(chat, request).changes;
     },

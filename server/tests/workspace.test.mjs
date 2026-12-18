@@ -89,6 +89,7 @@ test("Telegram updates invalidate only the affected rooms unless a gap needs rec
   const client = await manager.connect({ id: "a" });
   const events = [];
   client.updates([], event => events.push(event), { signal: new AbortController().signal });
+  emit({ updates: [{ type: "dialog-reactions", peerId: "u:2", unreadReactions: 1 }] });
   emit({ updates: [{ type: "read-history", peerId: "u:1" }] });
   emit({ updates: [
     { type: "edit-message", message: { peerId: "u:2" } },
@@ -97,6 +98,7 @@ test("Telegram updates invalidate only the affected rooms unless a gap needs rec
   emit({ updates: [{ type: "delete-messages", messageIds: [7] }] });
   emit({ updates: [{ type: "too-long" }] });
   assert.deepEqual(events, [
+    { type: "dialog-reactions", roomId: "u:2", unreadReactions: 1 },
     { type: "rooms" },
     { type: "message", roomId: "u:2" },
     { type: "delete", deletedMessageIds: ["7"] },
@@ -953,6 +955,7 @@ test("Telegram auth loss maps to Sign in again without watch retry loops and fai
   store.saveAccount({ id: "tg-auth", source: "Telegram", name: "Telegram", session: { directoryId: "00000000-0000-4000-8000-000000000001" } });
   let connectCalls = 0;
   let sendCalls = 0;
+  let reloggedIn = false;
   const ws = createWorkspace(store, {
     directory: dir,
     streamRetryMs: 25,
@@ -960,13 +963,17 @@ test("Telegram auth loss maps to Sign in again without watch retry loops and fai
       connectCalls += 1;
       return {
         rooms: async () => {
-          throw new Error("Telegram login required");
+          if (!reloggedIn) throw new Error("Telegram login required");
+          return [];
         },
-        send: async () => {
+        send: async (_peer, text) => {
           sendCalls += 1;
-          const err = new Error("AUTH_KEY_UNREGISTERED (messages.sendMessage)");
-          err.code = "401";
-          throw err;
+          if (!reloggedIn) {
+            const err = new Error("AUTH_KEY_UNREGISTERED (messages.sendMessage)");
+            err.code = "401";
+            throw err;
+          }
+          return { id: "900", text, mine: true, timestamp: Date.now(), kind: "text" };
         },
         watch: async () => {},
         close: async () => {},
@@ -990,6 +997,12 @@ test("Telegram auth loss maps to Sign in again without watch retry loops and fai
   assert.equal(sendCalls, 1, "auth error must fail outbox immediately without retries");
   assert.equal(pending.length, 1);
   assert.equal(pending[0].error, "Sign in again");
+
+  reloggedIn = true;
+  await ws.invalidateAccount("tg-auth");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(sendCalls, 2, "re-authenticating must automatically retry Sign in again outbox items");
+  assert.equal(store.outbox("tg-auth:u:42").length, 0);
 });
 
 test("Telegram fullStream open-ended range streams past 4 MiB with 512 KiB aligned chunks and reuses cached head", async (t) => {

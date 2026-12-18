@@ -234,6 +234,111 @@ it('rejects markRead when upstream readHistory fails instead of returning a fals
   }
 });
 
+it.each(['live', 'history'])('reconciles a %s reaction missing the unread flag', async (source) => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-reaction-gap-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const id = 'u:101';
+  const reactions = [{ emoji: '👍', count: 1, chosen: false }];
+  let unread: import('../src/telegram/types').TelegramMessage | undefined;
+  let checks = 0;
+  const fixture = Effect.fn(function* () {
+    const transport = yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+    return {
+      ...transport,
+      getHistory: (peer, limit, before) =>
+        transport.getHistory(peer, limit, before).pipe(
+          Effect.map((page) => {
+            if (source !== 'history' || peer.id !== id || before) return page;
+            const message = { ...page.messages.at(-1)!, outgoing: true, reactions };
+            unread = { ...message, unreadReaction: true };
+            return { ...page, messages: [...page.messages.slice(0, -1), message] };
+          }),
+        ),
+      getUnreadNotifications: () =>
+        Effect.sync(() => {
+          checks++;
+          return { count: unread ? 1 : 0, messages: unread ? [unread] : [] };
+        }),
+      readAllNotifications: () =>
+        Effect.sync(() => {
+          unread = undefined;
+          return {};
+        }),
+    } satisfies TelegramTransport;
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  const controller = new AbortController();
+  const sub = runtime.updates(() => {}, controller.signal);
+  try {
+    if (source === 'live') {
+      const sent = await telegramProvider(runtime).send(id, 'test', { randomId: '98111' });
+      const message = (await runtime.history(id)).messages.find((m) => String(m.id) === sent.id)!;
+      unread = { ...message, reactions, unreadReaction: true };
+      window.__televechaFixture!.emit({
+        type: 'reaction-changed',
+        peerId: id,
+        messageId: message.id,
+        reactions,
+        unreadReaction: false,
+      });
+    } else {
+      await runtime.history(id);
+    }
+    const count = async () =>
+      (await runtime.dialogs()).dialogs.find((d) => d.peer.id === id)?.unreadReactionsCount ?? 0;
+    await vi.waitFor(async () => expect(await count()).toBe(1));
+    expect(checks).toBe(1);
+    await runtime.markRead(id);
+    expect(unread).toBeUndefined();
+    await runtime.history(id);
+    expect(await count()).toBe(0);
+    expect(checks).toBe(2);
+  } finally {
+    controller.abort();
+    await sub.catch(() => {});
+    await runtime.close();
+  }
+});
+
+it('forwards unread reaction counts even for repeated updates to the same message', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'tg-server-reactions-'));
+  dirs.push(directory);
+  vi.stubGlobal('window', { location: new URL('http://127.0.0.1/') });
+  const fixture = Effect.fn(function* () {
+    return yield* createFixtureTelegramTransport({ chats: [], asset: () => undefined });
+  });
+  const runtime = await openTelegramAccount({ directory, apiId: 1, apiHash: 'fixture' }, fixture);
+  const controller = new AbortController();
+  const counts: number[] = [];
+  const sub = runtime.updates((batch) => {
+    for (const update of (batch as {
+      updates: Array<{ type: string; peerId: string; unreadReactions: number }>;
+    }).updates) {
+      if (update.type === 'dialog-reactions' && update.peerId === 'u:101')
+        counts.push(update.unreadReactions);
+    }
+  }, controller.signal);
+  try {
+    const message = (await runtime.history('u:101', 20)).messages.at(-1)!;
+    for (const unreadReaction of [true, true, false, true]) {
+      window.__televechaFixture!.emit({
+        type: 'reaction-changed',
+        peerId: message.peerId,
+        messageId: message.id,
+        reactions: unreadReaction ? [{ emoji: '👍', count: 1, chosen: false }] : [],
+        unreadReaction,
+      });
+      await vi.waitFor(() => expect(counts.at(-1)).toBe(Number(unreadReaction)));
+    }
+    expect(counts).toEqual([1, 0, 1]);
+  } finally {
+    controller.abort();
+    await sub.catch(() => {});
+    await runtime.close();
+  }
+});
+
 it('forwards recovered updates and engine-sync-recovered after disconnect/reconnect recovery', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'tg-server-recover-'));
   dirs.push(directory);
