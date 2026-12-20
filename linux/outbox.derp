@@ -1,0 +1,977 @@
+import attachments_io.{ upload, take, media, receipt_at };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import local_config.{ config_dir, read_local, persist };
+import api.{ local_origin, WriteResult, send_message, read_queued, retry_queued, cancel_queued, cancel_upload, upload_receipt, Failure };
+import events.{ Changes };
+import upload_preview.{ UploadPreview };
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import rune.scene.{ Edges, FontWeight };
+import std.core.text.{ slice_eq, slice_starts_with, trim_unicode };
+import std.linux.time.{ wall_clock };
+import markdown.{ prefix };
+import message_preview.{ summarize };
+import std.alloc.vec.{ Vec };
+import load.{ Pending, launch };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.codec.json_dom.{ JsonDoc, JSON_ARRAY, json_quote };
+import std.linux.rand.{ UuidFormat, uuid_v4 };
+import rune.{ Frame, UiStyle, UiError };
+
+pub linear struct Entry {
+    pub confirmed: StrBuf, pub unread: Option[bool] = None, pub timestamp: i64 = 0i64, settled: Option[Instant] = None,
+    pub quote: Target, pub started: i64, uploading: bool = false, chat: StrBuf, thread: StrBuf, text: StrBuf, pub body: StrBuf, key_start: usize, key_end: usize, pub retry: Target, pub cancel: Target,
+    request: Option[Pending[WriteResult]], pub failed: bool, pub reason: StrBuf, retry_at: Option[Instant] = None,
+    pub preview: UploadPreview, fraction: Option[f64] = None, sending: bool = false,
+    cancelling: bool = false, aborted: bool = false, cancel_error: bool = false, deletion: Option[Pending[JsonDoc]],
+}
+impl Entry {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Entry { confirmed, unread: _, timestamp: _, settled: _, quote: _, started: _, uploading: _, chat, thread, text, body, key_start: _, key_end: _, retry: _, cancel: _, request, failed: _, reason, retry_at: _, preview, fraction: _, sending: _, cancelling: _, aborted: _, cancel_error: _, deletion } = move self;
+        (move confirmed).dispose(); (move reason).dispose(); (move preview).dispose();
+        if let Some(task) = move deletion { (move task).dispose(); }
+        (move chat).dispose(); (move thread).dispose();
+        (move text).dispose();
+        (move body).dispose();
+        if let Some(task) = move request { (move task).dispose(); }
+    }
+}
+
+pub fn enqueue(inout queue: LinearVec[Entry], chat: Slice[u8], text: Slice[u8], reply: Slice[u8], telegram: bool, thread: Slice[u8], mentions: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let retry = Target.fresh(queue.len()) ?? return Err(UiError.Application);
+    let cancel = Target.fresh(queue.len()) ?? return Err(UiError.Application);
+    var body = StrBuf.new();
+    let _ = body.push_slice("{\"id\":\"");
+    let key_start = body.len();
+    if let Err(_) = uuid_v4(UuidFormat.Hyphenated, inout body) { (move body).dispose(); return Err(UiError.Application); }
+    let key_end = body.len();
+    let _ = body.push_slice("\",\"text\":");
+    if let Err(_) = json_quote(text, inout body) { (move body).dispose(); return Err(UiError.Application); }
+    if !mentions.is_empty() { body.append(",\"mentions\":"); body.append(mentions); }
+    let parent = if telegram { reply } else { thread };
+    if parent.len() > 0usize {
+        body.append(",\"threadId\":");
+        if let Err(_) = json_quote(parent, inout body) { (move body).dispose(); return Err(UiError.Application); }
+    }
+    if !telegram && reply.len() > 0usize {
+        body.append(",\"quoteMessageId\":");
+        if let Err(_) = json_quote(reply, inout body) { (move body).dispose(); return Err(UiError.Application); }
+    }
+    let _ = body.push_slice("}");
+    if body.failed() { (move body).dispose(); return Err(UiError.Application); }
+    return append_entry(inout queue, chat, thread, text, move body, key_start, key_end, retry, cancel, false, UploadPreview.new());
+}
+pub fn enqueue_upload(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], text: Slice[u8], own body: StrBuf, key_end: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    return enqueue_preview(inout queue, chat, thread, text, move body, key_end, UploadPreview.new());
+}
+pub fn enqueue_preview(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], text: Slice[u8], own body: StrBuf, key_end: usize, own preview: UploadPreview) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let retry = Target.fresh(queue.len()) ?? { (move preview).dispose(); (move body).dispose(); return Err(UiError.Application); };
+    let cancel = Target.fresh(queue.len()) ?? { (move preview).dispose(); (move body).dispose(); return Err(UiError.Application); };
+    return append_entry(inout queue, chat, thread, text, move body, 0usize, key_end, retry, cancel, true, move preview);
+}
+fn append_entry(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], text: Slice[u8], own body: StrBuf, key_start: usize, key_end: usize, retry: Target, cancel: Target, uploading: bool, own preview: UploadPreview) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let saved = try StrBuf.from_slice(text) else |e| { (move preview).dispose(); (move body).dispose(); return Err(UiError.Application); };
+    let id = try StrBuf.from_slice(chat) else |e| { (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native); };
+    let scope = try StrBuf.from_slice(thread) else |e| { (move id).dispose(); (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native); };
+    let started = match wall_clock() { Ok(t) => t.unix_ms() ?? 0i64, Err(_) => 0i64 };
+    let quote = Target.fresh(queue.len()) ?? {
+        (move scope).dispose(); (move id).dispose(); (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native);
+    };
+    let entry = Entry { confirmed: StrBuf.new(), quote, started, uploading, thread: move scope, chat: move id, text: move saved, body: move body, key_start, key_end, retry, cancel, request: None, failed: false, reason: StrBuf.new(), deletion: None, preview: move preview, ..default };
+    try queue.push_or_dispose(move entry) else |e| return Err(UiError.Application);
+    return Ok(());
+}
+
+pub fn upload_progress(inout queue: LinearVec[Entry], changes: Changes) -> bool {
+    var updated = false;
+    for i in 0usize..queue.len() {
+        if queue.with_mut::[bool](i, |inout item: Entry| {
+                if !item.uploading || item.failed || item.aborted { return false; }
+                if let Some(task) = item.request {
+                    let progress = changes.progress(item.key()) ?? return false;
+                    item.fraction = Some(progress.fraction);
+                    item.sending = progress.sending;
+                    return true;
+                }
+                return false;
+            }) == Some(true) { updated = true; }
+    }
+    return updated;
+}
+
+pub fn local_action(inout queue: LinearVec[Entry], id: u64) -> bool can(Alloc, Ffi, Block) {
+    for i in 0usize..queue.len() {
+        var remove = false;
+        if queue.with_mut::[bool](i, |inout item: Entry| {
+                if (item.failed || item.uploading) && item.cancel.id() == id {
+                    if item.sending || item.cancelling || item.aborted { return true; }
+                    if let Some(task) = item.request {
+                        item.cancelling = true;
+                        item.cancel_error = false;
+                    } else { remove = true; }
+                    return true;
+                }
+                if item.retry.id() != id || !item.failed { return false; }
+                item.failed = false; item.reason.clear(); item.fraction = None; item.cancel_error = false;
+                return true;
+            }) == Some(true) {
+            if remove { if let Some(old) = queue.remove(i) { (move old).dispose(); } }
+            return true;
+        }
+    }
+    return false;
+}
+
+// After a broken connection the provider may already have committed this upload.
+// A receipt is conclusive only if every part has a server-assigned message ID.
+fn confirmed(d: JsonDoc) -> bool {
+    let result = d.obj_get(d.root(), "result") ?? return false;
+    return receipt_at(d, result);
+}
+fn upload_confirmed(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let error = match upload(pool, chat, spec, stop) {
+        Ok(doc) => return Ok(move doc),
+        Err(reason) => reason
+    };
+    if let Failure.Status(status) = error { if status >= 400u16 && status < 500u16 { return Err(error); } }
+    try stop.check() else |e| return Err(error);
+    var at = 0usize;
+    let id = take(spec, inout at) ?? return Err(error);
+    let response = try upload_receipt(pool, chat, id, stop) else |e| return Err(error);
+    errdefer (move response).dispose();
+    ensure(confirmed(response), error);
+    return Ok(move response);
+}
+
+fn deliver(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    let result = try upload_confirmed(pool,chat,spec,stop);
+    (move result).dispose();
+    return Ok(WriteResult { status: 200u16, error: StrBuf.new(), response: JsonDoc.new() });
+}
+
+fn temporary(status: u16) -> bool {
+    return status == 408u16 || status == 429u16 || status >= 500u16;
+}
+
+pub fn reconnect(inout queue: LinearVec[Entry]) {
+    for i in 0usize..queue.len() {
+        let _ = queue.with_mut::[()](i, |inout item: Entry| { item.retry_at = None; });
+    }
+}
+
+fn can_abort(reply: JsonDoc, remote: Option[f64]) -> bool {
+    return reply.obj_get_bool(reply.root(), "cancelled") == Some(true) || remote == None;
+}
+enum Step { Skip, Waiting, Failed, Done, Accepted }
+impl Entry {
+    pub fn delivered(self) -> bool { return self.settled != None; }
+    // Preserve the local bubble until the refreshed history includes the
+    // confirmation. It is no longer a request to persist or retry.
+    fn accept(inout self, doc: JsonDoc, message: Option[u32], now: Instant) can(Alloc,Ffi,Block) {
+        if let Some(m) = message {
+            if self.confirmed.is_empty() { self.confirmed.append(doc.obj_get_str_slice(m,"id")); }
+            self.timestamp = doc.obj_get_i64(m,"timestamp") ?? self.started;
+            if let Some(raw) = doc.obj_get(m,"raw") { self.unread = doc.obj_get_bool(raw,"unread"); }
+        }
+        self.retry_at = None;
+        self.failed = false;
+        if self.settled == None { self.settled = now.after(Duration.from_ns(15000000000u64)); }
+        if let Some(task) = replace::[Option[Pending[WriteResult]]](inout self.request,None) { (move task).dispose(); }
+    }
+    fn key(self) -> Slice[u8] { return self.body.as_slice()[self.key_start..self.key_end]; }
+    fn update_cancel(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        if !self.cancelling { return false; }
+        if let Some(job) = self.deletion {
+            let reply = job.take() ?? return false;
+            if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.deletion, None) { (move task).dispose(); }
+            self.cancelling = false;
+            if let Some(result) = move reply {
+                defer (move result).dispose();
+                // Before the first progress event, DELETE may race the request body.
+                if can_abort(result, self.fraction) {
+                    self.aborted = true;
+                    if let Some(task) = self.request { let _ = task.cancel(); }
+                }
+            } else { self.cancel_error = true; }
+            return true;
+        }
+        let job = try launch::[JsonDoc](f, self.chat.as_slice(), self.key(), cancel_upload) else |e| {
+            self.cancelling = false; self.cancel_error = true; return true;
+        };
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.deletion, Some(move job)) { (move old).dispose(); }
+        return true;
+    }
+    fn step(inout self, f: Frame, selected: Slice[u8], inout reload: bool, inout changed: bool) -> Step can(Alloc, Ffi, Block) {
+        if self.failed { return Step.Skip; }
+        if self.update_cancel(f) { changed = true; }
+        if let Some(task) = self.request {
+            let result = task.take() ?? return Step.Waiting;
+            var retryable = false;
+            if let Some(data) = move result {
+                defer (move data).dispose();
+                if data.error.is_empty() {
+                    reload = reload || self.uploading || self.chat.eq_slice(selected);
+                    let root = data.response.root();
+                    let id = data.response.obj_get_str_slice(root,"id");
+                    if !self.uploading && !id.is_empty() && !slice_starts_with(id,"outbox:") && data.response.obj_get_str_slice(root,"delivery").is_empty() {
+                        if let Ok(now) = monotonic() {
+                            self.accept(data.response,Some(root),now);
+                            return Step.Accepted;
+                        }
+                    }
+                    return Step.Done;
+                }
+                retryable = temporary(data.status);
+                if !retryable { self.reason.append(data.error.as_slice()); }
+            } else {
+                if self.aborted { return Step.Done; }
+                if self.cancelling { return Step.Waiting; }
+                if let Some(why) = task.failure() { if let Failure.Transport = why { retryable = true; } }
+            }
+            if let Some(old) = replace::[Option[Pending[WriteResult]]](inout self.request, None) { (move old).dispose(); }
+            if !self.uploading && retryable {
+                if let Ok(now) = monotonic() {
+                    self.retry_at = now.after(Duration.from_ns(2500000000u64));
+                    f.arm(now,self.retry_at);
+                    return Step.Waiting;
+                }
+            }
+            self.failed = true; self.sending = false; self.cancel_error = false;
+            return Step.Failed;
+        }
+        let job = try launch::[WriteResult](f, self.chat.as_slice(), self.body.as_slice(), if self.uploading { deliver } else { send_message }) else |e| { self.failed = true; return Step.Failed; };
+        if let Some(old) = replace::[Option[Pending[WriteResult]]](inout self.request, Some(move job)) { (move old).dispose(); }
+        return Step.Waiting;
+    }
+}
+
+// Each chat has one in-flight POST. Waiting for a retry must not block
+// later messages. Keep the original body (including its id) across retries.
+fn busy(queue: LinearVec[Entry], chat: Slice[u8], uploading: bool) -> bool {
+    for i in 0usize..queue.len() {
+        if queue.with::[bool](i, |item: Entry| {
+            if let Some(task) = item.request { return uploading || item.chat.eq_slice(chat); }
+            return false;
+        }) == Some(true) { return true; }
+    }
+    return false;
+}
+
+pub fn advance(inout queue: LinearVec[Entry], f: Frame, selected: Slice[u8], inout reload: bool) -> bool can(Alloc, Ffi, Block) {
+    var changed = false;
+    var i = 0usize;
+    while i < queue.len() {
+        let ready = queue.with::[bool](i, |item: Entry| {
+            if let Some(deadline) = item.settled {
+                if let Ok(now) = monotonic() {
+                    if now.before(deadline) { f.arm(now,item.settled); return false; }
+                }
+                return true;
+            }
+            if item.failed { return false; }
+            if let Some(task) = item.request { return true; }
+            if let Some(deadline) = item.retry_at {
+                if let Ok(now) = monotonic() {
+                    if now.before(deadline) { f.arm(now,item.retry_at); return false; }
+                }
+            }
+            return !busy(queue,item.chat.as_slice(),item.uploading);
+        }) ?? false;
+        if !ready { i += 1usize; continue; }
+        let result = queue.with_mut::[Step](i, |inout item: Entry| {
+            if item.delivered() { return Step.Done; }
+            item.retry_at = None;
+            return item.step(f,selected,inout reload,inout changed);
+        }) ?? Step.Skip;
+        if result == Step.Done || result == Step.Failed || result == Step.Accepted {
+            changed = true;
+            let wake = f.waker(); wake.signal(); (move wake).dispose();
+        }
+        if result == Step.Done {
+            if let Some(sent) = queue.remove(i) { (move sent).dispose(); }
+        } else { i += 1usize; }
+    }
+    return changed;
+}
+
+// A server event can arrive before the POST response. Match by the request
+// identifier, since identical text can be submitted multiple times.
+fn present(doc: JsonDoc, rows: u32, key: Slice[u8], confirmed: Slice[u8]) -> bool {
+    var next = doc.array_first_child(rows);
+    while let Some(node) = next {
+        if slice_eq(doc.obj_get_str_slice(node, "requestId"), key) ||
+            !confirmed.is_empty() && slice_eq(doc.obj_get_str_slice(node,"id"),confirmed) { return true; }
+        next = doc.node_next_sibling(node);
+    }
+    return false;
+}
+
+pub fn outstanding(queue: LinearVec[Entry]) -> usize {
+    var count = 0usize;
+    for i in 0usize..queue.len() {
+        if queue.with::[bool](i,|item: Entry| !item.delivered()) == Some(true) { count += 1usize; }
+    }
+    return count;
+}
+
+pub fn acknowledge(inout queue: LinearVec[Entry], event: JsonDoc, now: Instant) -> bool can(Alloc,Ffi,Block) {
+    let chat = event.obj_get_str_slice(event.root(),"chatId");
+    let message = event.obj_get(event.root(),"message");
+    let request = event.obj_get_str(event.root(),"requestId") ??
+        (if let Some(m) = message { event.obj_get_str_slice(m,"requestId") } else { "" });
+    if chat.is_empty() || request.is_empty() { return false; }
+    for i in 0usize..queue.len() {
+        if queue.with_mut::[bool](i,|inout item: Entry| {
+            if item.uploading || !item.chat.eq_slice(chat) || !slice_eq(item.key(),request) { return false; }
+            item.accept(event,message,now);
+            return true;
+        }) == Some(true) { return true; }
+    }
+    return false;
+}
+
+pub fn confirmed_rows(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], doc: JsonDoc) can(Alloc,Ffi,Block) {
+    let history = doc.obj_get(doc.root(),"history") ?? doc.root();
+    let rows = doc.obj_get(history,"messages") ?? return;
+    var n = queue.len();
+    while n > 0usize {
+        n -= 1usize;
+        if queue.with::[bool](n,|item: Entry| {
+            return !item.uploading && item.chat.eq_slice(chat) && item.thread.eq_slice(thread) &&
+                present(doc,rows,item.key(),item.confirmed.as_slice());
+        }) == Some(true) {
+            if let Some(item) = queue.remove(n) { (move item).dispose(); }
+        }
+    }
+}
+
+pub fn has_pending(queue: LinearVec[Entry], chat: Slice[u8]) -> bool {
+    for i in 0usize..queue.len() {
+        if queue.with::[bool](i, |item: Entry| { return !item.aborted && item.chat.eq_slice(chat) && item.thread.is_empty(); }) == Some(true) { return true; }
+    }
+    return false;
+}
+
+impl Entry {
+    pub fn visible(self, doc: JsonDoc, chat: Slice[u8], thread: Slice[u8]) -> bool {
+        if self.uploading || !self.chat.eq_slice(chat) || !self.thread.eq_slice(thread) { return false; }
+        if let Some(rows) = doc.obj_get(doc.root(), "outbox") { if present(doc, rows, self.key(), self.confirmed.as_slice()) { return false; } }
+        let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+        if let Some(rows) = doc.obj_get(history, "messages") { if present(doc, rows, self.key(), self.confirmed.as_slice()) { return false; } }
+        return true;
+    }
+}
+
+pub fn local_parent(queue: LinearVec[Entry], id: u64, inout parent: StrBuf) can(Alloc) {
+    for i in 0usize..queue.len() {
+        let _ = queue.with::[()](i, |item: Entry| {
+            if item.quote.id() != id { return; }
+            if let Ok(d) = JsonDoc.parse(item.body.as_slice()) {
+                parent.append(d.obj_get_str_slice(d.root(),"threadId")); (move d).dispose();
+            }
+        });
+    }
+}
+
+pub fn pending_uploads(queue: LinearVec[Entry], f: Frame, chat: Slice[u8], thread: Slice[u8], w: f32, p: Theme, icons: Icons) -> Result[(), UiError] can(Alloc, Ffi) {
+    for i in 0usize..queue.len() {
+        let result = queue.with::[Result[(), UiError]](i, |item: Entry| {
+            if item.aborted || !item.chat.eq_slice(chat) || !item.thread.eq_slice(thread) { return Ok(()); }
+            try item.preview.draw(f, p, icons, w, item.text.as_slice(), item.fraction, item.sending || item.cancelling, item.failed, item.retry, item.cancel);
+            if item.cancel_error { try f.label_styled("Could not cancel upload", UiStyle { font_size: 12.0f32, fg_rgba: p.muted, ..default }); }
+            return Ok(());
+        }) ?? return Err(UiError.Application);
+        try result;
+    }
+    return Ok(());
+}
+
+struct Actions { node: u32, retry: Target, cancel: Target }
+// A room's open response owns the history. Retain just the latest pending
+// line so switching rooms can release the rest of that document.
+linear struct QueuedLine {
+    chat: StrBuf, text: StrBuf, timestamp: i64, tg: bool,
+    read: Option[Pending[JsonDoc]] = None, dirty: bool = false
+}
+impl QueuedLine {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let QueuedLine { chat, text, timestamp: _, tg: _, read, dirty: _ } = move self;
+        if let Some(task) = move read { (move task).dispose(); }
+        (move chat).dispose(); (move text).dispose();
+    }
+    fn update(inout self, doc: JsonDoc, m: u32) -> Result[(),UiError] can(Alloc) {
+        var text = StrBuf.new();
+        errdefer (move text).dispose();
+        let body = doc.obj_get_str_slice(m,"text");
+        if body.is_empty() && slice_starts_with(doc.obj_get_str_slice(m,"id"),"upload:") {
+            summarize(doc,m,None,inout text);
+        } else { text.append(body); }
+        ensure(!text.failed(),UiError.Native);
+        let old = replace::[StrBuf](inout self.text, move text); (move old).dispose();
+        self.timestamp = doc.obj_get_i64(m,"timestamp") ?? 0i64;
+        return Ok(());
+    }
+    // Return true when no pending line remains. An event received during a
+    // read invalidates its result, including an otherwise empty response.
+    fn poll(inout self, f: Frame, events: Changes, selected: Slice[u8], inout changed: bool) -> Result[bool,UiError] can(Alloc,Ffi,Block) {
+        if self.chat.eq_slice(selected) { return Ok(false); }
+        self.dirty = self.dirty || events.check_queue(self.chat.as_slice());
+        if let Some(job) = self.read {
+            let result = job.take() ?? return Ok(false);
+            if let Some(done) = replace::[Option[Pending[JsonDoc]]](inout self.read,None) { (move done).dispose(); }
+            if let Some(doc) = move result {
+                defer (move doc).dispose();
+                if !self.dirty && doc.kind(doc.root()) == JSON_ARRAY {
+                    changed = true;
+                    let m = latest_queued(doc,doc.root(),self.tg) ?? return Ok(true);
+                    try self.update(doc,m);
+                }
+            }
+        }
+        if self.dirty {
+            let task = try launch::[JsonDoc](f,self.chat.as_slice(),"",read_queued);
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.read,Some(move task)) { (move old).dispose(); }
+            self.dirty = false;
+        }
+        return Ok(false);
+    }
+}
+
+pub fn sidebar_line(line: Slice[u8], quoted: bool) -> Slice[u8] {
+    let clean = trim_unicode(line[prefix(line,true)..]);
+    if clean.is_empty() && quoted { return "Quoted message"; }
+    return clean;
+}
+
+// An outbox event may be lost while the stream reconnects. Only reload
+// history if the independent queue read reveals a change.
+fn queue_changed(doc: JsonDoc, fresh: JsonDoc) -> Result[bool, UiError] can(Alloc) {
+    if fresh.kind(fresh.root()) != JSON_ARRAY { return Ok(false); }
+    let list = doc.obj_get(doc.root(), "outbox") ?? return Ok(false);
+    var old = StrBuf.new(); defer (move old).dispose();
+    var next = StrBuf.new(); defer (move next).dispose();
+    try doc.serialize(list, inout old) else |e| return Err(UiError.Native);
+    try fresh.serialize(fresh.root(), inout next) else |e| return Err(UiError.Native);
+    return Ok(!old.eq_slice(next.as_slice()));
+}
+
+pub linear struct Delivery {
+    checking: Option[Pending[JsonDoc]] = None, due: Option[Instant] = None, active: bool = false,
+    previews: LinearVec[QueuedLine], buttons: Vec[Actions], job: Option[Pending[JsonDoc]], pub failed: bool
+}
+impl Delivery {
+    pub fn new() -> Delivery { return Delivery { previews: LinearVec::[QueuedLine].new(), buttons: Vec::[Actions].new(), job: None, failed: false, ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Delivery { previews, buttons, job, failed: _, checking, due: _, active: _ } = move self;
+        if let Some(task) = move checking { (move task).dispose(); }
+        (move previews).dispose();
+        (move buttons).dispose();
+        if let Some(task) = move job { (move task).dispose(); }
+    }
+    fn index(self, chat: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.previews.len() {
+            if self.previews.with::[bool](i, |line: QueuedLine| { return line.chat.eq_slice(chat); }) == Some(true) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn retain_rooms(inout self, ws: JsonDoc, chats: u32) can(Alloc,Ffi,Block) {
+        var i = self.previews.len();
+        while i > 0usize {
+            i -= 1usize;
+            let keep = self.previews.with::[bool](i, |line: QueuedLine| {
+                var next = ws.array_first_child(chats);
+                while let Some(room) = next {
+                    if line.chat.eq_slice(ws.obj_get_str_slice(room,"id")) { return true; }
+                    next = ws.node_next_sibling(room);
+                }
+                return false;
+            });
+            if keep != Some(true) { if let Some(old) = self.previews.swap_remove(i) { (move old).dispose(); } }
+        }
+    }
+    pub fn background(inout self, f: Frame, events: Changes, selected: Slice[u8]) -> Result[bool,UiError] can(Alloc,Ffi,Block) {
+        var changed = false;
+        var i = self.previews.len();
+        while i > 0usize {
+            i -= 1usize;
+            let result = self.previews.with_mut::[Result[bool,UiError]](i, |inout line: QueuedLine| line.poll(f,events,selected,inout changed)) ?? return Err(UiError.Application);
+            if try result { if let Some(old) = self.previews.swap_remove(i) { (move old).dispose(); } }
+        }
+        return Ok(changed);
+    }
+    pub fn remember(inout self, chat: Slice[u8], tg: bool, doc: JsonDoc) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        // History pages, topics and jumps may have no outbox at all.
+        if chat.is_empty() || doc.obj_get(doc.root(),"outbox")==None { return Ok(()); }
+        if let Some(i) = self.index(chat) {
+            if let Some(old) = self.previews.swap_remove(i) { (move old).dispose(); }
+        }
+        let m = queued_preview(doc,tg) ?? return Ok(());
+        let id = try StrBuf.from_slice(chat) else |e| return Err(UiError.Native);
+        var line = QueuedLine { chat: move id, text: StrBuf.new(), timestamp: 0i64, tg, ..default };
+        try line.update(doc,m) else |err| { (move line).dispose(); return Err(err); };
+        try self.previews.push_or_dispose(move line) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn preview(self, queue: LinearVec[Entry], chat: Slice[u8], tg: bool, inout label: StrBuf) -> bool can(Alloc) {
+        let index = self.index(chat) ?? return sending_preview(queue,chat,tg,inout label);
+        return self.previews.with::[bool](index, |line: QueuedLine| {
+            if !sending_since(queue,chat,tg,line.timestamp,inout label) { label.append(line.text.as_slice()); }
+            return true;
+        }) ?? false;
+    }
+    pub fn reconcile(inout self, f: Frame, chat: Slice[u8], doc: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.active || chat.is_empty() { return Ok(false); }
+        if let Some(job) = self.checking {
+            let result = job.take() ?? return Ok(false);
+            if let Some(done) = replace::[Option[Pending[JsonDoc]]](inout self.checking, None) { (move done).dispose(); }
+            if let Some(data) = move result {
+                defer (move data).dispose();
+                if try queue_changed(doc, data) { return Ok(true); }
+            }
+        }
+        let now = try monotonic() else |e| return Ok(false);
+        if self.due == None { self.due = now.after(Duration.from_ns(2000000000u64)); }
+        let deadline = self.due ?? return Ok(false);
+        if now.before(deadline) { f.arm(now, self.due); return Ok(false); }
+        self.due = None;
+        let task = try launch::[JsonDoc](f, chat, "", read_queued);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.checking, Some(move task)) { (move old).dispose(); }
+        return Ok(false);
+    }
+    pub fn reset(inout self, doc: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.checking, None) { (move task).dispose(); }
+        self.due = None;
+        self.active = false;
+        self.buttons.clear();
+        self.failed = false;
+        let list = doc.obj_get(doc.root(), "outbox") ?? return Ok(());
+        var next = doc.array_first_child(list);
+        while let Some(node) = next {
+            next = doc.node_next_sibling(node);
+            if !slice_eq(doc.obj_get_str_slice(node, "delivery"), "failed") { self.active = true; continue; }
+            if doc.obj_get_str_slice(node, "requestId").is_empty() { continue; }
+            let retry = Target.fresh(self.buttons.len() * 2usize) ?? return Err(UiError.Application);
+            let cancel = Target.fresh(self.buttons.len() * 2usize + 1usize) ?? return Err(UiError.Application);
+            try self.buttons.push(Actions { node, retry, cancel }) else |e| return Err(UiError.Application);
+        }
+        return Ok(());
+    }
+    pub fn press(inout self, f: Frame, doc: JsonDoc, chat: Slice[u8], id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        for a in self.buttons.as_slice() {
+            if a.retry.id() != id && a.cancel.id() != id { continue; }
+            if let Some(active) = self.job { return Ok(true); }
+            let key = doc.obj_get_str_slice(a.node, "requestId");
+            let task = try launch::[JsonDoc](f, chat, key, if a.retry.id() == id { retry_queued } else { cancel_queued });
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+            self.failed = false;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
+        let result = match self.job { Some(job) => job.take(), None => None };
+        let reply = move result ?? return false;
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); }
+        if let Some(doc) = move reply { (move doc).dispose(); } else { self.failed = true; }
+        return true;
+    }
+    pub fn actions(self, f: Frame, doc: JsonDoc, node: u32, p: Theme, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        for a in self.buttons.as_slice() {
+            if a.node == node {
+                let error = doc.obj_get_str_slice(node, "error");
+                try failure_row(f, p, a.retry, a.cancel, error, width);
+                break;
+            }
+        }
+        return Ok(());
+    }
+}
+
+pub fn failure_row(f: Frame, p: Theme, retry: Target, cancel: Target, error: Slice[u8], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let danger = if p.light { 0xba313100u32 } else { 0xf28b8b00u32 };
+    let tint = if p.light { 0x20202400u32 } else { 0xf1f1f400u32 };
+    let compact = width < 196.0f32;
+    try f.begin_styled(UiStyle { align: 3u8, gap: 6.0f32, max_width: Some(width), ..default });
+    try f.begin_styled(UiStyle { height: 0.5625f32, bg_rgba: danger | 0x33u32, ..default });
+    try f.end();
+    try f.begin_styled(UiStyle { dir: if compact { 0u8 } else { 1u8 }, gap: 5.0f32, align: 1u8, ..default });
+    try f.label_styled(if error.len() > 0usize { error } else { "Delivery failed" }, UiStyle {
+            padding: Some(Edges { left: 2.0f32, right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }),
+            font_size: 12.0f32, line_height: 18.0f32, font_weight: Some(FontWeight.Medium),
+            fg_rgba: danger | 0xffu32, max_width: Some(if compact { width } else { width - 128.0f32 }), ..default });
+    try f.begin_styled(UiStyle { dir: 1u8, gap: 5.0f32, ..default });
+    for again in [true, false] {
+        let title = if again { "Retry" } else { "Cancel" };
+        let hover = if again { danger | 0x4du32 } else { tint | 0x1fu32 };
+        try f.hover_button_begin(if again { retry } else { cancel }, title, UiStyle {
+                align: 1u8, justify: 1u8, height: 24.0f32, pad_x: 10.5625f32, radius: 6.0f32,
+                bg_rgba: if again { danger | 0x33u32 } else { tint | 0x12u32 },
+                border_width: 0.5625f32, border_rgba: if again { danger | 0x61u32 } else { p.line }, ..default }, hover, hover);
+        try f.label_styled(title, UiStyle { font_size: 12.0f32, line_height: 18.0f32,
+            font_weight: Some(if again { FontWeight.SemiBold } else { FontWeight.Medium }),
+            fg_rgba: if again { p.ink } else { p.muted }, ..default });
+        try f.end();
+    }
+    try f.end();
+    try f.end();
+    return f.end();
+}
+
+@test
+fn reply_request_routes() can(Alloc, Ffi, Block, Panic) {
+    var queue = LinearVec::[Entry].new();
+    defer (move queue).dispose();
+    for telegram in [true, false] {
+        let index = queue.len();
+        assert(enqueue(inout queue, "test", "Ответ", "source\"2", telegram, "", "") == Ok(()));
+        assert(queue.with::[bool](index, |entry: Entry| {
+                let doc = try JsonDoc.parse(entry.body.as_slice()) else |err| return false;
+                defer (move doc).dispose();
+                return slice_eq(doc.obj_get_str_slice(doc.root(), "text"), "Ответ") && slice_eq(doc.obj_get_str_slice(doc.root(), if telegram { "threadId" } else { "quoteMessageId" }), "source\"2") && doc.obj_get(doc.root(), if telegram { "quoteMessageId" } else { "threadId" }) == None;
+            }) == Some(true));
+    }
+}
+
+@test
+fn quoted_thread_request() can(Alloc, Ffi, Block, Panic) {
+    var queue = LinearVec::[Entry].new();
+    defer (move queue).dispose();
+    assert(enqueue(inout queue, "rc:3", "Ok", "reply-0-0", false, "1", "") == Ok(()));
+    assert(queue.with::[bool](0usize, |entry: Entry| {
+            let doc = try JsonDoc.parse(entry.body.as_slice()) else |err| return false;
+            defer (move doc).dispose();
+            return entry.thread.eq_slice("1") && slice_eq(doc.obj_get_str_slice(doc.root(), "quoteMessageId"), "reply-0-0") && slice_eq(doc.obj_get_str_slice(doc.root(), "threadId"), "1");
+        }) == Some(true));
+}
+
+// Caption and upload mode are in the fixed-size field list before the file records.
+// Keep the original file label for documents, including photos sent as files.
+fn upload_label(item: Entry, inout label: StrBuf) -> bool can(Alloc) {
+    let body = item.body.as_slice();
+    var pos = 0usize;
+    let _ = take(body, inout pos) ?? return false;
+    let caption = take(body, inout pos) ?? return false;
+    if !caption.is_empty() { return false; }
+    let _ = take(body, inout pos) ?? return false;
+    let _ = take(body, inout pos) ?? return false;
+    let kind = take(body, inout pos) ?? return false;
+    if slice_eq(kind, "round-video") { label.append("Video message"); return true; }
+    if slice_eq(kind, "voice") { label.append("Voice message"); return true; }
+    let count = item.preview.count();
+    if count == 0usize { return false; }
+    let files = slice_eq(kind, "file") || !media(item.text.as_slice());
+    var videos = 0usize;
+    if !files { for i in 0usize..count { if item.preview.video(i) { videos += 1usize; } } }
+    return media_label(count, videos, files, inout label);
+}
+fn media_label(count: usize, videos: usize, files: bool, inout label: StrBuf) -> bool can(Alloc) {
+    if count == 1usize {
+        if files { return false; }
+        label.append(if videos > 0usize { "Video" } else { "Photo" });
+    } else if videos > 0usize && videos < count {
+        label.append("Album ("); label.write_u64(count as u64); label.append(")");
+    } else {
+        label.write_u64(count as u64);
+        label.append(if files { " files" } else if videos > 0usize { " videos" } else { " photos" });
+    }
+    return true;
+}
+
+pub fn sending_preview(queue: LinearVec[Entry], chat: Slice[u8], tg: bool, inout label: StrBuf) -> bool can(Alloc) {
+    return sending_since(queue,chat,tg,0i64,inout label);
+}
+fn sending_since(queue: LinearVec[Entry], chat: Slice[u8], tg: bool, since: i64, inout label: StrBuf) -> bool can(Alloc) {
+    var n = queue.len();
+    while n > 0usize {
+        n -= 1usize;
+        let found = queue.with::[bool](n, |item: Entry| {
+                if item.delivered() || item.started < since || item.failed || item.aborted || !item.chat.eq_slice(chat) || (!tg && !item.thread.is_empty()) { return false; }
+                if item.uploading && upload_label(item, inout label) { return true; }
+                label.append(item.text.as_slice());
+                return true;
+            }) ?? false;
+        if found { return true; }
+    }
+    return false;
+}
+pub fn queued_preview(d: JsonDoc, tg: bool) -> Option[u32] {
+    let queue = d.obj_get(d.root(), "outbox") ?? return None;
+    return latest_queued(d,queue,tg);
+}
+fn latest_queued(d: JsonDoc, queue: u32, tg: bool) -> Option[u32] {
+    var row = d.array_first_child(queue);
+    var latest: Option[u32] = None;
+    var time = 0i64;
+    while let Some(m) = row {
+        row = d.node_next_sibling(m);
+        if slice_eq(d.obj_get_str_slice(m, "delivery"), "failed") || (!tg && d.obj_get_str_slice(m, "parent").len() > 0usize) { continue; }
+        let stamp = d.obj_get_i64(m, "timestamp") ?? 0i64;
+        if stamp >= time { latest = Some(m); time = stamp; }
+    }
+    return latest;
+}
+@test
+fn preview_skips_failed_and_thread_replies() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"outbox\":[{\"timestamp\":2,\"text\":\"queued\"},{\"timestamp\":1},{\"timestamp\":3,\"text\":\"reply\",\"parent\":\"root\"},{\"timestamp\":4,\"delivery\":\"failed\"}]}") else |e| panic("outbox");
+    defer (move d).dispose();
+    assert(slice_eq(d.obj_get_str_slice(queued_preview(d, false) ?? panic("missing"), "text"), "queued"));
+    assert(slice_eq(d.obj_get_str_slice(queued_preview(d, true) ?? panic("missing"), "text"), "reply"));
+}
+@test
+fn upload_cancellation_requires_ack_after_progress() can(Alloc, Ffi, Block, Panic) {
+    let rejected = try JsonDoc.parse("{\"cancelled\":false}") else |e| panic("input");
+    defer (move rejected).dispose();
+    let accepted = try JsonDoc.parse("{\"cancelled\":true}") else |e| panic("input");
+    defer (move accepted).dispose();
+    assert(can_abort(rejected, None));
+    assert(!can_abort(rejected, Some(-1.0)) && !can_abort(rejected, Some(0.0)));
+    assert(can_abort(accepted, Some(0.9)));
+    var q = LinearVec::[Entry].new(); defer (move q).dispose();
+    let body = try StrBuf.from_slice("request-id\0caption") else |e| panic("input");
+    assert(enqueue_upload(inout q, "tg:3", "", "caption", move body, 10usize) == Ok(()));
+    let cancel = q.with_mut::[u64](0usize, |inout item: Entry| { item.sending = true; item.fraction = Some(1.0); return item.cancel.id(); }) ?? panic("queue");
+    assert(local_action(inout q, cancel) && q.len() == 1usize);
+    let retry = q.with_mut::[u64](0usize, |inout item: Entry| { item.sending = false; item.failed = true; return item.retry.id(); }) ?? panic("queue");
+    assert(local_action(inout q, retry));
+    assert(q.with::[bool](0usize, |item: Entry| !item.failed && item.fraction == None && slice_eq(item.key(), "request-id")) == Some(true));
+    var preview = StrBuf.new(); defer (move preview).dispose();
+    assert(sending_preview(q, "tg:3", true, inout preview) && preview.eq_slice("caption"));
+    assert(local_action(inout q, cancel) && q.len() == 0usize);
+}
+@test
+fn upload_recovery_receipt() can(Alloc, Panic) {
+    for value in ["{\"result\":{\"id\":\"1\"}}", "{\"result\":{\"messages\":[{\"id\":\"2\"},{\"id\":\"3\"}]}}"] {
+        let d = try JsonDoc.parse(value) else |e| panic("input"); defer (move d).dispose(); assert(confirmed(d));
+    }
+    for value in ["{}", "{\"result\":null}", "{\"result\":{\"messages\":[]}}", "{\"result\":{\"messages\":[{\"id\":\"2\"},{}]}}"] {
+        let d = try JsonDoc.parse(value) else |e| panic("input"); defer (move d).dispose(); assert(!confirmed(d));
+    }
+}
+
+@test
+fn uploading_sidebar_media() can(Alloc, Panic) {
+    var text = StrBuf.new(); defer (move text).dispose();
+    assert(media_label(1usize, 0usize, false, inout text) && text.eq_slice("Photo"));
+    text.clear();
+    assert(media_label(1usize, 1usize, false, inout text) && text.eq_slice("Video"));
+    text.clear();
+    assert(!media_label(1usize, 0usize, true, inout text) && text.is_empty());
+    assert(media_label(3usize, 0usize, true, inout text) && text.eq_slice("3 files"));
+    text.clear();
+    assert(media_label(2usize, 2usize, false, inout text) && text.eq_slice("2 videos"));
+    text.clear();
+    assert(media_label(3usize, 1usize, false, inout text) && text.eq_slice("Album (3)"));
+}
+
+@test
+fn pending_room_previews() can(Alloc,Ffi,Block,Panic) {
+    var delivery=Delivery.new(); defer (move delivery).dispose();
+    var q=LinearVec::[Entry].new(); defer (move q).dispose();
+    var label=StrBuf.new(); defer (move label).dispose();
+    let page=try JsonDoc.parse("{}") else |e| panic("page"); defer (move page).dispose();
+    let empty=try JsonDoc.parse("{\"outbox\":[]}") else |e| panic("empty"); defer (move empty).dispose();
+    {
+        let d=try JsonDoc.parse("{\"outbox\":[{\"timestamp\":1,\"text\":\"queued\"},{\"timestamp\":2,\"text\":\"reply\",\"parent\":\"root\"},{\"timestamp\":3,\"delivery\":\"failed\"}]}") else |e| panic("queue");
+        defer (move d).dispose();
+        try delivery.remember("rc:1",false,d) else |e| panic("rc");
+        try delivery.remember("tg:2",true,d) else |e| panic("tg");
+    }
+    try delivery.remember("rc:1",false,page) else |e| panic("pagination");
+    assert(delivery.preview(q,"rc:1",false,inout label) && label.eq_slice("queued"));label.clear();
+    assert(delivery.preview(q,"tg:2",true,inout label) && label.eq_slice("reply"));label.clear();
+    try enqueue(inout q,"rc:1","newer","",false,"","") else |e| panic("send");
+    assert(delivery.preview(q,"rc:1",false,inout label) && label.eq_slice("newer"));label.clear();
+    q.clear();
+    try delivery.remember("rc:1",false,empty) else |e| panic("delivered");
+    assert(!delivery.preview(q,"rc:1",false,inout label));
+    delivery.retain_rooms(empty,empty.root());
+    assert(!delivery.preview(q,"tg:2",true,inout label));
+    assert(slice_eq(sidebar_line("[ ](https://example.org/a)  hello ",true),"hello"));
+    assert(slice_eq(sidebar_line("[ ](https://example.org/a)",true),"Quoted message"));
+    assert(sidebar_line("",false).is_empty());
+}
+
+@test
+fn missed_outbox_notification() can(Alloc,Ffi,Block,Panic) {
+    var delivery = Delivery.new(); defer (move delivery).dispose();
+    let bundle = try JsonDoc.parse("{\"outbox\":[{\"requestId\":\"1\",\"delivery\":\"queued\"}]}") else |e| panic("open");
+    defer (move bundle).dispose();
+    let failed = try JsonDoc.parse("{\"outbox\":[{\"requestId\":\"1\",\"delivery\":\"failed\"}]}") else |e| panic("failed");
+    defer (move failed).dispose();
+    assert(delivery.reset(bundle) == Ok(()) && delivery.active);
+    let unchanged = try JsonDoc.parse("[{\"requestId\":\"1\",\"delivery\":\"queued\"}]") else |e| panic("same");
+    defer (move unchanged).dispose();
+    let empty = try JsonDoc.parse("[]") else |e| panic("empty");
+    defer (move empty).dispose();
+    assert(queue_changed(bundle, unchanged) == Ok(false));
+    assert(queue_changed(bundle, empty) == Ok(true));
+    assert(queue_changed(failed, unchanged) == Ok(true));
+    assert(queue_changed(bundle, failed) == Ok(false));
+    assert(delivery.reset(failed) == Ok(()) && !delivery.active && delivery.buttons.len() == 1usize);
+}
+
+@test
+fn transient_delivery_status() can(Panic) {
+    assert(temporary(408u16) && temporary(429u16) && temporary(503u16));
+    assert(!temporary(400u16) && !temporary(403u16) && !temporary(422u16));
+}
+
+// The request body is saved verbatim so retries use the same id and entities.
+fn encode_sends(queue: LinearVec[Entry], now: i64, inout data: StrBuf) -> bool can(Alloc) {
+    for i in 0usize..queue.len() {
+        let ok = queue.with::[bool](i, |item: Entry| {
+            if item.uploading || item.delivered() || item.started <= now - 86400000i64 { return true; }
+            data.append(if data.is_empty() { "[" } else { "," });
+            data.append("{\"chat\":");
+            if let Err(_) = json_quote(item.chat.as_slice(),inout data) { return false; }
+            data.append(",\"timestamp\":"); data.write_i64(item.started);
+            data.append(",\"body\":");
+            if let Err(_) = json_quote(item.body.as_slice(),inout data) { return false; }
+            data.append("}");
+            return !data.failed();
+        }) ?? false;
+        if !ok { return false; }
+    }
+    if !data.is_empty() { data.append("]"); }
+    return !data.failed();
+}
+
+pub fn save_sends(queue: LinearVec[Entry]) can(Alloc,Ffi,Block) {
+    let origin = try local_origin() else |e| return;
+    defer (move origin).dispose();
+    let clock = try wall_clock() else |e| return;
+    let now_ms = clock.unix_ms() ?? return;
+    var dir = StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir,"pending-sends");
+    var data = StrBuf.new(); defer (move data).dispose();
+    if encode_sends(queue,now_ms,inout data) {
+        let _ = persist(dir.as_slice(),origin.as_slice(),data.as_slice());
+    }
+}
+
+fn lookup_room(workspace: JsonDoc, chat: Slice[u8]) -> Option[u32] {
+    let rooms = workspace.obj_get(workspace.root(),"chats") ?? return None;
+    var next = workspace.array_first_child(rooms);
+    while let Some(room) = next {
+        if slice_eq(chat,workspace.obj_get_str_slice(room,"id")) { return Some(room); }
+        next = workspace.node_next_sibling(room);
+    }
+    return None;
+}
+
+fn decode_sends(inout queue: LinearVec[Entry], workspace: JsonDoc, saved: JsonDoc, now: i64) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+    let head = "{\"id\":\"";
+    var next = saved.array_first_child(saved.root());
+    while let Some(item) = next {
+        next = saved.node_next_sibling(item);
+        let timestamp = saved.obj_get_i64(item,"timestamp") ?? continue;
+        if timestamp <= now - 86400000i64 { continue; }
+        let chat = saved.obj_get_str_slice(item,"chat");
+        let room = lookup_room(workspace,chat) ?? continue;
+        let raw = saved.obj_get_str_slice(item,"body");
+        if !slice_starts_with(raw,head) { continue; }
+        let d = try JsonDoc.parse(raw) else |e| continue;
+        defer (move d).dispose();
+        let id = d.obj_get_str_slice(d.root(),"id");
+        if id.len() != 36usize || raw.len() <= head.len()+id.len() || !slice_eq(raw[head.len()..head.len()+id.len()],id) { continue; }
+        let text = d.obj_get_str_slice(d.root(),"text");
+        if text.is_empty() { continue; }
+        var duplicate = false;
+        for i in 0usize..queue.len() {
+            if queue.with::[bool](i,|entry: Entry| { return slice_eq(entry.key(),id); }) == Some(true) { duplicate = true; break; }
+        }
+        if duplicate { continue; }
+        let thread = if slice_eq(workspace.obj_get_str_slice(room,"source"),"Telegram") { "" } else { d.obj_get_str_slice(d.root(),"threadId") };
+        let index = queue.len();
+        let retry = Target.fresh(index) ?? return Err(UiError.Native);
+        let cancel = Target.fresh(index) ?? return Err(UiError.Native);
+        let body = try StrBuf.from_slice(raw) else |e| return Err(UiError.Native);
+        try append_entry(inout queue,chat,thread,text,move body,head.len(),head.len()+id.len(),retry,cancel,false,UploadPreview.new());
+        let _ = queue.with_mut::[()](index,|inout entry: Entry| { entry.started = timestamp; });
+    }
+    return Ok(());
+}
+
+pub fn restore_sends(inout queue: LinearVec[Entry], workspace: JsonDoc) can(Alloc,Ffi,Block) {
+    if workspace.obj_get(workspace.root(),"chats") == None { return; }
+    let origin = try local_origin() else |e| return;
+    defer (move origin).dispose();
+    let clock = try wall_clock() else |e| return;
+    let now_ms = clock.unix_ms() ?? return;
+    var dir = StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir,"pending-sends");
+    let saved = read_local(dir.as_slice(),origin.as_slice());
+    defer (move saved).dispose();
+    if saved.kind(saved.root()) != JSON_ARRAY { return; }
+    if let Ok(_) = decode_sends(inout queue,workspace,saved,now_ms) {
+        if saved.array_len(saved.root()) != queue.len() { save_sends(queue); }
+    }
+}
+
+@test
+fn stored_send_lifetime() can(Alloc,Ffi,Block,Panic) {
+    var source = LinearVec::[Entry].new(); defer (move source).dispose();
+    try enqueue(inout source,"rc:1","Текст \"с кавычками\"","q",false,"6","") else |e| panic("send");
+    try enqueue(inout source,"tg:2","hello","p",true,"","") else |e| panic("send");
+    try enqueue(inout source,"tg:3","missing","",true,"","") else |e| panic("send");
+    let now = 1800000000000i64;
+    for i in 0usize..source.len() {
+        let _ = source.with_mut::[()](i,|inout e: Entry| { e.started = now; });
+    }
+    var data = StrBuf.new(); defer (move data).dispose();
+    assert(encode_sends(source,now,inout data));
+    let saved = try JsonDoc.parse(data.as_slice()) else |e| panic("save");
+    defer (move saved).dispose();
+    let ws = try JsonDoc.parse("{\"chats\":[{\"id\":\"rc:1\",\"source\":\"Rocket.Chat\"},{\"id\":\"tg:2\",\"source\":\"Telegram\"}]}") else |e| panic("workspace");
+    defer (move ws).dispose();
+    var q = LinearVec::[Entry].new(); defer (move q).dispose();
+    assert(decode_sends(inout q,ws,saved,now+86400000i64) == Ok(()));
+    assert(q.len() == 0usize);
+    for pass in 0usize..2usize {
+        assert(decode_sends(inout q,ws,saved,now+86399999i64) == Ok(()));
+        assert(q.len() == 2usize);
+    }
+    for i in 0usize..q.len() {
+        assert(q.with::[bool](i,|e: Entry| {
+            return e.started == now && e.thread.eq_slice(if i == 0usize { "6" } else { "" }) &&
+                source.with::[bool](i,|original: Entry| { return original.body.eq_slice(e.body.as_slice()) && slice_eq(e.key(),original.key()); }) == Some(true);
+        }) == Some(true));
+    }
+}
+
+@test
+fn confirmed_send_identity() can(Alloc,Ffi,Block,Panic) {
+    var q = LinearVec::[Entry].new(); defer (move q).dispose();
+    for i in 0usize..2usize {
+        try enqueue(inout q,"rc:4","same","",false,"","") else |e| panic("send");
+    }
+    var key = StrBuf.new(); defer (move key).dispose();
+    let _ = q.with::[()](1usize,|entry: Entry| { key.append(entry.key()); });
+    for room in ["rc:3","rc:4","rc:4"] {
+        var data = StrBuf.new(); defer (move data).dispose();
+        data.append("{\"chatId\":\""); data.append(room); data.append("\",\"requestId\":\""); data.append(key.as_slice());
+        data.append("\",\"message\":{\"id\":\"42\"}}");
+        let d = try JsonDoc.parse(data.as_slice()) else |e| panic("event");
+        defer (move d).dispose();
+        let correct = slice_eq(room,"rc:4");
+        assert(acknowledge(inout q,d,Instant.at_ns(0u64)) == correct);
+        assert(outstanding(q) == (if correct { 1usize } else { 2usize }));
+    }
+    var saved = StrBuf.new(); defer (move saved).dispose();
+    assert(encode_sends(q,1800000i64,inout saved));
+    let disk = try JsonDoc.parse(saved.as_slice()) else |e| panic("pending");
+    defer (move disk).dispose();
+    assert(disk.array_len(disk.root()) == 1usize);
+    let history = try JsonDoc.parse("{\"messages\":[{\"id\":\"42\",\"mine\":true,\"text\":\"same\"}]}") else |e| panic("history");
+    defer (move history).dispose();
+    confirmed_rows(inout q,"rc:4","thread",history);
+    assert(q.len() == 2usize);
+    confirmed_rows(inout q,"rc:4","",history);
+    assert(q.len() == 1usize && outstanding(q) == 1usize);
+}

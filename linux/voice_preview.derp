@@ -1,0 +1,156 @@
+import rune.slider.{ Slider };
+import audio.{ elapsed, range };
+import audio_stream.{ Stream, Status };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+import rune.{ Frame, Event, UiStyle, UiError };
+import rune.scene.{ FontWeight };
+import std.alloc.str.{ StrBuf };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+import std.core.bytes.{ ByteReader };
+
+// Local recordings are one Ogg Opus stream. Granule positions count 48 kHz samples,
+// including the codec's pre-skip. Walk the lacing table, skipping compressed packets.
+pub fn duration(bytes: Slice[u8]) -> u64 {
+    var reader = ByteReader.new(bytes);
+    var skip: Option[u64] = None;
+    while reader.remaining().len() > 0usize {
+        let page = try reader.read_bytes(27usize) else |e| return 0u64;
+        if !slice_eq(page[..4usize], "OggS") || page[4usize] != 0u8 { return 0u64; }
+        let table = try reader.read_bytes(page[26usize] as usize) else |e| return 0u64;
+        var size = 0usize; for n in table { size += n as usize; }
+        let data = try reader.read_bytes(size) else |e| return 0u64;
+        if skip == None {
+            if data.len() < 19usize || !slice_eq(data[..8usize], "OpusHead") { return 0u64; }
+            skip = Some((data[10usize] as u64) | ((data[11usize] as u64) << 8u64));
+        }
+        if (page[5usize] & 4u8) != 0u8 {
+            var granule = ByteReader.new(page[6usize..14usize]); let total = try granule.read_u64_le() else |e| return 0u64;
+            let trim = skip ?? return 0u64; if total < trim || total > 0x7fffffffffffffffu64 { return 0u64; }
+            return (total - trim) / 48u64;
+        }
+    }
+    return 0u64;
+}
+fn target(id: usize) -> Target can(Panic) { return Target.fresh(id) ?? panic("voice target"); }
+pub linear struct VoicePreview {
+    stream: Stream, volume: Target, level: f32 = 1.0f32, play: Target, mute: Target, seek: Target, pub discard: Target, pub to_text: Target, pub cancel: Target,
+    dragging: bool = false, start_at: Option[u64] = None
+}
+impl VoicePreview {
+    pub fn new() -> VoicePreview can(Panic) { return VoicePreview { stream: Stream.new(), volume: target(6usize), play: target(0usize), mute: target(1usize), seek: target(2usize), discard: target(3usize), to_text: target(4usize), cancel: target(5usize), ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let VoicePreview { stream, volume: _, level: _, play: _, mute: _, seek: _, discard: _, to_text: _, cancel: _, dragging: _, start_at: _ } = move self; (move stream).dispose();
+    }
+    pub fn stop(inout self) can(Alloc, Ffi, Block) { self.stream.stop(); self.level = 1.0f32; self.stream.mute(false); self.dragging = false; self.start_at = None; }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        let changed = self.stream.poll(f);
+        if self.stream.status == Status.Playing { if let Some(at) = self.start_at { self.stream.seek(at); self.start_at = None; } }
+        return changed;
+    }
+    fn scrub(inout self, f: Frame, x: f32, ms: u64) can(Ffi) {
+        let b = f.bounds(self.seek) ?? return; if b.width <= 0.0f32 { return; }
+        let ratio = if x <= b.x { 0.0f32 } else if x >= b.x + b.width { 1.0f32 } else { (x - b.x) / b.width };
+        let at = (ratio * ((if self.stream.duration > 0u64 { self.stream.duration } else { ms }) as f32)) as u64;
+        let s = self.stream.status;
+        if s == Status.Idle || s == Status.Loading || s == Status.Failed { self.start_at = Some(at); } else { self.stream.seek(at); }
+    }
+    pub fn handle(inout self, f: Frame, e: Event, bytes: Slice[u8], duration_ms: u64) -> bool can(Alloc, Ffi, Block) {
+        match e {
+            Event.Slide(c) => { if c.id != self.volume.id() { return false; } self.level = c.value; self.stream.volume(c.value); self.stream.mute(c.value == 0.0f32); },
+            Event.Press(id) => {
+                if id == self.play.id() {
+                    if self.stream.status == Status.Idle || self.stream.status == Status.Failed { self.stream.start_local(bytes, duration_ms); self.stream.volume(self.level); } else { self.stream.toggle(); }
+                } else if id == self.mute.id() { if self.level == 0.0f32 { self.level = 1.0f32; self.stream.volume(self.level); } self.stream.mute(!self.stream.silent); } else { return false; }
+            },
+            Event.PointerDown(id, b, x, _) => { if id != self.seek.id() || b != 0u32 { return false; } self.dragging = true; self.scrub(f, x, duration_ms); },
+            Event.Hover(_, x, _) => { if !self.dragging { return false; } self.scrub(f, x, duration_ms); },
+            Event.PointerUp(_, _, _, _) => { if !self.dragging { return false; } self.dragging = false; },
+            Event.PointerCancel => { if !self.dragging { return false; } self.dragging = false; },
+            _ => return false
+        }
+        return true;
+    }
+    pub fn height(self, size: f32, error: Slice[u8]) -> f32 {
+        return (if size > 36.0f32 { size } else { 36.0f32 }) + 6.6f32 + (if error.len() > 0usize { if size == 38.0f32 { 31.5f32 } else { 33.5f32 } } else { 0.0f32 });
+    }
+    fn controls(self, f: Frame, icons: Icons, w: f32, ms: u64) -> Result[(), UiError] can(Alloc, Ffi) {
+        let status = self.stream.status; let playing = status == Status.Playing;
+        let total = if self.stream.duration > 0u64 { self.stream.duration } else { ms };
+        let at = self.start_at ?? self.stream.at;
+        let progress = if total == 0u64 { 0.0f32 } else if at >= total { 1.0f32 } else { (at as f32) / (total as f32) };
+        try f.begin_styled(UiStyle { width: w, height: 36.0f32, clip: true, bg_rgba: 0x252525ffu32, ..default });
+        try range(f, self.seek, w, 5.0f32, 0.0f32, 5.0f32, progress, 0xbba1ffffu32, 0x555555ffu32);
+        try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+        let button = UiStyle { width: if w<220.0f32{26.0f32}else{32.0f32}, height: 31.0f32, align: 1u8, justify: 1u8, ..default };
+        try f.begin_styled(UiStyle { width: w, height: 31.0f32, pad_x: 4.0f32, gap: 4.0f32, align: 1u8, dir: 1u8, ..default });
+        try f.button_begin(self.play, if playing { "Pause" } else { "Play" }, button); try icons.draw(f, if playing { Icon.Pause } else if status == Status.Loading { Icon.Loader } else { Icon.Play }, 23.0f32); try f.end();
+        if w >= 180.0f32 {
+            var stamp = StrBuf.new(); defer (move stamp).dispose();
+            if status == Status.Failed { stamp.append("Unable to play"); } else { elapsed(inout stamp, at, total, true); }
+            try f.label_styled(stamp.as_slice(), UiStyle { font_size: 11.0f32, line_height: 15.0f32, fg_rgba: 0xffffffffu32, ..default });
+        }
+        try f.spacer(1.0f32);
+        if w >= 80.0f32 { let silent = self.stream.silent; try f.button_begin(self.mute, if silent { "Unmute" } else { "Mute" }, button); try icons.draw(f, if silent { Icon.Muted } else { Icon.SoundOn }, 23.0f32); try f.end(); }
+        if w >= 203.0f32 { try f.slider(self.volume, "Volume", Slider { value: if self.stream.silent { 0.0f32 } else { self.level }, step: 0.01f32, thumb_size: 5.0f32, accent_rgba: Some(0xac8cffffu32), ..default }, UiStyle { width: 60.0f32, height: 20.0f32, fg_rgba: 0xac8cffffu32, ..default }); }
+        try f.end(); return f.end();
+    }
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, w: f32, size: f32, can_dictate: bool, transcribing: bool, error: Slice[u8], duration_ms: u64) -> Result[(), UiError] can(Alloc, Ffi) {
+        let row = if size > 36.0f32 { size } else { 36.0f32 };
+        try f.begin_styled(UiStyle { width: w, height: self.height(size, error), ..default });
+        if error.len() > 0usize {
+            try f.begin_styled(UiStyle { width: w, height: if size == 38.0f32 { 31.5f32 } else { 33.5f32 }, pad_x: 4.0f32, pad_y: 4.0f32, ..default });
+            try f.label_styled(error, UiStyle { font_size: 13.0f32, line_height: 19.5f32, max_width: Some(w - 8.0f32), ellipsis: true, fg_rgba: 0xe65055ffu32, ..default }); try f.end();
+        }
+        try f.begin_styled(UiStyle { width: w, height: row, dir: 1u8, align: 1u8, gap: 6.0f32, ..default });
+        let extra = if transcribing { 102.0f32 } else if !can_dictate { 0.0f32 } else if error.len() > 0usize { 62.0f32 } else { 71.0f32 };
+        let width = w - size - 6.0f32 - extra;
+        if width > 0.0f32 { try self.controls(f, icons, width, duration_ms); }
+        if transcribing {
+            try f.label_styled("Transcribing…", UiStyle { width: 96.0f32, font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.muted, ..default });
+            try icons.tool(f, Icon.Close, "Cancel transcription", self.cancel, size, 0u32);
+        } else {
+            if can_dictate {
+                let label = if error.len() > 0usize { "Retry" } else { "To text" };
+                try f.hover_button_begin(self.to_text, label, UiStyle { width: extra - 6.0f32, height: size, radius: 10.0f32, align: 1u8, justify: 1u8, bg_rgba: (p.accent & 0xffffff00u32) | 31u32, ..default }, p.hover, p.active);
+                try f.label_styled(label, UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.SemiBold), line_height: 19.5f32, fg_rgba: p.accent, ..default }); try f.end();
+            }
+            try icons.tool(f, Icon.TrashMuted, "Discard voice message", self.discard, size, 0u32);
+        }
+        try f.end(); try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+        try f.begin_styled(UiStyle { width: w, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end(); return f.end();
+    }
+}
+@test
+fn ogg_voice_duration() can(Panic) {
+    // Two Ogg pages. 48,312 decoded samples minus 312 samples of codec delay.
+    var bytes: [u8; 76] = [0u8; 76];
+    for start in [0usize, 47usize] {
+        bytes[start] = 79u8; bytes[start + 1usize] = 103u8; bytes[start + 2usize] = 103u8; bytes[start + 3usize] = 83u8; bytes[start + 26usize] = 1u8;
+    }
+    bytes[5usize] = 2u8; bytes[27usize] = 19u8;
+    let head: Slice[u8] = "OpusHead";
+    for i in 0usize..8usize { bytes[28usize + i] = head[i]; }
+    bytes[38usize] = 56u8; bytes[39usize] = 1u8;
+    bytes[52usize] = 4u8; bytes[53usize] = 184u8; bytes[54usize] = 188u8; bytes[74usize] = 1u8;
+    assert(duration(bytes[..]) == 1000u64);
+    assert(duration(bytes[..75usize]) == 0u64);
+    assert(duration(bytes[..47usize]) == 0u64);
+    bytes[54usize] = 0u8;
+    assert(duration(bytes[..]) == 0u64);
+    bytes[54usize] = 188u8; bytes[28usize] = 0u8;
+    assert(duration(bytes[..]) == 0u64);
+}
+@test
+fn preview_reset() can(Alloc, Ffi, Block, Panic) {
+    var v = VoicePreview.new(); defer (move v).dispose();
+    assert(v.discard.id() != v.to_text.id() && v.cancel.id() != v.discard.id());
+    assert(v.height(28.0f32, "") == v.height(34.0f32, ""));
+    assert(v.height(38.0f32, "") > v.height(34.0f32, ""));
+    assert(v.height(34.0f32, "failed") > v.height(34.0f32, ""));
+    v.stream.start_local("", 0u64);
+    assert(v.stream.status == Status.Failed);
+    v.stream.mute(true); v.dragging = true; v.start_at = Some(100u64);
+    v.stop(); assert(v.stream.status == Status.Idle && !v.stream.silent && !v.dragging && v.start_at == None);
+}

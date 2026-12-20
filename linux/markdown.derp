@@ -1,0 +1,433 @@
+import rocket_dm.{ Names, known_mention, mention_node, mention_name, mention_tag };
+import blocks.{ Block, Kind, split_blocks };
+import links.{ explicit_url, inline_styles, message_url_end as url_end };
+import reactions.{ display };
+import settings.{ mention_style, Theme, Preferences };
+import rune.{ TextSpan, UiError };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_find, slice_find_byte, slice_eq, slice_eq_ascii_ci, slice_starts_with, slice_trim_start, slice_trim_end, trim_unicode, parse_u64 };
+
+fn word(c: u8) -> bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'; }
+fn space(c: u8) -> bool { return c == 32u8 || c >= 9u8 && c <= 13u8; }
+pub fn caption_text(doc: JsonDoc, node: u32, telegram: bool, p: Theme, book: JsonDoc, names: Names, inout parsed: StrBuf, inout spans: Vec[TextSpan], inout blocks: Vec[Block]) -> Result[bool, UiError] can(Alloc) {
+    let source = doc.obj_get_str_slice(node, "text");
+    if telegram || has_rows(doc, node, "formats") || has_rows(doc, node, "links") {
+        try inline_styles(doc, node, p.light, p.ink, p.accent, inout spans);
+        try split_blocks(doc, node, inout blocks); return Ok(false);
+    }
+    if source.is_empty() { return Ok(false); }
+    let offset = if source[0usize] == '[' { prefix(source, quote_attachment(doc, node)) } else { 0usize };
+    let context = Context { node, p };
+    try context.parse(doc, book, names, source[offset..], offset, inout parsed, inout spans, inout blocks);
+    if blocks.len() == 1usize && blocks.as_slice()[0usize].kind == Kind.Paragraph { blocks.clear(); }
+    ensure(!parsed.failed(), UiError.Native);
+    return Ok(true);
+}
+fn has_rows(d: JsonDoc, node: u32, key: Slice[u8]) -> bool { return d.array_len(d.obj_get(node, key) ?? return false) > 0usize; }
+fn quote_attachment(d: JsonDoc, node: u32) -> bool {
+    let raw = d.obj_get(node, "raw") ?? node;
+    let list = d.obj_get(raw, "attachments") ?? return false; var next = d.array_first_child(list);
+    while let Some(n) = next {
+        for k in ["message_link", "author_name", "author_icon"] { if !d.obj_get_str_slice(n, k).is_empty() { return true; } }
+        next = d.node_next_sibling(n); }
+    return false; }
+pub fn prefix(text: Slice[u8], quote: bool) -> usize {
+    if !slice_starts_with(text, "[") { return 0usize; }
+    let close = slice_find_byte(text, ']') ?? return 0usize;
+    if !trim_unicode(text[1usize..close]).is_empty() || !slice_starts_with(text[close..], "](") { return 0usize; }
+    let at = close + 2usize; let end = url_end(text, at) ?? return 0usize;
+    if end >= text.len() || text[end] != ')' { return 0usize; }
+    if !quote {
+        var found = false;
+        for i in at..end { if end - i > 5usize && (text[i] == '?' || text[i] == '&') && slice_eq_ascii_ci(text[i + 1usize..i + 5usize], "msg=") { found = true; break; } }
+        if !found { return 0usize; } }
+    return text.len() - slice_trim_start(text[end + 1usize..]).len();
+}
+fn emit(inout out: StrBuf, inout spans: Vec[TextSpan], s: Slice[u8], style: TextSpan, ink: u32) -> Result[(), UiError] can(Alloc) {
+    if s.is_empty() { return Ok(()); }
+    var t = style; t.start = out.len(); out.append(s); t.end = out.len();
+    ensure(!out.failed(), UiError.Native);
+    if t.color != ink || t.bold || t.italic || t.strike || t.monospace || t.underline || t.background != 0u32 || t.tag != 0u64 {
+        try spans.push(t) else |e| return Err(UiError.Native); }
+    return Ok(());
+}
+enum Token { Code, Bold, Italic, Strike, Link, Url, Mention, Emoji, Literal }
+struct Match { token: Token, start: usize = 0usize, end: usize, stop: usize, url: usize = 0usize }
+fn raw(token: Token, n: usize) -> Match { return Match { token, end: n, stop: n, ..default }; }
+fn style_match(s: Slice[u8], prev: u8) -> Option[Match] {
+    let c = s[0usize]; let double = c != '_' && s.len() >= 2usize && s[1usize] == c;
+    if !double && (word(prev) || prev == c) { return None; }
+    let n = if double { 2usize } else { 1usize };
+    if n >= s.len() || !double && space(s[n]) { return None; }
+    let end = n + (slice_find_byte(s[n..], c) ?? return None);
+    if end == n || end + n > s.len() { return None; }
+    if double && s[end + 1usize] != c { return None; }
+    if !double {
+        if space(s[end - 1usize]) { return None; }
+        if end + 1usize < s.len() { let after = s[end + 1usize]; if after == c || c == '_' && word(after) { return None; } }
+    }
+    return Some(Match { token: if c == '~' { Token.Strike } else if double { Token.Bold } else { Token.Italic }, start: n, end, stop: end + n, ..default });
+}
+fn emoji_end(s: Slice[u8]) -> Option[usize] {
+    var i = 1usize;
+    while i < s.len() && (word(s[i]) || s[i] == '+' || s[i] == '-') { i += 1usize; }
+    if i == 1usize || i >= s.len() || s[i] != ':' { return None; }
+    let tone = "::skin-tone-";
+    if i + tone.len() + 1usize < s.len() && slice_eq_ascii_ci(s[i..i + tone.len()], tone) {
+        let n = i + tone.len(); if s[n] >= '2' && s[n] <= '6' && s[n + 1usize] == ':' { return Some(n + 2usize); } }
+    return Some(i + 1usize);
+}
+fn markup(s: Slice[u8], prev: u8) -> Option[Match] {
+    let c = s[0usize];
+    if c == '*' || c == '~' || c == '_' { return style_match(s, prev); }
+    if c == 96u8 { let i = slice_find_byte(s[1usize..], 96u8) ?? return None; if i == 0usize { return None; }
+        return Some(Match { token: Token.Code, start: 1usize, end: i + 1usize, stop: i + 2usize, ..default }); }
+    if c == ':' { return Some(raw(Token.Emoji, emoji_end(s) ?? return None)); }
+    if c == '@' && !word(prev) && prev != '.' && prev != '@' {
+        var n = 1usize; while n < s.len() && n <= 32usize && (word(s[n]) || s[n] == '.' || s[n] == '-') { n += 1usize; }
+        while n > 2usize && (!word(s[n - 1usize]) || n < s.len() && word(s[n])) { n -= 1usize; }
+        if n > 2usize { return Some(raw(Token.Mention, n)); } return None; }
+    if c == '[' {
+        let end = slice_find_byte(s, ']') ?? return None;
+        if end < 2usize || !slice_starts_with(s[end..], "](") { return None; }
+        let start = end + 2usize;
+        let close = start + (slice_find_byte(s[start..], ')') ?? return None);
+        let url = s[start..close]; if !link_scheme(url) { return None; }
+        for v in url { if space(v) { return None; } }
+        if !explicit_url(url) { return Some(raw(Token.Literal, close + 1usize)); }
+        return Some(Match { token: Token.Link, start: 1usize, end, stop: close + 1usize, url: start }); }
+    if c == '<' && link_scheme(s[1usize..]) {
+        let close = slice_find_byte(s, '>') ?? return None;
+        let bar = slice_find_byte(s[..close], '|') ?? close;
+        let url = s[1usize..bar]; for v in url { if space(v) { return None; } }
+        if !explicit_url(url) { return Some(raw(Token.Literal, close + 1usize)); }
+        if bar == close { return Some(Match { token: Token.Url, start: 1usize, end: bar, stop: close + 1usize, url: 1usize }); }
+        if bar + 1usize == close { return None; }
+        return Some(Match { token: Token.Link, start: bar + 1usize, end: close, stop: close + 1usize, url: 1usize }); }
+    if c == 'h' || c == 'H' || c == 't' || c == 'T' { return Some(raw(Token.Url, url_end(s, 0usize) ?? return None)); }
+    return None;
+}
+fn link_scheme(url: Slice[u8]) -> bool { return url.len() > 5usize && slice_eq_ascii_ci(url[..5usize], "tg://") || url.len() > 7usize && slice_eq_ascii_ci(url[..7usize], "http://") || url.len() > 8usize && slice_eq_ascii_ci(url[..8usize], "https://"); }
+struct Context { node: u32, p: Theme }
+impl Context {
+    fn inline_text(self, doc: JsonDoc, book: JsonDoc, names: Names, s: Slice[u8], base: usize, depth: usize, style: TextSpan, inout out: StrBuf, inout spans: Vec[TextSpan]) -> Result[(), UiError] can(Alloc) {
+        let ink = self.p.ink;
+        if depth > 3usize { return emit(inout out, inout spans, s, style, ink); }
+        var i = 0usize; var start = 0usize;
+        while i < s.len() {
+            let prev = if i == 0usize { 0u8 } else { s[i - 1usize] };
+            let m = markup(s[i..], prev) ?? { i += 1usize; continue; };
+            try emit(inout out, inout spans, s[start..i], style, ink);
+            let token = s[i + m.start..i + m.end]; var t = style;
+            if m.token == Token.Link || m.token == Token.Url {
+                t.color = if self.p.light { 0x0069b5ffu32 } else { 0xb7deffffu32 }; t.underline = true;
+                t.tag = ((self.node as u64) << 32u64) | ((base + i + m.url + 1usize) as u64); }
+            match m.token {
+                Token.Code => { t.monospace = true; try emit(inout out, inout spans, token, t, ink); },
+                Token.Url | Token.Literal => try emit(inout out, inout spans, token, t, ink),
+                Token.Mention => {
+                    let special = slice_eq_ascii_ci(token, "@all") || slice_eq_ascii_ci(token, "@here") || slice_eq_ascii_ci(token, "@channel");
+                    let outgoing=doc.obj_get_bool(self.node,"mine")==Some(true);
+                    var tag = if special { 0u64 } else { mention_tag(doc, self.node, token) };
+                    if !special && mention_name(doc,tag).is_empty() {
+                        let cached=names.tag(token,outgoing);
+                        if cached!=0u64 {tag=cached;}
+                    }
+                    if t.tag == 0u64 { t.tag = tag; }
+                    mention_style(inout t,self.p.accent,outgoing,special,tag!=0u64);
+                    if let Some(idx)=names.resolve(tag) {
+                        try names.visit(idx,|user,name| emit(inout out,inout spans,name,t,ink));
+                    } else {
+                        let name=mention_name(doc,tag);
+                        try emit(inout out, inout spans, if name.is_empty() { token } else { name }, t, ink);
+                    }
+                },
+                Token.Emoji => {
+                    var emoji = StrBuf.new(); defer (move emoji).dispose(); display(book, token, inout emoji);
+                    try emit(inout out, inout spans, emoji.as_slice(), t, ink); },
+                _ => {
+                    if m.token == Token.Bold { t.bold = true; } if m.token == Token.Strike { t.strike = true; } if m.token == Token.Italic { t.italic = true; }
+                    try self.inline_text(doc, book, names, token, base + i + m.start, depth + 1usize, t, inout out, inout spans); }
+            }
+            i += m.stop; start = i;
+        }
+        return emit(inout out, inout spans, s[start..], style, ink);
+    }
+}
+struct Line { kind: Kind = Kind.Paragraph, level: usize = 0usize, start: usize = 0usize, number: Option[u64] = None }
+fn classify(line: Slice[u8]) -> Line {
+    let s = trim_unicode(line);
+    if s.len() >= 3usize && (s[0usize] == '-' || s[0usize] == '_' || s[0usize] == '*') {
+        var same = true; for b in s { if b != s[0usize] { same = false; break; } }
+        if same { return Line { kind: Kind.Rule, ..default }; } }
+    var at = 0usize;
+    while at < line.len() && line[at] == '#' { at += 1usize; }
+    if at > 0usize && at <= 6usize && at + 1usize < line.len() && space(line[at]) {
+        return Line { kind: Kind.Heading, level: if at > 4usize { 3usize } else { at - 1usize }, start: line.len() - slice_trim_start(line[at..]).len(), ..default }; }
+    at = line.len() - slice_trim_start(line).len();
+    if at >= line.len() { return Line { ..default }; }
+    if line[at] == '>' {
+        var depth = 0usize;
+        while at < line.len() && line[at] == '>' && depth < 3usize {
+            depth += 1usize; at += 1usize; if at < line.len() && space(line[at]) { at += 1usize; } }
+        return Line { kind: Kind.Quote, start: at, level: depth, ..default }; }
+    var number: Option[u64] = None;
+    if line[at] == '-' || line[at] == '*' { at += 1usize; }
+    else if slice_starts_with(line[at..], "•") { at += 3usize; }
+    else {
+        let digits = at; while at < line.len() && line[at] >= '0' && line[at] <= '9' { at += 1usize; }
+        if digits == at || at >= line.len() || line[at] != '.' && line[at] != ')' { return Line { ..default }; }
+        number = parse_u64(line[digits..at]); if number == None { return Line { ..default }; } at += 1usize; }
+    if at >= line.len() || !space(line[at]) { return Line { ..default }; }
+    at = line.len() - slice_trim_start(line[at..]).len();
+    if at >= line.len() { return Line { ..default }; }
+    return Line { kind: Kind.List, start: at, number, ..default }; }
+fn end_line(s: Slice[u8], i: usize) -> usize { return i + (slice_find_byte(s[i..], 10u8) ?? (s.len() - i)); }
+struct Cell { start: usize, end: usize, align: u8 = 0u8 }
+fn cells(s: Slice[u8], inout result: Vec[Cell]) -> Result[(), UiError] can(Alloc) {
+    result.clear(); var i = s.len() - slice_trim_start(s).len(); let stop = slice_trim_end(s).len();
+    if i < stop && s[i] == '|' { i += 1usize; }
+    var start = i; var code = false;
+    while i < stop {
+        if s[i] == 96u8 { code = !code; }
+        if !code && s[i] == 92u8 && i + 1usize < stop && s[i + 1usize] == '|' { i += 2usize; continue; }
+        if !code && s[i] == '|' { try result.push(Cell { start, end: i, ..default }) else |e| return Err(UiError.Native); start = i + 1usize; }
+        i += 1usize; }
+    if start < stop { try result.push(Cell { start, end: stop, ..default }) else |e| return Err(UiError.Native); }
+    return Ok(());
+}
+fn separator(s: Slice[u8], inout align: Vec[Cell]) -> Result[bool, UiError] can(Alloc) {
+    if slice_find_byte(s, '|') == None { return Ok(false); }
+    try cells(s, inout align);
+    for i in 0usize..align.len() {
+        var c = align.as_slice()[i]; let col = trim_unicode(s[c.start..c.end]); if col.len() < 3usize { return Ok(false); }
+        let left = col[0usize] == ':'; let right = col[col.len() - 1usize] == ':';
+        let rule = col[(if left { 1usize } else { 0usize })..(if right { col.len() - 1usize } else { col.len() })];
+        if rule.len() < 3usize { return Ok(false); } for v in rule { if v != '-' { return Ok(false); } }
+        c.align = if right { if left { 1u8 } else { 2u8 } } else { 0u8 }; let _ = align.set(i, c); }
+    return Ok(align.len() > 0usize);
+}
+fn newline(inout out: StrBuf, blocks: Vec[Block]) can(Alloc) { if blocks.len() > 0usize { out.append("\n"); } }
+impl Context {
+    fn table(self, doc: JsonDoc, book: JsonDoc, names: Names, s: Slice[u8], base: usize, inout out: StrBuf, inout spans: Vec[TextSpan], inout blocks: Vec[Block]) -> Result[usize, UiError] can(Alloc) {
+        let head = end_line(s, 0usize); if head == s.len() || slice_find_byte(s[..head], '|') == None { return Ok(0usize); }
+        let end = end_line(s, head + 1usize);
+        var align = Vec::[Cell].new(); defer (move align).dispose();
+        if !try separator(s[head + 1usize..end], inout align) { return Ok(0usize); }
+        var row = Vec::[Cell].new(); defer (move row).dispose();
+        var i = 0usize; var value = StrBuf.new(); defer (move value).dispose();
+        var escapes = Vec::[usize].new(); defer (move escapes).dispose();
+        while i < s.len() {
+            let stop = end_line(s, i); let line = s[i..stop]; let shape = classify(line);
+            if i > 0usize && (slice_find_byte(line, '|') == None || shape.kind == Kind.Heading || shape.kind == Kind.Quote || shape.kind == Kind.Rule) { break; }
+            try cells(line, inout row); if i == 0usize && row.len() != align.len() { return Ok(0usize); }
+            newline(inout out, blocks);
+            for k in 0usize..align.len() {
+                if k > 0usize { out.append("\t"); }
+                let start = out.len();
+                if k < row.len() {
+                    let c = row.as_slice()[k]; let raw = line[c.start..c.end]; let data = trim_unicode(raw);
+                    let at = base + i + c.start + (slice_find(raw, data) ?? 0usize);
+                    value.clear(); escapes.clear(); var code = false; var j = 0usize; while j < data.len() {
+                        if data[j] == 96u8 { code = !code; }
+                        if !code && data[j] == 92u8 && j + 1usize < data.len() && data[j + 1usize] == '|' { try escapes.push(value.len()) else |e| return Err(UiError.Native); j += 1usize; }
+                        try value.push_byte(data[j]) else |e| return Err(UiError.Native); j += 1usize; }
+                    let first = spans.len();
+                    try self.inline_text(doc, book, names, value.as_slice(), at, 0usize, TextSpan { start: 0usize, end: 0usize, color: self.p.ink, bold: i == 0usize, ..default }, inout out, inout spans);
+                    // Link tags address the original text, which still contains the escapes.
+                    if escapes.len() > 0usize {
+                        for n in first..spans.len() {
+                            var t = spans.as_slice()[n]; if t.tag == 0u64 || mention_node(t.tag) != None || known_mention(t.tag) { continue; }
+                            let cursor = ((t.tag & 0xffffffffu64) as usize) - at - 1usize;
+                            for escaped in escapes.as_slice() { if escaped >= cursor { break; } t.tag += 1u64; }
+                            let _ = spans.set(n, t);
+                        }
+                    }
+                }
+                try blocks.push(Block { kind: Kind.Table, start, end: out.len(), level: k, columns: align.len(), align: align.as_slice()[k].align, header: i == 0usize, ..default }) else |e| return Err(UiError.Native); }
+            i = (if i == 0usize { end } else { stop }) + 1usize; }
+        return Ok(i);
+    }
+}
+fn plain_style(ink: u32) -> TextSpan { return TextSpan { start: 0usize, end: 0usize, color: ink, ..default }; }
+fn task(s: Slice[u8]) -> bool {
+    return s.len() > 4usize && s[0usize] == '[' && (s[1usize] == 'x' || s[1usize] == 'X' || s[1usize] == ' ') && s[2usize] == ']' && space(s[3usize]); }
+fn list_marker(p: Theme, s: Slice[u8], ordered: Option[u64], inout style: TextSpan, inout out: StrBuf, inout spans: Vec[TextSpan]) -> Result[usize, UiError] can(Alloc) {
+    if let Some(n) = ordered {
+        var label = StrBuf.new(); defer (move label).dispose(); label.write_u64(n); label.append(". ");
+        try emit(inout out, inout spans, label.as_slice(), plain_style(p.muted), p.ink); return Ok(0usize);
+    }
+    if task(s) {
+        let done = s[1usize] != ' '; if done { style.strike = true; style.color = p.muted; }
+        try emit(inout out, inout spans, if done { "☑ " } else { "☐ " }, plain_style(if done { p.accent } else { p.muted }), p.ink);
+        return Ok(s.len() - slice_trim_start(s[3usize..]).len()); }
+    try emit(inout out, inout spans, "• ", plain_style(p.muted), p.ink);
+    return Ok(0usize);
+}
+impl Context {
+    fn chunk(self, doc: JsonDoc, book: JsonDoc, names: Names, s: Slice[u8], base: usize, inout out: StrBuf, inout spans: Vec[TextSpan], inout blocks: Vec[Block]) -> Result[(), UiError] can(Alloc) {
+        var i = 0usize; var prior: Option[Kind] = None; var ordered: Option[u64] = None; var blank = false;
+        while i < s.len() {
+            let end = end_line(s, i); let line = s[i..end];
+            if trim_unicode(line).is_empty() { blank = true; i = end + 1usize; continue; }
+            let size = try self.table(doc, book, names, s[i..], base + i, inout out, inout spans, inout blocks);
+            if size > 0usize { i += size; prior = None; ordered = None; blank = false; continue; }
+            var shape = classify(line);
+            let continuation = prior == Some(Kind.List) && !blank && shape.kind == Kind.Paragraph && line.len() >= 2usize && space(line[0usize]) && space(line[1usize]);
+            if continuation { shape.kind = Kind.List; shape.start = line.len() - slice_trim_start(line).len(); }
+            let combining = continuation || !blank && prior == Some(shape.kind) && (shape.kind == Kind.Paragraph || shape.kind == Kind.Quote);
+            newline(inout out, blocks);
+            let begin = out.len(); var t = plain_style(self.p.ink);
+            if shape.kind == Kind.Heading { t.bold = true; }
+            if shape.kind == Kind.List && !continuation {
+                if let Some(first) = shape.number {
+                    let n = if prior == Some(Kind.List) { ordered ?? first } else { first };
+                    shape.number = Some(n); ordered = if n < 18446744073709551615u64 { Some(n + 1u64) } else { None };
+                } else { ordered = None; }
+                shape.start += try list_marker(self.p, line[shape.start..], shape.number, inout t, inout out, inout spans);
+            }
+            if shape.kind == Kind.Quote && shape.level > 1usize {
+                for n in 1usize..shape.level { try emit(inout out, inout spans, "│ ", plain_style(self.p.accent), self.p.ink); } }
+            if shape.kind != Kind.Rule {
+                let text = if shape.kind == Kind.Heading || continuation { slice_trim_end(line[shape.start..]) } else { line[shape.start..] };
+                try self.inline_text(doc, book, names, text, base + i + shape.start, 0usize, t, inout out, inout spans); }
+            if combining {
+                let k = blocks.len() - 1usize; var b = blocks.as_slice()[k]; b.end = out.len(); let _ = blocks.set(k, b);
+            } else { try blocks.push(Block { kind: shape.kind, start: begin, end: out.len(), level: shape.level, ..default }) else |e| return Err(UiError.Native); }
+            blank = false; prior = Some(shape.kind); i = end + 1usize;
+        }
+        return Ok(());
+    }
+    fn parse(self, doc: JsonDoc, book: JsonDoc, names: Names, s: Slice[u8], base: usize, inout out: StrBuf, inout spans: Vec[TextSpan], inout blocks: Vec[Block]) -> Result[(), UiError] can(Alloc) {
+        var at = 0usize;
+        while at < s.len() {
+            let fence = at + (slice_find(s[at..], "```") ?? (s.len() - at));
+            if fence > at { try self.chunk(doc, book, names, s[at..fence], base + at, inout out, inout spans, inout blocks); }
+            if fence == s.len() { break; }
+            var begin = fence + 3usize;
+            while begin < s.len() && s[begin] != 10u8 && s[begin] != 96u8 { begin += 1usize; }
+            let language = trim_unicode(s[fence + 3usize..begin]);
+            if begin < s.len() && s[begin] == 10u8 { begin += 1usize; }
+            let stop = begin + (slice_find(s[begin..], "```") ?? (s.len() - begin));
+            newline(inout out, blocks);
+            out.append(if language.is_empty() { "code" } else { language });
+            let start = out.len(); let body = code_body(s[begin..stop], stop < s.len()); out.append(body);
+            try blocks.push(Block { kind: Kind.Pre, start, end: out.len(), level: if language.is_empty() { 4usize } else { language.len() }, code_offset: base + begin + 1usize, ..default }) else |e| return Err(UiError.Native);
+            at = stop + 3usize;
+        }
+        if blocks.len() == 0usize { out.append(s); }
+        return Ok(());
+    }
+}
+fn code_body(body: Slice[u8], closed: bool) -> Slice[u8] {
+    var stop = body.len(); if closed && stop > 0usize && body[stop - 1usize] == 10u8 { stop -= 1usize; }
+    if stop > 0usize && body[stop - 1usize] == 10u8 { stop -= 1usize; }
+    return body[..stop]; }
+pub fn copied_code(doc: JsonDoc, tag: u64) -> Option[Slice[u8]] {
+    let offset = tag & 0xffffffffu64;
+    if (offset & 0xc0000000u64) != 0x40000000u64 { return None; }
+    let at = (offset & 0x3fffffffu64) as usize;
+    let text = doc.obj_get_str_slice((tag >> 32u64) as u32, "text");
+    if at == 0usize || at > text.len() + 1usize { return None; }
+    let s = text[at - 1usize..]; let end = slice_find(s, "```") ?? s.len();
+    return Some(code_body(s[..end], end < s.len())); }
+
+@test fn rocket_inline() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"[ ](https://chat.test/room?msg=7) 🚀 **one _two_** ~old~ ~~gone~~ *a* name_here `**raw**` @Alex @here a@b.com :wave::skin-tone-4: :other: [open](https://a.test/hi) <https://b.test|title>\",\"raw\":{\"mentions\":[{\"username\":\"alex\",\"name\":\"Alex Li\"}]}}") else |e| panic("doc"); defer (move doc).dispose();
+    let book = try JsonDoc.parse("{\"display\":{\":wave:\":\"👋\"}}") else |e| panic("book"); defer (move book).dispose();
+    var out = StrBuf.new(); defer (move out).dispose();
+    var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+    let p = Preferences.from(doc, doc.root()).theme();
+    let names=Names.new(); defer (move names).dispose();
+    assert(caption_text(doc, doc.root(), false, p, book, names, inout out, inout spans, inout blocks) == Ok(true));
+    assert(out.eq_slice("🚀 one two old gone a name_here **raw** Alex Li @here a@b.com 👋🏽 :other: open title"));
+    assert(blocks.len() == 0usize);
+    let list = spans.as_slice(); assert(list.len() == 10usize && list[0usize].bold && list[1usize].bold && list[1usize].italic);
+    assert(list[2usize].strike && list[3usize].strike && list[4usize].italic && list[5usize].monospace);
+    assert(mention_node(list[6usize].tag) != None && list[7usize].tag == 0u64);
+    let s = doc.obj_get_str_slice(doc.root(), "text");
+    for link in list[8usize..] {
+        let at = ((link.tag & 0xffffffffu64) as usize) - 1usize; let end = url_end(s, at) ?? panic("url");
+        assert(slice_eq(s[at..end], "https://a.test/hi") || slice_eq(s[at..end], "https://b.test")); }
+}
+@test fn rocket_blocks() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"# Demo\\n\\n> a\\n> b\\n---\\n- [x] done\\n- [ ] later\\n3. three\\n9) four\\n```js\\nconst a = 1;\\n```\\n| Key | Value |\\n| :--- | ---: |\\n| a\\\\|b | `c|d` |\"}") else |e| panic("doc"); defer (move doc).dispose();
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose(); var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+    let p = Preferences.from(doc, doc.root()).theme();
+    let names=Names.new(); defer (move names).dispose();
+    assert(caption_text(doc, doc.root(), false, p, doc, names, inout out, inout spans, inout blocks) == Ok(true));
+    let b = blocks.as_slice(); assert(b.len() == 12usize && b[0usize].kind == Kind.Heading && b[1usize].kind == Kind.Quote && b[2usize].kind == Kind.Rule);
+    assert(slice_eq(out.as_slice()[b[1usize].start..b[1usize].end], "a\nb"));
+    assert(slice_eq(out.as_slice()[b[3usize].start..b[6usize].end], "☑ done\n☐ later\n3. three\n4. four"));
+    assert(b[7usize].kind == Kind.Pre && b[7usize].level == 2usize);
+    let copy = ((doc.root() as u64) << 32u64) | 0x40000000u64 | (b[7usize].code_offset as u64);
+    assert(slice_eq(copied_code(doc, copy) ?? panic("code"), "const a = 1;"));
+    assert(b[8usize].kind == Kind.Table && b[8usize].header && b[11usize].align == 2u8);
+    assert(slice_eq(out.as_slice()[b[10usize].start..b[11usize].end], "a|b\tc|d"));
+}
+@test fn rocket_literal_and_fallback() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"**plain**\",\"formats\":[{\"kind\":\"bold\",\"offset\":2,\"length\":5}]}") else |e| panic("data"); defer (move doc).dispose();
+    let p = Preferences.from(doc, doc.root()).theme();
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose(); var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+    let names=Names.new(); defer (move names).dispose();
+    assert(caption_text(doc, doc.root(), false, p, doc, names, inout out, inout spans, inout blocks) == Ok(false));
+    assert(out.is_empty() && spans.len() == 1usize && spans.as_slice()[0usize].start == 2usize);
+    spans.clear();
+    let ctx = Context { node: doc.root(), p }; let literal = "A_b_x foo*bar* [label](https://user@example.com) [x](javascript:bad) @a";
+    assert(ctx.inline_text(doc, doc, names, literal, 0usize, 0usize, plain_style(p.ink), inout out, inout spans) == Ok(()));
+    assert(out.eq_slice(literal) && spans.len() == 0usize);
+    assert(prefix("[ ](https://example.org/a) body", false) == 0usize);
+    assert(prefix("[ ](https://example.org/a) body", true) > 0usize);
+}
+
+@test fn rocket_escaped_links() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"a|b\\n---|---\\n\\\\| [link](https://a.test/) @anna|ok\",\"raw\":{\"mentions\":[{\"username\":\"anna\",\"name\":\"Anna Lee\"}]}}") else |e| panic("data"); defer (move doc).dispose();
+    let p = Preferences.from(doc, doc.root()).theme();
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose(); var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+    let names=Names.new(); defer (move names).dispose();
+    assert(caption_text(doc, doc.root(), false, p, doc, names, inout out, inout spans, inout blocks) == Ok(true));
+    assert(out.eq_slice("a\tb\n| link Anna Lee\tok"));
+    assert(mention_node(spans.as_slice()[3usize].tag) != None && copied_code(doc, spans.as_slice()[3usize].tag) == None);
+    let offset = (spans.as_slice()[2usize].tag & 0xffffffffu64) as usize;
+    let text = doc.obj_get_str_slice(doc.root(), "text");
+    assert(slice_starts_with(text[offset - 1usize..], "https://a.test/"));
+}
+
+@test fn rocket_known_names() can(Alloc,Panic) {
+    let source=try JsonDoc.parse("{\"author\":\"Sam Chen\",\"avatar\":\"/avatar?x=3&u=s%61m&v=1\",\"raw\":{\"mentions\":[{\"username\":\"anna\",\"name\":\"Anna Lee\"},{\"username\":\"crew\",\"type\":\"team\",\"name\":\"Crew\"}]}}") else |e| panic("source");
+    defer (move source).dispose();
+    let doc=try JsonDoc.parse("{\"mine\":true,\"text\":\"@ANNA @sam @crew @unknown @here\"}") else |e| panic("doc");
+    defer (move doc).dispose();
+    var names=Names.new(); defer (move names).dispose();
+    assert(names.select("rc")==Ok(()));
+    assert(names.observe(source,source.root())==Ok(()));
+    var out=StrBuf.new(); defer (move out).dispose();
+    var spans=Vec::[TextSpan].new(); defer (move spans).dispose();
+    var blocks=Vec::[Block].new(); defer (move blocks).dispose();
+    let p=Preferences.from(doc,doc.root()).theme();
+    assert(caption_text(doc,doc.root(),false,p,doc,names,inout out,inout spans,inout blocks)==Ok(true));
+    assert(out.eq_slice("Anna Lee Sam Chen @crew @unknown @here"));
+    let tag=spans.as_slice()[1usize].tag;
+    assert(known_mention(tag) && (tag&1u64)==1u64 && names.resolve(tag)!=None);
+    assert(spans.as_slice()[2usize].tag==0u64 && spans.as_slice()[3usize].tag==0u64 && spans.as_slice()[4usize].tag==0u64);
+    assert(spans.as_slice()[1usize].pad_x==6.0f32 && spans.as_slice()[2usize].pad_x==5.0f32);
+    assert(spans.as_slice()[1usize].hover_background!=0u32 && spans.as_slice()[3usize].hover_background==0u32);
+    assert(names.remember("SAM","Samuel Chen")==Ok(()) && names.tag("@sam",true)==tag);
+    assert(names.select("other")==Ok(()));
+    assert(names.remember("sam","Another Sam")==Ok(()));
+    assert(names.resolve(tag)==None && names.tag("@anna",false)==0u64);
+}
+
+@test fn rocket_telegram_links() can(Panic) {
+    for s in ["[Cats](tg://addstickers?set=Cats)", "<tg://addlist?slug=Flight-01|Folder>", "tg://resolve?domain=orbit"] {
+        let m = markup(s,0u8) ?? panic("link");
+        assert(m.token==Token.Link || m.token==Token.Url);
+        let end = url_end(s,m.url) ?? panic("target");
+        assert(end>m.url && m.stop==s.len());
+    }
+    let invalid = markup("[Bad](tg://addlist?slug=A&slug=B)",0u8) ?? panic("literal");
+    assert(invalid.token==Token.Literal);
+}

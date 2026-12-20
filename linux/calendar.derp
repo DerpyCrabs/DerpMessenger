@@ -1,0 +1,139 @@
+import std.core.datetime.{ DateTime };
+import std.core.registration.{ Target };
+import std.core.text.{ parse_u64 };
+import std.linux.time.{ local_time };
+import std.alloc.str.{ StrBuf };
+import rune.{ Event, Frame, UiStyle, UiError };
+import rocket_date.{ Picker, civil as serialize, inline_field, segment_at, key_edit, segments };
+import rune.date_fields.{DateFields, Edit};
+import settings.{ Theme };
+import icons.{ Icons };
+
+
+
+pub linear struct Calendar {
+    pub picker: Picker, parts: [DateFields;2], time: bool = false, pressed: u64 = 0u64, back: Option[bool] = None
+}
+
+fn civil(year: i64, month: u8, day: u8) -> Option[DateTime] {
+    var dt = DateTime.from_unix_secs(0i64);
+    dt.year = year; dt.month = month; dt.day = day;
+    return Some(DateTime.from_unix_secs(dt.to_unix_secs() ?? return None));
+}
+fn parse_date(text: Slice[u8]) -> Option[DateTime] {
+    if text.len() != 10usize { return None; }
+    let iso = text[4usize] == 45u8 && text[7usize] == 45u8;
+    if !iso && (text[2usize] != 47u8 || text[5usize] != 47u8) { return None; }
+    let y = parse_u64(if iso { text[..4usize] } else { text[6usize..] }) ?? return None;
+    let m = parse_u64(if iso { text[5usize..7usize] } else { text[..2usize] }) ?? return None;
+    let d = parse_u64(if iso { text[8usize..] } else { text[3usize..5usize] }) ?? return None;
+    if y < 1970u64 || m > 12u64 || d > 31u64 { return None; }
+    return civil(y as i64, m as u8, d as u8);
+}
+pub fn date_value(text: Slice[u8], end: bool) -> Option[i64] can(Ffi) {
+    let dt = parse_date(text) ?? return None;
+    let epoch = (dt.to_unix_secs() ?? return None) + (if end { 86399i64 } else { 0i64 });
+    let zone = try local_time(epoch) else |e| return None;
+    let actual = try local_time(epoch - zone.gmtoff_secs) else |e| return None;
+    return Some(epoch - actual.gmtoff_secs);
+}
+impl Calendar {
+    pub fn new() -> Calendar can(Panic) {
+        return Calendar { picker: Picker.new(), parts: [segments("",false);2], ..default };
+    }
+    pub fn clocks() -> Calendar can(Panic) {
+        return Calendar { picker: Picker.new(), parts: [segments("",true);2], time:true, ..default };
+    }
+    pub fn sync(inout self, index: usize, value: Slice[u8]) {
+        let fields = segments(value,self.time);
+        if self.parts[index].value() != fields.value() { self.parts[index] = fields; }
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Calendar { picker, time:_, parts:_, pressed:_, back:_ } = move self;
+        (move picker).dispose();
+    }
+    pub fn reset(inout self) can(Alloc) {
+        self.picker.reset(); self.parts = [segments("",self.time);2]; self.pressed = 0u64; self.back = None;
+    }
+    pub fn accept(inout self, index: usize, inout out: StrBuf) -> Result[(),UiError] can(Alloc) {
+        self.parts[index] = segments(self.picker.value.as_slice(),self.time);
+        serialize(self.parts[index],inout out);
+        ensure(!out.failed(),UiError.Native);
+        return Ok(());
+    }
+    pub fn write(self, index: usize, inout out: StrBuf) -> Result[(),UiError] can(Alloc) {
+        serialize(self.parts[index],inout out);
+        if !self.time && out.len() > 0usize && parse_date(out.as_slice()) == None {out.clear();}
+        ensure(!out.failed(),UiError.Native);
+        return Ok(());
+    }
+    pub fn event(inout self, f: Frame, e: Event, keys: [Target;2], small: bool) -> Result[Option[(usize,bool)],UiError] can(Alloc,Ffi) {
+        if let Some(back) = self.back {
+            self.back = None;
+            for i in 0usize..2usize {
+                if f.focused_id() == Some(keys[i].id()) {
+                    let _ = self.parts[i].select(if back {2usize} else {0usize});
+                    if let Event.Poll = e {return Ok(Some((i,false)));}
+                }
+            }
+        }
+        match e {
+            Event.PointerDown(id,b,x,_) => {
+                self.pressed = 0u64;
+                if b != 0u32 {return Ok(None);}
+                for i in 0usize..2usize {
+                    if id != keys[i].id() {continue;}
+                    let r = f.bounds(keys[i]) ?? return Ok(None);
+                    if x < r.x + r.width - 29.0f32 {
+                        self.pressed = id;
+                        let _ = self.parts[i].select(segment_at(self.parts[i],x-r.x+(if self.time {3.01f32} else {4.56f32}),if small {16.0f32} else {12.5f32}));
+                        f.focus(keys[i]); return Ok(Some((i,false)));
+                    }
+                }
+            },
+            Event.PointerCancel => {self.pressed = 0u64;},
+            Event.Press(id) => {
+                for i in 0usize..2usize {
+                    if id != keys[i].id() {continue;}
+                    if self.pressed == id {self.pressed = 0u64;return Ok(Some((i,false)));}
+                    var value = StrBuf.new(); defer (move value).dispose();
+                    try self.write(i,inout value);
+                    try self.picker.show(i,self.time,value.as_slice());
+                    f.focus(self.picker.editor()); return Ok(Some((i,false)));
+                }
+            },
+            Event.KeyDown(code,mods) => {
+                if (mods & 14u32) != 0u32 {return Ok(None);}
+                if code == 65289u32 || code == 65056u32 {self.back = Some(code == 65056u32 || (mods & 1u32) != 0u32);}
+                for i in 0usize..2usize {
+                    if f.focused_id() != Some(keys[i].id()) {continue;}
+                    let edit = try key_edit(inout self.parts[i],code,(mods & 1u32) != 0u32);
+                    if edit == Edit.Ignored {return Ok(None);}
+                    self.back = None; f.consume_key(); return Ok(Some((i,edit == Edit.Changed)));
+                }
+            },
+            _ => {}
+        }
+        return Ok(None);
+    }
+    pub fn field(self, f: Frame, icons: Icons, p: Theme, key: Target, upper: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        var row = style; row.line_height = row.font_size * 1.5f32;
+        return inline_field(self.parts[if upper {1usize} else {0usize}],f,p,icons,key,if upper {"To date"} else {"From date"},row);
+    }
+}
+
+@test fn search_calendar_round_trip() can(Alloc,Ffi,Panic) {
+    var cal = Calendar.new(); defer (move cal).dispose();
+    var value = StrBuf.new(); defer (move value).dispose();
+    assert(cal.picker.show(1usize,false,"2024-02-29") == Ok(()));
+    assert(cal.accept(1usize,inout value) == Ok(()) && value.eq_slice("2024-02-29"));
+    assert(cal.write(0usize,inout value) == Ok(()) && value.is_empty());
+    let _ = cal.parts[1usize].select(2usize);
+    assert(key_edit(inout cal.parts[1usize],65362u32,false) == Ok(Edit.Changed));
+    assert(cal.write(1usize,inout value) == Ok(()) && value.is_empty());
+    cal.reset();
+    for code in [49u32,48u32,49u32,52u32,50u32,48u32,50u32,54u32] {
+        assert(key_edit(inout cal.parts[0usize],code,false) == Ok(Edit.Changed));
+    }
+    assert(cal.write(0usize,inout value) == Ok(()) && value.eq_slice("2026-10-14"));
+}

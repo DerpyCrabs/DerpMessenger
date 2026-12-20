@@ -1,0 +1,45 @@
+import image.{ImageView};
+import std.core.math.{sin_f64,cos_f64,sqrt_f64};
+import std.alloc.vec.{Vec};
+import rune.{Frame,UiStyle,UiError};
+import rune.scene.{Point};
+
+// The arc starts at twelve o'clock. Use a cross product so only one
+// sine and cosine are needed for an entire frame.
+fn covered(dx:f64,dy:f64,s:f64,c:f64)->bool {
+    return if s>=0.0f64 {dx>=0.0f64 && dx*c+dy*s<=0.0f64}
+           else {dx>=0.0f64 || dx*c+dy*s<=0.0f64};
+}
+pub fn ring(f:Frame,side:f32,progress:f64)->Result[(),UiError] can(Alloc,Ffi) {
+    let edge=side*0.013f32;
+    try f.begin_styled(UiStyle{absolute:Some(Point{x:edge,y:edge}),width:side-2.0f32*edge,height:side-2.0f32*edge,radius:side*0.5f32,border_width:side*0.014f32,border_rgba:if progress>=1.0f64 {0xffffffffu32}else{0xffffff40u32},..default});
+    try f.end();
+    if progress<=0.0f64 || progress>=1.0f64 {return Ok(());}
+    let angle=progress*6.283185307179586f64;
+    let s=sin_f64(angle);let c=cos_f64(angle);
+    let n=224usize;
+    var buffer=try Vec::[u8].filled(n*n*4usize,0u8) else |err| return Err(UiError.Native);
+    defer (move buffer).dispose();
+    for y in 0usize..n {
+        let dy=(y as f64)-111.5f64;
+        for x in 0usize..n {
+            let dx=(x as f64)-111.5f64;
+            let r=dx*dx+dy*dy;
+            if r<11025.0f64 || r>12100.0f64 || !covered(dx,dy,s,c) {continue;}
+            let diff=sqrt_f64(r)-107.52f64;
+            let alpha=2.068f64-(if diff<0.0f64 {-diff} else {diff});
+            if alpha<=0.0f64 {continue;}
+            let at=(y*n+x)*4usize;
+            for k in 0usize..3usize {let _=buffer.set(at+k,255u8);}
+            let _=buffer.set(at+3usize,if alpha>=1.0f64 {255u8} else {(alpha*255.0f64) as u8});
+        }
+    }
+    return f.image(ImageView{width:224u32,height:224u32,stride:896usize,pixels:buffer.as_slice()},UiStyle{absolute:Some(Point{x:0.0f32,y:0.0f32}),width:side,height:side,..default});
+}
+@test
+fn round_progress_quadrants() can(Panic) {
+    assert(covered(1.0f64,-1.0f64,1.0f64,0.0f64));
+    assert(!covered(1.0f64,1.0f64,1.0f64,0.0f64));
+    assert(covered(-1.0f64,1.0f64,-1.0f64,0.0f64));
+    assert(!covered(-1.0f64,-1.0f64,-1.0f64,0.0f64));
+}

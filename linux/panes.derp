@@ -1,0 +1,196 @@
+import rune.slider.{ Slider };
+import std.core.registration.{ Target };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ CursorShape, Point };
+import settings.{ Theme };
+import pane_store.{ load_widths, save_widths };
+
+pub struct Screen { pub width:u32, pub inspector:bool, pub search:bool, pub forum:bool, pub rail:bool }
+pub struct Widths { pub sidebar:u32, pub inspector:u32 }
+struct Preference { widths:Widths }
+struct Drag { right:bool, x:f32, width:u32, prior:Preference }
+
+// CSS positions the 8px target relative to the inside of the pane border.
+fn separator_center(edge:f32,right:bool)->f32 {
+    return if right {edge+1.0f32} else {edge-1.0f32};
+}
+fn min(a:u32,b:u32)->u32 {return if a<b {a} else {b};}
+fn max(a:u32,b:u32)->u32 {return if a>b {a} else {b};}
+impl Screen {
+    fn resizable(self)->bool {return self.inspector && self.width>=1141u32;}
+    fn minimum(self,right:bool)->u32 {
+        if right {return 280u32;}
+        if self.search {return 320u32;}
+        if self.forum {return 304u32;}
+        return if self.rail {132u32} else {60u32};
+    }
+    fn available(self,right:bool)->u32 {
+        if right {return 520u32;}
+        return min(480u32,self.width-440u32);
+    }
+    fn layout(self,pref:Preference)->Widths {
+        let normal=(self.width*26u32+50u32)/100u32;
+        let side=if pref.widths.sidebar==0u32 {min(320u32,max(248u32,normal))} else {pref.widths.sidebar};
+        let panel=if pref.widths.inspector==0u32 {440u32} else {pref.widths.inspector};
+        // The inspector overlays the conversation. Neither width depends on the other.
+        let left=min(self.available(false),max(self.minimum(false),side));
+        let right=if self.resizable() {min(self.available(true),max(self.minimum(true),panel))} else {0u32};
+        return Widths{sidebar:left,inspector:right};
+    }
+    fn clamp(self,right:bool,value:f32)->u32 {
+        let low=self.minimum(right); let high=self.available(right);
+        if value <= low as f32 {return low;}
+        if value >= high as f32 {return high;}
+        return (value+0.5f32) as u32;
+    }
+    fn keyboard(self,right:bool,width:u32,key:u32,shift:bool)->Option[u32] {
+        if key==65360u32 {return Some(self.minimum(right));}
+        if key==65367u32 {return Some(self.available(right));}
+        if key!=65361u32 && key!=65363u32 {return None;}
+        let grow=(key==65363u32)!=right;
+        if !right && grow && width==self.minimum(false) {return Some(max(248u32,width));}
+        let step=if shift {32.0f32} else {8.0f32};
+        return Some(self.clamp(right,(width as f32)+(if grow {step} else {-step})));
+    }
+}
+
+pub struct Panes {
+    left:Target, right:Target, pref:Preference, stored:Widths,
+    drag:Option[Drag]=None, hover:Option[bool]=None, keyboard:bool=false,
+}
+impl Panes {
+    pub fn new(left:Target,right:Target)->Panes can(Alloc,Ffi,Block) {
+        let (sidebar,inspector)=load_widths();
+        let stored=Widths{sidebar,inspector};
+        return Panes{left,right,stored,pref:Preference{widths:stored},..default};
+    }
+    pub fn widths(self,screen:Screen)->Widths {return screen.layout(self.pref);}
+    fn change(inout self,right:bool,value:u32) {
+
+        if right {self.pref.widths.inspector=value;} else {self.pref.widths.sidebar=value;}
+    }
+    fn save(inout self,screen:Screen) can(Alloc,Ffi,Block) {
+        var visible=self.widths(screen);
+        if !screen.resizable() {visible.inspector=self.stored.inspector;}
+        if visible!=self.stored {
+            save_widths(visible.sidebar,visible.inspector);
+            self.stored=visible;
+        }
+    }
+    fn identify(self,screen:Screen,id:u64)->Option[bool] {
+        if id==self.left.id() {return Some(false);}
+        if screen.resizable() && id==self.right.id() {return Some(true);}
+        return None;
+    }
+    fn slide(inout self,screen:Screen,drag:Drag,x:f32) {
+        let delta=if drag.right {drag.x-x} else {x-drag.x};
+        self.change(drag.right,screen.clamp(drag.right,(drag.width as f32)+delta));
+    }
+    pub fn event(inout self,screen:Screen,f:Frame,e:Event)->Result[bool,UiError] can(Alloc,Ffi,Block) {
+        if let Some(drag)=self.drag {
+            let escape=match e {Event.KeyDown(code,_)=>code==65307u32,_=>false};
+            let hidden=match e {Event.Resize(w,_)=>w<(if drag.right {1141u32} else {941u32}),_=>false};
+            if escape || hidden || e==Event.PointerCancel || e==Event.FocusChanged(false) {
+                self.pref=drag.prior; self.drag=None; self.hover=None;
+                if escape {f.consume_key();}
+                try f.cursor(CursorShape.Default);
+                return Ok(escape || e==Event.PointerCancel);
+            }
+            match e {
+                Event.Hover(_,x,_)=>{self.slide(screen,drag,x);try f.cursor(CursorShape.ResizeEW);return Ok(true);},
+                Event.PointerUp(_,button,x,_)=>{
+                    if button==0u32 {
+                        if x!=drag.x || self.pref!=drag.prior {self.slide(screen,drag,x);self.save(screen);}
+                        self.drag=None;
+                        let sizes=self.widths(screen);
+                        let at=if drag.right {screen.width-sizes.inspector} else {sizes.sidebar};
+                        let center=separator_center(at as f32,drag.right);
+                        self.hover=if x>=center-4.0f32 && x<center+4.0f32 {Some(drag.right)} else {None};
+                        if self.hover==None {try f.cursor(CursorShape.Default);}
+                        return Ok(true);
+                    }
+                },
+                _=>{}
+            }
+            return Ok(false);
+        }
+        if screen.width<=940u32 {self.hover=None;return Ok(false);}
+        match e {
+            Event.PointerDown(id,button,x,_)=>{
+                self.keyboard=false;
+                if button!=0u32 {return Ok(false);}
+                let right=self.identify(screen,id) ?? return Ok(false);
+                let sizes=self.widths(screen);
+                self.drag=Some(Drag{right,x,width:if right {sizes.inspector} else {sizes.sidebar},prior:self.pref});
+                f.focus(if right {self.right} else {self.left});
+                try f.cursor(CursorShape.ResizeEW);
+                return Ok(true);
+            },
+            Event.Hover(id,_,_)=>{
+                let prior=self.hover;self.hover=self.identify(screen,id);
+                if self.hover!=None {try f.cursor(CursorShape.ResizeEW);return Ok(true);}
+                if prior!=None {try f.cursor(CursorShape.Default);return Ok(true);}
+            },
+            Event.PointerLeave=>{self.hover=None;},
+            Event.Slide(change)=>{
+                let right=self.identify(screen,change.id) ?? return Ok(false);
+                self.change(right,screen.clamp(right,change.value));
+                self.save(screen);
+                return Ok(true);
+            },
+            Event.KeyDown(code,mods)=>{
+                self.keyboard=true;
+                let right=self.identify(screen,f.focused_id() ?? return Ok(false)) ?? return Ok(false);
+                let sizes=self.widths(screen);
+                let width=if right {sizes.inspector} else {sizes.sidebar};
+                let value=screen.keyboard(right,width,code,(mods&1u32)!=0u32) ?? return Ok(false);
+                f.consume_key();self.change(right,value);self.save(screen);
+                return Ok(true);
+            },
+            _=>{}
+        }
+        return Ok(false);
+    }
+    pub fn draw(self,f:Frame,p:Theme,screen:Screen,right:bool,x:f32,height:f32)->Result[(),UiError] can(Alloc,Ffi) {
+        let target=if right {self.right} else {self.left};
+        let active=if let Some(d)=self.drag {d.right==right} else {self.hover==Some(right)};
+        let focused=self.keyboard && f.focused_id()==Some(target.id());
+        let sizes=self.widths(screen);
+        let pixels=Slider{value:(if right {sizes.inspector} else {sizes.sidebar}) as f32,
+            minimum:screen.minimum(right) as f32,maximum:screen.available(right) as f32,step:1.0f32,..default};
+        try f.separator_begin(target,if right {"Resize side panel"} else {"Resize chat list"},true,Some(pixels),
+            UiStyle{absolute:Some(Point{x:separator_center(x,right)-4.0f32,y:0.0f32}),width:8.0f32,height,align:1u8,focus_width:0.0f32,..default},None);
+        if active || focused {
+            try f.begin_styled(UiStyle{width:2.0f32,height,bg_rgba:if focused {p.accent} else if p.light {0x777780ffu32} else {0xffffff33u32},..default});
+            try f.end();
+        }
+        return f.end();
+    }
+}
+
+@test fn overlay_keeps_sidebar_width() can(Panic) {
+    var screen=Screen{width:1289u32,inspector:true,rail:false,forum:false,search:false};
+    var pref=Preference{widths:Widths{sidebar:0u32,inspector:0u32}};
+    assert(screen.layout(pref)==Widths{sidebar:320u32,inspector:440u32});
+    pref.widths=Widths{sidebar:480u32,inspector:520u32};
+    for width in [1141u32,1289u32,1920u32] {
+        screen.width=width;
+        screen.inspector=true;
+        assert(screen.layout(pref)==Widths{sidebar:480u32,inspector:520u32});
+        screen.inspector=false;
+        assert(screen.layout(pref)==Widths{sidebar:480u32,inspector:0u32});
+    }
+    screen.width=941u32;pref.widths.sidebar=0u32;
+    assert(screen.layout(pref).sidebar==248u32);
+}
+@test fn keyboard_resize() can(Panic) {
+    var screen=Screen{width:1289u32,inspector:true,rail:false,forum:false,search:false};
+    assert(screen.keyboard(false,320u32,65360u32,false)==Some(60u32));
+    assert(screen.keyboard(false,60u32,65363u32,false)==Some(248u32));
+    assert(screen.keyboard(false,248u32,65363u32,true)==Some(280u32));
+    assert(screen.keyboard(true,520u32,65363u32,false)==Some(512u32));
+    assert(screen.keyboard(true,512u32,65363u32,true)==Some(480u32));
+    screen.rail=true;
+    assert(screen.keyboard(false,320u32,65360u32,false)==Some(132u32));
+    assert(screen.keyboard(false,132u32,65363u32,true)==Some(248u32));
+}

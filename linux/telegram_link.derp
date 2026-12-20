@@ -1,0 +1,294 @@
+import std.alloc.str.{ StrBuf };
+import std.codec.url.{ percent_decode, PercentMode };
+import std.core.text.{ parse_hex_u64, slice_eq, slice_eq_ascii_ci, slice_find_byte, slice_starts_with, trim_unicode };
+import std.protocol.url.{ parse_url };
+
+// Mirror the chat/post subset of telegramLink.ts. Offsets borrow no storage, so
+// the inline renderer can validate a link without allocating output buffers.
+enum Kind { Public, User, Resolve, Private, Invite }
+struct Span { start: usize = 0usize, end: usize = 0usize }
+struct Link {
+    account: Span, user: bool = false, channel: bool = false,
+    post: u64 = 0u64, topic: u64 = 0u64, comment: u64 = 0u64,
+}
+
+// URLSearchParams decodes query keys and values. Path components stay encoded.
+// Allowed names and IDs are ASCII only, so '+' (space) is never accepted.
+fn byte(raw: Slice[u8], inout i: usize, query: bool) -> Option[u8] {
+    let c = raw[i]; i += 1usize;
+    if c != '%' || !query { return Some(c); }
+    if raw.len() - i < 2usize { return None; }
+    let code = parse_hex_u64(raw[i..i + 2usize]) ?? return None;
+    i += 2usize;
+    return Some(code as u8);
+}
+fn name(raw: Slice[u8], query: bool) -> bool {
+    var bytes = [0u8; 32];
+    var n = 0usize; var i = 0usize;
+    while i < raw.len() {
+        let c = byte(raw, inout i, query) ?? return false;
+        let letter = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z';
+        if n == 32usize || !letter && (n == 0usize || c != '_' && (c < '0' || c > '9')) { return false; }
+        bytes[n] = c; n += 1usize;
+    }
+    if n < 4usize { return false; }
+    for reserved in ["addlist", "addstickers", "addemoji", "addtheme", "bg", "boost", "confirmphone",
+        "contact", "giftcode", "invoice", "joinchat", "login", "m", "nft", "proxy", "setlanguage",
+        "share", "socks", "stars", "boosts", "iv"] {
+        if slice_eq_ascii_ci(bytes[..n], reserved) { return false; }
+    }
+    return true;
+}
+fn number(raw: Slice[u8], query: bool, peer: bool) -> Option[u64] {
+    var i = 0usize; var value = 0u64;
+    while i < raw.len() {
+        let c = byte(raw, inout i, query) ?? return None;
+        if c < '0' || c > '9' || value == 0u64 && c == '0' { return None; }
+        // Telegram peer IDs are decimal strings, without the post ID bound.
+        value = if peer { 1u64 } else { value * 10u64 + ((c - '0') as u64) };
+        if value > 2147483647u64 { return None; }
+    }
+    if value == 0u64 { return None; }
+    return Some(value);
+}
+fn part(url: Slice[u8], inout at: usize, end: usize) -> Option[Span] {
+    while at < end && url[at] == '/' { at += 1usize; }
+    let start = at;
+    while at < end && url[at] != '/' { at += 1usize; }
+    if at == start { return None; }
+    return Some(Span { start, end: at });
+}
+fn public_path(url: Slice[u8], begin: usize, end: usize, inout link: Link) -> bool {
+    var at = begin;
+    var first = part(url, inout at, end) ?? return false;
+    if slice_eq(url[first.start..first.end], "s") { first = part(url, inout at, end) ?? return false; }
+    link.channel = slice_eq(url[first.start..first.end], "c");
+    link.account = if link.channel { part(url, inout at, end) ?? return false } else { first };
+    let next = part(url, inout at, end) ?? return !link.channel;
+    let id = number(url[next.start..next.end], false, false) ?? return false;
+    if let Some(last) = part(url, inout at, end) {
+        link.topic = id;
+        link.post = number(url[last.start..last.end], false, false) ?? return false;
+        return part(url, inout at, end) == None;
+    }
+    link.post = id;
+    return true;
+}
+fn query_key(raw: Slice[u8], kind: Kind) -> Option[usize] {
+    var key = [0u8; 7]; var n = 0usize; var i = 0usize;
+    while i < raw.len() {
+        if n == key.len() { return None; }
+        key[n] = byte(raw, inout i, true) ?? return None;
+        n += 1usize;
+    }
+    let s = key[..n];
+    if kind==Kind.Invite {return if slice_eq(s,"invite") {Some(0usize)} else {None};}
+    if kind == Kind.User && slice_eq(s, "id") || kind == Kind.Resolve && slice_eq(s, "domain") ||
+        kind == Kind.Private && slice_eq(s, "channel") { return Some(0usize); }
+    if kind == Kind.User { return None; }
+    if kind != Kind.Public && slice_eq(s, "post") { return Some(1usize); }
+    if slice_eq(s, "thread") { return Some(2usize); }
+    if slice_eq(s, "comment") { return Some(3usize); }
+    if slice_eq(s, "single") { return Some(4usize); }
+    return None;
+}
+fn parameters(url: Slice[u8], begin: usize, end: usize, kind: Kind, inout link: Link) -> bool {
+    var seen = [false; 5];
+    var at = begin;
+    while at < end {
+        let start = at;
+        while at < end && url[at] != '&' { at += 1usize; }
+        let stop = at; at += 1usize;
+        if stop == start { continue; }
+        let sep = start + (slice_find_byte(url[start..stop], '=') ?? (stop - start));
+        let key = query_key(url[start..sep], kind) ?? return false;
+        if seen[key] { return false; }
+        seen[key] = true;
+        let offset = if sep == stop { stop } else { sep + 1usize };
+        let raw = url[offset..stop];
+        if key == 0usize { link.account = Span { start: offset, end: stop }; }
+        else if key == 1usize && !raw.is_empty() { link.post = number(raw, true, false) ?? return false; }
+        else if key == 2usize {
+            if raw.is_empty() && link.topic != 0u64 { continue; }
+            let thread = number(raw, true, false) ?? return false;
+            if link.topic != 0u64 && link.topic != thread { return false; }
+            link.topic = thread;
+        } else if key == 3usize { link.comment = number(raw, true, false) ?? return false; }
+    }
+    return true;
+}
+fn public_host(host:Slice[u8])->bool {
+    for domain in ["t.me","www.t.me","telegram.me","www.telegram.me","telegram.dog","www.telegram.dog"] {
+        if slice_eq_ascii_ci(host,domain) {return true;}
+    }
+    return false;
+}
+pub fn invite(value:Slice[u8])->Option[Slice[u8]] {
+    let url=trim_unicode(value);
+    if slice_find_byte(url,'#')!=None {return None;}
+    let parts=parse_url(url) ?? return None;
+    if parts.authority(url)[0usize]=='[' {return None;}
+    let host=parts.host(url);
+    let scheme=parts.scheme(url);
+    let path=parts.path(url);
+    let query=slice_eq_ascii_ci(scheme,"tg");
+    let plus=slice_starts_with(path,"/+");
+    let raw=if query {
+        if parts.has_port || !slice_eq(host,"join") || !slice_eq(path,"/") {return None;}
+        let q=url[parts.query_off..parts.query_off+parts.query_len];
+        let at=slice_find_byte(q,'=') ?? return None;
+        if query_key(q[..at],Kind.Invite)==None {return None;}
+        q[at+1usize..]
+    } else {
+        let https=slice_eq_ascii_ci(scheme,"https");
+        if !https && !slice_eq_ascii_ci(scheme,"http") {return None;}
+        if parts.has_port && parts.port!=(if https {443u16} else {80u16}) {return None;}
+        if parts.query_len!=0usize || !public_host(host) {return None;}
+        let begin=if plus {2usize} else if slice_starts_with(path,"/joinchat/") {10usize} else {return None;};
+        let end=if path[path.len()-1usize]=='/' {path.len()-1usize} else {path.len()};
+        if end<=begin {return None;}
+        path[begin..end]
+    };
+    var pos=0usize;var count=0usize;var digits=true;
+    while pos<raw.len() {
+        let c=byte(raw,inout pos,query) ?? return None;
+        if c<'0' || c>'9' {
+            digits=false;
+            if !(c>='a' && c<='z' || c>='A' && c<='Z' || c=='_' || c=='-') {return None;}
+        }
+        count+=1usize;
+    }
+    if count==0usize || count>256usize || plus && digits {return None;}
+    return Some(raw);
+}
+fn scan(url: Slice[u8]) -> Option[Link] {
+    let parts = parse_url(url) ?? return None;
+    let host = parts.host(url);
+    let scheme = parts.scheme(url);
+    if parts.authority(url)[0usize] == '[' { return None; }
+    var kind = Kind.Public;
+    var link = Link { account: Span { ..default }, ..default };
+    if slice_eq_ascii_ci(scheme, "tg") {
+        if parts.has_port || !slice_eq(parts.path(url), "/") { return None; }
+        if slice_eq(host, "user") { kind = Kind.User; link.user = true; }
+        else if slice_eq(host, "resolve") { kind = Kind.Resolve; }
+        else if slice_eq(host, "privatepost") { kind = Kind.Private; link.channel = true; }
+        else { return None; }
+    } else {
+        let https = slice_eq_ascii_ci(scheme, "https");
+        if !https && !slice_eq_ascii_ci(scheme, "http") { return None; }
+        if parts.has_port && parts.port != (if https { 443u16 } else { 80u16 }) { return None; }
+        if !public_host(host) || !public_path(url, parts.path_off, parts.path_off + parts.path_len, inout link) { return None; }
+    }
+    if !parameters(url, parts.query_off, parts.query_off + parts.query_len, kind, inout link) { return None; }
+    if (link.channel || link.topic != 0u64 || link.comment != 0u64) && link.post == 0u64 { return None; }
+    let raw = url[link.account.start..link.account.end];
+    if link.channel || link.user {
+        if number(raw, kind != Kind.Public, true) == None { return None; }
+    } else if !name(raw, kind != Kind.Public) { return None; }
+    return Some(link);
+}
+pub fn valid(url: Slice[u8]) -> bool {
+    return scan(trim_unicode(url)) != None || invite(url)!=None;
+}
+// These links are anchors in the web client, but never chat navigation targets.
+pub fn external_collection(url: Slice[u8]) -> bool {
+    let parts = parse_url(url) ?? return false;
+    if !slice_eq_ascii_ci(parts.scheme(url), "tg") || !slice_eq(parts.path(url), "/") ||
+        slice_find_byte(url, '#') != None { return false; }
+    let action = parts.authority(url);
+    let pack = slice_eq(action, "addstickers");
+    if !pack && !slice_eq(action, "addlist") { return false; }
+    let key = if pack { "set" } else { "slug" };
+    let query = parts.query(url);
+    var pos = 0usize;
+    for expected in key {
+        if pos >= query.len() { return false; }
+        let c = byte(query, inout pos, true) ?? return false;
+        if c != expected { return false; }
+    }
+    if pos >= query.len() || query[pos] != '=' { return false; }
+    pos += 1usize;
+    var count = 0usize;
+    while pos < query.len() {
+        let c = byte(query, inout pos, true) ?? return false;
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '_' || !pack && c == '-') { return false; }
+        count += 1usize;
+    }
+    return count > 0usize && (!pack || count <= 64usize);
+}
+pub fn parse(url: Slice[u8], inout peer: StrBuf, inout username: StrBuf, inout post: StrBuf, inout topic: StrBuf, inout comment: StrBuf) -> bool can(Alloc) {
+    peer.clear(); username.clear(); post.clear(); topic.clear(); comment.clear();
+    let value = trim_unicode(url);
+    let link = scan(value) ?? return false;
+    let raw = value[link.account.start..link.account.end];
+    if link.channel || link.user {
+        peer.append(if link.user { "u:" } else { "c:" });
+        try percent_decode(raw, PercentMode.Strict, inout peer) else |err| { peer.clear(); return false; };
+    } else {
+        try percent_decode(raw, PercentMode.Strict, inout username) else |err| { username.clear(); return false; };
+    }
+    if link.post != 0u64 { post.write_u64(link.post); }
+    if link.topic != 0u64 { topic.write_u64(link.topic); }
+    if link.comment != 0u64 { comment.write_u64(link.comment); }
+    return !peer.failed() && !username.failed() && !post.failed() && !topic.failed() && !comment.failed();
+}
+
+fn expect_link(url: Slice[u8], id: Slice[u8], name: Slice[u8], msg: Slice[u8], thread: Slice[u8], reply: Slice[u8]) can(Alloc, Panic) {
+    var peer = StrBuf.new(); defer (move peer).dispose();
+    var username = StrBuf.new(); defer (move username).dispose();
+    var post = StrBuf.new(); defer (move post).dispose();
+    var topic = StrBuf.new(); defer (move topic).dispose();
+    var comment = StrBuf.new(); defer (move comment).dispose();
+    assert(valid(url));
+    assert(parse(url, inout peer, inout username, inout post, inout topic, inout comment));
+    assert(peer.eq_slice(id) && username.eq_slice(name));
+    assert(post.eq_slice(msg) && topic.eq_slice(thread) && comment.eq_slice(reply));
+    assert(!parse("tg://join?invite=abc", inout peer, inout username, inout post, inout topic, inout comment));
+    assert(peer.is_empty() && username.is_empty() && post.is_empty() && topic.is_empty() && comment.is_empty());
+}
+@test
+fn telegram_link_chats() can(Alloc, Panic) {
+    expect_link("tg://user?id=5000000000", "u:5000000000", "", "", "", "");
+    expect_link("tg://user/?id=%31%32", "u:12", "", "", "", "");
+    expect_link("tg://resolve?domain=Fourier_series&post=965&comment=42", "", "Fourier_series", "965", "", "42");
+    expect_link("tg://resolve?do%6dain=forum%5Fgroup&post=80&thread=%34%32", "", "forum_group", "80", "42", "");
+    expect_link("tg://privatepost?channel=202&post=80&thread=42", "c:202", "", "80", "42", "");
+    expect_link("https://t.me/s/Fourier_series/965?single", "", "Fourier_series", "965", "", "");
+    expect_link("https://t.me/c/1234567890/965", "c:1234567890", "", "965", "", "");
+    expect_link("https://t.me/c/202/80?thread=42", "c:202", "", "80", "42", "");
+    expect_link("https://t.me/c/202/42/80?thread=42&comment=2", "c:202", "", "80", "42", "2");
+    expect_link("http://www.telegram.dog/forum_group/42/80", "", "forum_group", "80", "42", "");
+    expect_link(" https://TELEGRAM.ME:443/Fourier_series/ ", "", "Fourier_series", "", "", "");
+    expect_link("https://www.t.me/name/2147483647?comment=7", "", "name", "2147483647", "", "7");
+}
+@test
+fn telegram_link_exclusions() can(Panic) {
+    for url in [
+        "tg://user", "tg://user?id=0", "tg://user?id=-5", "tg://user?id=abc", "tg://user?id=001",
+        "tg://user?id=123&id=456", "tg://user?id=123&%69d=456", "tg://user?id=123&post=1", "tg://user/extra?id=123",
+        "tg://resolve/other?domain=example", "tg://resolve?domain=some_bot&start=payload", "tg://resolve?domain=Bad%2Fname",
+        "tg://privatepost?channel=123", "tg://privatepost?channel=bad&post=80",
+        "https://t.me.evil.test/name/1", "https://t.me@evil.test/name/1", "https://user@t.me/name", "https://[t.me]/name",
+        "https://evil.test/t.me/name/1", "https://t.me/share/url?url=https://example.com", "https://t.me/some_bot?start=payload",
+        "https://t.me/user/story/42", "https://t.me/name/0", "https://t.me/name/2147483648", "https://t.me/name/1?comment=invalid",
+        "https://t.me/name?comment=42", "https://t.me/name/1/2/3", "https://t.me/login", "https://t.me:8443/name",
+        "https://t.me/c/202/0/80", "https://t.me/forum_group/x/80", "https://t.me/forum_group/42/80?thread=43",
+        "https://t.me/forum_group/80?thread=42&thread=43", "https://t.me/for%75m/80", "https://t.me/abc",
+        "https://t.me/example_bot/shop", "https://t.me/example_bot?startapp", "tg://resolve?domain=example_bot&appname=shop",
+        "tg://resolve?domain=example_bot&startapp=abc&mode=fullscreen", "https://t.me/addstickers/Cats", "tg://addstickers?set=Cats",
+        "tg://addlist?slug=abc", "https://t.me/addlist/123", "https://t.me/joinchat/", "tg://join?invite=abc&invite=x",
+        "https://t.me/+Invite_12-abc#other", "https://t.me/+15551234567", "javascript:alert(1)"
+    ] { assert(!valid(url)); }
+}
+
+@test
+fn telegram_invites() can(Panic) {
+    for url in ["https://t.me/+Invite_12-abc","https://telegram.me/joinchat/Invite_12-abc/","tg://join?invite=Invite_12-abc"] {
+        assert(slice_eq(invite(url) ?? panic("invite"),"Invite_12-abc"));
+    }
+    for url in ["https://user@t.me/+abc","https://t.me.evil.test/+abc","https://t.me/+abc/extra","https://t.me/+abc?redirect=evil","tg://join?invite=a%2Fb","tg://join?invite="] {
+        assert(invite(url)==None);
+    }
+}

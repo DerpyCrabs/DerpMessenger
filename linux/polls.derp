@@ -1,0 +1,219 @@
+import voters.{ Voters };
+import api.{ request_json, message_path, Failure };
+import load.{ Pending, launch };
+import std.core.storage.{ replace };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq };
+import std.core.registration.{ Target };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ GradientSpec, ColorRgba, Point, FontWeight, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+
+struct Choice { m: u32, answer: u32, target: Target, selected: bool }
+pub linear struct Polls { choices: Vec[Choice] }
+pub linear struct Vote { job: Option[Pending[JsonDoc]] }
+impl Vote {
+    pub fn new() -> Vote { return Vote { job: None }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Vote { job } = move self; if let Some(task) = move job { (move task).dispose(); } }
+    pub fn poll(inout self) -> Option[Result[(), Failure]] can(Alloc, Ffi, Block) {
+        let answer = match self.job { Some(task) => task.take(), None => None } ?? return None;
+        var failure = Failure.Transport;
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { failure = task.failure() ?? Failure.Transport; (move task).dispose(); }
+        if let Some(doc) = move answer { (move doc).dispose(); return Some(Ok(())); } return Some(Err(failure));
+    }
+}
+fn outcome(doc: JsonDoc, poll: u32, answer: u32) -> Option[u32] {
+    let result = doc.obj_get(poll, "results") ?? return None;
+    let list = doc.obj_get(result, "answers") ?? return None;
+    var next = doc.array_first_child(list);
+    while let Some(node) = next {
+        if slice_eq(doc.obj_get_str_slice(node, "option"), doc.obj_get_str_slice(answer, "option")) { return Some(node); }
+        next = doc.node_next_sibling(node);
+    }
+    return None;
+}
+fn locked(doc: JsonDoc, poll: u32) -> bool {
+    if doc.obj_get_bool(poll, "closed") == Some(true) { return true; }
+    let result = doc.obj_get(poll, "results") ?? return false;
+    let list = doc.obj_get(result, "answers") ?? return false;
+    var next = doc.array_first_child(list);
+    while let Some(node) = next { if doc.obj_get_bool(node, "chosen") == Some(true) { return true; } next = doc.node_next_sibling(node); }
+    return false;
+}
+fn visible(doc: JsonDoc, poll: u32) -> bool { return doc.obj_get_bool(poll, "closed") == Some(true) || (locked(doc, poll) && doc.obj_get_bool(poll, "hideResultsUntilClose") != Some(true)); }
+fn total(doc: JsonDoc, poll: u32) -> u64 { let r = doc.obj_get(poll, "results") ?? return 0u64; return doc.obj_get_u64(r, "totalVoters") ?? 0u64; }
+fn public_results(d: JsonDoc, poll: u32) -> bool { return d.obj_get_bool(poll, "publicVoters") == Some(true) && visible(d, poll) && total(d, poll) > 0u64; }
+fn percent(count: u64, all: u64) -> u64 { if all == 0u64 { return 0u64; } return ((count as f64) * 100.0f64 / (all as f64) + 0.5f64) as u64; }
+fn score(doc: JsonDoc, poll: u32, answer: u32, inout label: StrBuf) -> u64 can(Alloc) {
+    let r = outcome(doc, poll, answer) ?? return 0u64;
+    let all = total(doc, poll); let count = doc.obj_get_u64(r, "voters") ?? 0u64;
+    let pct = percent(count, all);
+    if all > 0u64 { label.write_u64(pct); label.append("%"); } else { label.write_u64(count); }
+    return pct;
+}
+impl Polls {
+    pub fn new() -> Polls { return Polls { choices: Vec::[Choice].new() }; }
+    pub fn dispose(own self) can(Alloc) { let Polls { choices } = move self; (move choices).dispose(); }
+    pub fn add(inout self, d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc) {
+        let poll = d.obj_get(m, "poll") ?? return Ok(());
+        let list = d.obj_get(poll, "answers") ?? return Ok(());
+        var next = d.array_first_child(list);
+        while let Some(a) = next {
+            let r = outcome(d, poll, a);
+            let selected = if let Some(row) = r { d.obj_get_bool(row, "chosen") == Some(true) } else { false };
+            try self.choices.push(Choice { m, answer: a, target: Target.fresh(self.choices.len()) ?? return Err(UiError.Native), selected }) else |e| return Err(UiError.Native);
+            next = d.node_next_sibling(a);
+        }
+        try self.choices.push(Choice { m, answer: poll, target: Target.fresh(self.choices.len()) ?? return Err(UiError.Native), selected: false }) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn clear(inout self) { self.choices.clear(); }
+    pub fn restore(inout self, d: JsonDoc, old: JsonDoc, previous: Polls) {
+        for i in 0usize..self.choices.len() {
+            var c = self.choices.as_slice()[i]; let poll = d.obj_get(c.m, "poll") ?? continue;
+            if poll == c.answer || locked(d, poll) { continue; }
+            for prior in previous.choices.as_slice() {
+                if prior.selected && slice_eq(d.obj_get_str_slice(c.m, "id"), old.obj_get_str_slice(prior.m, "id")) && slice_eq(d.obj_get_str_slice(c.answer, "option"), old.obj_get_str_slice(prior.answer, "option")) { c.selected = true; let _ = self.choices.set(i, c); break; }
+            }
+        }
+    }
+    fn select(inout self, d: JsonDoc, c: Choice, poll: u32) {
+        let multi = d.obj_get_bool(poll, "multipleChoice") == Some(true);
+        for i in 0usize..self.choices.len() {
+            var item = self.choices.as_slice()[i];
+            if item.m != c.m || item.answer == poll { continue; }
+            if item.answer == c.answer { item.selected = !multi || !item.selected; } else if !multi { item.selected = false; }
+            let _ = self.choices.set(i, item);
+        }
+    }
+    fn payload(self, d: JsonDoc, m: u32, inout body: StrBuf) -> Result[bool, UiError] can(Alloc) {
+        body.append("{\"action\":\"vote\",\"options\":["); var any = false;
+        for item in self.choices.as_slice() {
+            if item.m != m || !item.selected { continue; }
+            if any { body.append(","); } any = true;
+            try json_quote(d.obj_get_str_slice(item.answer, "option"), inout body) else |e| return Err(UiError.Native);
+        }
+        body.append("]}"); ensure(!body.failed(), UiError.Native); return Ok(any);
+    }
+    pub fn press(inout self, inout vote: Vote, inout voters: Voters, f: Frame, d: JsonDoc, chat: Slice[u8], id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        for i in 0usize..self.choices.len() {
+            let c = self.choices.as_slice()[i]; if c.target.id() != id { continue; }
+            let poll = d.obj_get(c.m, "poll") ?? return Ok(false);
+            if locked(d, poll) {
+                if c.answer == poll && public_results(d, poll) { try voters.show(f, d, c.m, chat); }
+                return Ok(true); }
+            if c.answer != poll { self.select(d, c, poll); return Ok(true); }
+            if let Some(job) = vote.job { return Ok(true); }
+            var body = StrBuf.new(); defer (move body).dispose();
+            if !try self.payload(d, c.m, inout body) { return Ok(true); }
+            var path = StrBuf.new(); defer (move path).dispose();
+            message_path(inout path, chat, d.obj_get_str_slice(c.m, "id"), "poll"); ensure(!path.failed(), UiError.Native);
+            let job = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json);
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout vote.job, Some(move job)) { (move old).dispose(); }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+fn measure(inout engine: TextEngine, text: Slice[u8], size: f32, weight: FontWeight) -> Result[f32, UiError] can(Alloc, Ffi) {
+    let run = try engine.measure_size(TextRequest { spans: [], text, scale: 2.0f32, wrap: false, width: TextWidth.Definite(360.0f32), style: TextStyle { size, line_height: size * 1.5f32, tracking: 0.0f32, weight, ..default } }) else |e| return Err(UiError.Native);
+    return Ok(run.width);
+}
+pub fn poll_width(inout engine: TextEngine, d: JsonDoc, poll: u32, limit: f32, small: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    var width = (try measure(inout engine, d.obj_get_str_slice(poll, "question"), 14.0f32, FontWeight.SemiBold)) + 4.0f32;
+    if public_results(d, poll) && width < 146.0f32 { width = 146.0f32; }
+    if !small && width < 264.0f32 { width = 264.0f32; }
+    let shown = visible(d, poll);
+    if let Some(list) = d.obj_get(poll, "answers") {
+        var next = d.array_first_child(list);
+        while let Some(a) = next {
+            var sub = StrBuf.new(); defer (move sub).dispose();
+            if shown { let _ = score(d, poll, a, inout sub); }
+            let space = if sub.is_empty() { 0.0f32 } else { try measure(inout engine, sub.as_slice(), 12.0f32, FontWeight.SemiBold) };
+            let w = 53.125f32 + space + (try measure(inout engine, d.obj_get_str_slice(a, "text"), 13.0f32, FontWeight.Regular));
+            if w > width { width = w; } next = d.node_next_sibling(a);
+        }
+    }
+    if !small && width > 360.0f32 { width = 360.0f32; }
+    return Ok(if width > limit { limit } else { width });
+}
+fn indicator(f: Frame, p: Theme, multi: bool, selected: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let n = if multi { 13.0f32 } else { 12.0f32 };
+    let color = if disabled { 0x565657ffu32 } else if selected { p.accent } else if p.light { 0xffffffffu32 } else { 0x1b1b1dffu32 };
+    try f.begin_styled(UiStyle { width: n, height: n, radius: if multi { 2.0f32 } else { 6.0f32 }, align: 1u8, justify: 1u8, border_width: 1.0f32, border_rgba: if selected && !disabled { p.accent } else if disabled { 0x666668ffu32 } else { 0x88888affu32 }, bg_rgba: color, ..default });
+    if selected {
+        if multi { try f.label_styled("✓", UiStyle { font_size: 11.0f32, line_height: 12.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: 0x202023ffu32, ..default }); }
+        else { try f.begin_styled(UiStyle { width: 7.0f32, height: 7.0f32, radius: 3.5f32, border_width: 1.7f32, border_rgba: 0x27272affu32, bg_rgba: color, ..default }); try f.end(); }
+    }
+    return f.end();
+}
+impl Polls {
+    pub fn draw(self, f: Frame, d: JsonDoc, m: u32, poll: u32, p: Theme, icons: Icons, width: f32, badge: Option[Icon]) -> Result[(), UiError] can(Alloc, Ffi) {
+        let disabled = locked(d, poll); let show = visible(d, poll);
+        let multi = d.obj_get_bool(poll, "multipleChoice") == Some(true);
+        try f.begin_styled(UiStyle { width, gap: 6.0f32, ..default });
+        try f.begin_styled(UiStyle { width, pad_x: 2.0f32, ..default });
+        try f.label_styled(d.obj_get_str_slice(poll, "question"), UiStyle { max_width: Some(width - 4.0f32), font_size: 14.0f32, line_height: 18.9f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default }); try f.end();
+        for c in self.choices.as_slice() {
+            if c.m != m { continue; }
+            var label = StrBuf.new(); defer (move label).dispose();
+            if c.answer == poll {
+                try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, gap: 8.0f32, ..default });
+                let public = public_results(d, poll);
+                if !disabled || public {
+                    let action = if public { "View voters" } else { "Vote" };
+                    try f.hover_button_begin(c.target, action, UiStyle { height: 30.0f32, pad_x: 12.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, bg_rgba: (p.accent & 0xffffff00u32) | 41u32, ..default }, p.active, p.hover);
+                    try f.label_styled(action, UiStyle { font_size: 12.5f32, line_height: 18.75f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default }); try f.end();
+                }
+                let all = total(d, poll);
+                if show && all > 0u64 {
+                    label.write_u64(all); label.append(if all == 1u64 { " vote" } else { " votes" });
+                    try f.label_styled(label.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default });
+                }
+                if let Some(icon) = badge { try f.spacer(1.0f32); try f.begin_styled(UiStyle { height: if disabled && !public { 18.0f32 } else { 30.0f32 }, justify: 2u8, ..default }); try icons.draw(f, icon, 11.0f32); try f.end(); }
+                try f.end(); continue;
+            }
+            let text = d.obj_get_str_slice(c.answer, "text");
+            let chosen = c.selected && disabled;
+            let pct = if show { score(d, poll, c.answer, inout label) } else { 0u64 };
+            let edge = width * (pct as f32) / 100.0f32;
+            let fill = if pct == 0u64 { None } else { Some(GradientSpec {
+                        start: Point { x: edge - 0.05f32, y: 0.0f32 }, end: Point { x: edge + 0.05f32, y: 0.0f32 },
+                        start_color: ColorRgba.from_srgb((p.accent & 0xffffff00u32) | (if chosen { 75u32 } else { 62u32 })), end_color: ColorRgba.from_srgb(p.accent & 0xffffff00u32) }) };
+            let style = UiStyle { gradient: fill, width, dir: 1u8, align: 1u8, gap: 8.0f32, pad_x: 10.56f32, pad_y: 6.56f32, radius: 8.0f32, clip: true, border_width: 0.56f32, border_rgba: if chosen { (p.accent & 0xffffff00u32) | 117u32 } else { (p.ink & 0xffffff00u32) | 11u32 }, bg_rgba: (p.ink & 0xffffff00u32) | 9u32, ..default };
+            if disabled { try f.begin_styled(style); } else { try f.button_begin(c.target, text, style); }
+            try f.begin_styled(UiStyle { width: 16.0f32, ..default }); try indicator(f, p, multi, c.selected, disabled); try f.end();
+            try f.label_styled(text, UiStyle { flex_grow: 1.0f32, font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.ink, ..default });
+            if !label.is_empty() { try f.label_styled(label.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default }); }
+            try f.end();
+        }
+        if show { if let Some(result) = d.obj_get(poll, "results") { let solution = d.obj_get_str_slice(result, "solution"); if solution.len() > 0usize { try f.label_styled(solution, UiStyle { max_width: Some(width), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); } } }
+        return f.end();
+    }
+}
+@test
+fn poll_selection() can(Alloc, Panic) {
+    for multi in [false, true] {
+        var data = StrBuf.new(); defer (move data).dispose();
+        data.append("{\"poll\":{\"multipleChoice\":"); data.append(if multi { "true" } else { "false" }); data.append(",\"answers\":[{\"option\":\"a\"},{\"option\":\"b\"}]}}");
+        let d = try JsonDoc.parse(data.as_slice()) else |e| panic("poll"); defer (move d).dispose();
+        var polls = Polls.new(); defer (move polls).dispose();
+        try polls.add(d, d.root()) else |e| panic("choices");
+        let poll = d.obj_get(d.root(), "poll") ?? panic("question");
+        var body = StrBuf.new(); defer (move body).dispose();
+        assert(polls.payload(d, d.root(), inout body) == Ok(false)); body.clear();
+        for i in 0usize..2usize { let c = polls.choices.as_slice()[i]; polls.select(d, c, poll); }
+        assert(polls.payload(d, d.root(), inout body) == Ok(true));
+        assert(body.eq_slice(if multi { "{\"action\":\"vote\",\"options\":[\"a\",\"b\"]}" } else { "{\"action\":\"vote\",\"options\":[\"b\"]}" }));
+    }
+}
+@test
+fn poll_hidden_results() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"hideResultsUntilClose\":true,\"results\":{\"answers\":[{\"chosen\":true}]}}") else |e| panic("results"); defer (move d).dispose();
+    assert(locked(d, d.root())); assert(!visible(d, d.root()));
+    assert(percent(2u64, 3u64) == 67u64); assert(percent(0u64, 0u64) == 0u64);
+}

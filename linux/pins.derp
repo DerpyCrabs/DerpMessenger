@@ -1,0 +1,199 @@
+import api.{ Failure, room_collection, segment };
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import load.{ Pending, launch };
+import message_preview.{ summarize };
+import replies.{ is_pinned, Replies };
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight };
+import settings.{ Theme };
+
+// Telegram's pinned collection includes messages outside the open history page.
+fn fetch(pool: HttpPool, room: Slice[u8], unused: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    var out = StrBuf.new(); defer (move out).dispose();
+    out.append("[");
+    var count = 0u64;
+    loop {
+        path.clear(); path.append("chats/"); segment(inout path, room);
+        path.append("/pinned?count=100&offset="); path.write_u64(count);
+        ensure(!path.failed(), Failure.Memory);
+        let page = try room_collection(pool, path.as_slice(), unused, stop);
+        defer (move page).dispose();
+        let list = page.obj_get(page.root(), "messages") ?? return Err(Failure.InvalidData);
+        var next = page.array_first_child(list);
+        if next == None { break; }
+        while let Some(node) = next {
+            if count > 0u64 { out.append(","); }
+            try page.serialize(node, inout out) else |err| return Err(Failure.Memory);
+            next = page.node_next_sibling(node);
+            count += 1u64;
+        }
+        if count >= (page.obj_get_u64(page.root(), "total") ?? count) { break; }
+    }
+    out.append("]");
+    ensure(!out.failed(), Failure.Memory);
+    let doc = try JsonDoc.parse(out.as_slice()) else |err| return Err(Failure.InvalidData);
+    return Ok(move doc);
+}
+
+fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("pinned message"); }
+pub linear struct Pins {
+    data: JsonDoc, job: Option[Pending[JsonDoc]], active: StrBuf, room: StrBuf,
+    loaded: bool, previous: Target, next: Target, jump: Target
+}
+impl Pins {
+    pub fn new() -> Pins can(Panic) {
+        return Pins { data: JsonDoc.new(), job: None, active: StrBuf.new(), room: StrBuf.new(), loaded: false,
+            previous: target(0usize), next: target(1usize), jump: target(2usize) };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Pins { data, job, active, room, loaded: _, previous: _, next: _, jump: _ } = move self;
+        if let Some(task) = move job { (move task).dispose(); }
+        (move data).dispose(); (move active).dispose(); (move room).dispose();
+    }
+    pub fn take_page(inout self, room: Slice[u8]) -> Option[JsonDoc] {
+        if !self.loaded || !self.room.eq_slice(room) || self.data.source_end(self.data.root())>1048576usize { return None; }
+        self.loaded = false;
+        return Some(replace::[JsonDoc](inout self.data, JsonDoc.new()));
+    }
+    pub fn restore_page(inout self, room: Slice[u8], own page: Option[JsonDoc]) can(Alloc) {
+        if let Some(data) = move page {
+            if room.is_empty() || !self.room.eq_slice(room) { (move data).dispose(); return; }
+            let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+            self.loaded = true;
+        }
+    }
+    pub fn clear(inout self) can(Alloc, Block, Ffi) {
+        self.active.clear(); self.loaded = false; self.room.clear();
+        let old = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move old).dispose();
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).discard(); }
+    }
+    pub fn select(inout self, f: Frame, id: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.clear(); self.room.append(id);
+        ensure(!self.room.failed(), UiError.Native);
+        return self.refresh(f);
+    }
+    pub fn refresh(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).discard(); }
+        if !self.room.is_empty() {
+            let task = try launch::[JsonDoc](f, self.room.as_slice(), "", fetch);
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Block, Ffi) {
+        let result = match self.job { Some(task) => task.take(), None => None } ?? return false;
+        let error = match self.job { Some(task) => task.failure(), None => None };
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); }
+        let doc = move result ?? {
+            if let Some(Failure.Status(code)) = error {
+                if code == 401u16 || code == 403u16 || code == 404u16 {
+                    let old = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move old).dispose();
+                    self.loaded = true; self.active.clear(); return true;
+                }
+            }
+            return false;
+        };
+        let changed = !self.loaded || self.data.array_len(self.data.root())!=0usize || doc.array_len(doc.root())!=0usize;
+        let old = replace::[JsonDoc](inout self.data, move doc); (move old).dispose();
+        self.loaded = true;
+        return changed;
+    }
+    pub fn sync(self, inout replies: Replies, history: JsonDoc) {
+        if self.loaded { replies.apply_pins(history, self.data); }
+    }
+    pub fn draw(self, f: Frame, history: JsonDoc, icons: Icons, p: Theme, w: f32, small: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+        if self.loaded { return self.bar(f, self.data, icons, p, w, small); }
+        return self.bar(f, history, icons, p, w, small);
+    }
+    fn bar(self, f: Frame, d: JsonDoc, icons: Icons, p: Theme, w: f32, small: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+        let (count, index, current) = self.position(d);
+        let m = current ?? return Ok(0.0f32);
+        var title = StrBuf.new(); defer (move title).dispose();
+        title.append("Pinned message");
+        if count > 1usize {
+            title.append(" "); title.write_u64((index+1usize) as u64); title.append(" of "); title.write_u64(count as u64);
+        }
+        var text = StrBuf.new(); defer (move text).dispose();
+        summarize(d, m, None, inout text);
+        if text.is_empty() { text.append(d.obj_get_str_slice(m,"fileName")); }
+        if text.is_empty() { text.append(d.obj_get_str_slice(m,"kind")); }
+        let pad = if small {6.0f32} else {10.0f32};
+        let gap = if small {4.0f32} else {8.0f32};
+        let arrow = if small {32.0f32} else {36.0f32};
+        let width = w - pad*2.0f32 - (if count>1usize {2.0f32*(arrow+gap)} else {0.0f32});
+        let copy = if width>23.0f32 {width-22.5f32} else {1.0f32};
+        try f.begin_styled(UiStyle { width:w, height:44.6f32, shadow:p.header_shadow(), dir:1u8, pad_x:pad, gap, align:1u8,
+            bg_rgba:if p.light {p.panel} else {0x242428ffu32}, ..default });
+        try f.hover_button_begin(self.jump,title.as_slice(),UiStyle {width,height:36.0f32,dir:1u8,pad_x:6.0f32,gap:8.0f32,align:1u8,radius:8.0f32,..default},p.field,p.hover);
+        try f.begin_styled(UiStyle {width:2.5f32,height:26.0f32,radius:1.25f32,bg_rgba:p.accent,..default}); try f.end();
+        try f.begin_styled(UiStyle {width:copy,..default});
+        try f.label_styled(title.as_slice(),UiStyle {width:copy,ellipsis:true,font_size:11.5f32,line_height:14.375f32,font_weight:Some(FontWeight.SemiBold),fg_rgba:p.accent,..default});
+        try f.label_styled(text.as_slice(),UiStyle {width:copy,ellipsis:true,font_size:12.5f32,line_height:15.625f32,fg_rgba:p.muted,..default});
+        try f.end(); try f.end();
+        if count > 1usize {
+            try icons.tool(f,Icon.Left,"Previous pinned message",self.previous,arrow,0u32);
+            try icons.tool(f,Icon.Right,"Next pinned message",self.next,arrow,0u32);
+        }
+        try f.end();
+        return Ok(44.6f32);
+    }
+    fn first(self, d: JsonDoc) -> Option[u32] {
+        if self.loaded { return d.array_first_child(d.root()); }
+        let root = d.obj_get(d.root(),"history") ?? d.root();
+        return d.array_first_child(d.obj_get(root,"messages") ?? return None);
+    }
+    fn position(self, d: JsonDoc) -> (usize,usize,Option[u32]) {
+        var count = 0usize; var index = 0usize; var current: Option[u32] = None;
+        var next = self.first(d);
+        while let Some(m) = next {
+            next = d.node_next_sibling(m);
+            if !self.loaded && !is_pinned(d,m) { continue; }
+            if current == None || slice_eq(self.active.as_slice(),d.obj_get_str_slice(m,"id")) { current = Some(m); index = count; }
+            count += 1usize;
+        }
+        return (count,index,current);
+    }
+    pub fn press(inout self, id: u64, history: JsonDoc, inout locate: StrBuf) -> bool can(Alloc) {
+        if id != self.jump.id() && id != self.next.id() && id != self.previous.id() { return false; }
+        var value = StrBuf.new(); defer (move value).dispose();
+        if self.loaded { self.choose(id,self.data,inout value); } else { self.choose(id,history,inout value); }
+        if id == self.jump.id() { locate.clear(); locate.append(value.as_slice()); }
+        else { self.active.clear(); self.active.append(value.as_slice()); }
+        return true;
+    }
+    fn choose(self,id:u64,d:JsonDoc,inout value:StrBuf) can(Alloc) {
+        let (count,index,current) = self.position(d);
+        let m = current ?? return;
+        if id == self.jump.id() { value.append(d.obj_get_str_slice(m,"id")); return; }
+        let desired = if id == self.next.id() {(index+1usize)%count} else {(index+count-1usize)%count};
+        var next = self.first(d); var at = 0usize;
+        while let Some(node) = next {
+            next = d.node_next_sibling(node);
+            if !self.loaded && !is_pinned(d,node) { continue; }
+            if at == desired { value.append(d.obj_get_str_slice(node,"id")); return; }
+            at += 1usize;
+        }
+    }
+}
+
+@test
+fn pins_follow_only_the_selected_room() can(Alloc,Block,Ffi,Panic) {
+    var pins=Pins.new(); defer (move pins).dispose();
+    pins.room.append("one");
+    let page=try JsonDoc.parse("[{\"id\":\"7\"}]") else |err| panic("pins");
+    pins.restore_page("one",Some(move page));
+    if let Some(wrong)=pins.take_page("two") { (move wrong).dispose(); panic("different room"); }
+    let cached=pins.take_page("one") ?? panic("missing pins");
+    assert(!pins.loaded);
+    pins.clear(); pins.room.append("two");
+    pins.restore_page("one",Some(move cached));
+    assert(!pins.loaded);
+}

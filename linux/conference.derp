@@ -1,0 +1,125 @@
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JSON_STR };
+import std.core.registration.{ Target };
+import rune.{ Frame, UiStyle, UiError };
+import rune.text.{ TextEngine };
+import rune.scene.{ FontWeight, TextRequest, TextStyle, TextWidth };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import conference_join.{ host };
+
+pub struct Call { pub join: Target, pub link: Target, pub trigger: Target, pub scroll: Target }
+impl Call {
+    pub fn new() -> Result[Call, UiError] {
+        let join = Target.fresh(0usize) ?? return Err(UiError.Native);
+        let link = Target.fresh(1usize) ?? return Err(UiError.Native);
+        let trigger = Target.fresh(2usize) ?? return Err(UiError.Native);
+        let scroll = Target.fresh(3usize) ?? return Err(UiError.Native);
+        return Ok(Call { join, link, trigger, scroll });
+    }
+}
+fn title(d: JsonDoc, n: u32) -> Slice[u8] {
+    if let Some(t) = d.obj_get(n, "title") {
+        let s = if d.kind(t) == JSON_STR { d.str_slice(t) } else { d.obj_get_str_slice(t, "text") };
+        if !s.is_empty() { return s; }
+    }
+    return "Video conference";
+}
+fn participants(d: JsonDoc, info: u32, inout label: StrBuf) can(Alloc) {
+    let users = d.obj_get(info, "users") ?? return; let count = d.array_len(users);
+    if count == 0usize { return; }
+    label.write_u64(count as u64);
+    label.append(if count == 1usize { " participant" } else { " participants" });
+}
+fn measure(inout engine: TextEngine, text: Slice[u8], size: f32, bold: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if text.is_empty() { return Ok(0.0f32); }
+    let extent = try engine.measure_size(TextRequest { text, spans: [], scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size, line_height: 18.0f32, tracking: 0.0f32, weight: if bold { FontWeight.SemiBold } else { FontWeight.Regular }, ..default } }) else |e| return Err(UiError.Native);
+    return Ok(extent.width);
+}
+pub fn width(inout engine: TextEngine, d: JsonDoc, b: u32, small: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    let n = d.obj_get(b, "info") ?? b;
+    let ended = d.obj_get_bool(n, "ended") == Some(true);
+    let domain = host(d.obj_get_str_slice(n, "url"));
+    let provider = if domain.is_empty() { d.obj_get_str_slice(n, "providerName") } else { domain };
+    var label = StrBuf.new(); defer (move label).dispose();
+    participants(d, n, inout label);
+    var w = 46.0f32 + try measure(inout engine, title(d, n), 13.5f32, true);
+    if b != n {
+        w += 24.0f32 + (if ended { 0.0f32 } else { 11.0f32 }) + try measure(inout engine, if ended { "Ended" } else { "Live" }, 11.0f32, true);
+    }
+    var sub = 46.0f32 + try measure(inout engine, provider, 12.0f32, false) + try measure(inout engine, label.as_slice(), 12.0f32, false);
+    if !label.is_empty() && !provider.is_empty() { sub += 13.5f32; }
+    if sub > w { w = sub; }
+    var actions = 0.0f32;
+    if !d.obj_get_str_slice(b, "callId").is_empty() { actions = 44.0f32 + try measure(inout engine, if ended { "Rejoin call" } else { "Join call" }, 12.5f32, true); }
+    if !domain.is_empty() {
+        if actions > 0.0f32 { actions += 6.0f32; }
+        actions += 39.0f32 + try measure(inout engine, domain, 12.0f32, false);
+    }
+    if actions > w { w = actions; }
+    w += 0.5f32;
+    if !small && w < 264.0f32 { return Ok(264.0f32); }
+    return Ok(if !small && w > 344.0f32 { 344.0f32 } else { w });
+}
+pub fn draw(c: Call, f: Frame, p: Theme, d: JsonDoc, b: u32, w: f32, icons: Icons, badge: Option[Icon], hovered: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let n = d.obj_get(b, "info") ?? b;
+    let ended = d.obj_get_bool(n, "ended") == Some(true);
+    let domain = host(d.obj_get_str_slice(n, "url"));
+    let provider = if domain.is_empty() { d.obj_get_str_slice(n, "providerName") } else { domain };
+    let join = !d.obj_get_str_slice(b, "callId").is_empty();
+    var label = StrBuf.new(); defer (move label).dispose();
+    participants(d, n, inout label);
+    let muted = (p.muted & 0xffffff00u32) | 41u32;
+    let ink = p.ink & 0xffffff00u32;
+    let copy = if w > 46.0f32 { w - 46.0f32 } else { 1.0f32 };
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 10.0f32, ..default });
+    try f.begin_styled(UiStyle { width: 36.0f32, height: 37.0f32, justify: 2u8, ..default });
+    try f.begin_styled(UiStyle { width: 36.0f32, height: 36.0f32, align: 1u8, justify: 1u8, bg_rgba: if ended { muted } else { (p.accent & 0xffffff00u32) | 36u32 }, radius: 8.0f32, ..default });
+    try icons.draw(f, if ended { Icon.Video } else { Icon.VideoAccent }, 18.0f32);
+    try f.end(); try f.end();
+    try f.begin_styled(UiStyle { width: copy, gap: 3.0f32, ..default });
+    try f.begin_styled(UiStyle { width: copy, dir: 1u8, flex_wrap: true, gap: 8.0f32, justify: 3u8, ..default });
+    try f.label_styled(title(d, n), UiStyle { max_width: Some(copy), font_size: 13.5f32, line_height: 18.225f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+    if n != b {
+        try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, gap: 5.0f32, pad_x: 8.0f32, height: 18.3f32, bg_rgba: if ended { muted } else { 0x34c75929u32 }, radius: 10.0f32, ..default });
+        if !ended { try f.begin_styled(UiStyle { width: 6.0f32, height: 6.0f32, bg_rgba: 0x34c759ffu32, radius: 3.0f32, ..default }); try f.end(); }
+        try f.label_styled(if ended { "Ended" } else { "Live" }, UiStyle { font_size: 11.0f32, line_height: 14.3f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if ended { p.muted } else { 0x34c759ffu32 }, ..default });
+        try f.end();
+    }
+    try f.end();
+    if !provider.is_empty() || !label.is_empty() {
+        let style = UiStyle { fg_rgba: p.muted, font_size: 12.0f32, line_height: 18.0f32, max_width: Some(copy), ..default };
+        try f.begin_styled(UiStyle { width: copy, dir: 1u8, flex_wrap: true, gap: 5.0f32, align: 1u8, ..default });
+        if !provider.is_empty() { try f.label_styled(provider, style); }
+        if !label.is_empty() {
+            if !provider.is_empty() { try f.label_styled("·", style); }
+            try f.button_begin(c.trigger, label.as_slice(), UiStyle { height: 19.0f32, align: 3u8, ..default });
+            try f.label_styled(label.as_slice(), UiStyle { fg_rgba: if hovered { p.ink } else { p.muted }, font_size: 12.0f32, line_height: 18.0f32, ..default });
+            try f.begin_styled(UiStyle { height: 1.0f32, bg_rgba: if hovered { p.accent } else { (p.muted & 0xffffff00u32) | 140u32 }, ..default }); try f.end();
+            try f.end();
+        }
+        try f.end();
+    }
+    try f.end(); try f.end();
+    if !join && domain.is_empty() && badge == None { return Ok(()); }
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, flex_wrap: true, gap: 6.0f32, align: 1u8, ..default });
+    if join {
+        let text = if ended { "Rejoin call" } else { "Join call" };
+        let bg = if ended { ink | 26u32 } else { p.accent };
+        try f.hover_button_begin(c.join, text, UiStyle { dir: 1u8, height: 30.0f32, align: 1u8, pad_x: 12.0f32, gap: 6.0f32, bg_rgba: bg, radius: 8.0f32, ..default }, if ended { ink | 33u32 } else if p.light { 0x0071c3ffu32 } else { 0x70c8ffffu32 }, bg);
+        try icons.draw(f, if ended { Icon.VideoInk } else { Icon.VideoButton }, 14.0f32);
+        try f.label_styled(text, UiStyle { font_size: 12.5f32, line_height: 18.75f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if ended { p.ink } else if p.light { 0xffffffffu32 } else { 0x101720ffu32 }, ..default });
+        try f.end();
+    }
+    if !domain.is_empty() {
+        try f.hover_button_begin(c.link, domain, UiStyle { dir: 1u8, height: 30.0f32, align: 1u8, pad_x: 10.0f32, gap: 5.0f32, bg_rgba: ink | 18u32, radius: 8.0f32, ..default }, ink | 33u32, ink | 26u32);
+        try icons.draw(f, Icon.LinkInk, 14.0f32);
+        try f.label_styled(domain, UiStyle { max_width: Some(w - 39.0f32), fg_rgba: p.ink, font_size: 12.0f32, line_height: 18.0f32, ..default });
+        try f.end();
+    }
+    if let Some(mark) = badge {
+        try f.begin_styled(UiStyle { flex_grow: 1.0f32, align: 2u8, justify: 2u8, height: 30.0f32, ..default });
+        try icons.draw(f, mark, 11.0f32); try f.end();
+    }
+    return f.end();
+}

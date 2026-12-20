@@ -1,0 +1,494 @@
+import api.{ Failure, local_origin, segment };
+import http_client.{ HttpPool, HttpFailure, Request, Header };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf, append_scalar };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter, JSON_OBJECT, JSON_ARRAY };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ Utf8, trim_unicode, slice_eq, slice_eq_ascii_ci, slice_starts_with, slice_find_byte };
+import std.linux.reactor.{ Cancellation };
+import unicode.{ next_scalar, to_lowercase };
+
+import avatars.{ Avatars };
+import forward.{ matches_query };
+fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("telegram folders"); }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
+}
+linear struct Values { items: LinearVec[StrBuf] }
+impl Values {
+    fn new() -> Values { return Values { items: LinearVec::[StrBuf].new() }; }
+    pub fn dispose(own self) can(Alloc) { let Values { items } = move self; (move items).dispose(); }
+    fn index(self, id: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.items.len() {
+            if self.items.with::[bool](i, |s: StrBuf| s.eq_slice(id)) ?? false { return Some(i); }
+        }
+        return None;
+    }
+    fn add(inout self, id: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        let s = try StrBuf.from_slice(id) else |e| return Err(UiError.Native);
+        try self.items.push_or_dispose(move s) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    fn remove(inout self, id: Slice[u8]) -> bool can(Alloc) {
+        let i = self.index(id) ?? return false;
+        if let Some(old) = self.items.remove(i) { (move old).dispose(); }
+        return true;
+    }
+    fn toggle(inout self, id: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        if !self.remove(id) { try self.add(id); } return Ok(());
+    }
+    fn load(inout self, ws: JsonDoc, node: Option[u32], key: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        self.items.clear();
+        let parent = node ?? return Ok(());
+        let a = ws.obj_get(parent, key) ?? return Ok(());
+        var next = ws.array_first_child(a);
+        while let Some(x) = next { try self.add(ws.str_slice(x)); next = ws.node_next_sibling(x); }
+        return Ok(());
+    }
+    fn write(self, inout j: JsonWriter, key: Slice[u8]) can(Alloc) { j.begin_field_array(key); for i in 0usize..self.items.len() { let _ = self.items.with::[()](i, |s: StrBuf| j.elem_str(s.as_slice())); } j.end_array(); }
+}
+fn request(tools: bool, pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    url.append(origin.as_slice()); url.append("/api/accounts/"); segment(inout url, id); let get = body.is_empty(); url.append(if tools { "/telegram" } else { "/folders" });
+    ensure(!url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let req = Request { method: if get { "GET" } else { "POST" }, url: url.as_slice(), body, media: "application/json", extra_headers: Some(headers[..]), timeout_ms: 15000u64, ..default };
+    var cause = HttpFailure.new();
+    let res = try pool.collect(req, stop, inout cause, 10000u64, 1048576usize) else |e| return Err(Failure.Transport);
+    defer (move res).dispose();
+    let ok = res.status >= 200u16 && res.status < 300u16;
+    let doc = try JsonDoc.parse(if ok && !get && res.body.len() == 0usize { "{}" } else { res.body.as_slice() }) else |e| return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) });
+    if !ok && doc.obj_get_str_slice(doc.root(), "error").is_empty() && doc.obj_get_str_slice(doc.root(), "message").is_empty() {
+        (move doc).dispose(); return Err(Failure.Status(res.status));
+    }
+    if doc.kind(doc.root()) != (if get && ok { JSON_ARRAY } else { JSON_OBJECT }) { (move doc).dispose(); return Err(Failure.InvalidData); }
+    return Ok(move doc);
+}
+fn folders(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) { return request(false, pool, id, body, stop); }
+fn tools(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) { return request(true, pool, id, body, stop); }
+enum Page { List, Edit, Include, Exclude, Links, Share, Join, Preview, Delete }
+enum Action { Save, Delete, Order, Links, Export, Revoke, Check, Join, Updates }
+fn flag(i: usize) -> Slice[u8] { return ["contacts", "nonContacts", "groups", "broadcasts", "bots", "excludeMuted", "excludeRead", "excludeArchived"][i]; }
+fn caption(i: usize) -> Slice[u8] { return ["Contacts", "Non-contacts", "Groups", "Channels", "Bots", "Muted", "Read", "Archived"][i]; }
+fn valid_slug(s: Slice[u8]) -> bool {
+    if s.is_empty() { return false; }
+    for c in s { if !(c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 90u8 || c >= 97u8 && c <= 122u8 || c == 45u8 || c == 95u8) { return false; } } return true;
+}
+fn slug(value: Slice[u8]) -> Slice[u8] {
+    let s = trim_unicode(value);
+    if valid_slug(s) { return s; }
+    for prefix in ["tg://addlist?slug=", "tg://addlist/?slug="] {
+        if slice_starts_with(s, prefix) && valid_slug(s[prefix.len()..]) { return s[prefix.len()..]; } }
+    let scheme = if s.len() >= 8usize && slice_eq_ascii_ci(s[..8usize], "https://") { 8usize } else if s.len() >= 7usize && slice_eq_ascii_ci(s[..7usize], "http://") { 7usize } else { return ""; };
+    let sep = slice_find_byte(s[scheme..], 47u8) ?? return "";
+    let host = s[scheme..scheme + sep];
+    for domain in ["t.me", "www.t.me", "telegram.me", "www.telegram.me", "telegram.dog", "www.telegram.dog"] {
+        if !slice_eq_ascii_ci(host, domain) { continue; }
+        let path = s[scheme + sep..]; if !slice_starts_with(path, "/addlist/") { return ""; }
+        let stop = if path.len() > 9usize && path[path.len() - 1usize] == 47u8 { path.len() - 1usize } else { path.len() };
+        if valid_slug(path[9usize..stop]) { return path[9usize..stop]; }
+    }
+    return "";
+}
+fn number(d: JsonDoc, node: u32) -> u64 { return d.obj_get_u64(node, "id") ?? 0u64; }
+fn list_size(d: JsonDoc, n: u32, k: Slice[u8]) -> usize { return d.array_len(d.obj_get(n, k) ?? return 0usize); }
+fn item(d: JsonDoc, k: Slice[u8], i: usize) -> Option[u32] { return d.array_get(d.obj_get(d.root(), k) ?? return None, i); }
+fn peer(d: JsonDoc, n: u32) -> Slice[u8] { return d.obj_get_str_slice(d.obj_get(n, "peer") ?? return "", "id"); }
+fn dialog(ws: JsonDoc, n: u32, id: Slice[u8]) -> Slice[u8] {
+    if !slice_eq(ws.obj_get_str_slice(n, "accountId"), id) { return ""; }
+    let full = ws.obj_get_str_slice(n, "id");
+    if full.len() <= id.len() || !slice_starts_with(full, id) || full[id.len()] != 58u8 { return ""; }
+    return full[id.len() + 1usize..]; }
+fn set_doc(inout d: JsonDoc, own value: JsonDoc) can(Alloc) { let old = replace::[JsonDoc](inout d, move value); (move old).dispose(); }
+linear struct Draft {
+    id: u64 = 0u64, saved: bool = false, shared: bool = false, title: StrBuf, emoticon: StrBuf, color: Option[u64], categories: Values, exclusions: Values, pinned: Values, included: Values, excluded: Values }
+impl Draft {
+    fn new() -> Draft { return Draft { title: StrBuf.new(), emoticon: StrBuf.new(), color: None, categories: Values.new(), exclusions: Values.new(), pinned: Values.new(), included: Values.new(), excluded: Values.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) { let Draft { id: _, saved: _, shared: _, title, emoticon, color: _, categories, exclusions, pinned, included, excluded } = move self;
+        (move title).dispose(); (move emoticon).dispose(); (move categories).dispose(); (move exclusions).dispose(); (move pinned).dispose(); (move included).dispose(); (move excluded).dispose(); }
+    fn init(inout self, d: JsonDoc, node: Option[u32]) -> Result[(), UiError] can(Alloc) {
+        let old = replace::[Draft](inout self, Draft.new()); (move old).dispose();
+        if let Some(n) = node {
+            self.id = number(d, n); self.saved = true; self.shared = d.obj_get_bool(n, "shared") == Some(true);
+            try assign(inout self.title, d.obj_get_str_slice(n, "title")); try assign(inout self.emoticon, d.obj_get_str_slice(n, "emoticon")); self.color = d.obj_get_u64(n, "color");
+            try self.categories.load(d, node, "categories"); try self.exclusions.load(d, node, "exclusions"); try self.pinned.load(d, node, "pinned"); try self.included.load(d, node, "included"); try self.excluded.load(d, node, "excluded");
+        } else {
+            var highest = 1u64; var next = d.array_first_child(d.root()); while let Some(n) = next { let id = number(d, n); if id > highest { highest = id; } next = d.node_next_sibling(n); }
+            self.id = highest + 1u64; }
+        return Ok(());
+    }
+    fn write(self, inout j: JsonWriter) can(Alloc) {
+        j.begin_field_object("folder"); j.field_u64("id", self.id); j.field_str("title", self.title.as_slice()); j.field_bool("shared", self.shared); if !self.emoticon.is_empty() { j.field_str("emoticon", self.emoticon.as_slice()); } if let Some(c) = self.color { j.field_u64("color", c); }
+        self.categories.write(inout j, "categories"); self.exclusions.write(inout j, "exclusions"); self.pinned.write(inout j, "pinned"); self.included.write(inout j, "included"); self.excluded.write(inout j, "excluded"); j.end_object();
+    }
+    fn toggle(inout self, id: Slice[u8], include: bool) -> Result[(), UiError] can(Alloc) {
+        if include {
+            try self.included.toggle(id); if self.included.index(id) != None { let _ = self.excluded.remove(id); } else { let _ = self.pinned.remove(id); }
+        } else {
+            try self.excluded.toggle(id); if self.excluded.index(id) != None { let _ = self.included.remove(id); let _ = self.pinned.remove(id); }
+        }
+        return Ok(());
+    }
+    fn automatic(self) -> bool { return self.categories.items.len() + self.exclusions.items.len() + self.excluded.items.len() > 0usize; }
+}
+linear struct Job { pending: Option[Pending[JsonDoc]] }
+impl Job {
+    fn new() -> Job { return Job { pending: None }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Job { pending } = move self; if let Some(t) = move pending { (move t).dispose(); } }
+    fn cancel(inout self) can(Alloc, Ffi, Block) { if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.pending, None) { (move t).dispose(); } }
+    fn busy(self) -> bool { if let Some(t) = self.pending { return true; } return false; }
+    fn start(inout self, f: Frame, account: Slice[u8], body: Slice[u8], tool: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let task = if tool { try launch::[JsonDoc](f, account, body, tools) } else { try launch::[JsonDoc](f, account, body, folders) };
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.pending, Some(move task)) { (move t).dispose(); } return Ok(()); }
+    fn take(inout self, inout err: StrBuf, inout changed: bool) -> Option[JsonDoc] can(Alloc, Ffi, Block) {
+        let answer = match self.pending { Some(t) => t.take(), None => None } ?? return None; changed = true;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.pending, None) {
+            if let Some(e) = t.failure() { err.clear(); if let Failure.Status(code) = e { err.append("Request failed ("); err.write_u64(code as u64); err.append(")"); } else { err.append("Could not update folders."); } }
+            (move t).dispose(); }
+        if let Some(d) = move answer {
+            for key in ["error", "message"] { let msg = d.obj_get_str_slice(d.root(), key); if !msg.is_empty() { err.clear(); err.append(msg); (move d).dispose(); return None; } }
+            return Some(move d); }
+        if err.is_empty() { err.append("Could not update folders."); } return None;
+} }
+struct Row { main: Target, extra: Target }
+pub linear struct TelegramFolders {
+    pub open: bool = false, pub online: bool = true, page: Page = Page.List, action: Action = Action.Save, reset: bool = false,
+    account: StrBuf, query: StrBuf, link: StrBuf, title: StrBuf, notice: StrBuf, error: StrBuf, draft: Draft, selected: Values, already: Values, data: JsonDoc, links: JsonDoc, invite: JsonDoc, updates: JsonDoc, read: Job, work: Job, check: Job, photos: Avatars, rows: Vec[Row],
+    close: Target, back: Target, create: Target, join: Target, save: Target, cancel: Target, del: Target, include: Target, exclude: Target, share: Target, new_chats: Target, name: Target, search: Target, link_name: Target, address: Target, scroll: Target, flags: [Target; 8] }
+impl TelegramFolders {
+    pub fn new() -> TelegramFolders can(Panic) {
+        return TelegramFolders { account: StrBuf.new(), query: StrBuf.new(), link: StrBuf.new(), title: StrBuf.new(), notice: StrBuf.new(), error: StrBuf.new(), draft: Draft.new(), selected: Values.new(), already: Values.new(), data: JsonDoc.new(), links: JsonDoc.new(), invite: JsonDoc.new(), updates: JsonDoc.new(), read: Job.new(), work: Job.new(), check: Job.new(), photos: Avatars.new(), rows: Vec::[Row].new(), close: target(0usize), back: target(1usize), create: target(2usize), join: target(3usize), save: target(4usize), cancel: target(5usize), del: target(6usize), include: target(7usize), exclude: target(8usize), share: target(9usize), new_chats: target(10usize), name: target(11usize), search: target(12usize), link_name: target(13usize), address: target(14usize), scroll: target(15usize), flags: [target(16usize), target(17usize), target(18usize), target(19usize), target(20usize), target(21usize), target(22usize), target(23usize)], ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let TelegramFolders { open: _, online: _, page: _, action: _, reset: _, account, query, link, title, notice, error, draft, selected, already, data, links, invite, updates, read, work, check, photos, rows, close: _, back: _, create: _, join: _, save: _, cancel: _, del: _, include: _, exclude: _, share: _, new_chats: _, name: _, search: _, link_name: _, address: _, scroll: _, flags: _ } = move self;
+        (move account).dispose(); (move query).dispose(); (move link).dispose(); (move title).dispose(); (move notice).dispose(); (move error).dispose(); (move draft).dispose(); (move selected).dispose(); (move already).dispose(); (move data).dispose(); (move links).dispose(); (move invite).dispose(); (move updates).dispose(); (move read).dispose(); (move work).dispose(); (move check).dispose(); (move photos).dispose(); (move rows).dispose();
+    }
+    fn row(inout self, i: usize) -> Result[Row, UiError] can(Alloc) {
+        while self.rows.len() <= i { let n = 24usize + self.rows.len() * 2usize;
+            let main = Target.fresh(n) ?? return Err(UiError.Native); let extra = Target.fresh(n + 1usize) ?? return Err(UiError.Native); try self.rows.push(Row { main, extra }) else |e| return Err(UiError.Native); }
+        return Ok(self.rows.as_slice()[i]); }
+    fn page_to(inout self, p: Page) can(Alloc) { self.page = p; self.query.clear(); self.error.clear(); self.reset = true; }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.read.cancel(); self.work.cancel(); self.check.cancel(); self.open = false; self.page_to(Page.List); self.notice.clear(); self.account.clear(); self.link.clear(); self.title.clear(); self.selected.items.clear(); self.already.items.clear(); let old = replace::[Draft](inout self.draft, Draft.new()); (move old).dispose();
+        set_doc(inout self.data, JsonDoc.new()); set_doc(inout self.links, JsonDoc.new()); set_doc(inout self.updates, JsonDoc.new()); set_doc(inout self.invite, JsonDoc.new());
+    }
+    pub fn show(inout self, f: Frame, ws: JsonDoc, id: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide(); if id.is_empty() { return Ok(()); } try assign(inout self.account, id); self.open = true; return self.refresh(f, self.online); }
+    pub fn refresh(inout self, f: Frame, online: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.online = online; if self.open && online { return self.read.start(f, self.account.as_slice(), "", false); } return Ok(()); }
+}
+impl TelegramFolders {
+    fn payload(self, a: Action, i: usize) -> Result[StrBuf, UiError] can(Alloc) {
+        var j = JsonWriter.new(); j.begin_object();
+        match a {
+            Action.Save => { j.field_str("action", "save"); self.draft.write(inout j); },
+            Action.Delete => { j.field_str("action", "delete"); j.field_u64("id", self.draft.id); },
+            Action.Order => { j.field_str("action", "reorder"); j.begin_field_array("ids"); let root = self.data.root(); for n in 0usize..self.data.array_len(root) {
+                    let dest = if n == i && n > 0usize { n - 1usize } else if n + 1usize == i { i } else { n }; if let Some(row) = self.data.array_get(root, dest) { j.elem_u64(number(self.data, row)); } } j.end_array(); },
+            Action.Check => { j.field_str("action", "check-folder-invite"); j.field_str("slug", slug(self.link.as_slice())); },
+            Action.Join => { let s = self.invite.obj_get_str_slice(self.invite.root(), "slug"); let id = self.invite.obj_get_u64(self.invite.root(), "folderId");
+                if s.is_empty() && id != None { j.field_str("action", "join-folder-updates"); j.field_u64("folderId", id ?? 0u64); } else { j.field_str("action", "join-folder-invite"); j.field_str("slug", s); }
+                self.selected.write(inout j, "peers"); },
+            _ => { j.field_str("action", match a { Action.Links => "folder-links", Action.Export => "export-folder-link", Action.Revoke => "delete-folder-link", _ => "folder-updates" }); j.field_u64("folderId", self.draft.id);
+                if a == Action.Export { j.field_str("title", self.title.as_slice()); self.selected.write(inout j, "peers"); }
+                if a == Action.Revoke { if let Some(n) = item(self.links, "links", i) { j.field_str("slug", slug(self.links.obj_get_str_slice(n, "url"))); } } }
+        }
+        j.end_object(); let body = try (move j).finish() else |e| return Err(UiError.Native); return Ok(move body);
+    }
+    fn start(inout self, f: Frame, a: Action, i: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.online || self.work.busy() { return Ok(()); }
+        let body = try self.payload(a, i); defer (move body).dispose(); self.error.clear();
+        if a == Action.Updates { return self.check.start(f, self.account.as_slice(), body.as_slice(), true); }
+        self.action = a; return self.work.start(f, self.account.as_slice(), body.as_slice(), a != Action.Save && a != Action.Order && a != Action.Delete); }
+    fn edit(inout self, f: Frame, node: Option[u32]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.check.cancel(); set_doc(inout self.updates, JsonDoc.new()); self.notice.clear(); self.page_to(Page.Edit); try self.draft.init(self.data, node);
+        if self.draft.shared { try self.start(f, Action.Updates, 0usize); } return Ok(()); }
+    fn share_peers(inout self) -> Result[(), UiError] can(Alloc) {
+        try self.selected.share(self.draft.included); self.page_to(Page.Share); return Ok(()); }
+    fn preview(inout self, own data: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        set_doc(inout self.invite, move data); self.selected.items.clear(); try self.already.load(self.invite, Some(self.invite.root()), "already");
+        if let Some(list) = self.invite.obj_get(self.invite.root(), "peers") {
+            var next = self.invite.array_first_child(list); while let Some(n) = next {
+                let id = peer(self.invite, n); if !id.is_empty() && self.already.index(id) == None { try self.selected.add(id); } next = self.invite.node_next_sibling(n); } }
+        self.page_to(Page.Preview); return Ok(()); }
+    fn joined(self) -> bool { return self.invite.obj_get_u64(self.invite.root(), "folderId") != None; }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        var changed = self.photos.poll(f); if !self.open { return Ok(false); }
+        if let Some(d) = self.read.take(inout self.error, inout changed) { set_doc(inout self.data, move d); }
+        if let Some(d) = self.check.take(inout self.error, inout changed) {
+            if d.obj_get_u64(d.root(), "folderId") == Some(self.draft.id) { set_doc(inout self.updates, move d); } else { (move d).dispose(); } }
+        if let Some(d) = self.work.take(inout self.error, inout changed) {
+            if self.action == Action.Check { try self.preview(move d); }
+            else if self.action == Action.Links { if list_size(d, d.root(), "links") > 0usize { self.draft.shared = true; } set_doc(inout self.links, move d); self.page_to(Page.Links); }
+            else { (move d).dispose(); dirty = true;
+                if self.action == Action.Export || self.action == Action.Revoke { try self.start(f, Action.Links, 0usize); }
+                else { self.notice.clear(); if self.action == Action.Join { self.notice.append(if self.joined() { "Chats added." } else { "Folder added." }); } self.page_to(Page.List); try self.refresh(f, self.online); } } }
+        return Ok(changed); }
+}
+impl Values { fn share(inout self, src: Values) -> Result[(), UiError] can(Alloc) { self.items.clear();
+        for i in 0usize..src.items.len() {
+            try (src.items.with::[Result[(), UiError]](i, |id: StrBuf| {
+                    if slice_starts_with(id.as_slice(), "u:") { return Ok(()); } return self.add(id.as_slice()); }) ?? return Err(UiError.Native)); }
+        return Ok(()); } }
+fn picking(page: Page) -> bool { return page == Page.Include || page == Page.Exclude || page == Page.Preview || page == Page.Share; }
+fn previous(page: Page) -> Page { return match page { Page.Include | Page.Exclude | Page.Links | Page.Delete => Page.Edit, Page.Share => Page.Links, _ => Page.List }; }
+impl TelegramFolders {
+    fn disabled(self) -> bool {
+        if self.work.busy() { return true; }
+        if self.page == Page.Include || self.page == Page.Exclude { return false; }
+        if !self.online { return true; }
+        if self.page == Page.Edit { return trim_unicode(self.draft.title.as_slice()).is_empty(); }
+        return (self.page == Page.Preview || self.page == Page.Share) && self.selected.items.len() == 0usize;
+    }
+    fn submit(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.disabled() { return Ok(()); }
+        if self.page == Page.Join && slug(self.link.as_slice()).is_empty() { return assign(inout self.error, "Enter a Telegram folder invitation link."); }
+        if self.page == Page.Include || self.page == Page.Exclude { self.page_to(Page.Edit); return Ok(()); }
+        let a = match self.page { Page.Edit => Action.Save, Page.Share => Action.Export, Page.Join => Action.Check, Page.Preview => Action.Join, Page.Delete => Action.Delete, _ => return Ok(()) };
+        return self.start(f, a, 0usize); }
+    fn activate(inout self, f: Frame, ws: JsonDoc, i: usize, extra: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.page == Page.List {
+            let n = self.data.array_get(self.data.root(), i) ?? return Ok(());
+            if extra && i > 0usize { return self.start(f, Action.Order, i); } return self.edit(f, Some(n)); }
+        if self.page == Page.Links {
+            let n = item(self.links, "links", i) ?? return Ok(()); let url = self.links.obj_get_str_slice(n, "url");
+            if extra { let valid = !slug(url).is_empty(); if valid { return self.start(f, Action.Revoke, i); } }
+            else { if let Err(e) = f.copy(url) { return assign(inout self.error, "Could not copy link."); } self.error.clear(); try assign(inout self.notice, "Link copied."); }
+            return Ok(()); }
+        if self.page == Page.Preview { let n = item(self.invite, "peers", i) ?? return Ok(()); let id = peer(self.invite, n); if self.already.index(id) == None { try self.selected.toggle(id); } return Ok(()); }
+        if picking(self.page) {
+            let n = item(ws, "chats", i) ?? return Ok(()); let id = dialog(ws, n, self.account.as_slice()); if id.is_empty() { return Ok(()); }
+            if self.page == Page.Share { try self.selected.toggle(id); } else { try self.draft.toggle(id, self.page == Page.Include); } }
+        return Ok(()); }
+    fn press(inout self, f: Frame, id: u64, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.close.id() { self.hide(); return Ok(true); }
+        if self.work.busy() { return Ok(false); }
+        if id == self.back.id() || id == self.cancel.id() { self.page_to(previous(self.page)); return Ok(true); }
+        if id == self.save.id() { try self.submit(f); return Ok(true); }
+        if self.page == Page.List {
+            if id == self.create.id() { try self.edit(f, None); return Ok(true); }
+            if id == self.join.id() { self.page_to(Page.Join); return Ok(true); } }
+        if self.page == Page.Edit {
+            if id == self.include.id() { self.page_to(Page.Include); return Ok(true); }
+            if id == self.exclude.id() && !self.draft.shared { self.page_to(Page.Exclude); return Ok(true); }
+            if id == self.del.id() && self.draft.saved { self.page_to(Page.Delete); return Ok(true); }
+            if id == self.share.id() { try self.start(f, Action.Links, 0usize); return Ok(true); }
+            if id == self.new_chats.id() { let d = replace::[JsonDoc](inout self.updates, JsonDoc.new()); try self.preview(move d); return Ok(true); } }
+        if self.page == Page.Links && id == self.create.id() && !self.draft.automatic() && self.online { try self.share_peers(); return Ok(true); }
+        if !self.draft.shared {
+            for i in 0usize..8usize {
+                if id != self.flags[i].id() { continue; }
+                if self.page == Page.Include && i < 5usize { try self.draft.categories.toggle(flag(i)); }
+                if self.page == Page.Exclude && i >= 5usize { try self.draft.exclusions.toggle(flag(i)); }
+                return Ok(true); } }
+        for i in 0usize..self.rows.len() {
+            let row = self.rows.as_slice()[i]; let extra = id == row.extra.id(); if id == row.main.id() || extra { try self.activate(f, ws, i, extra); return Ok(true); } }
+        return Ok(false); }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { self.hide(); return Ok(true); },
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); self.hide(); return Ok(true); } },
+            Event.Press(id) => return self.press(f, id, ws),
+            Event.Input(input) => {
+                if input.id == self.name.id() { try assign(inout self.draft.title, input.value); }
+                else if input.id == self.search.id() { try assign(inout self.query, input.value); }
+                else if input.id == self.address.id() { try assign(inout self.link, input.value); }
+                else if input.id == self.link_name.id() { try assign(inout self.title, input.value); }
+                else { return Ok(false); } return Ok(true); },
+            _ => {} }
+        return Ok(false); }
+}
+fn line(f: Frame, w: f32, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) { try f.begin_styled(UiStyle { width: w, height: 0.56f32, bg_rgba: p.line, ..default }); return f.end(); }
+fn text(f: Frame, s: Slice[u8], color: u32) -> Result[(), UiError] can(Alloc, Ffi) { return f.label_styled(s, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: color, ..default }); }
+fn paragraph(f: Frame, w: f32, s: Slice[u8], color: u32, heading: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    if s.is_empty() { return Ok(()); }
+    try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: if heading {7.0f32} else {4.0f32}, ..default });
+    try f.label_styled(s, UiStyle { width: w - 16.0f32, font_size: if heading {14.0f32} else {13.0f32}, line_height: if heading {21.0f32} else {20.15f32}, font_weight: if heading { Some(FontWeight.Bold) } else { None }, fg_rgba: color, ..default }); return f.end(); }
+fn field(f: Frame, p: Theme, w: f32, key: Target, title: Slice[u8], value: Slice[u8], hint: Slice[u8], limit: Option[usize]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, gap: 4.0f32, ..default });
+    if !title.is_empty() { try text(f, title, p.ink); }
+    try f.named_input(key, if title.is_empty() { "Search folder chats" } else { title }, value, hint, limit, UiStyle { width: w - 16.0f32, height: 38.12f32, pad_x: 8.56f32, pad_y: 8.56f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, radius: 6.0f32, fg_rgba: p.ink, font_size: 14.0f32, line_height: 21.0f32, placeholder_rgba: Some(p.muted), ..default }); return f.end(); }
+fn button(f: Frame, p: Theme, k: Target, title: Slice[u8], disabled: bool, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { width, height: 32.0f32, align: 1u8, justify: 1u8, radius: 6.0f32, pad_x: 12.56f32, bg_rgba: if disabled { (p.field & 0xffffff00u32) | 115u32 } else {p.field}, ..default };
+    if disabled { try f.disabled_button_begin(k, title, style); } else { try f.hover_button_begin(k, title, style, p.hover, p.active); }
+    try text(f, title, if disabled { (p.ink & 0xffffff00u32) | 115u32 } else if slice_eq(title, "Delete Folder") { 0xf87171ffu32 } else { p.ink }); return f.end(); }
+fn nav(f: Frame, p: Theme, icons: Icons, w: f32, key: Target, glyph: Option[Icon], title: Slice[u8], detail: Slice[u8], arrow: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { width: w, height: if detail.is_empty() { 40.0f32 } else { 55.0f32 }, dir: 1u8, gap: 12.0f32, pad_x: 8.0f32, align: 1u8, radius: 6.0f32, ..default };
+    if disabled { try f.disabled_button_begin(key, title, style); } else { try f.hover_button_begin(key, title, style, p.hover, p.active); }
+    var space = w - 16.0f32;
+    if let Some(g) = glyph { try icons.draw(f, g, 16.0f32); space -= 28.0f32; }
+    if arrow { space -= 28.0f32; }
+    let color = if disabled { p.muted } else if slice_eq(title, "Delete Folder") { 0xf87171ffu32 } else { p.ink };
+    let shrink = slice_eq(title,"Included Chats") || slice_eq(title,"Excluded Chats");
+    let span = if shrink { 0.0f32 } else { space };
+    try f.begin_styled(UiStyle { width: span, max_width: Some(space), ..default });
+    try f.label_styled(title, UiStyle { width: span, max_width: Some(space), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: color, ellipsis: true, ..default });
+    if !detail.is_empty() { try f.label_styled(detail, UiStyle { width: span, max_width: Some(space), font_size: 11.2f32, line_height: 16.8f32, fg_rgba: p.muted, ellipsis: true, ..default }); }
+    try f.end(); if arrow { try icons.draw(f, Icon.Right, 16.0f32); } return f.end(); }
+fn describe(inout buf: StrBuf, key: Slice[u8]) can(Alloc) {
+    for i in 0usize..8usize { if slice_eq(flag(i), key) { if !buf.is_empty() { buf.append(", "); } buf.append(caption(i)); return; } } }
+fn details(inout buf: StrBuf, flags: Values, chats: Values, include: bool) can(Alloc) {
+    buf.clear(); for i in 0usize..flags.items.len() { let _ = flags.items.with::[()](i, |s: StrBuf| describe(inout buf, s.as_slice())); }
+    if buf.is_empty() { buf.write_u64(chats.items.len() as u64); buf.append(if include && chats.items.len() == 1usize { " chat" } else { " chats" }); } }
+fn overview(inout buf: StrBuf, d: JsonDoc, node: u32) can(Alloc) {
+    buf.clear(); if d.obj_get_bool(node, "shared") == Some(true) { buf.append("Shared folder"); return; }
+    if let Some(list) = d.obj_get(node, "categories") { var next = d.array_first_child(list); while let Some(n) = next { describe(inout buf, d.str_slice(n)); next = d.node_next_sibling(n); } }
+    if buf.is_empty() { buf.write_u64(list_size(d, node, "included") as u64); buf.append(" selected chats"); } }
+impl TelegramFolders {
+    fn list_page(inout self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        var next = self.data.array_first_child(self.data.root()); var i = 0usize;
+        while let Some(n) = next {
+            let k = try self.row(i); overview(inout buf, self.data, n); let name = self.data.obj_get_str_slice(n, "title");
+            try f.begin_styled(UiStyle { width: w, dir: 1u8, align: 1u8, ..default });
+            try nav(f, p, icons, if i == 0usize { w } else { w - 40.0f32 }, k.main, Some(Icon.Folder), name, buf.as_slice(), true, false);
+            if i > 0usize { buf.clear(); buf.append("Move "); buf.append(name); buf.append(" up"); try f.hover_button_begin(k.extra,buf.as_slice(),UiStyle{width:40.0f32,height:33.0f32,align:1u8,justify:1u8,radius:6.0f32,..default},p.field,p.active);
+                try icons.draw(f,Icon.ArrowUp,16.0f32); try f.end(); }
+            try f.end(); i += 1usize; next = self.data.node_next_sibling(n); }
+        try nav(f, p, icons, w, self.create, Some(Icon.Plus), "Create New Folder", "", false, false);
+        return nav(f, p, icons, w, self.join, Some(Icon.Link), "Add Folder by Link", "", false, false); }
+    fn edit_page(self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try field(f, p, w, self.name, "Folder name", self.draft.title.as_slice(), "", Some(24usize));
+        var buf = StrBuf.new(); defer (move buf).dispose(); let count = list_size(self.updates, self.updates.root(), "peers");
+        if count > 0usize { buf.write_u64(count as u64); buf.append(" chats available to add"); try nav(f, p, icons, w, self.new_chats, Some(Icon.Plus), "New Chats", buf.as_slice(), true, false); }
+        details(inout buf, self.draft.categories, self.draft.included, true); try nav(f, p, icons, w, self.include, Some(Icon.Plus), "Included Chats", buf.as_slice(), true, false);
+        if !self.draft.shared { details(inout buf, self.draft.exclusions, self.draft.excluded, false); try nav(f, p, icons, w, self.exclude, None, "Excluded Chats", buf.as_slice(), true, false); }
+        if self.draft.saved { try nav(f, p, icons, w, self.share, Some(Icon.Link), "Invite Links", "", true, self.work.busy() || !self.online); try nav(f, p, icons, w, self.del, None, "Delete Folder", "", false, false); }
+        return Ok(()); }
+    fn links_page(inout self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try paragraph(f, w, "Invite Links", p.ink, true); try paragraph(f, w, "Share selected groups and channels with one link. People can choose which chats to join.", p.muted, false);
+        for i in 0usize..list_size(self.links, self.links.root(), "links") {
+            let k = try self.row(i); let n = item(self.links, "links", i) ?? continue; let title = self.links.obj_get_str_slice(n, "title"); let url = self.links.obj_get_str_slice(n, "url");
+            try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, gap: 8.0f32, ..default });
+            try f.label_styled(if title.is_empty() { "Folder link" } else { title }, UiStyle { width: w - 16.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, font_weight: Some(FontWeight.Bold), ..default });
+            try f.begin_styled(UiStyle { width: w - 16.0f32, pad_x: 8.56f32, pad_y: 8.56f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, radius: 6.0f32, ..default });
+            try f.label_styled(url, UiStyle { width: w - 33.12f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ellipsis: true, ..default }); try f.end();
+            try button(f, p, k.main, "Copy", false, w - 16.0f32); try button(f, p, k.extra, "Revoke", self.work.busy(), w - 16.0f32); try f.end(); }
+        if self.draft.automatic() { return paragraph(f, w, "Sharing requires a folder with individually selected chats and no automatic filters or exclusions. Save those changes before creating a link.", p.muted, false); }
+        return nav(f, p, icons, w, self.create, Some(Icon.Plus), "Create Invite Link", "", false, self.work.busy() || !self.online); }
+}
+fn choice(f: Frame, p: Theme, icons: Icons, w: f32, id: Target, name: Slice[u8], on: bool, disabled: bool, avatar: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { width: w, height: if avatar { 44.0f32 } else { 40.0f32 }, pad_x: 12.0f32, gap: 15.0f32, dir: 1u8, align: 1u8, radius: 6.0f32, ..default };
+    if disabled { try f.disabled_button_begin(id, name, style); } else { try f.hover_button_begin(id, name, style, p.hover, p.active); }
+    let c = if disabled { p.muted } else { p.accent };
+    try f.begin_styled(UiStyle { width: 13.0f32, height: 13.0f32, bg_rgba: if on { c } else if p.light {p.field} else {0x161618ffu32}, border_rgba: if on { c } else { 0x7b7b7dffu32 }, border_width: 1.0f32, radius: 2.0f32, align: 1u8, justify: 1u8, ..default });
+    if on { try icons.draw(f, Icon.FolderCheck, 11.0f32); } return f.end(); }
+fn avatar(f: Frame, p: Theme, inout photos: Avatars, url: Slice[u8], name: Slice[u8], initials: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if !url.is_empty() && try photos.draw(f, url, 28.0f32) { return Ok(()); }
+    var letters = StrBuf.new(); defer (move letters).dispose();
+    if !initials.is_empty() { letters.append(initials); } else {
+        let s = Utf8.checked(name) ?? return Err(UiError.Application);
+        var start = true; var next = 0usize;
+        loop { let from = next; let cp = next_scalar(s, inout next) ?? break;
+            if trim_unicode(name[from..next]).is_empty() { start = true; continue; }
+            if start { let last = !letters.is_empty(); append_scalar(inout letters, cp); if last { break; } start = false; } } }
+    try f.begin_styled(UiStyle { width: 28.0f32, height: 28.0f32, radius: 14.0f32, align: 1u8, justify: 1u8, bg_rgba: p.field, clip: true, ..default });
+    try text(f, letters.as_slice(), p.ink); return f.end(); }
+fn preview_avatar(inout buf: StrBuf, d: JsonDoc, node: u32, account: Slice[u8], id: Slice[u8]) can(Alloc) {
+    if d.obj_get_bool(node, "hasAvatar") != Some(true) { return; }
+    buf.append("/api/accounts/"); segment(inout buf, account); buf.append("/telegram-media/avatar%3A"); segment(inout buf, id); buf.append("%40"); segment(inout buf, d.obj_get_str_slice(node, "avatarId")); }
+impl TelegramFolders {
+    fn selected_peer(self, id: Slice[u8]) -> bool {
+        if self.page == Page.Include { return self.draft.included.index(id) != None; }
+        if self.page == Page.Exclude { return self.draft.excluded.index(id) != None; }
+        return self.selected.index(id) != None; }
+    fn people(inout self, f: Frame, p: Theme, icons: Icons, w: f32, ws: JsonDoc, q: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let preview = self.page == Page.Preview;
+        let list = ws.obj_get(ws.root(), if preview { "peers" } else { "chats" }) ?? return Ok(());
+        var next = ws.array_first_child(list); var index = 0usize;
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        while let Some(n) = next {
+            next = ws.node_next_sibling(n); let i = index; index += 1usize;
+            let id = if preview { peer(ws, n) } else { dialog(ws, n, self.account.as_slice()) };
+            if id.is_empty() { continue; }
+            if self.page == Page.Share && (slice_starts_with(id, "u:") || self.draft.included.index(id) == None) { continue; }
+            let name = ws.obj_get_str_slice(n, if preview { "title" } else { "name" }); if !matches_query(name, q) { continue; }
+            let locked = preview && self.already.index(id) != None; let on = locked || self.selected_peer(id);
+            buf.clear(); if preview { preview_avatar(inout buf, ws, n, self.account.as_slice(), id); } else { buf.append(ws.obj_get_str_slice(n, "avatar")); }
+            let k = try self.row(i);
+            try choice(f, p, icons, w, k.main, name, on, locked, true);
+            try avatar(f, p, inout self.photos, buf.as_slice(), name, if preview { ws.obj_get_str_slice(n, "initials") } else { "" });
+            try f.label_styled(name, UiStyle { width: w - 95.0f32, font_size: 14.0f32, line_height: 21.0f32, ellipsis: true, fg_rgba: p.ink, ..default }); try f.end(); }
+        return Ok(()); }
+    fn pick_page(inout self, f: Frame, p: Theme, icons: Icons, w: f32, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let title = match self.page { Page.Include => "Included Chats", Page.Exclude => "Excluded Chats", Page.Share => "Share Folder", _ => self.invite.obj_get_str_slice(self.invite.root(), "title") };
+        try paragraph(f, w, title, p.ink, true);
+        if self.page == Page.Share { try field(f, p, w, self.link_name, "Link name", self.title.as_slice(), "", None); }
+        try field(f, p, w, self.search, "", self.query.as_slice(), "Search chats", None);
+        if self.query.is_empty() && !self.draft.shared && (self.page == Page.Include || self.page == Page.Exclude) {
+            for i in 0usize..8usize { if (i < 5usize) != (self.page == Page.Include) { continue; }
+                let on = self.draft.categories.index(flag(i)) != None || self.draft.exclusions.index(flag(i)) != None;
+                try choice(f, p, icons, w, self.flags[i], caption(i), on, false, false); try text(f, caption(i), p.ink); try f.end(); } }
+        let utf = Utf8.checked(self.query.as_slice()) ?? return Err(UiError.Application); let lower = try to_lowercase(utf) else |e| return Err(UiError.Native); defer (move lower).dispose();
+        if self.page == Page.Preview { let data = replace::[JsonDoc](inout self.invite, JsonDoc.new()); let result = self.people(f, p, icons, w, data, lower.as_slice()); set_doc(inout self.invite, move data); return result; }
+        return self.people(f, p, icons, w, ws, lower.as_slice()); }
+    fn footer(self, f: Frame, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let title = match self.page { Page.Edit => "Save", Page.Join => "Preview Folder", Page.Delete => "Delete Folder", Page.Share => "Create Link", Page.Preview => if self.joined() { "Add Chats" } else { "Add Folder" }, _ => "Done" };
+        try line(f, w, p); try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, dir: 1u8, align: 1u8, justify: 2u8, gap: 8.0f32, ..default });
+        if self.page == Page.Delete { try button(f, p, self.cancel, "Cancel", self.work.busy(), 0.0f32); }
+        try button(f, p, self.save, title, self.disabled(), 0.0f32); return f.end(); }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(()); }
+        let outer = min(440.0f32, w - 24.0f32); let limit = min(680.0f32, h * 0.85f32); let width = outer - 17.12f32;
+        let foot = self.page != Page.List && self.page != Page.Links;
+        let room = limit - 65.12f32 - (if foot { 48.56f32 } else { 0.0f32 });
+        if width <= 0.0f32 || room <= 0.0f32 { return Ok(()); }
+        self.photos.begin_frame();
+        try f.modal_begin("", UiStyle { width: outer, max_height: Some(limit), pad_x: 0.56f32, pad_y: 0.56f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.56f32, radius: 12.0f32, clip: true, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 12.0f32 }, blur: 36.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000033u32) }), ..default });
+        try f.begin_styled(UiStyle { width: outer - 1.12f32, height: 47.44f32, dir: 1u8, align: 1u8, pad_x: 12.0f32, ..default });
+        try f.begin_styled(UiStyle { width: 4.0f32, ..default }); try f.end();
+        try f.label_styled("Chat Folders", UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, ..default });
+        try icons.tool(f, Icon.Close, "Close dialog", self.close, 36.0f32, 0u32); try f.end(); try line(f, outer - 1.12f32, p);
+        try f.begin_styled(UiStyle { width: outer - 1.12f32, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(room), overlay_scrollbar: true, ..default });
+        if self.page != Page.List { try nav(f, p, icons, width, self.back, Some(Icon.ArrowLeft), if previous(self.page) == Page.List { "Chat Folders" } else { "Back" }, "", false, false); }
+        try paragraph(f, width, self.error.as_slice(), 0xf87171ffu32, false); try paragraph(f, width, self.notice.as_slice(), p.muted, false);
+        match self.page {
+            Page.List => try self.list_page(f, p, icons, width),
+            Page.Edit => try self.edit_page(f, p, icons, width),
+            Page.Links => try self.links_page(f, p, icons, width),
+            Page.Join => { try paragraph(f, width, "Paste a Telegram folder link to preview its chats before joining.", p.muted, false); try field(f, p, width, self.address, "Folder link", self.link.as_slice(), "https://t.me/addlist/…", None); },
+            Page.Delete => { var msg = StrBuf.new(); defer (move msg).dispose(); msg.append("Delete “"); msg.append(self.draft.title.as_slice()); msg.append("”? Your chats and messages will be kept."); try paragraph(f, width, msg.as_slice(), p.muted, false); },
+            _ => try self.pick_page(f, p, icons, width, ws) }
+        try f.scroll_end(); if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        if foot { try self.footer(f, p, width); } try f.end(); return f.modal_end(); }
+}
+@test fn telegram_folder_links() {
+    for s in ["https://t.me/addlist/abc_12-x", "http://www.telegram.me/addlist/abc_12-x/", "tg://addlist?slug=abc_12-x", " abc_12-x ", "https://telegram.dog/addlist/abc_12-x"] { assert(slice_eq(slug(s), "abc_12-x")); }
+    for s in ["https://example.com/addlist/x", "https://t.me/addlist/", "tg://addlist?slug=one&slug=two", "https://t.me/addlist/x#abc", "https://t.me/a/b", "not a slug", "https://t.me/addlist/x?slug=y"] { assert(slug(s).is_empty()); }
+}
+@test fn telegram_folder_draft() can(Alloc, Ffi, Block, Panic) {
+    var t = TelegramFolders.new(); defer (move t).dispose();
+    let d = try JsonDoc.parse("[{\"id\":2,\"title\":\"Demo\",\"emoticon\":\"💬\",\"color\":0,\"pinned\":[\"g:1\"],\"included\":[\"g:1\",\"u:3\"],\"excluded\":[\"c:5\"],\"categories\":[\"groups\"],\"exclusions\":[]},{\"id\":9}]") else |e| panic("data"); set_doc(inout t.data, move d);
+    let order = try t.payload(Action.Order, 1usize) else |e| panic("order"); defer (move order).dispose();
+    assert(order.eq_slice("{\"action\":\"reorder\",\"ids\":[9,2]}"));
+    assert(t.draft.init(t.data, t.data.array_get(t.data.root(), 0usize)) == Ok(()));
+    assert(t.draft.toggle("c:5", true) == Ok(())); assert(t.draft.toggle("g:1", false) == Ok(()));
+    assert(t.draft.pinned.items.len() == 0usize && t.draft.excluded.index("g:1") != None && t.draft.included.index("g:1") == None && t.draft.excluded.index("c:5") == None);
+    let save = try t.payload(Action.Save, 0usize) else |e| panic("save"); defer (move save).dispose();
+    assert(save.eq_slice("{\"action\":\"save\",\"folder\":{\"id\":2,\"title\":\"Demo\",\"shared\":false,\"emoticon\":\"💬\",\"color\":0,\"categories\":[\"groups\"],\"exclusions\":[],\"pinned\":[],\"included\":[\"u:3\",\"c:5\"],\"excluded\":[\"g:1\"]}}"));
+    assert(t.share_peers() == Ok(()) && t.selected.items.len() == 1usize && t.selected.index("c:5") != None);
+    let export_link = try t.payload(Action.Export, 0usize) else |e| panic("export"); defer (move export_link).dispose();
+    assert(export_link.eq_slice("{\"action\":\"export-folder-link\",\"folderId\":2,\"title\":\"\",\"peers\":[\"c:5\"]}"));
+    assert(t.draft.init(t.data, None) == Ok(()) && t.draft.id == 10u64 && !t.draft.saved && t.draft.title.is_empty());
+}
+@test fn telegram_folder_preview() can(Alloc, Ffi, Block, Panic) {
+    var t = TelegramFolders.new(); defer (move t).dispose();
+    let d = try JsonDoc.parse("{\"slug\":\"\",\"folderId\":3,\"peers\":[{\"peer\":{\"id\":\"c:1\"}},{\"peer\":{\"id\":\"g:2\"}}],\"already\":[\"c:1\"]}") else |e| panic("invite");
+    assert(t.preview(move d) == Ok(())); assert(t.joined() && t.page == Page.Preview && t.selected.items.len() == 1usize);
+    let join = try t.payload(Action.Join, 0usize) else |e| panic("join"); defer (move join).dispose();
+    assert(join.eq_slice("{\"action\":\"join-folder-updates\",\"folderId\":3,\"peers\":[\"g:2\"]}"));
+    let next = try JsonDoc.parse("{\"slug\":\"demo\",\"peers\":[{\"peer\":{\"id\":\"c:1\"}}],\"already\":[]}") else |e| panic("invite");
+    assert(t.preview(move next) == Ok(()) && !t.joined() && t.selected.index("c:1") != None);
+    let add = try t.payload(Action.Join, 0usize) else |e| panic("add"); defer (move add).dispose(); assert(add.eq_slice("{\"action\":\"join-folder-invite\",\"slug\":\"demo\",\"peers\":[\"c:1\"]}"));
+    t.hide(); assert(!t.open && t.selected.items.len() == 0usize);
+}

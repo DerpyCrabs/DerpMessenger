@@ -1,0 +1,253 @@
+import api.{ Failure, request_json, segment };
+import http_client.{ HttpPool };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, ImageHandle, UiError, UiStyle };
+import rune.scene.{ FontWeight };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ parse_hex_u64, slice_eq };
+import std.linux.fs.{ remove_dir, temp_dir };
+import local_config.{ config_dir, read_local, persist };
+import std.linux.reactor.{ Cancellation };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("appearance target"); }
+
+fn color(s: Slice[u8]) -> Option[u32] {
+    if s.len() != 7usize || s[0usize] != 35u8 || s[2usize] == 120u8 || s[2usize] == 88u8 { return None; }
+    let rgb = parse_hex_u64(s[1usize..]) ?? return None;
+    return Some(((rgb as u32) << 8u32) | 255u32);
+}
+fn accent_for(d: JsonDoc, node: u32, dark: bool) -> Option[u32] {
+    let settings = d.obj_get(node, "settings") ?? return None;
+    let first = d.array_first_child(settings) ?? return None;
+    var selected = first;
+    var item = Some(first);
+    while let Some(n) = item {
+        let mode = d.obj_get_str_slice(n, "baseTheme");
+        if (slice_eq(mode, "night") || slice_eq(mode, "tinted")) == dark { selected = n; break; }
+        item = d.node_next_sibling(n);
+    }
+    return color(d.obj_get_str_slice(selected, "accentColor"));
+}
+
+// CSS linear-gradient(135deg) places all validated stops at equal distances.
+fn swatch(stops: Slice[u32]) -> Result[ImageHandle, UiError] can(Alloc) {
+    var bytes = try Vec::[u8].filled(9216usize, 255u8) else |e| return Err(UiError.Native);
+    let dst = bytes.as_mut_slice();
+    for y in 0usize..48usize {
+        for x in 0usize..48usize {
+            let t = (x + y + 1usize) * (stops.len() - 1usize);
+            let start = t / 96usize;
+            let end = if start + 1usize < stops.len() { start + 1usize } else { start };
+            let weight = (t % 96usize) as u32;
+            for k in 0usize..3usize {
+                let shift = 24u32 - 8u32 * (k as u32);
+                let a = (stops[start] >> shift) & 255u32;
+                let b = (stops[end] >> shift) & 255u32;
+                dst[(y * 48usize + x) * 4usize + k] = ((a * (96u32 - weight) + b * weight + 48u32) / 96u32) as u8;
+            }
+        }
+    }
+    return Ok(ImageHandle.new(48u32, 48u32, 192usize, move bytes) ?? return Err(UiError.Native));
+}
+fn shades(d: JsonDoc, node: u32, inout stops: Vec[u32]) -> Result[(), UiError] can(Alloc) {
+    stops.clear();
+    let settings = d.obj_get(node, "settings") ?? return Ok(());
+    let first = d.array_first_child(settings) ?? return Ok(());
+    if let Some(rgb) = color(d.obj_get_str_slice(first, "accentColor")) { try stops.push(rgb) else |e| return Err(UiError.Native); }
+    let messages = d.obj_get(first, "messageColors") ?? return Ok(());
+    var item = d.array_first_child(messages);
+    while let Some(n) = item {
+        if let Some(rgb) = color(d.str_slice(n)) { try stops.push(rgb) else |e| return Err(UiError.Native); }
+        item = d.node_next_sibling(n);
+    }
+    return Ok(());
+}
+
+fn themes(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("accounts/"); segment(inout path, id); path.append("/telegram"); ensure(!path.failed(), Failure.Memory);
+    return request_json(pool, path.as_slice(), body, stop);
+}
+struct Row { node: u32, target: Target, preview: Option[usize] }
+pub linear struct Appearance {
+    pub open: bool = false, reset: bool = false, scroll: Target, pub close: Target, restore: Target,
+    room: StrBuf, dir: StrBuf, error: StrBuf, local: JsonDoc, list: JsonDoc,
+    rows: Vec[Row], images: LinearVec[ImageHandle], choices: Option[Pending[JsonDoc]] = None
+}
+fn cancel(inout slot: Option[Pending[JsonDoc]]) can(Alloc, Ffi, Block) {
+    if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout slot, None) { (move t).dispose(); }
+}
+impl Appearance {
+    pub fn new() -> Appearance can(Panic) {
+        return Appearance { scroll: key(0usize), close: key(1usize), restore: key(2usize), room: StrBuf.new(), dir: StrBuf.new(), error: StrBuf.new(), local: JsonDoc.new(), list: JsonDoc.new(), rows: Vec::[Row].new(), images: LinearVec::[ImageHandle].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Appearance { open: _, reset: _, scroll: _, close: _, restore: _, room, dir, error, local, list, rows, images, choices } = move self;
+        if let Some(t) = move choices { (move t).dispose(); }
+        (move room).dispose(); (move dir).dispose(); (move error).dispose(); (move local).dispose(); (move list).dispose(); (move rows).dispose(); (move images).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.open = false; cancel(inout self.choices);
+        self.error.clear(); self.rows.clear(); self.images.clear();
+        (move replace::[JsonDoc](inout self.list, JsonDoc.new())).dispose();
+    }
+    pub fn accent(self, dark: bool) -> Option[u32] {
+        if let Some(theme) = self.local.obj_get(self.local.root(), "theme") { return accent_for(self.local, theme, dark); }
+        return None;
+    }
+    pub fn select(inout self, ws: JsonDoc, chat: Option[u32]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let id = if let Some(c) = chat {
+            if slice_eq(ws.obj_get_str_slice(c, "source"), "Telegram") { ws.obj_get_str_slice(c, "id") } else { "" }
+        } else { "" };
+        if self.room.eq_slice(id) { return Ok(()); }
+        self.hide();
+        self.room.clear(); try self.room.push_slice(id) else |e| return Err(UiError.Native);
+        if self.dir.is_empty() { config_dir(inout self.dir, "appearance"); }
+        (move replace::[JsonDoc](inout self.local, read_local(self.dir.as_slice(), id))).dispose();
+        return Ok(());
+    }
+    pub fn show(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try self.select(ws, Some(chat)); self.hide();
+        let account = ws.obj_get_str_slice(chat, "accountId");
+        if self.room.is_empty() || account.is_empty() { return Ok(()); }
+        let task = try launch::[JsonDoc](f, account, "{\"action\":\"themes\"}", themes);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.choices, Some(move task)) { (move old).dispose(); }
+        self.open = true; self.reset = true; return Ok(());
+    }
+    fn populate(inout self) -> Result[(), UiError] can(Alloc) {
+        self.rows.clear(); self.images.clear();
+        let list = self.list.obj_get(self.list.root(), "themes") ?? return Ok(());
+        var next = self.list.array_first_child(list);
+        var stops = Vec::[u32].new(); defer (move stops).dispose();
+        while let Some(node) = next {
+            let target = Target.fresh(self.rows.len()) ?? return Err(UiError.Native);
+            try shades(self.list, node, inout stops);
+            var preview: Option[usize] = None;
+            if !stops.is_empty() {
+                preview = Some(self.images.len());
+                let image = try swatch(stops.as_slice());
+                try self.images.push_or_dispose(move image) else |e| return Err(UiError.Native);
+            }
+            try self.rows.push(Row { node, target, preview }) else |e| return Err(UiError.Native);
+            next = self.list.node_next_sibling(node);
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let reply = match self.choices { Some(t) => t.take(), None => None } ?? return Ok(false);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.choices, None) {
+            if let Some(err) = t.failure() {
+                self.error.clear();
+                if let Failure.Status(status) = err { self.error.append("Request failed ("); self.error.write_u64(status as u64); self.error.append(")"); }
+                else { self.error.append(if err == Failure.InvalidData { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+            }
+            (move t).dispose();
+        }
+        if let Some(doc) = move reply {
+            (move replace::[JsonDoc](inout self.list, move doc)).dispose();
+            try self.populate();
+        }
+        return Ok(true);
+    }
+    fn choose(inout self, node: Option[u32]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var data = StrBuf.new(); defer (move data).dispose();
+        if let Some(n) = node {
+            data.append("{\"theme\":");
+            try self.list.serialize(n, inout data) else |e| return Err(UiError.Native);
+            data.append("}"); ensure(!data.failed(), UiError.Native);
+        }
+        let doc = if data.is_empty() { JsonDoc.new() } else { try JsonDoc.parse(data.as_slice()) else |err| return Err(UiError.Native) };
+        (move replace::[JsonDoc](inout self.local, move doc)).dispose(); self.error.clear();
+        if !persist(self.dir.as_slice(), self.room.as_slice(), data.as_slice()) { self.error.append("Unable to save chat appearance."); }
+        return Ok(());
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); self.hide(); return Ok(true); } },
+            Event.Dismiss(_) => { self.hide(); return Ok(true); },
+            Event.Press(id) => {
+                if id == self.close.id() { self.hide(); return Ok(true); }
+                if id == self.restore.id() { try self.choose(None); return Ok(true); }
+                for i in 0usize..self.rows.len() {
+                    let row = self.rows.as_slice()[i];
+                    if id == row.target.id() { try self.choose(Some(row.node)); return Ok(true); }
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+
+impl Appearance {
+    fn choice(self, f: Frame, p: Theme, width: f32, row: Row, selected: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        let title = self.list.obj_get_str_slice(row.node, "title");
+        let active = !selected.is_empty() && slice_eq(selected, self.list.obj_get_str_slice(row.node, "id"));
+        let style = UiStyle { width, dir: 1u8, pad_x: 8.0f32, pad_y: 8.0f32, gap: 8.0f32, align: 1u8, radius: 6.0f32, bg_rgba: if active { p.hover } else { 0u32 }, ..default };
+        try f.hover_button_begin(row.target, title, style, p.hover, p.hover);
+        let preview = UiStyle { width: 24.0f32, height: 24.0f32, radius: 6.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.hover, clip: true, ..default };
+        if let Some(i) = row.preview { try f.image_handle(self.images.at[i], 0u8, preview); }
+        else { try f.begin_styled(preview); try f.end(); }
+        try f.label_styled(title, UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), pad_x: 6.0f32, dir: 1u8, align: 1u8, ..default });
+        try f.label_styled("Chat appearance", UiStyle { font_size: 15.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        if h <= 48.0f32 || w <= 24.0f32 { return f.end(); }
+        let width = w - 24.0f32;
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: h - 48.0f32, pad_x: 12.0f32, pad_y: 12.0f32, gap: 4.0f32, overlay_scrollbar: true, ..default });
+        try f.hover_button_begin(self.restore, "Use chat default", UiStyle { width, pad_x: 8.0f32, pad_y: 8.0f32, radius: 6.0f32, ..default }, p.hover, p.hover);
+        try f.label_styled("Use chat default", UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); try f.end();
+        let selected = if let Some(theme) = self.local.obj_get(self.local.root(), "theme") { self.local.obj_get_str_slice(theme, "id") } else { "" };
+        for row in self.rows.as_slice() { try self.choice(f, p, width, row, selected); }
+        let busy = match self.choices { Some(t) => true, None => false };
+        if busy || !self.error.is_empty() { try f.label_styled(if busy { "Loading…" } else { self.error.as_slice() }, UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); }
+        try f.scroll_end();
+        if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        return f.end();
+    }
+}
+
+@test
+fn appearance_modes_and_preview() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"settings\":[{\"baseTheme\":\"tinted\",\"accentColor\":\"#abC0F1\",\"messageColors\":[\"#000000\",\"bad\",\"#ffeEdd\"]},{\"baseTheme\":\"day\",\"accentColor\":\"#112233\"}]}") else |e| panic("theme");
+    defer (move d).dispose();
+    assert(accent_for(d, d.root(), true) == Some(0xabc0f1ffu32));
+    assert(accent_for(d, d.root(), false) == Some(0x112233ffu32));
+    assert(color("#0x1111") == None && color("#abc") == None && color("#123456ff") == None && color("123456") == None);
+    var stops = Vec::[u32].new(); defer (move stops).dispose();
+    assert(shades(d, d.root(), inout stops) == Ok(()));
+    assert(stops.len() == 3usize && stops.as_slice()[0usize] == 0xabc0f1ffu32 && stops.as_slice()[2usize] == 0xffeeddffu32);
+}
+@test
+fn appearance_local_override_and_reset() can(Alloc, Ffi, Block, Panic) {
+    let dir = try temp_dir() else |e| panic("temp"); defer (move dir).dispose(); defer { let _ = remove_dir(dir.as_slice()); }
+    var a = Appearance.new(); defer (move a).dispose();
+    a.room.append("tg:../example"); a.dir.append(dir.as_slice());
+    let list = try JsonDoc.parse("{\"themes\":[{\"id\":\"mint\",\"title\":\"Mint\",\"settings\":[{\"baseTheme\":\"day\",\"accentColor\":\"#0a1bc2\",\"messageColors\":[\"#334455\",\"#ffdd22\"]}]},{\"id\":\"none\",\"settings\":[]}]}") else |e| panic("themes");
+    (move replace::[JsonDoc](inout a.list, move list)).dispose();
+    assert(a.populate() == Ok(()) && a.rows.len() == 2usize && a.images.len() == 1usize);
+    assert(a.accent(false) == None);
+    let node = a.rows.as_slice()[0usize].node;
+    assert(a.choose(Some(node)) == Ok(()) && a.error.is_empty() && a.accent(true) == Some(0x0a1bc2ffu32));
+    let other = read_local(dir.as_slice(), "tg:other"); defer (move other).dispose();
+    assert(other.obj_get(other.root(), "theme") == None);
+    a.hide();
+    assert(a.accent(false) == Some(0x0a1bc2ffu32));
+    let restored = read_local(dir.as_slice(), a.room.as_slice());
+    (move replace::[JsonDoc](inout a.local, move restored)).dispose();
+    assert(a.accent(false) == Some(0x0a1bc2ffu32));
+    assert(a.choose(None) == Ok(()) && a.error.is_empty() && a.accent(true) == None);
+    let cleared = read_local(dir.as_slice(), a.room.as_slice()); defer (move cleared).dispose();
+    assert(cleared.obj_get(cleared.root(), "theme") == None);
+}

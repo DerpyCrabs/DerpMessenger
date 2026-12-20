@@ -1,0 +1,118 @@
+import avatars.{ Avatars };
+import messages.{ avatar };
+import settings.{ Theme };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Rect, Point, ShadowSpec, ColorRgba, FontWeight };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_starts_with, trim_unicode, slice_eq };
+
+fn display_name(d: JsonDoc, u: u32) -> Slice[u8] {
+    for k in ["name", "username"] {
+        let text = d.obj_get_str_slice(u, k);
+        if !text.is_empty() { return text; }
+    }
+    return "Participant";
+}
+fn has_info(d: JsonDoc, blocks: u32, info: u32) -> bool {
+    var next = d.array_first_child(blocks);
+    while let Some(b) = next {
+        if d.obj_get(b, "info") == Some(info) { return true; }
+        next = d.node_next_sibling(b);
+    }
+    return false;
+}
+fn outgoing(d: JsonDoc, info: u32) -> bool {
+    let h = d.obj_get(d.root(), "history") ?? d.root();
+    let messages = d.obj_get(h, "messages") ?? return false;
+    var next = d.array_first_child(messages);
+    while let Some(m) = next {
+        next = d.node_next_sibling(m);
+        if d.obj_get_bool(m, "mine") != Some(true) { continue; }
+        let raw = d.obj_get(m, "raw") ?? continue;
+        let blocks = d.obj_get(raw, "blocks") ?? continue;
+        if has_info(d, blocks, info) { return true; }
+        var nested = d.array_first_child(blocks);
+        while let Some(b) = nested {
+            nested = d.node_next_sibling(b);
+            let children = d.obj_get(b, "render") ?? continue;
+            if has_info(d, children, info) { return true; }
+        }
+    }
+    return false;
+}
+fn place(area: Rect, b: Rect, count: usize, mine: bool) -> Option[Rect] {
+    if count == 0usize || area.width <= 48.0f32 || area.height <= 46.2f32 || b.x >= area.x + area.width || b.x + b.width <= area.x || b.y >= area.y + area.height || b.y + b.height <= area.y { return None; }
+    // The trigger is narrower than CSS min-width. The participant list clips at 210px.
+    let width = if area.width < 176.0f32 { area.width } else { 176.0f32 };
+    let total = 46.2f32 + if count > 7usize { 210.0f32 } else { count as f32 * 27.0f32 - 5.0f32 };
+    let height = if total > area.height { area.height } else { total };
+    var x = if mine { b.x + b.width - width } else { b.x };
+    if x > area.x + area.width - width { x = area.x + area.width - width; }
+    if x < area.x { x = area.x; }
+    var y = b.y - height - 7.0f32;
+    if y < area.y {
+        y = b.y + b.height + 7.0f32;
+        if y > area.y + area.height - height { y = area.y + area.height - height; }
+        if y < area.y { y = area.y; }
+    }
+    return Some(Rect { x, y, width, height });
+}
+
+pub fn people(f: Frame, p: Theme, d: JsonDoc, info: u32, trigger: Target, scroll: Target, timeline: Target, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let users = d.obj_get(info, "users") ?? return Ok(());
+    let area = f.bounds(timeline) ?? return Ok(());
+    let button = f.bounds(trigger) ?? return Ok(());
+    let count = d.array_len(users);
+    let box = place(area, button, count, outgoing(d, info)) ?? return Ok(());
+    let inner = box.width - 17.125f32;
+    let list_height = box.height - 46.2f32;
+    // Keep this passive so scrolling the timeline under a hovered participant label still works.
+    try f.anchor_begin(scroll, UiStyle { absolute: Some(Point { x: box.x, y: box.y }), width: box.width, height: box.height, pad_x: 8.5625f32, pad_y: 8.5625f32, radius: 12.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.5625f32, clip: true,
+            shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 10.0f32 }, blur: 28.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000057u32) }), ..default });
+    var header = StrBuf.new(); defer (move header).dispose();
+    header.append("Participants ("); header.write_u64(count as u64); header.append(")"); ensure(!header.failed(), UiError.Native);
+    try f.begin_styled(UiStyle { width: inner, pad_x: 2.0f32, height: 22.5f32, ..default });
+    try f.label_styled(header.as_slice(), UiStyle { max_width: Some(inner - 4.0f32), ellipsis: true, font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, ..default }); try f.end();
+    try f.begin_styled(UiStyle { width: inner, height: 0.5625f32, bg_rgba: p.line, ..default }); try f.end();
+    try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+    try f.begin_styled(UiStyle { width: inner, height: list_height, clip: true, gap: 5.0f32, ..default });
+    var next = d.array_first_child(users); var y = 0.0f32;
+    while let Some(u) = next {
+        if y >= list_height { break; }
+        let name = display_name(d, u); let url = d.obj_get_str_slice(u, "avatar");
+        try f.begin_styled(UiStyle { width: inner, height: 22.0f32, dir: 1u8, align: 1u8, gap: 8.0f32, ..default });
+        try avatar(inout photos, f, if slice_starts_with(url, "/api/accounts/") { url } else { "" }, if trim_unicode(name).is_empty() { "?" } else { name }, 22.0f32, false, p.light);
+        try f.label_styled(name, UiStyle { max_width: Some(inner - 30.0f32), ellipsis: true, font_size: 12.5f32, line_height: 16.25f32, fg_rgba: p.ink, ..default });
+        try f.end(); next = d.node_next_sibling(u); y += 27.0f32;
+    }
+    try f.end(); return f.end();
+}
+@test fn conference_edges() can(Panic) {
+    let area = Rect { x: 40.0f32, y: 48.0f32, width: 428.0f32, height: 440.0f32 };
+    let button = Rect { x: 200.0f32, y: 200.0f32, width: 80.0f32, height: 18.0f32 };
+    let incoming = place(area, button, 2usize, false) ?? panic("incoming");
+    let mine = place(area, button, 2usize, true) ?? panic("mine");
+    assert(incoming.x == button.x && mine.x + mine.width == button.x + button.width && mine.y < 100.0f32);
+    let edge = Rect { x: 430.0f32, y: 51.0f32, width: 38.0f32, height: 18.0f32 };
+    let long = place(area, edge, 900usize, false) ?? panic("long");
+    assert(long.x == 292.0f32 && long.y == 76.0f32 && long.height == 256.2f32);
+    let small = Rect { x: 160.0f32, y: 180.0f32, width: 115.0f32, height: 95.0f32 };
+    assert(place(small, button, 6usize, false) == Some(small)); assert(place(small, edge, 1usize, true) == None);
+    assert(place(area, button, 0usize, true) == None);
+}
+@test fn conference_identity() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"history\":{\"messages\":[{\"mine\":true,\"raw\":{\"blocks\":[{\"type\":\"conditional\",\"render\":[{\"type\":\"video_conf\",\"info\":{\"users\":[{\"name\":\"Ada\",\"username\":\"a\"},{\"username\":\"test\"},{}]}}]}]}}]}}") else |err| panic("input");
+    defer (move d).dispose();
+    let h = d.obj_get(d.root(), "history") ?? panic("history");
+    let m = d.array_first_child(d.obj_get(h, "messages") ?? panic("messages")) ?? panic("message");
+    let raw = d.obj_get(m, "raw") ?? panic("raw"); let conditional = d.array_first_child(d.obj_get(raw, "blocks") ?? panic("blocks")) ?? panic("conditional");
+    let b = d.array_first_child(d.obj_get(conditional, "render") ?? panic("render")) ?? panic("block");
+    let info = d.obj_get(b, "info") ?? panic("info"); let users = d.obj_get(info, "users") ?? panic("users");
+    assert(outgoing(d, info) && !outgoing(d, b));
+    for n in 0usize..3usize {
+        let user = d.array_get(users, n) ?? panic("user");
+        assert(slice_eq(display_name(d, user), ["Ada", "test", "Participant"][n]));
+    }
+}

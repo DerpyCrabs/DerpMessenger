@@ -1,0 +1,801 @@
+import rich_document.{ url as document_url, media_kind };
+import audio.{ Audio, SoundTargets };
+import controls.{ Controls };
+import files.{ Downloads };
+import avatars.{ Avatars };
+import icons.{ Icons };
+import bot_keys.{ Button };
+import links.{ explicit_url };
+import settings.{ Theme, Preferences };
+import rune.{ Frame, UiStyle, UiError, Event, TextSpan };
+import rune.scene.{ Size, TextWidth, TextRequest, TextStyle, FontWeight, Edges, CornerRadii };
+import rune.text.{ TextEngine };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with };
+import api.{ public_url };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JSON_OBJECT, JSON_ARRAY, JSON_STR };
+
+enum Action { Link, Command, Bot, Inactive, Spoiler, Details, Media }
+struct Hit { root: u32, card: Option[u32] = None, node: u32, target: Target, action: Action, playback: Option[usize] = None, flipped: bool = false }
+fn kind(d: JsonDoc, node: u32) -> Slice[u8] { return d.obj_get_str_slice(node, "kind"); }
+fn safe(d: JsonDoc, node: u32) -> Slice[u8] {
+    let url = slice_trim(d.obj_get_str_slice(node, "url"));
+    return if explicit_url(url) { url } else { "" };
+}
+fn role(d: JsonDoc, n: u32, button: bool) -> Option[Action] {
+    let k = kind(d, n);
+    if button {
+        if d.obj_get_u64(n, "row") != None && d.obj_get_u64(n, "column") != None {
+            for key in ["callback", "text", "url", "copy", "switch-inline", "url-auth"] {
+                if slice_eq(key, k) { return Some(Action.Bot); }
+            }
+            return Some(Action.Inactive);
+        }
+        return if safe(d, n).is_empty() { None } else { Some(Action.Link) };
+    }
+    if slice_eq(k, "link") && !safe(d, n).is_empty() { return Some(Action.Link); }
+    if slice_eq(k, "command") && !d.obj_get_str_slice(n, "command").is_empty() { return Some(Action.Command); }
+    if slice_eq(k, "spoiler") { return Some(Action.Spoiler); }
+    if slice_eq(k, "details") { return Some(Action.Details); }
+    if slice_eq(k, "media") { return Some(Action.Media); }
+    return None;
+}
+struct Playback { node: u32, player: Option[Controls] = None, sound: Option[SoundTargets] = None }
+pub linear struct RichInline { hits: Vec[Hit], players: Vec[Playback] }
+impl RichInline {
+    pub fn new() -> RichInline { return RichInline { hits: Vec::[Hit].new(), players: Vec::[Playback].new() }; }
+    pub fn dispose(own self) can(Alloc) { let RichInline { hits, players } = move self; (move hits).dispose(); (move players).dispose(); }
+    pub fn clear(inout self) { self.hits.clear(); self.players.clear(); }
+    pub fn add(inout self, d: JsonDoc, node: u32) -> Result[(), UiError] can(Alloc) {
+        return self.scan(d, node, node, false, 0usize);
+    }
+    pub fn attachments(inout self,d:JsonDoc,parent:u32)->Result[(),UiError] can(Alloc) {
+        let root=d.obj_get(parent,"attachments") ?? return Ok(());
+        return self.scan_cards(d,root,root,0usize);
+    }
+    fn scan_cards(inout self,d:JsonDoc,root:u32,list:u32,depth:usize)->Result[(),UiError] can(Alloc) {
+        if depth>2usize {return Ok(());}
+        var next=d.array_first_child(list);
+        while let Some(a)=next {
+            next=d.node_next_sibling(a);
+            for key in ["image_url","video_url","audio_url","title_link","author_link"] {
+                let node=d.obj_get(a,key) ?? continue;
+                if d.kind(node)!=JSON_STR || document_url(d,node).is_empty() {continue;}
+                let target=Target.fresh(self.hits.len()) ?? return Err(UiError.Native);
+                let playback=try self.add_player(d,node);
+                try self.hits.push(Hit{root,card:Some(a),node,target,action:Action.Media,playback,..default}) else |e| return Err(UiError.Native);
+            }
+            if let Some(inner)=d.obj_get(a,"attachments") {try self.scan_cards(d,root,inner,depth+1usize);}
+        }
+        return Ok(());
+    }
+    pub fn media_card(self, id: u64) -> Option[u32] {
+        let hit = self.by_id(id, Action.Media) ?? return None;
+        return hit.card;
+    }
+    fn scan(inout self, d: JsonDoc, root: u32, n: u32, button: bool, depth: usize) -> Result[(), UiError] can(Alloc) {
+        if depth >= 128usize { return Ok(()); }
+        if d.kind(n) == JSON_ARRAY {
+            var next = d.array_first_child(n);
+            while let Some(c) = next {
+                try self.scan(d, root, c, button, depth + 1usize); next = d.node_next_sibling(c);
+            }
+        } else if d.kind(n) == JSON_OBJECT {
+            if let Some(action) = role(d, n, button) {
+                let target = Target.fresh(self.hits.len()) ?? return Err(UiError.Native);
+                let playback = if action == Action.Media { try self.add_player(d, n) } else { None };
+                try self.hits.push(Hit { root, node: n, target, action, playback, ..default }) else |err| return Err(UiError.Native);
+            }
+            if button { return Ok(()); }
+            var next = d.obj_first_child(n);
+            while let Some(c) = next {
+                let key = d.node_key_slice(c);
+                if d.kind(c) == JSON_ARRAY || d.kind(c) == JSON_OBJECT {
+                    try self.scan(d, root, c, slice_eq(key, "button") || slice_eq(key, "buttons"), depth + 1usize);
+                }
+                next = d.node_next_sibling(c);
+            }
+        }
+        return Ok(());
+    }
+    fn by_node(self, n: u32) -> Option[Hit] {
+        for hit in self.hits.as_slice() { if hit.node == n { return Some(hit); } }
+        return None;
+    }
+    fn by_id(self, id: u64, a: Action) -> Option[Hit] {
+        for hit in self.hits.as_slice() { if hit.target.id() == id && hit.action == a { return Some(hit); } }
+        return None;
+    }
+    pub fn disclosure(self, node: u32) -> Option[Target] {
+        let hit = self.by_node(node) ?? return None;
+        return if hit.action == Action.Details { Some(hit.target) } else { None };
+    }
+    pub fn dimensions(self,d:JsonDoc,node:u32)->Option[u32] {
+        let hit=self.by_node(node) ?? return None;
+        return d.obj_get(hit.card ?? return None,"image_dimensions");
+    }
+    pub fn media(self, node: u32) -> Option[Target] {
+        let hit = self.by_node(node) ?? return None;
+        return if hit.action == Action.Media { Some(hit.target) } else { None };
+    }
+    pub fn media_pressed(self, id: u64) -> Option[u32] {
+        let hit = self.by_id(id, Action.Media) ?? return None; return Some(hit.node);
+    }
+    pub fn flipped(self, node: u32) -> bool {
+        let hit = self.by_node(node) ?? return false; return hit.flipped;
+    }
+    pub fn toggle(inout self, id: u64) -> bool {
+        for i in 0usize..self.hits.len() {
+            var hit = self.hits.as_slice()[i];
+            if hit.target.id() != id { continue; }
+            if hit.action != Action.Spoiler && hit.action != Action.Details { return false; }
+            hit.flipped = !hit.flipped; return self.hits.set(i, hit);
+        }
+        return false;
+    }
+    pub fn url(self, d: JsonDoc, id: u64) -> Slice[u8] {
+        let hit = self.by_id(id, Action.Link) ?? return ""; return safe(d, hit.node);
+    }
+    pub fn command(self, d: JsonDoc, id: u64) -> Slice[u8] {
+        let hit = self.by_id(id, Action.Command) ?? return ""; return d.obj_get_str_slice(hit.node, "command");
+    }
+    pub fn pressed(self, d: JsonDoc, id: u64) -> Option[Button] {
+        let hit = self.by_id(id, Action.Bot) ?? return None;
+        let row = d.obj_get_u64(hit.node, "row") ?? return None;
+        let col = d.obj_get_u64(hit.node, "column") ?? return None;
+        let message = owner(d, hit.root) ?? return None;
+        return Some(Button { message, node: hit.node, row: row as usize, col: col as usize });
+    }
+}
+fn cards(d:JsonDoc,m:u32)->Option[u32] {
+    return d.obj_get(d.obj_get(m,"raw") ?? return None,"attachments");
+}
+fn owner(d: JsonDoc, root: u32) -> Option[u32] {
+    let h = d.obj_get(d.root(), "history") ?? d.root();
+    let list = d.obj_get(h, "messages") ?? return None;
+    var next = d.array_first_child(list);
+    while let Some(m) = next {
+        let saved = d.obj_get(m, "deletedContent") ?? m;
+        if cards(d,m)==Some(root) || cards(d,saved)==Some(root) || d.obj_get(m, "richMessage") == Some(root) || d.obj_get(saved, "richMessage") == Some(root) { return Some(m); }
+        next = d.node_next_sibling(m);
+    }
+    return None;
+}
+enum Mode { Normal, Author, Caption, Pre, Code }
+struct Segment { start: usize, end: usize, children:usize=0usize, boundary:bool=false, hit: Option[Hit] = None, mode: Mode = Mode.Normal }
+struct Style { size: f32 = 14.0f32, mark: TextSpan, hit: Option[Hit] = None, mode: Mode = Mode.Normal }
+linear struct Content { text: StrBuf, spans: Vec[TextSpan], runs: Vec[Segment] }
+impl Content {
+    fn new() -> Content { return Content { text: StrBuf.new(), spans: Vec::[TextSpan].new(), runs: Vec::[Segment].new() }; }
+    fn dispose(own self) can(Alloc) { let Content { text, spans, runs } = move self; (move text).dispose(); (move spans).dispose(); (move runs).dispose(); }
+    fn append(inout self, value: Slice[u8], style: Style) -> Result[(), UiError] can(Alloc) {
+        if value.is_empty() { return Ok(()); }
+        let start = self.text.len(); try self.text.push_slice(value) else |err| return Err(UiError.Native);
+        let end = self.text.len(); var mark = style.mark; mark.start = start; mark.end = end;
+        try self.spans.push(mark) else |err| return Err(UiError.Native);
+        // Keep adjacent marks in one shaped label, even when they came from different concat children.
+        if self.runs.len() > 0usize {
+            let last = self.runs.len() - 1usize; var prior = self.runs.as_slice()[last];
+            if !prior.boundary && prior.hit == style.hit && prior.mode == style.mode {
+                prior.end = end; let _ = self.runs.set(last, prior); return Ok(());
+            }
+        }
+        try self.runs.push(Segment { start, end, hit: style.hit, mode: style.mode, ..default }) else |err| return Err(UiError.Native);
+        return Ok(());
+    }
+}
+fn plain(p: Theme, pre: bool) -> Style {
+    return Style { mark: TextSpan { start: 0usize, end: 0usize, color: p.ink, monospace: pre, ..default }, mode: if pre { Mode.Pre } else { Mode.Normal }, ..default };
+}
+fn activate(p: Theme, style: Style, hit: Hit) -> Style {
+    var next = style; next.hit = Some(hit);
+    if hit.action == Action.Link { next.mark.color = if p.light { 0x0069b5ffu32 } else { 0xb7deffffu32 }; next.mark.underline = true; }
+    if hit.action == Action.Inactive { next.mark.color = p.muted; }
+    return next;
+}
+impl RichInline {
+    fn flatten(self, p: Theme, d: JsonDoc, node: u32, style: Style, depth: usize, inout content: Content) -> Result[(), UiError] can(Alloc) {
+        if depth >= 128usize { return Ok(()); }
+        if d.kind(node) == JSON_STR { return content.append(d.str_slice(node), style); }
+        let k = kind(d, node);
+        if slice_eq(k, "text") { return content.append(d.obj_get_str_slice(node, "text"), style); }
+        if slice_eq(k, "customEmoji") { return content.append(d.obj_get_str_slice(node, "alt"), style); }
+        if slice_eq(k, "concat") {
+            let children = d.obj_get(node, "children") ?? return Ok(());
+            var next = d.array_first_child(children);
+            while let Some(c) = next { try self.flatten(p, d, c, style, depth + 1usize, inout content); next = d.node_next_sibling(c); }
+            return Ok(());
+        }
+        var child = style;
+        if slice_eq(k, "bold") { child.mark.bold = true; }
+        else if slice_eq(k, "italic") { child.mark.italic = true; }
+        else if slice_eq(k, "underline") || slice_eq(k, "diffInsert") { child.mark.underline = true; }
+        else if slice_eq(k, "strike") || slice_eq(k, "diffDelete") { child.mark.strike = true; }
+        else if slice_eq(k, "marked") || slice_eq(k, "diff") || slice_eq(k, "diffReplace") {
+            child.mark.background = 0xffff00ffu32; child.mark.color = 0x000000ffu32;
+        } else if slice_eq(k, "subscript") || slice_eq(k, "superscript") {
+            let parent = child.mark.font_size ?? child.size;
+            child.mark.font_size = Some(parent / 1.2f32);
+            child.mark.baseline_shift += if slice_eq(k, "subscript") { -parent / 5.0f32 } else { parent / 3.0f32 };
+        } else if slice_eq(k, "code") || slice_eq(k, "math") {
+            child.mark.monospace = true;
+            if child.hit == None { child.mode = Mode.Code; }
+            if slice_eq(k, "math") { return content.append(d.obj_get_str_slice(node, "source"), child); }
+        } else if slice_eq(k, "spoiler") {
+            let entry = self.by_node(node) ?? return Ok(());
+            var label = activate(p, plain(p, false), entry); label.mark.color = p.muted;
+            try content.append("Spoiler", label);
+            if !entry.flipped { return Ok(()); }
+            let first=content.runs.len();
+            let body=d.obj_get(node,"child") ?? return Ok(());
+            try self.flatten(p,d,body,child,depth+1usize,inout content);
+            // A details element owns the lines below its summary. Don't merge
+            // the last styled run into a sibling outside the disclosure.
+            let last=content.runs.len();
+            if last>first {
+                var summary=content.runs.as_slice()[first-1usize];
+                summary.children=last-first;
+                let _=content.runs.set(first-1usize,summary);
+                var tail=content.runs.as_slice()[last-1usize]; tail.boundary=true;
+                let _=content.runs.set(last-1usize,tail);
+            }
+            return Ok(());
+        } else if slice_eq(k, "command") || slice_eq(k, "link") || slice_eq(k, "button") {
+            if child.hit == None {
+                if let Some(hit) = self.by_node(d.obj_get(node, "button") ?? node) { child = activate(p, child, hit); }
+            }
+        }
+        let c = d.obj_get(node, "child") ?? return Ok(());
+        return self.flatten(p, d, c, child, depth + 1usize, inout content);
+    }
+}
+fn font_size(run: Segment, size: f32) -> f32 {
+    if let Some(hit) = run.hit { if hit.action == Action.Spoiler { return 12.0f32; } }
+    if run.mode == Mode.Code { return size * 0.86f32; }
+    return size;
+}
+fn line_height(size: f32) -> f32 { return size * 1.5f32; }
+struct Metrics { font:f32, height:f32, x:f32 = 0.0f32, y:f32 = 0.0f32, button:bool = false }
+fn metrics(run:Segment, size:f32) -> Metrics {
+    let font = font_size(run,size);
+    var m = Metrics {font,height:line_height(font),..default};
+    // Inline <small> uses the 14px document's line box even with 12px glyphs.
+    if run.mode == Mode.Author { m.height = line_height(14.0f32); }
+    if let Some(hit) = run.hit {
+        if hit.action == Action.Spoiler { m.height=16.8f32; m.x=6.0f32; }
+        else if hit.action != Action.Link { m.button=true; m.x=12.0f32; m.y=6.0f32; }
+    } else if run.mode == Mode.Pre || run.mode == Mode.Caption {
+        m.height=font*1.45f32;
+    } else if run.mode == Mode.Code {
+        m.x=5.56f32; m.y=1.55f32; m.height=font*1.35f32;
+    }
+    return m;
+}
+fn paint(f: Frame, p: Theme, run: Segment, text: Slice[u8], marks: Slice[TextSpan], w: f32, size: f32, weight: FontWeight, inout engine:TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+    let m = metrics(run,size);
+    let code = run.mode == Mode.Code;
+    let limit = if w>2.0f32*m.x {w-2.0f32*m.x} else {1.0f32};
+    // A wrapped inline button keeps its available width even when neither
+    // of the resulting lines fills that width.
+    var label_width=0.0f32;
+    if m.button {
+        let natural=try engine.measure_size(TextRequest {
+            spans:marks,text,scale:2.0f32,wrap:false,width:TextWidth.MaxContent,
+            style:TextStyle {size:m.font,weight,line_height:m.height,tracking:0.0f32,..default}
+        }) else |e| return Err(UiError.Native);
+        if natural.width>limit {label_width=limit;}
+    }
+    if let Some(hit) = run.hit {
+        let spoiler = hit.action == Action.Spoiler;
+        let bg = if spoiler { (p.ink & 0xffffff00u32) | 36u32 } else { 0u32 };
+        let style = UiStyle { max_width: Some(w), pad_x: m.x, pad_y: m.y, hover_ms:140u32, radius: if spoiler { 5.0f32 } else { 6.0f32 }, bg_rgba: bg, clip: true, ..default };
+        if spoiler { try f.toggle_begin(hit.target,text,hit.flipped,style); }
+        else if hit.action == Action.Inactive { try f.disabled_button_begin(hit.target, text, style); }
+        else { try f.hover_button_begin(hit.target, text, style, p.hover, p.active); }
+    } else if code {
+        try f.begin_styled(UiStyle { max_width: Some(w), pad_x: m.x, pad_y: m.y, border_width: 0.56f32, border_rgba: (p.ink & 0xffffff00u32) | 26u32, bg_rgba: (p.ink & 0xffffff00u32) | 23u32, radius: 5.0f32, ..default });
+    }
+    try f.label_spans(text, marks, UiStyle { width:label_width, max_width: Some(limit), font_size: m.font, center_text:m.button, font_weight: Some(weight), line_height: m.height, fg_rgba: p.ink, ..default });
+    if run.hit != None || code { try f.end(); }
+    return Ok(());
+}
+impl Content {
+    fn render(self, f: Frame, p: Theme, w: f32, size: f32, weight: FontWeight, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        if w <= 0.0f32 || self.runs.is_empty() { return Ok(()); }
+        let runs=self.runs.as_slice();
+        if runs.len()==1usize {
+            let run=runs[0usize];
+            let disclosure=if let Some(h)=run.hit {h.action==Action.Spoiler}else{false};
+            if !disclosure {return paint(f,p,run,self.text.as_slice(),self.spans.as_slice(),w,size,weight,inout engine);}
+        }
+        var cursor=0usize;
+        return self.render_runs(f,p,runs,w,size,weight,inout cursor,inout engine);
+    }
+    fn render_runs(self, f:Frame, p:Theme, runs:Slice[Segment], w:f32, size:f32, weight:FontWeight, inout cursor:usize, inout engine:TextEngine) -> Result[(),UiError] can(Alloc,Ffi) {
+        let text=self.text.as_slice();
+        let multi=runs.len()>1usize;
+        var expanded=false;
+        for r in runs {if r.children>0usize {expanded=true;break;}}
+        if multi {try f.begin_styled(UiStyle { width:w, dir:1u8, flex_wrap:true, align:if expanded {2u8}else{1u8}, ..default });}
+        var local = Vec::[TextSpan].new(); defer (move local).dispose();
+        var i=0usize;
+        while i<runs.len() {
+            let run=runs[i]; i+=1usize;
+            var at=run.start;
+            while at<run.end {
+                let end=try self.piece(run,multi,at,inout cursor,inout local);
+                let spoiler=if let Some(h)=run.hit {h.action==Action.Spoiler}else{false};
+                if spoiler {
+                    let body=runs[i..i+run.children];
+                    var span=cursor;
+                    let content=try self.layout(body,TextWidth.MaxContent,size,weight,inout span,inout engine);
+                    let label=try engine.measure_size(TextRequest {spans:local.as_slice(),text:text[at..end],scale:2.0f32,wrap:false,width:TextWidth.MaxContent,
+                        style:TextStyle {size:12.0f32,weight,line_height:16.8f32,tracking:0.0f32,..default}}) else |e| return Err(UiError.Native);
+                    var box=label.width+12.0f32;
+                    if content.width>box {box=content.width;}
+                    if box>w {box=w;}
+                    try f.begin_styled(UiStyle{width:box,..default});
+                    // Match the summary baseline within the surrounding text line.
+                    let line=line_height(size);
+                    let top=if line>16.8f32 {(line-16.8f32)*0.5f32+1.0f32}else{0.0f32};
+                    try f.begin_styled(UiStyle{height:line,padding:Some(Edges{top,left:0.0f32,right:0.0f32,bottom:0.0f32}),..default});
+                    try paint(f,p,run,text[at..end],local.as_slice(),box,size,weight,inout engine);
+                    try f.end();
+                    if !body.is_empty() {try self.render_runs(f,p,body,box,size,weight,inout cursor,inout engine);}
+                    try f.end();
+                    i+=run.children;
+                } else {
+                    try paint(f,p,run,text[at..end],local.as_slice(),w,size,weight,inout engine);
+                }
+                at=end;
+            }
+        }
+        if multi {try f.end();}
+        return Ok(());
+    }
+    // A control wraps as one box. Its own label wraps inside the padded area.
+    fn piece(self, run:Segment, multi:bool, at:usize, inout cursor:usize, inout local:Vec[TextSpan]) -> Result[usize,UiError] can(Alloc) {
+        let text=self.text.as_slice(); let spans=self.spans.as_slice();
+        var end = run.end;
+        if multi && run.hit == None && (run.mode == Mode.Normal || run.mode == Mode.Author || run.mode == Mode.Caption) {
+            end = at;
+            while end < run.end { let c = text[end]; end += 1usize; if c == 32u8 || c == 10u8 { break; } }
+        }
+        local.clear();
+        while cursor < spans.len() {
+            var span = spans[cursor];
+            if span.start >= end { break; }
+            let done = span.end <= end;
+            span.start = if span.start > at { span.start - at } else { 0usize };
+            span.end = if done { span.end - at } else { end - at };
+            try local.push(span) else |err| return Err(UiError.Native);
+            if !done { break; } cursor += 1usize;
+        }
+        return Ok(end);
+    }
+    fn layout(self, runs:Slice[Segment], width:TextWidth, size:f32, weight:FontWeight, inout cursor:usize, inout engine:TextEngine) -> Result[Size,UiError] can(Alloc,Ffi) {
+        let text=self.text.as_slice();
+        let w = match width { TextWidth.Definite(v)=>v, _=>0.0f32 };
+        var used=0.0f32; var widest=0.0f32; var total=0.0f32; var row=0.0f32;
+        var local = Vec::[TextSpan].new(); defer (move local).dispose();
+        var i=0usize;
+        while i<runs.len() {
+            let run=runs[i]; i+=1usize;
+            var at = run.start;
+            while at < run.end {
+                let end=try self.piece(run,runs.len()>1usize,at,inout cursor,inout local);
+                let m=metrics(run,size);
+                let inner=if w>m.x*2.0f32 {w-m.x*2.0f32}else{1.0f32};
+                let extent=try engine.measure_size(TextRequest {
+                    spans:local.as_slice(), text:text[at..end], scale:2.0f32, wrap:true,
+                    width:if w>0.0f32 {TextWidth.Definite(inner)}else{width},
+                    style:TextStyle {size:m.font,weight,line_height:m.height,tracking:0.0f32,..default}
+                }) else |e| return Err(UiError.Native);
+                var box=if m.button && w>0.0f32 && extent.height>m.height {w} else {extent.width+2.0f32*m.x};
+                var h=extent.height+2.0f32*m.y;
+                if run.children>0usize {
+                    let child=try self.layout(runs[i..i+run.children],width,size,weight,inout cursor,inout engine);
+                    i+=run.children;
+                    if child.width>box {box=child.width;}
+                    h=line_height(size)+child.height;
+                }
+                if width==TextWidth.MinContent || (w>0.0f32 && used+box>w) {
+                    total+=row; row=0.0f32; used=0.0f32;
+                }
+                used+=box;
+                if used>widest {widest=used;}
+                if h>row {row=h;}
+                if row<21.0f32 {row=21.0f32;}
+                at = end;
+            }
+        }
+        return Ok(Size{width:widest,height:total+row});
+    }
+}
+impl RichInline {
+    // A checkbox belongs to the first inline line, not to the list marker.
+    // Share shaping with measurement so the prefix does not indent nested blocks.
+    fn list_line(self, p: Theme, d: JsonDoc, item: u32, inout content: Content) -> Result[(),UiError] can(Alloc) {
+        let style = plain(p, false);
+        if d.obj_get_bool(item, "checkbox") == Some(true) {
+            try content.append(if d.obj_get_bool(item, "checked") == Some(true) { "☑ " } else { "☐ " }, style);
+        }
+        if let Some(text) = d.obj_get(item, "text") { try self.flatten(p, d, text, style, 0usize, inout content); }
+        return Ok(());
+    }
+    pub fn list_width(self, p: Theme, d: JsonDoc, item: u32, inout engine: TextEngine) -> Result[f32,UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.list_line(p, d, item, inout content);
+        var cursor = 0usize;
+        let size = try content.layout(content.runs.as_slice(), TextWidth.MaxContent, 14.0f32, FontWeight.Regular, inout cursor, inout engine);
+        return Ok(size.width);
+    }
+    pub fn list_item(self, f: Frame, p: Theme, d: JsonDoc, item: u32, w: f32, inout engine: TextEngine) -> Result[(),UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.list_line(p, d, item, inout content);
+        return content.render(f, p, w, 14.0f32, FontWeight.Regular, inout engine);
+    }
+    pub fn author(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine) -> Result[(),UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        var style = plain(p, false);
+        style.size = 12.0f32;
+        style.mode = Mode.Author;
+        style.mark.color = p.muted;
+        try self.flatten(p, d, node, style, 0usize, inout content);
+        return content.render(f, p, w, style.size, FontWeight.Regular, inout engine);
+    }
+    fn caption(self, p: Theme, d: JsonDoc, node: u32, inout content: Content) -> Result[(),UiError] can(Alloc) {
+        var style = plain(p, false);
+        style.mode = Mode.Caption;
+        style.size = 13.0f32;
+        // figcaption mixes 86% of the text colour with 14% muted.
+        style.mark.color = 255u32;
+        for shift in [24u32,16u32,8u32] {
+            let ink = (p.ink >> shift) & 255u32;
+            let muted = (p.muted >> shift) & 255u32;
+            style.mark.color = style.mark.color | (((86u32*ink + 14u32*muted + 50u32)/100u32) << shift);
+        }
+        if let Some(text) = d.obj_get(node, "text") {
+            try self.flatten(p, d, text, style, 0usize, inout content);
+        }
+        if let Some(credit) = d.obj_get(node, "credit") {
+            style.mark.color = p.muted;
+            style.mark.font_size = Some(12.0f32);
+            if !content.text.is_empty() { try content.append(" ", style); }
+            try self.flatten(p, d, credit, style, 0usize, inout content);
+        }
+        return Ok(());
+    }
+    pub fn caption_width(self, p: Theme, d: JsonDoc, node: u32, inout engine: TextEngine) -> Result[f32,UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.caption(p, d, node, inout content);
+        var cursor = 0usize;
+        let size = try content.layout(content.runs.as_slice(), TextWidth.MaxContent, 13.0f32, FontWeight.Regular, inout cursor, inout engine);
+        return Ok(size.width);
+    }
+    pub fn draw_caption(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine) -> Result[(),UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.caption(p, d, node, inout content);
+        return content.render(f, p, w, 13.0f32, FontWeight.Regular, inout engine);
+    }
+    pub fn cell_size(self, p: Theme, d: JsonDoc, node: u32, width: TextWidth, weight: FontWeight, inout engine: TextEngine) -> Result[Size, UiError] can(Alloc,Ffi) {
+        return self.inline_size(p,d,node,width,14.0f32,weight,false,inout engine);
+    }
+    pub fn inline_size(self, p: Theme, d: JsonDoc, node: u32, width: TextWidth, size: f32, weight: FontWeight, pre: bool, inout engine: TextEngine) -> Result[Size,UiError] can(Alloc,Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        var style = plain(p, pre);
+        style.size = size;
+        try self.flatten(p, d, node, style, 0usize, inout content);
+        var cursor=0usize;
+        return content.layout(content.runs.as_slice(),width,size,weight,inout cursor,inout engine);
+    }
+    pub fn draw(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, size: f32, weight: FontWeight, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.line(f, p, d, node, w, size, weight, false, inout engine);
+    }
+    pub fn pre(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, size: f32, weight: FontWeight, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.line(f, p, d, node, w, size, weight, true, inout engine);
+    }
+    fn line(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, size: f32, weight: FontWeight, pre: bool, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        var style = plain(p, pre);
+        style.size = size;
+        try self.flatten(p, d, node, style, 0usize, inout content);
+        return content.render(f, p, w, size, weight, inout engine);
+    }
+    fn button_label(self, p: Theme, d: JsonDoc, node: u32, inout content: Content) -> Result[(), UiError] can(Alloc) {
+        var style = plain(p, false);
+        if let Some(hit) = self.by_node(node) { style = activate(p, style, hit); }
+        return content.append(d.obj_get_str_slice(node, "text"), style);
+    }
+    pub fn button_width(self, p: Theme, d: JsonDoc, node: u32, inout engine: TextEngine) -> Result[f32, UiError] can(Alloc, Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.button_label(p, d, node, inout content);
+        var cursor = 0usize;
+        let size = try content.layout(content.runs.as_slice(), TextWidth.MaxContent, 14.0f32, FontWeight.Regular, inout cursor, inout engine);
+        return Ok(size.width);
+    }
+    pub fn button(self, f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine:TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        var content = Content.new(); defer (move content).dispose();
+        try self.button_label(p, d, node, inout content);
+        return content.render(f, p, w, 14.0f32, FontWeight.Regular, inout engine);
+    }
+}
+@test fn rich_inline_marks_and_spoilers() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"kind\":\"concat\",\"children\":[{\"kind\":\"bold\",\"child\":{\"kind\":\"italic\",\"child\":{\"kind\":\"text\",\"text\":\"Bold\"}}},{\"kind\":\"customEmoji\",\"alt\":\"🚀\"},{\"kind\":\"diff\",\"child\":{\"kind\":\"text\",\"text\":\"new\"},\"oldText\":{\"kind\":\"text\",\"text\":\"old\"}},{\"kind\":\"spoiler\",\"child\":{\"kind\":\"text\",\"text\":\"secret\"}},{\"kind\":\"math\",\"source\":\"a+b\"},{\"kind\":\"subscript\",\"child\":{\"kind\":\"text\",\"text\":\"x\"}},{\"kind\":\"superscript\",\"child\":{\"kind\":\"text\",\"text\":\"2\"}}]}") else |err| panic("marks"); defer (move d).dispose();
+    var links = RichInline.new(); defer (move links).dispose(); let p = Preferences.from(d, d.root()).theme();
+    assert(links.add(d, d.root()) == Ok(()));
+    var closed = Content.new(); defer (move closed).dispose(); assert(links.flatten(p, d, d.root(), plain(p, false), 0usize, inout closed) == Ok(()));
+    assert(closed.text.eq_slice("Bold🚀newSpoilera+bx2"));
+    let spans = closed.spans.as_slice(); assert(spans[0usize].italic && spans[0usize].bold && spans[2usize].background == 0xffff00ffu32);
+    let groups = closed.runs.as_slice(); assert(groups.len() == 4usize);
+    assert(groups[2usize].mode == Mode.Code && groups[3usize].mode == Mode.Normal);
+    assert(spans[5usize].baseline_shift < 0.0f32 && spans[6usize].baseline_shift > 0.0f32);
+    assert(spans[5usize].font_size == Some(14.0f32/1.2f32));
+    let spoiler = groups[1usize].hit ?? panic("spoiler"); assert(links.toggle(spoiler.target.id()));
+    var opened = Content.new(); defer (move opened).dispose(); assert(links.flatten(p, d, d.root(), plain(p, false), 0usize, inout opened) == Ok(()));
+    assert(opened.text.eq_slice("Bold🚀newSpoilersecreta+bx2"));
+}
+@test fn rich_inline_actions() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"history\":{\"messages\":[{\"richMessage\":{\"blocks\":[{\"kind\":\"text\",\"text\":{\"kind\":\"concat\",\"children\":[{\"kind\":\"command\",\"child\":{\"kind\":\"text\",\"text\":\"Start\"},\"command\":\"/start\"},{\"kind\":\"link\",\"child\":{\"kind\":\"text\",\"text\":\"Read\"},\"url\":\"https://example.com/a\"},{\"kind\":\"link\",\"child\":{\"kind\":\"text\",\"text\":\"Bad\"},\"url\":\"https://me@example.com\"},{\"kind\":\"button\",\"child\":{\"kind\":\"text\",\"text\":\"Copy\"},\"button\":{\"kind\":\"copy\",\"row\":0,\"column\":3,\"copyText\":\"ok\"}}]}},{\"kind\":\"details\",\"open\":true,\"blocks\":[{\"kind\":\"media\",\"mediaKind\":\"photo\"}]},{\"kind\":\"buttons\",\"buttons\":[{\"kind\":\"url\",\"url\":\"https://example.com\"},{\"kind\":\"web-app\",\"row\":0,\"column\":4}]}]}}]}}") else |err| panic("actions"); defer (move d).dispose();
+    let h = d.obj_get(d.root(), "history") ?? panic("history");
+    let m = d.array_first_child(d.obj_get(h, "messages") ?? panic("messages")) ?? panic("message");
+    let root = d.obj_get(m, "richMessage") ?? panic("rich");
+    var links = RichInline.new(); defer (move links).dispose(); assert(links.add(d, root) == Ok(()));
+    assert(links.hits.len() == 7usize);
+    let h0 = links.hits.as_slice()[0usize]; let h1 = links.hits.as_slice()[1usize]; let h2 = links.hits.as_slice()[2usize];
+    assert(slice_eq(links.command(d, h0.target.id()), "/start"));
+    assert(slice_eq(links.url(d, h1.target.id()), "https://example.com/a"));
+    let button = links.pressed(d, h2.target.id()) ?? panic("button"); assert(button.message == m && button.row == 0usize && button.col == 3usize);
+    let details = links.hits.as_slice()[3usize]; let item = links.hits.as_slice()[4usize];
+    assert(links.disclosure(details.node) == Some(details.target)); assert(links.media_pressed(item.target.id()) == Some(item.node));
+    assert(links.media_card(item.target.id()) == None);
+    assert(links.toggle(details.target.id()) && links.flipped(details.node));
+    assert(slice_eq(links.url(d, links.hits.as_slice()[5usize].target.id()), "https://example.com"));
+    assert(links.hits.as_slice()[6usize].action == Action.Inactive);
+    links.clear(); assert(links.pressed(d, h2.target.id()) == None);
+}
+fn same_message(old: JsonDoc, m: u32, d: JsonDoc, next: u32) -> bool {
+    let id = old.obj_get_str_slice(m, "id");
+    return !id.is_empty() && slice_eq(id, d.obj_get_str_slice(next, "id")) && slice_eq(old.obj_get_str_slice(m, "chatId"), d.obj_get_str_slice(next, "chatId"));
+}
+impl RichInline {
+    fn add_player(inout self, d: JsonDoc, node: u32) -> Result[Option[usize], UiError] can(Alloc) {
+        let src = document_url(d, node);
+        if !slice_starts_with(src, "/api/") && !public_url(src) { return Ok(None); }
+        let k = media_kind(d,node);
+        var entry = Playback { node, ..default };
+        if slice_eq(k, "video") {
+            entry.player = Some(Controls.inline_player() ?? return Err(UiError.Native));
+        } else if slice_eq(k, "audio") {
+            entry.sound = Some(SoundTargets.new() ?? return Err(UiError.Native));
+        } else { return Ok(None); }
+        let index = self.players.len();
+        try self.players.push(entry) else |err| return Err(UiError.Native);
+        return Ok(Some(index));
+    }
+    pub fn player(self, node: u32) -> Option[Controls] {
+        let hit = self.by_node(node) ?? return None;
+        return self.players.as_slice()[hit.playback ?? return None].player;
+    }
+    pub fn sound(self, node: u32) -> Option[SoundTargets] {
+        let hit = self.by_node(node) ?? return None;
+        return self.players.as_slice()[hit.playback ?? return None].sound;
+    }
+    pub fn media_event(inout self, f: Frame, e: Event, inout photos: Avatars, inout downloads: Downloads, doc: JsonDoc, inout audio: Audio) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        for i in 0usize..self.players.len() {
+            var item = self.players.as_slice()[i];
+            if let Some(video) = item.player {
+                if !video.accepts(f, e) { continue; }
+                let src = document_url(doc, item.node);
+                if src.is_empty() { continue; }
+                var player = video; let w = player.width(f);
+                let hit=self.by_node(item.node) ?? continue;
+                let handled = try player.event(f, e, w, inout photos, inout downloads, doc, hit.card ?? item.node, src);
+                item.player = Some(player); let _ = self.players.set(i, item);
+                if handled { return Ok(true); }
+            } else if let Some(buttons) = item.sound {
+                let src = document_url(doc, item.node);
+                if !src.is_empty() && audio.rich_event(f, e, src, buttons) { return Ok(true); }
+            }
+        }
+        return Ok(false);
+    }
+    pub fn fullscreen(self, f: Frame, icons: Icons, inout photos: Avatars, d: JsonDoc, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        for item in self.players.as_slice() {
+            let player = item.player ?? continue;
+            if !player.full { continue; }
+            let src = document_url(d, item.node);
+            if src.is_empty() { continue; }
+            try f.modal_begin("", UiStyle { width: w, height: h, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }), radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 0.0f32, bottom_right: 0.0f32 }), bg_rgba: 0x000000ffu32, ..default });
+            try f.begin_styled(UiStyle { width: w, height: h, align: 1u8, justify: 1u8, ..default });
+            if let Some(img) = try player.picture(inout photos, f, src, true) {
+                defer (move img).dispose(); let view = img.view(); let ratio = (view.width as f32) / (view.height as f32);
+                try f.image_handle(img, 0u8, UiStyle { width: if h * ratio < w { h * ratio } else { w }, height: if h * ratio < w { h } else { w / ratio }, ..default });
+            }
+            try player.draw_video(f, icons, photos, d, item.node, src, w, h, 0.0f32);
+            try f.end(); return f.modal_end();
+        }
+        return Ok(());
+    }
+
+    // Rich nodes have no stable IDs. Match the message and the whole document before
+    // pairing controls by traversal order, including repeated links and identical spoilers.
+    pub fn restore(inout self, prior: RichInline, old: JsonDoc, d: JsonDoc) can(Alloc) {
+        if prior.hits.is_empty() || self.hits.is_empty() { return; }
+        let previous = prior.hits.as_slice();
+        var before = StrBuf.new(); defer (move before).dispose();
+        var after = StrBuf.new(); defer (move after).dispose();
+        var pos = 0usize;
+        while pos < previous.len() {
+            let start = pos; let root = previous[pos].root; var needed = false;
+            while pos < previous.len() && previous[pos].root == root {
+                if previous[pos].flipped || previous[pos].playback != None { needed = true; }
+                pos += 1usize;
+            }
+            if !needed { continue; }
+            let m = owner(old, root) ?? continue;
+            let h = d.obj_get(d.root(), "history") ?? d.root();
+            let list = d.obj_get(h, "messages") ?? return;
+            var next = d.array_first_child(list);
+            while let Some(n) = next {
+                next = d.node_next_sibling(n);
+                if !same_message(old, m, d, n) { continue; }
+                let direct=old.obj_get(m,"richMessage")==Some(root) || cards(old,m)==Some(root);
+                let dest=if direct {n} else {d.obj_get(n,"deletedContent") ?? continue};
+                let current=if previous[start].card!=None {cards(d,dest) ?? continue}
+                    else {d.obj_get(dest,"richMessage") ?? continue};
+                before.clear(); after.clear();
+                if let Err(e) = old.serialize(root, inout before) { return; }
+                if let Err(e) = d.serialize(current, inout after) { return; }
+                if !before.eq_slice(after.as_slice()) { break; }
+                var i = 0usize;
+                while i < self.hits.len() && self.hits.as_slice()[i].root != current { i += 1usize; }
+                for j in start..pos {
+                    let past = previous[j]; var hit = self.hits.get(i) ?? break;
+                    if hit.root != current || hit.action != past.action { break; }
+                    hit.flipped = past.flipped;
+                    if let Some(k) = hit.playback {
+                        if let Some(prev) = past.playback {
+                            var entry = prior.players.as_slice()[prev]; entry.node = hit.node;
+                            let _ = self.players.set(k, entry);
+                        }
+                    }
+                    let _ = self.hits.set(i, hit); i += 1usize;
+                }
+                break;
+            }
+        }
+    }
+}
+@test fn rich_inline_restore() can(Alloc, Panic) {
+    let old = try JsonDoc.parse("{\"messages\":[{\"id\":\"a\",\"richMessage\":{\"blocks\":[{\"kind\":\"spoiler\"},{\"kind\":\"details\"},{\"kind\":\"media\",\"mediaKind\":\"video\",\"attachment\":{\"url\":\"/api/accounts/tg/telegram-media/1\"}},{\"kind\":\"media\",\"mediaKind\":\"audio\",\"url\":\"/api/chats/tg/messages/1/attachment\"},{\"kind\":\"media\",\"mediaKind\":\"video\",\"url\":\"https://example.com/file\"}]}}]}") else |err| panic("json"); defer (move old).dispose();
+    let d = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"b\"},{\"id\":\"a\",\"richMessage\":{\"blocks\":[{\"kind\":\"spoiler\"},{\"kind\":\"details\"},{\"kind\":\"media\",\"mediaKind\":\"video\",\"attachment\":{\"url\":\"/api/accounts/tg/telegram-media/1\"}},{\"kind\":\"media\",\"mediaKind\":\"audio\",\"url\":\"/api/chats/tg/messages/1/attachment\"},{\"kind\":\"media\",\"mediaKind\":\"video\",\"url\":\"https://example.com/file\"}]}}]}}") else |err| panic("json"); defer (move d).dispose();
+    let m = old.array_first_child(old.obj_get(old.root(), "messages") ?? panic("messages")) ?? panic("msg");
+    var prior = RichInline.new(); defer (move prior).dispose();
+    assert(prior.add(old, old.obj_get(m, "richMessage") ?? panic("rich")) == Ok(()));
+    assert(prior.toggle(prior.hits.as_slice()[0usize].target.id()));
+    assert(prior.toggle(prior.hits.as_slice()[1usize].target.id()));
+    var first = prior.players.as_slice()[0usize]; var player = first.player ?? panic("video");
+    player.started = true; player.full = true; first.player = Some(player); let _ = prior.players.set(0usize, first);
+    let h = d.obj_get(d.root(), "history") ?? panic("doc");
+    let b = d.array_first_child(d.obj_get(h, "messages") ?? panic("messages")) ?? panic("msg"); let n = d.node_next_sibling(b) ?? panic("next");
+    var links = RichInline.new(); defer (move links).dispose(); assert(links.add(d, d.obj_get(n, "richMessage") ?? panic("rich")) == Ok(()));
+    assert(links.players.len() == 3usize);
+    links.restore(prior, old, d);
+    let hits = links.hits.as_slice();
+    assert(links.flipped(hits[0usize].node) && links.flipped(hits[1usize].node));
+    let resumed = links.player(hits[2usize].node) ?? panic("video"); assert(resumed.full && resumed.started && resumed.mode() == player.mode());
+    assert(links.sound(hits[3usize].node) != None);
+    let external=links.player(hits[4usize].node) ?? panic("public video");
+    assert(!external.started && !external.full);
+    links.clear(); assert(links.players.is_empty() && links.hits.is_empty());
+}
+
+@test
+fn provider_attachment_targets() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"attachments\":[{\"title\":\"Launch\",\"image_url\":\"/api/chats/r/messages/4/attachment?fileId=x\",\"attachments\":[{\"title_link\":\"/api/chats/r/messages/4/attachment?fileId=n\"}]}]}") else |e| panic("data");
+    defer (move d).dispose();
+    var links=RichInline.new();defer (move links).dispose();
+    try links.attachments(d,d.root()) else |e| panic("actions");
+    assert(links.hits.len()==2usize);
+    let photo=links.hits.as_slice()[0usize];
+    let file=links.hits.as_slice()[1usize];
+    assert(slice_eq(media_kind(d,photo.node),"photo"));
+    assert(slice_eq(media_kind(d,file.node),"file"));
+    assert(slice_eq(d.obj_get_str_slice(links.media_card(photo.target.id()) ?? panic("image card"),"title"),"Launch"));
+    assert(links.media_pressed(file.target.id())==Some(file.node));
+    assert(links.media_card(file.target.id()) != links.media_card(photo.target.id()));
+    assert(slice_eq(document_url(d,file.node),"/api/chats/r/messages/4/attachment?fileId=n"));
+}
+
+@test
+fn nested_player_refresh() can(Alloc,Panic) {
+    let source="{\"messages\":[{\"id\":\"1\",\"raw\":{\"attachments\":[{\"attachments\":[{\"title\":\"a.webm\",\"video_url\":\"/api/chats/r/messages/1/attachment?fileId=v\"}]}]}}]}";
+    let doc=try JsonDoc.parse(source) else |e| panic("data");defer (move doc).dispose();
+    let m=doc.array_first_child(doc.obj_get(doc.root(),"messages") ?? panic("list")) ?? panic("message");
+    let raw=doc.obj_get(m,"raw") ?? panic("raw");
+    var old=RichInline.new();defer (move old).dispose();
+    var next=RichInline.new();defer (move next).dispose();
+    assert(old.attachments(doc,raw)==Ok(()));
+    assert(next.attachments(doc,raw)==Ok(()));
+    var item=old.players.as_slice()[0usize];
+    var video=item.player ?? panic("player");
+    video.started=true; video.full=true; item.player=Some(video);let _=old.players.set(0usize,item);
+    next.restore(old,doc,doc);
+    let hit=next.hits.as_slice()[0usize];
+    assert(slice_eq(doc.obj_get_str_slice(next.media_card(hit.target.id()) ?? panic("video card"),"title"),"a.webm"));
+    let restored=next.player(hit.node) ?? panic("missing");
+    assert(restored.started && restored.full);
+}
+
+@test
+fn rich_cell_buttons_wrap_inside_padding() can(Alloc,Ffi,Panic) {
+    var engine=try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let d=try JsonDoc.parse("{\"kind\":\"button\",\"button\":{\"kind\":\"copy\",\"row\":0,\"column\":0},\"child\":{\"kind\":\"text\",\"text\":\"Copy code\"}}") else |e| panic("button");
+    defer (move d).dispose();
+    let p=Preferences.from(d,d.root()).theme();
+    var links=RichInline.new(); defer (move links).dispose();
+    assert(links.add(d,d.root())==Ok(()));
+    let min=try links.cell_size(p,d,d.root(),TextWidth.MinContent,FontWeight.Regular,inout engine) else |e| panic("min");
+    let narrow=try links.cell_size(p,d,d.root(),TextWidth.Definite(83.7f32),FontWeight.Regular,inout engine) else |e| panic("narrow");
+    let wide=try links.cell_size(p,d,d.root(),TextWidth.Definite(160.0f32),FontWeight.Regular,inout engine) else |e| panic("wide");
+    assert(min.width>50.0f32 && min.width<83.7f32);
+    assert(narrow.height==54.0f32 && wide.height==33.0f32);
+}
+
+@test
+fn spoiler_cell_expands_and_keeps_following_text_separate() can(Alloc,Ffi,Panic) {
+    var engine=try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let d=try JsonDoc.parse("{\"kind\":\"concat\",\"children\":[{\"kind\":\"spoiler\",\"child\":{\"kind\":\"bold\",\"child\":{\"kind\":\"text\",\"text\":\"Confirmed by the primary tracking station at 14:30 UTC\"}}},{\"kind\":\"text\",\"text\":\"Visible\"}]}") else |e| panic("json");
+    defer (move d).dispose();
+    var links=RichInline.new(); defer (move links).dispose();
+    assert(links.add(d,d.root())==Ok(()));
+    let p=Preferences.from(d,d.root()).theme();
+    let node=d.array_first_child(d.obj_get(d.root(),"children") ?? panic("children")) ?? panic("spoiler");
+    let target=links.by_node(node) ?? panic("hit");
+    let limit=TextWidth.Definite(250.0f32);
+    let initial=try links.cell_size(p,d,node,limit,FontWeight.Regular,inout engine) else |e| panic("closed");
+    assert(initial.width<60.0f32 && initial.height==21.0f32);
+    assert(links.toggle(target.target.id()));
+    let open=try links.cell_size(p,d,node,limit,FontWeight.Regular,inout engine) else |e| panic("open");
+    assert(open.height==63.0f32 && open.width>initial.width);
+    var content=Content.new(); defer (move content).dispose();
+    assert(links.flatten(p,d,d.root(),plain(p,false),0usize,inout content)==Ok(()));
+    let runs=content.runs.as_slice();
+    assert(runs.len()==3usize && runs[0usize].children==1usize && runs[1usize].boundary);
+    assert(links.toggle(target.target.id()));
+    assert(links.cell_size(p,d,node,limit,FontWeight.Regular,inout engine)==Ok(initial));
+}
+
+@test
+fn public_media_is_idle_until_play() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"blocks\":[{\"kind\":\"media\",\"mediaKind\":\"video\",\"attachment\":{\"url\":\"https://example.org/a.webm\"}},{\"kind\":\"media\",\"mediaKind\":\"audio\",\"url\":\"http://127.0.0.1:14409/a.ogg\"},{\"kind\":\"media\",\"mediaKind\":\"audio\",\"url\":\"file:///tmp/b.ogg\"}]}") else |e| panic("media");
+    defer (move d).dispose();
+    var links=RichInline.new(); defer (move links).dispose();
+    assert(links.add(d,d.root())==Ok(()));
+    assert(links.players.len()==2usize);
+    let list=d.obj_get(d.root(),"blocks") ?? panic("blocks");
+    let a=d.array_first_child(list) ?? panic("video");
+    let b=d.node_next_sibling(a) ?? panic("audio");
+    let video=links.player(a) ?? panic("video");
+    assert(!video.started && !video.full && links.sound(b)!=None);
+    assert(links.sound(d.node_next_sibling(b) ?? panic("invalid"))==None);
+}
+
+@test fn caption_credit_shares_a_line() can(Alloc,Ffi,Panic) {
+    let d = try JsonDoc.parse("{\"text\":\"Arrival at the orbital station\",\"credit\":\"Mission Control and Operations\"}") else |e| panic("caption");
+    defer (move d).dispose();
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let links = RichInline.new(); defer (move links).dispose();
+    let p = Preferences.from(d,d.root()).theme();
+    var content = Content.new(); defer (move content).dispose();
+    assert(links.caption(p,d,d.root(),inout content)==Ok(()));
+    assert(content.text.eq_slice("Arrival at the orbital station Mission Control and Operations"));
+    assert(content.runs.len()==1usize);
+    let credit = content.spans.as_slice()[2usize];
+    assert(credit.font_size==Some(12.0f32) && credit.color==p.muted);
+    let width = try links.caption_width(p,d,d.root(),inout engine) else |e| panic("width");
+    assert(width>345.0f32 && width<351.0f32);
+}

@@ -1,0 +1,336 @@
+import drafts.{ DraftNotice };
+import assets.{ Assets, Tab };
+import api.{ Failure };
+import avatars.{ Avatars };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import local_config.{ config_dir, read_local, persist };
+import std.linux.time.{ monotonic };
+import std.core.time.{ Instant, Duration };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_contains_ascii_ci, slice_trim, slice_eq };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Point, ShadowSpec, ColorRgba, FontWeight };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("expression target"); }
+fn title(n: usize) -> Slice[u8] {
+    let names = ["Smileys", "People", "Hearts", "Animals", "Nature", "Food", "Sports", "Travel", "Objects", "Symbols", "Custom emoji"];
+    return names[n];
+}
+pub enum Symbol { Unicode(u32), Custom(usize, usize) }
+struct History { tops: [f32; 11], generation: u64 = 0u64, custom_start: usize = 0usize, custom_end: usize = 0usize, tab: Tab = Tab.Emoji, stickers: f32 = 0.0f32, gifs: f32 = 0.0f32, start: usize, end: usize, items: [Symbol; 8], count: usize, category: usize }
+fn position(n: u64) -> f32 { return if n <= 16777216u64 { n as f32 } else { 0.0f32 }; }
+impl History {
+    fn load(inout self, doc: JsonDoc, telegram: bool) {
+        let root = doc.root();
+        let tab = doc.obj_get_str_slice(root, "tab");
+        if telegram { self.tab = if slice_eq(tab, "gifs") { Tab.Gifs } else if slice_eq(tab, "stickers") { Tab.Stickers } else { Tab.Emoji }; }
+        let category = doc.obj_get_u64(root, "category") ?? 0u64;
+        if category < 10u64 || (!telegram && category == 10u64) { self.category = category as usize; }
+        self.gifs = position(doc.obj_get_u64(root, "gifs") ?? 0u64);
+        self.stickers = position(doc.obj_get_u64(root, "stickers") ?? 0u64);
+        let list = doc.obj_get(root, "tops") ?? return;
+        for i in 0usize..11usize {
+            let item = doc.array_get(list, i) ?? break;
+            self.tops[i] = position(doc.as_u64(item) ?? 0u64);
+        }
+    }
+    fn save(self, id: Slice[u8]) can(Alloc, Ffi, Block) {
+        var j = JsonWriter.new(); j.begin_object();
+        j.field_str("tab", match self.tab { Tab.Gifs => "gifs", Tab.Stickers => "stickers", Tab.Emoji => "emoji" });
+        j.field_u64("category", self.category as u64);
+        j.field_u64("stickers", self.stickers as u64); j.field_u64("gifs", self.gifs as u64);
+        j.begin_field_array("tops");
+        for top in self.tops[..] { j.elem_u64(top as u64); }
+        j.end_array(); j.end_object();
+        let data = try (move j).finish() else |e| return; defer (move data).dispose();
+        var dir = StrBuf.new(); defer (move dir).dispose();
+        config_dir(inout dir, "expressions");
+        let _ = persist(dir.as_slice(), id, data.as_slice());
+    }
+}
+struct Cell { node: Symbol, target: Target }
+pub linear struct Picker { deadline: Option[Instant] = None, restore: bool = false, pub chosen: StrBuf, codes: StrBuf, catalog: Vec[Symbol], offset: f32 = 0.0f32, assets: Assets,
+    pub main: Target, pub thread: Target, pub search: Target, pub clear: Target, scroll: Target, area: Target,
+    pub active: Option[Target], keys: Vec[Target], cells: Vec[Cell], accounts: StrBuf, history: Vec[History], index: usize, query: StrBuf, top: usize
+}
+impl Picker {
+    pub fn new() -> Picker can(Panic, Alloc) {
+        var keys = Vec::[Target].new();
+        for i in 0usize..13usize { try keys.push(key(i)) else |e| panic("expression buttons"); }
+        return Picker { deadline: None, restore: false, chosen: StrBuf.new(), codes: StrBuf.new(), catalog: Vec::[Symbol].new(), offset: 0.0f32, assets: Assets.new(), main: key(13usize), thread: key(14usize), search: key(15usize), clear: key(16usize), scroll: key(17usize), area: key(18usize), active: None, keys: move keys, cells: Vec::[Cell].new(), accounts: StrBuf.new(), history: Vec::[History].new(), index: 0usize, query: StrBuf.new(), top: 0usize };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        if self.deadline != None { let h = self.history.as_slice()[self.index]; h.save(self.accounts.as_slice()[h.start..h.end]); }
+        let Picker { deadline: _, restore: _, chosen, codes, catalog, offset: _, assets, main: _, thread: _, search: _, clear: _, scroll: _, area: _, active: _, keys, cells, accounts, history, index: _, query, top: _ } = move self;
+        (move chosen).dispose(); (move codes).dispose(); (move catalog).dispose(); (move assets).dispose(); (move keys).dispose(); (move cells).dispose(); (move accounts).dispose(); (move history).dispose(); (move query).dispose();
+    }
+    fn flush(inout self) can(Alloc, Ffi, Block) {
+        if self.deadline == None { return; }
+        self.deadline = None;
+        let h = self.history.as_slice()[self.index];
+        h.save(self.accounts.as_slice()[h.start..h.end]);
+    }
+    fn dirty(inout self, f: Frame) can(Ffi) {
+        if self.deadline != None { return; }
+        if let Ok(now) = monotonic() { self.deadline = now.after(Duration.from_ns(250000000u64)); f.arm(now, self.deadline); }
+    }
+    fn account(inout self, id: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        for i in 0usize..self.history.len() { let h = self.history.as_slice()[i]; if slice_eq(id, self.accounts.as_slice()[h.start..h.end]) { self.index = i; return Ok(()); } }
+        self.index = self.history.len(); let start = self.accounts.len(); try self.accounts.push_slice(id) else |e| return Err(UiError.Native);
+        try self.history.push(History { tops: [0.0f32; 11], start, end: self.accounts.len(), items: [Symbol.Unicode(0u32); 8], count: 0usize, category: 0usize, ..default }) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    fn add(inout self, node: Symbol) -> Result[(), UiError] can(Alloc) {
+        let target = Target.fresh(self.cells.len()) ?? return Err(UiError.Native);
+        try self.cells.push(Cell { target, node }) else |e| return Err(UiError.Native); return Ok(());
+    }
+    fn code(self, node: Symbol) -> Slice[u8] {
+        if let Symbol.Custom(a, b) = node { return self.codes.as_slice()[a..b]; }
+        return "";
+    }
+    fn custom(inout self, h: History) -> Result[(), UiError] can(Alloc) {
+        for i in h.custom_start..h.custom_end {
+            let node = self.catalog.as_slice()[i];
+            if let Symbol.Custom(a, b) = node { let term = slice_trim(self.query.as_slice()); if term.is_empty() || slice_contains_ascii_ci(self.codes.as_slice()[a..b], term) { try self.add(node); } }
+        }
+        return Ok(());
+    }
+    fn sync(inout self, d: JsonDoc, photos: Avatars) -> Result[(), UiError] can(Alloc) {
+        var h = self.history.as_slice()[self.index];
+        if self.assets.telegram || !photos.emoji.matches_account(self.accounts.as_slice()[h.start..h.end]) { return Ok(()); }
+        let n = photos.emoji.count();
+        // Each refreshed Rocket.Chat index allocates new targets, including the first one.
+        let generation = if n == 0usize { 0u64 } else { photos.emoji.button(0usize).id() };
+        if h.generation == generation { return Ok(()); }
+        h.generation = generation;
+        let _ = self.history.set(self.index, h);
+        var changed = h.custom_end - h.custom_start != n;
+        if !changed { for i in 0usize..n {
+                if !slice_eq(self.code(self.catalog.as_slice()[h.custom_start + i]), photos.emoji.shortcode(i)) { changed = true; break; }
+        } }
+        if !changed { return Ok(()); }
+        h.custom_start = self.catalog.len();
+        for i in 0usize..n {
+            let code = photos.emoji.shortcode(i);
+            if code.len() < 3usize { continue; }
+            let a = self.codes.len(); try self.codes.push_slice(code) else |e| return Err(UiError.Native);
+            try self.catalog.push(Symbol.Custom(a, self.codes.len())) else |e| return Err(UiError.Native);
+        }
+        h.custom_end = self.catalog.len(); if h.category >= categories(h) { h.category = 0usize; }
+        let _ = self.history.set(self.index, h); return self.fill(d);
+    }
+    fn group(inout self, d: JsonDoc, list: u32) -> Result[(), UiError] can(Alloc) {
+        var next = d.array_first_child(list); while let Some(n) = next { try self.add(Symbol.Unicode(n)); next = d.node_next_sibling(n); } return Ok(());
+    }
+    fn fill(inout self, d: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        self.cells.clear(); self.top = 0usize;
+        let h = self.history.as_slice()[self.index];
+        if slice_trim(self.query.as_slice()).len() > 0usize {
+            let entries = d.obj_get(d.root(), "emojiEntries") ?? return Err(UiError.Application);
+            var next = d.array_first_child(entries);
+            while let Some(n) = next {
+                let value = d.obj_get(n, "value") ?? return Err(UiError.Application);
+                let term = slice_trim(self.query.as_slice());
+                if slice_contains_ascii_ci(d.str_slice(value), term) || slice_contains_ascii_ci(d.obj_get_str_slice(n, "keywords"), term) { try self.add(Symbol.Unicode(value)); }
+                next = d.node_next_sibling(n);
+            }
+            try self.custom(h);
+        } else {
+            if h.category == 0usize {
+                if h.count == 0usize { try self.group(d, d.obj_get(d.root(), "popular") ?? return Err(UiError.Application)); }
+                else { for i in 0usize..h.count { try self.add(h.items[i]); } }
+                self.top = self.cells.len();
+            }
+            if h.category == 10usize { return self.custom(h); }
+            let groups = d.obj_get(d.root(), "emojiGroups") ?? return Err(UiError.Application);
+            try self.group(d, d.array_get(groups, h.category) ?? return Err(UiError.Application));
+        }
+        return Ok(());
+    }
+    pub fn toggle(inout self, f: Frame, button: Target, d: JsonDoc, id: Slice[u8], small: bool, chat: Slice[u8], telegram: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.active == Some(button) { self.active = None; return Ok(()); }
+        self.flush();
+        let count = self.history.len();
+        try self.account(id); var h = self.history.as_slice()[self.index];
+        if self.index == count {
+            var dir = StrBuf.new(); defer (move dir).dispose();
+            config_dir(inout dir, "expressions");
+            let doc = read_local(dir.as_slice(), id); defer (move doc).dispose();
+            h.load(doc, telegram);
+            let _ = self.history.set(self.index, h);
+        }
+        try self.assets.open(f, chat, id, telegram, h.tab, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); self.active = Some(button); self.restore = true; self.query.clear(); try self.fill(d);
+        if !small { f.focus(self.search); } return Ok(());
+    }
+    pub fn change(inout self, f: Frame, text: Slice[u8], d: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.query.clear(); try self.query.push_slice(text) else |e| return Err(UiError.Native);
+        if self.assets.tab != Tab.Emoji { let h = self.history.as_slice()[self.index]; return self.assets.change(f, text, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); } try self.fill(d); self.restore = slice_trim(text).is_empty(); self.scroll = Target.fresh(17usize) ?? return Err(UiError.Native); return Ok(());
+    }
+    pub fn send(inout self, f: Frame, id: u64, root: Slice[u8], inout reply: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if try self.assets.send(f, id, root, inout reply) { self.active = None; return Ok(true); } return Ok(false);
+    }
+    pub fn poll(inout self, f: Frame, chat: Slice[u8], root: Slice[u8], inout reply: StrBuf, inout thread_reply: StrBuf, inout notice: DraftNotice, inout changed: bool) -> Result[Option[Result[(), Failure]], UiError] can(Alloc, Ffi, Block) {
+        if self.active != None && (!self.assets.current(chat) || self.active == Some(self.thread) && root.len() == 0usize) { self.active = None; changed = true; }
+        if self.active != None && self.assets.tab == Tab.Emoji && !self.restore {
+            if let Some(pos) = f.scroll_position(self.scroll) {
+                if slice_trim(self.query.as_slice()).is_empty() {
+                    var history = self.history.as_slice()[self.index];
+                    if history.tops[history.category] != pos.offset { self.dirty(f); history.tops[history.category] = pos.offset; }
+                    let _ = self.history.set(self.index, history);
+                }
+                if self.offset != pos.offset { changed = true; }
+            }
+        }
+        if let Some(deadline) = self.deadline {
+            if let Ok(now) = monotonic() {
+                if self.active == None || !now.before(deadline) { self.flush(); } else { f.arm(now, self.deadline); }
+            }
+        }
+        return self.assets.poll(f, self.active != None, chat, root, inout reply, inout thread_reply, inout notice, inout changed);
+    }
+    pub fn choose(inout self, f: Frame, id: u64, d: JsonDoc, small: bool) -> Result[Option[Symbol], UiError] can(Alloc, Ffi, Block) {
+        if id == self.clear.id() { try self.change(f, "", d); f.focus(self.search); return Ok(None); }
+        var h = self.history.as_slice()[self.index];
+        if self.assets.telegram {
+            let tabs = [Tab.Emoji, Tab.Stickers, Tab.Gifs];
+            for i in 0usize..3usize { if self.keys.as_slice()[10usize + i].id() == id {
+                    if h.tab != tabs[i] { self.dirty(f); h.tab = tabs[i]; let _ = self.history.set(self.index, h); self.query.clear();
+                        if !small { f.focus(self.search); } try self.assets.select(f, h.tab, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); if h.tab == Tab.Emoji { self.restore = true; try self.fill(d); } }
+                    return Ok(None); } }
+        }
+        if self.assets.tab != Tab.Emoji { try self.assets.press(f, id); return Ok(None); }
+        for i in 0usize..categories(h) { if self.keys.as_slice()[i].id() == id { self.dirty(f); h.category = i; let _ = self.history.set(self.index, h); try self.change(f, "", d); if !small { f.focus(self.search); } return Ok(None); } }
+        return self.pick(id, d);
+    }
+    fn pick(inout self, id: u64, d: JsonDoc) -> Result[Option[Symbol], UiError] can(Alloc) {
+        var h = self.history.as_slice()[self.index];
+        for cell in self.cells.as_slice() { if cell.target.id() != id { continue; }
+            self.chosen.clear();
+            let value = match cell.node { Symbol.Unicode(n) => d.str_slice(n), Symbol.Custom(a, b) => self.codes.as_slice()[a..b] };
+            try self.chosen.push_slice(value) else |e| return Err(UiError.Native);
+            var previous = cell.node; var found = false;
+            for j in 0usize..h.count { let old = h.items[j]; h.items[j] = previous; previous = old; let old_text = match old { Symbol.Unicode(n) => d.str_slice(n), Symbol.Custom(a, b) => self.codes.as_slice()[a..b] }; if self.chosen.eq_slice(old_text) { found = true; break; } }
+            if !found && h.count < 8usize { h.items[h.count] = previous; h.count += 1usize; }
+            let _ = self.history.set(self.index, h); self.active = None; return Ok(Some(cell.node));
+        }
+        return Ok(None);
+    }
+    pub fn inside(self, f: Frame, x: f32, y: f32) -> bool {
+        for target in [self.area, self.active ?? return false] {
+            if let Some(b) = f.bounds(target) { if x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height { return true; } }
+        } return false;
+    }
+    fn grid(self, f: Frame, p: Theme, d: JsonDoc, w: f32, start: usize, end: usize, height: f32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        // Preserve the full scroll extent without shaping offscreen Unicode
+        // or building buttons for every custom emoji in a workspace.
+        let base = if start == 0usize { 27.0f32 } else { 93.0f32 };
+        var i = start; while i < end {
+            let row = base + (((i - start) / 8usize) as f32) * 41.0f32;
+            if row + 80.0f32 < self.offset || row > self.offset + height + 41.0f32 {
+                i += 8usize;
+                try f.begin_styled(UiStyle { height: if i < end {41.0f32} else {39.0f32}, ..default });
+                try f.end(); continue;
+            }
+            try f.begin_styled(UiStyle { width: w, dir: 1u8, height: 39.0f32, gap: 2.0f32, ..default });
+            for j in 0usize..8usize { if i == end { break; } let cell = self.cells.as_slice()[i]; let symbol = match cell.node { Symbol.Unicode(n) => d.str_slice(n), Symbol.Custom(a, b) => self.codes.as_slice()[a..b] };
+                try f.hover_button_begin(cell.target, symbol, UiStyle { width: (w - 14.0f32) / 8.0f32, height: 39.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+                if let Symbol.Custom(a, b) = cell.node {
+                    var url = StrBuf.new(); defer (move url).dispose();
+                    if photos.emoji.url(symbol[1usize..symbol.len() - 1usize], inout url) {
+                        if let Some(img) = try photos.picture(f, url.as_slice(), true) {
+                            defer (move img).dispose(); let view = img.view(); let ratio = (view.width as f32) / (view.height as f32);
+                            try f.image_handle(img, 0u8, UiStyle { width: if ratio > 1.0f32 { 22.0f32 } else { ratio * 22.0f32 }, height: if ratio > 1.0f32 { 22.0f32 / ratio } else { 22.0f32 }, ..default });
+                        }
+                    } else { try f.label_styled(symbol, UiStyle { font_size: 12.0f32, max_width: Some((w - 14.0f32) / 8.0f32), ellipsis: true, fg_rgba: p.ink, ..default }); }
+                } else { try f.label_styled(symbol, UiStyle { font_size: 23.0f32, line_height: 30.0f32, fg_rgba: p.ink, ..default }); }
+                try f.end(); i += 1usize; }
+            try f.end(); if i < end { try f.begin_styled(UiStyle { height: 2.0f32, ..default }); try f.end(); }
+        } return Ok(());
+    }
+    pub fn draw(inout self, f: Frame, p: Theme, icons: Icons, d: JsonDoc, x: f32, bottom: f32, w: f32, screen: f32, small: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let desired = if !small { 465.0f32 } else if screen * 0.72f32 < 620.0f32 { screen * 0.72f32 } else { 620.0f32 };
+        let h = if desired < bottom - 24.0f32 { desired } else { bottom - 24.0f32 }; if h < 160.0f32 || w < 100.0f32 { return Ok(()); }
+        try self.sync(d, photos);
+        self.offset = if let Some(pos) = f.scroll_position(self.scroll) { pos.offset } else { 0.0f32 };
+        let inner = w - 21.2f32; var hst = self.history.as_slice()[self.index]; let searching = slice_trim(self.query.as_slice()).len() > 0usize;
+        try f.anchor_begin(self.area, UiStyle { absolute: Some(Point { x, y: bottom - h }), width: w, height: h, pad_x: 10.6f32, pad_y: 10.6f32, radius: 16.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, gap: 9.0f32, clip: true, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 8.0f32 }, blur: 28.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }), ..default });
+        if !(try self.assets.back_button(f, inner, p, icons)) { try f.begin_styled(UiStyle { width: inner, height: 36.0f32, dir: 1u8, align: 1u8, pad_x: 9.0f32, gap: 7.0f32, radius: 10.0f32, border_width: 1.0f32, focus_target_border: Some((self.search.id(), (p.accent & 0xffffff00u32) | 153u32)), bg_rgba: p.field, ..default });
+            try icons.draw(f, Icon.Search, 16.0f32);
+            try f.input_styled(self.search, self.query.as_slice(), self.assets.prompt(), UiStyle { width: inner - 41.0f32 - (if self.query.is_empty() { 0.0f32 } else { 43.0f32 }), height: 28.0f32, font_size: if small { 16.0f32 } else { 14.0f32 }, line_height: 24.0f32, pad_y: 2.0f32, fg_rgba: p.ink, bg_rgba: p.field, focus_width: 0.0f32, placeholder_rgba: Some(0x93939fffu32), ..default });
+            if !self.query.is_empty() { try icons.tool(f, Icon.Close, "Clear", self.clear, 32.0f32, 0u32); }
+            try f.end();
+        }
+        if self.assets.tab != Tab.Emoji {
+            var top = if hst.tab == Tab.Gifs { hst.gifs } else { hst.stickers };
+            try self.assets.draw(f, p, icons, inout photos, inner, h - 113.2f32, inout top);
+            if top != (if hst.tab == Tab.Gifs { hst.gifs } else { hst.stickers }) { self.dirty(f); }
+            if hst.tab == Tab.Gifs { hst.gifs = top; } else { hst.stickers = top; }
+            let _ = self.history.set(self.index, hst);
+        } else {
+            let viewport = h + (if self.assets.telegram { 0.0f32 } else { 47.0f32 }) - (if searching { 113.2f32 } else { 160.8f32 });
+            if self.restore { self.offset = hst.tops[hst.category]; }
+            try f.scroll_begin(self.scroll, UiStyle { width: inner, height: viewport, overlay_scrollbar: true, ..default });
+            if self.top > 0usize { try heading(f, p, if hst.count == 0usize { "Popular" } else { "Recent" }); try self.grid(f, p, d, inner, 0usize, self.top, viewport, inout photos); }
+            try heading(f, p, if searching { "Search results" } else { title(hst.category) }); try self.grid(f, p, d, inner, self.top, self.cells.len(), viewport, inout photos);
+            if self.cells.len() == 0usize { try f.label_styled("No emoji found", UiStyle { font_size: 14.0f32, fg_rgba: p.muted, ..default }); }
+            try f.scroll_end();
+            if self.restore { try f.scroll_to(self.scroll, hst.tops[hst.category]); self.restore = false; }
+            if !searching {
+                try f.begin_styled(UiStyle { width: inner, height: 38.6f32, ..default }); try f.begin_styled(UiStyle { width: inner, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end();
+                try f.begin_styled(UiStyle { width: inner, height: 38.0f32, dir: 1u8, gap: 3.0f32, align: 2u8, ..default });
+                let groups = d.obj_get(d.root(), "emojiGroups") ?? return Err(UiError.Application);
+                let count = categories(hst);
+                for i in 0usize..count {
+                    var symbol: Slice[u8] = "✦";
+                    if i < 10usize { let group = d.array_get(groups, i) ?? return Err(UiError.Application); symbol = d.str_slice(d.array_first_child(group) ?? return Err(UiError.Application)); }
+                    try f.hover_button_begin(self.keys.as_slice()[i], title(i), UiStyle { width: (inner + 3.0f32) / (count as f32) - 3.0f32, height: 32.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if hst.category == i { p.active } else { 0u32 }, ..default }, p.hover, p.active);
+                    try f.label_styled(symbol, UiStyle { font_size: 17.0f32, line_height: 24.0f32, fg_rgba: if hst.category == i { p.accent } else { p.ink }, ..default }); try f.end();
+                } try f.end(); try f.end(); }
+        } if !self.assets.telegram { return f.end(); }
+        try f.begin_styled(UiStyle { width: inner, height: 38.0f32, dir: 1u8, pad_x: 3.0f32, pad_y: 3.0f32, gap: 3.0f32, bg_rgba: p.field, radius: 10.0f32, ..default });
+        let labels = ["Emoji", "Stickers", "GIFs"]; let glyphs = [if hst.tab == Tab.Emoji { Icon.EmojiAccent } else { Icon.Emoji }, if hst.tab == Tab.Stickers { Icon.StickerAccent } else { Icon.Sticker }, if hst.tab == Tab.Gifs { Icon.MediaAccent } else { Icon.Media }]; let tabs = [Tab.Emoji, Tab.Stickers, Tab.Gifs];
+        for i in 0usize..3usize {
+            let selected = tabs[i] == hst.tab;
+            try f.hover_button_begin(self.keys.as_slice()[10usize + i], labels[i], UiStyle { width: (inner - 12.0f32) / 3.0f32, height: 32.0f32, dir: 1u8, align: 1u8, justify: 1u8, gap: 5.0f32, radius: 8.0f32, bg_rgba: if selected { p.panel } else { 0u32 }, shadow: if selected { Some(ShadowSpec {offset: Point {x: 0.0f32,y: 1.0f32},blur: 3.0f32,spread: 0.0f32,inset: false,color: ColorRgba.from_srgb(0x00000022u32)}) } else { None }, ..default }, if selected { p.panel } else { p.hover }, p.active);
+            try icons.draw(f, glyphs[i], 16.0f32); try f.label_styled(labels[i], UiStyle { font_size: 13.0f32, font_weight: if selected { Some(FontWeight.SemiBold) } else { None }, fg_rgba: if selected { p.accent } else { p.muted }, ..default }); try f.end(); }
+        try f.end(); return f.end();
+    }
+}
+fn categories(h: History) -> usize { return if h.custom_end > h.custom_start { 11usize } else { 10usize }; }
+fn heading(f: Frame, p: Theme, text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { height: 27.0f32, justify: 1u8, pad_x: 5.0f32, ..default });
+    try f.label_styled(text, UiStyle { font_size: 12.0f32, line_height: 18.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, ..default }); return f.end();
+}
+@test
+fn picker_custom() can(Panic, Alloc, Ffi, Block) {
+    let d = try JsonDoc.parse("{\"emojiEntries\":[{\"value\":\"🚀\",\"keywords\":\"launch\"}],\"emojiGroups\":[[\"🚀\"]],\"popular\":[\"🚀\"]}") else |e| panic("book");
+    defer (move d).dispose();
+    var p = Picker.new(); defer (move p).dispose();
+    try p.account("one") else |e| panic("account");
+    p.codes.append(":Launch:"); try p.catalog.push(Symbol.Custom(0usize, 8usize)) else |e| panic("entry");
+    var h = p.history.as_slice()[0usize]; h.custom_end = 1usize; h.category = 10usize; let _ = p.history.set(0usize, h);
+    try p.fill(d) else |e| panic("custom"); assert(p.cells.len() == 1usize && categories(h) == 11usize);
+    p.query.append("LaUnCh"); try p.fill(d) else |e| panic("search"); assert(p.cells.len() == 2usize);
+    let id = p.cells.as_slice()[1usize].target.id();
+    let _ = try p.pick(id, d) else |e| panic("choose"); assert(p.chosen.eq_slice(":Launch:"));
+    let _ = try p.pick(id, d) else |e| panic("choose"); h = p.history.as_slice()[0usize]; assert(h.count == 1usize);
+    p.query.clear(); h.category = 0usize; let _ = p.history.set(0usize, h);
+    try p.fill(d) else |e| panic("recent"); assert(p.top == 1usize && slice_eq(p.code(p.cells.as_slice()[0usize].node), ":Launch:"));
+    try p.account("two") else |e| panic("account");
+    p.query.append("launch"); try p.fill(d) else |e| panic("isolated"); assert(p.cells.len() == 1usize && categories(p.history.as_slice()[1usize]) == 10usize);
+    let unicode = p.cells.as_slice()[0usize].target.id(); let _ = try p.pick(unicode, d) else |e| panic("unicode"); assert(p.chosen.eq_slice("🚀"));
+}
+
+@test fn picker_restore_position() can(Alloc, Panic) {
+    var h = History { tops: [0.0f32; 11], start: 0usize, end: 1usize, items: [Symbol.Unicode(0u32); 8], count: 0usize, category: 0usize, ..default };
+    let doc = try JsonDoc.parse("{\"tab\":\"gifs\",\"category\":10,\"tops\":[157,52],\"gifs\":311}") else |e| panic("position"); defer (move doc).dispose();
+    h.load(doc, false);
+    assert(h.tab == Tab.Emoji && h.category == 10usize && h.tops[0usize] == 157.0f32);
+    h.category = 0usize;
+    h.load(doc, true);
+    assert(h.tab == Tab.Gifs && h.category == 0usize && h.gifs == 311.0f32 && h.tops[1usize] == 52.0f32);
+}

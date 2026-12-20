@@ -1,0 +1,412 @@
+import rune.slider.{ Phase };
+import attachments_tools.{ Tools, paint };
+import attachments_io.{ Item, source_pixels, mime, take };
+import api.{ Failure };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_rfind_byte, parse_u64 };
+import std.linux.reactor.{ Cancellation };
+import http_client.{ HttpPool };
+import image.{ Image, ImageView, jpeg_encode, png_encode, webp_encode_rgba, resize_rgba, resize_rgba_cover };
+import load.{ Pending, launch };
+import rune.{ Frame, ImageHandle, Event, UiStyle, UiError };
+import rune.scene.{ Point, Edges, CornerRadii, FontWeight };
+import settings.{ Theme };
+import icons.{ Icon, Icons };
+
+struct Crop { x: f32 = 0.0f32, y: f32 = 0.0f32, w: f32 = 1.0f32, h: f32 = 1.0f32 }
+struct Edit { strokes: usize = 0usize, turn: usize = 0usize, flip: bool = false, aspect: usize = 0usize, rect: Crop, filters: [u32; 3] = [100u32; 3] }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn clamp(a: f32, low: f32, high: f32) -> f32 { return min(high, max(a, low)); }
+fn aspect(index: usize) -> f32 {
+    let ratios = [0.0f32, 0.0f32, 1.0f32, 4.0f32 / 3.0f32, 16.0f32 / 9.0f32, 3.0f32 / 4.0f32, 9.0f32 / 16.0f32];
+    return ratios[index];
+}
+fn center(ratio: f32, w: f32, h: f32) -> Crop {
+    if ratio == 0.0f32 || h <= 0.0f32 || w <= 0.0f32 { return Crop { ..default }; }
+    let rw = min(1.0f32, ratio * h / w); let rh = min(1.0f32, w / (ratio * h));
+    return Crop { x: (1.0f32 - rw) * 0.5f32, y: (1.0f32 - rh) * 0.5f32, w: rw, h: rh };
+}
+fn scale(n: f32, extent: u32) -> u32 { return max(1.0f32, n * (extent as f32) + 0.5f32) as u32; }
+pub linear struct Preview { pub name: StrBuf, pub encoded: Option[Vec[u8]], pub img: ImageHandle, w: u32, h: u32 }
+impl Preview {
+    pub fn dispose(own self) can(Alloc) { let Preview { name, encoded, img, w: _, h: _ } = move self; (move name).dispose(); (move img).dispose(); if let Some(v) = move encoded { (move v).dispose(); } }
+}
+fn image_view(src: Image) -> ImageView { return ImageView { width: src.width(), height: src.height(), stride: (src.width() as usize) * 4usize, pixels: src.pixels() }; }
+fn transform(src: ImageView, c: Edit) -> Result[Image, Failure] can(Alloc) {
+    let turn = c.turn; let qw = if turn % 2usize == 0usize { src.width } else { src.height };
+    let qh = if turn % 2usize == 0usize { src.height } else { src.width };
+    let width = scale(c.rect.w, qw); let height = scale(c.rect.h, qh);
+    let left = min((qw - width) as f32, c.rect.x * (qw as f32) + 0.5f32) as usize;
+    let top = min((qh - height) as f32, c.rect.y * (qh as f32) + 0.5f32) as usize;
+    var pixels = try Vec::[u8].filled((width as usize) * (height as usize) * 4usize, 0u8) else |e| return Err(Failure.Memory);
+    let dst = pixels.as_mut_slice(); let sw = src.width as usize; let sh = src.height as usize;
+    let brightness = (c.filters[0usize] as f32) / 100.0f32; let contrast = (c.filters[1usize] as f32) / 100.0f32; let saturation = (c.filters[2usize] as f32) / 100.0f32;
+    for y in 0usize..(height as usize) {
+        let v = y + top;
+        for x in 0usize..(width as usize) {
+            let u = if c.flip { (qw as usize) - 1usize - (left + x) } else { left + x };
+            let sx = if turn == 0usize { u } else if turn == 1usize { v } else if turn == 2usize { sw - 1usize - u } else { sw - 1usize - v };
+            let sy = if turn == 0usize { v } else if turn == 1usize { sh - 1usize - u } else if turn == 2usize { sh - 1usize - v } else { u };
+            let a = sy * src.stride + sx * 4usize;
+            let b = (y * (width as usize) + x) * 4usize;
+            if c.filters == [100u32; 3] {
+                for k in 0usize..4usize { dst[b + k] = src.pixels[a + k]; }
+            } else {
+                let luma = (src.pixels[a] as f32) * 0.213f32 + (src.pixels[a + 1usize] as f32) * 0.715f32 + (src.pixels[a + 2usize] as f32) * 0.072f32;
+                for k in 0usize..3usize {
+                    let channel = (((src.pixels[a + k] as f32) - luma) * saturation + luma) * brightness;
+                    dst[b + k] = clamp((channel - 127.5f32) * contrast + 128.0f32, 0.0f32, 255.0f32) as u8;
+                }
+                dst[b + 3usize] = src.pixels[a + 3usize];
+            }
+        }
+    }
+    return Ok(try Image.from_rgba(width, height, move pixels) else |e| return Err(Failure.InvalidData));
+}
+fn encode_image(src: Image, path: Slice[u8], inout name: StrBuf) -> Result[Vec[u8], Failure] can(Alloc, Ffi) {
+    let kind = mime(path);
+    let jpeg = slice_eq(kind, "image/jpeg"); let webp = slice_eq(kind, "image/webp");
+    let dot = slice_rfind_byte(path, 46u8) ?? path.len();
+    name.append(path[..dot]); name.append(if jpeg { ".jpg" } else if webp { ".webp" } else { ".png" });
+    ensure(!name.failed(), Failure.Memory);
+    return Ok(try (if jpeg { jpeg_encode(src, 92i32) } else if webp { webp_encode_rgba(image_view(src), 92.0f32) } else { png_encode(src) }) else |e| return Err(Failure.InvalidData));
+}
+fn render(pool: HttpPool, spec: Slice[u8], args: Slice[u8], stop: Cancellation) -> Result[Preview, Failure] can(Alloc, Ffi, Block) {
+    var at = 0usize; let path = take(spec, inout at) ?? return Err(Failure.InvalidData);
+    var values = [0u32; 10]; at = 0usize;
+    for i in 0usize..10usize { values[i] = (parse_u64(take(args, inout at) ?? return Err(Failure.InvalidData)) ?? return Err(Failure.InvalidData)) as u32; }
+    let save = values[0usize] != 0u32;
+    let edit = Edit { turn: values[1usize] as usize, flip: values[2usize] != 0u32, rect: Crop { x: (values[3usize] as f32) / 1000000.0f32, y: (values[4usize] as f32) / 1000000.0f32, w: (values[5usize] as f32) / 1000000.0f32, h: (values[6usize] as f32) / 1000000.0f32 }, filters: [values[7usize], values[8usize], values[9usize]], ..default };
+    let original = try source_pixels(spec); defer (move original).dispose();
+    let w = if edit.turn % 2usize == 0usize { original.width() } else { original.height() };
+    let h = if edit.turn % 2usize == 0usize { original.height() } else { original.width() };
+    let factor = if save { 1.0f32 } else { min(1.0f32, 1600.0f32 / max(w as f32, h as f32)) };
+    var output = if factor == 1.0f32 { try transform(image_view(original), edit) } else {
+        let scaled = try resize_rgba(image_view(original), scale(factor, original.width()), scale(factor, original.height())) else |e| return Err(Failure.InvalidData); defer (move scaled).dispose();
+        try transform(image_view(scaled), edit)
+    };
+    if let Err(err) = paint(inout output, args[at..]) { (move output).dispose(); return Err(err); }
+    var name = StrBuf.new(); errdefer (move name).dispose();
+    if save {
+        defer (move output).dispose();
+        let data = try encode_image(output, path, inout name); errdefer (move data).dispose();
+        let thumb = try resize_rgba_cover(output, 192u32, 192u32) else |e| return Err(Failure.Memory);
+        let (width, height, pixels) = (move thumb).into_parts();
+        let img = ImageHandle.new(width, height, (width as usize) * 4usize, move pixels) ?? return Err(Failure.Memory);
+        return Ok(Preview { name: move name, encoded: Some(move data), img: move img, w, h });
+    }
+    let (width, height, pixels) = (move output).into_parts();
+    let img = ImageHandle.new(width, height, (width as usize) * 4usize, move pixels) ?? return Err(Failure.Memory);
+    return Ok(Preview { name: move name, encoded: None, img: move img, w, h });
+}
+
+fn fresh(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("image editor"); }
+struct Gesture { recorded: bool, start: Point, rect: Crop, left: bool, right: bool, top: bool, bottom: bool }
+fn default_edit() -> Edit { return Edit { rect: Crop { ..default }, ..default }; }
+pub linear struct Editor {
+    pub open: bool = false, pub stage: usize = 0usize, pub index: usize = 0usize, pub result: Option[Preview], tools: Tools, source: StrBuf, job: Option[Pending[Preview]], current: Option[Preview], past: Vec[Edit], future: Vec[Edit],
+    edit: Edit, keys: [Target; 20], tool: usize = 0usize, saving: bool = false, failed: bool = false, dirty: bool = false, gesture: Option[Gesture] = None, pending_filters: Option[[u32; 3]] = None
+}
+impl Editor {
+    pub fn new() -> Editor can(Panic) {
+        var keys = [fresh(0usize); 20]; for i in 1usize..20usize { keys[i] = fresh(i); }
+        return Editor { tools: Tools.new(), source: StrBuf.new(), job: None, result: None, current: None, past: Vec::[Edit].new(), future: Vec::[Edit].new(), edit: default_edit(), keys, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Editor { open: _, stage: _, index: _, tools, source, job, result, current, past, future, edit: _, keys: _, tool: _, saving: _, failed: _, dirty: _, gesture: _, pending_filters: _ } = move self;
+        (move tools).dispose(); (move source).dispose(); (move past).dispose(); (move future).dispose();
+        if let Some(p) = move job { (move p).dispose(); } if let Some(v) = move current { (move v).dispose(); } if let Some(v) = move result { (move v).dispose(); }
+    }
+    pub fn start(inout self, f: Frame, stage: usize, index: usize, own spec: StrBuf) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.close(); self.stage = stage; self.index = index; self.edit = default_edit(); self.tool = 0usize; self.failed = false; self.open = true;
+        let old = replace::[StrBuf](inout self.source, move spec); (move old).dispose();
+        return self.request(f);
+    }
+    fn close(inout self) can(Alloc, Ffi, Block) {
+        self.tools.clear(); self.pending_filters = None; self.saving = false; self.open = false; self.dirty = false; self.gesture = None; self.past.clear(); self.future.clear();
+        let old = replace::[StrBuf](inout self.source, StrBuf.new()); (move old).dispose();
+        if let Some(p) = replace::[Option[Pending[Preview]]](inout self.job, None) { (move p).dispose(); }
+        if let Some(img) = replace::[Option[Preview]](inout self.current, None) { (move img).dispose(); }
+    }
+    fn request(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.tools.count = self.edit.strokes; self.failed = false;
+        if let Some(active) = self.job { self.dirty = true; return Ok(()); }
+        self.dirty = false;
+        var args = StrBuf.new(); defer (move args).dispose();
+        let c = self.edit;
+        let rect = if self.saving || self.tool != 0usize { c.rect } else { Crop { ..default } };
+        for value in [if self.saving { 1u64 } else { 0u64 }, c.turn as u64, if c.flip { 1u64 } else { 0u64 }] { args.write_u64(value); args.append("\0"); }
+        for value in [rect.x, rect.y, rect.w, rect.h] { args.write_u64((value * 1000000.0f32 + 0.5f32) as u64); args.append("\0"); }
+        for value in c.filters { args.write_u64(value as u64); args.append("\0"); }
+        self.tools.transform(c.turn, c.flip, rect.x, rect.y, rect.w, rect.h);
+        self.tools.encode(inout args);
+        if args.failed() { return Err(UiError.Native); }
+        let job = try launch::[Preview](f, self.source.as_slice(), args.as_slice(), render);
+        if let Some(old) = replace::[Option[Pending[Preview]]](inout self.job, Some(move job)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let ready = if let Some(job) = self.job { job.take() ?? return Ok(false) } else { return Ok(false); };
+        if let Some(old) = replace::[Option[Pending[Preview]]](inout self.job, None) { (move old).dispose(); }
+        if self.dirty {
+            if let Some(frame) = move ready { (move frame).dispose(); }
+            try self.request(f); return Ok(true);
+        }
+        let frame = move ready ?? { self.failed = true; self.saving = false; return Ok(true); };
+        if self.saving {
+            if let Some(old) = replace::[Option[Preview]](inout self.result, Some(move frame)) { (move old).dispose(); }
+            self.close();
+        } else {
+            if let Some(old) = replace::[Option[Preview]](inout self.current, Some(move frame)) { (move old).dispose(); }
+        }
+        return Ok(true);
+    }
+    fn remember(inout self) can(Alloc) { if self.past.len() >= 100usize { let _ = self.past.remove(0usize); } let _ = self.past.push(self.edit); self.future.clear(); }
+    fn adjust(inout self, filters: [u32; 3], phase: Phase) can(Alloc) {
+        let start = self.pending_filters ?? self.edit.filters;
+        if phase == Phase.Preview {
+            self.pending_filters = Some(start);
+            self.edit.filters = filters;
+            return;
+        }
+        self.pending_filters = None; self.edit.filters = start;
+        if phase == Phase.Commit && filters != start { self.remember(); self.edit.filters = filters; }
+    }
+    fn history(inout self, f: Frame, redo: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if redo { let next = self.future.pop() ?? return Ok(()); let _ = self.past.push(self.edit); self.edit = next; } else {
+            let prev = self.past.pop() ?? return Ok(()); let _ = self.future.push(self.edit); self.edit = prev; }
+        return self.request(f);
+    }
+    fn press(inout self, f: Frame, id: u64) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var key = 20usize; for i in 0usize..20usize { if self.keys[i].id() == id { key = i; break; } }
+        if key == 3usize || key == 4usize { self.close(); return Ok(()); }
+        if self.saving { return Ok(()); }
+        if key == 1usize || key == 2usize { return self.history(f, key == 2usize); }
+        if key == 5usize { self.saving = true; return self.request(f); }
+        if key == 6usize || key == 9usize || key == 10usize { self.tool = if key == 6usize { 0usize } else { key - 8usize }; return self.request(f); }
+        if key == 11usize || key >= 19usize { return Ok(()); }
+        if let Some(img) = self.current {
+            let w = img.w as f32; let h = img.h as f32;
+            self.remember();
+            if key == 0usize { self.edit = default_edit(); }
+            else if key == 7usize { self.edit.turn = (self.edit.turn + 1usize) % 4usize; self.edit.rect = center(aspect(self.edit.aspect), h, w); }
+            else if key == 8usize { self.edit.flip = !self.edit.flip; self.edit.rect.x = max(0.0f32, 1.0f32 - self.edit.rect.x - self.edit.rect.w); }
+            else if key >= 12usize { self.edit.aspect = key - 12usize; self.edit.rect = center(aspect(self.edit.aspect), w, h); return Ok(()); }
+            return self.request(f);
+        }
+        return Ok(());
+    }
+    fn begin(inout self, f: Frame, x: f32, y: f32) can(Alloc) {
+        let b = f.bounds(self.keys[11usize]) ?? return;
+        let u = (x - b.x) / b.width; let v = (y - b.y) / b.height; var c = self.edit.rect;
+        let dx = min(0.25f32 * c.w, 14.0f32 / b.width); let dy = min(0.25f32 * c.h, 14.0f32 / b.height);
+        let outside = u < c.x - dx || u > c.x + c.w + dx || v < c.y - dy || v > c.y + c.h + dy;
+        if outside { self.remember(); c = Crop { x: min(0.94f32, u), y: min(0.94f32, v), w: 0.06f32, h: 0.06f32 }; self.edit.rect = c; }
+        self.gesture = Some(Gesture { recorded: outside, start: Point { x: u, y: v }, rect: c, left: !outside && u < c.x + dx, right: outside || u > c.x + c.w - dx, top: !outside && v < c.y + dy, bottom: outside || v > c.y + c.h - dy });
+    }
+    fn drag(inout self, f: Frame, x: f32, y: f32) can(Alloc) {
+        let g = self.gesture ?? return; let b = f.bounds(self.keys[11usize]) ?? return;
+        let dx = (x - b.x) / b.width - g.start.x; let dy = (y - b.y) / b.height - g.start.y;
+        var c = g.rect;
+        if !g.left && !g.right && !g.top && !g.bottom { c.x = clamp(c.x + dx, 0.0f32, 1.0f32 - c.w); c.y = clamp(c.y + dy, 0.0f32, 1.0f32 - c.h); }
+        else {
+            let right = c.x + c.w; let bottom = c.y + c.h;
+            if g.left { c.x = clamp(c.x + dx, 0.0f32, right - 0.06f32); c.w = right - c.x; }
+            if g.right { c.w = clamp(c.w + dx, 0.06f32, 1.0f32 - c.x); }
+            if g.top { c.y = clamp(c.y + dy, 0.0f32, bottom - 0.06f32); c.h = bottom - c.y; }
+            if g.bottom { c.h = clamp(c.h + dy, 0.06f32, 1.0f32 - c.y); }
+            if self.edit.aspect > 0usize {
+                let ratio = if self.edit.aspect == 1usize { 1.0f32 } else { aspect(self.edit.aspect) * b.height / b.width };
+                let horizontal = (g.left || g.right) && ((!g.top && !g.bottom) || max(dx, -dx) >= max(dy, -dy));
+                let width_limit = if g.left { right } else if g.right { 1.0f32 - g.rect.x } else { 1.0f32 };
+                let height_limit = if g.top { bottom } else if g.bottom { 1.0f32 - g.rect.y } else { 1.0f32 };
+                c.w = min(min(width_limit, height_limit * ratio), if horizontal { c.w } else { c.h * ratio });
+                c.h = c.w / ratio;
+                if c.w < 0.06f32 || c.h < 0.06f32 { return; }
+                if g.left { c.x = right - c.w; } else if !g.right { c.x = clamp(g.rect.x + (g.rect.w - c.w) / 2.0f32, 0.0f32, 1.0f32 - c.w); }
+                if g.top { c.y = bottom - c.h; } else if !g.bottom { c.y = clamp(g.rect.y + (g.rect.h - c.h) / 2.0f32, 0.0f32, 1.0f32 - c.h); }
+            }
+        }
+        if self.edit.rect != c && !g.recorded { self.remember(); var updated = g; updated.recorded = true; self.gesture = Some(updated); }
+        self.edit.rect = c;
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if self.tool != 0usize && !self.saving {
+            let c = self.edit; let r = c.rect;
+            self.tools.transform(c.turn, c.flip, r.x, r.y, r.w, r.h); var filters = c.filters;
+            if try self.tools.event(f, e, self.tool, self.keys[11usize], inout filters) {
+                if self.tool == 2usize {
+                    if let Event.Slide(change) = e { self.adjust(filters, change.phase); }
+                    if self.edit.filters != c.filters { try self.request(f); }
+                } else {
+                    if self.tools.count > c.strokes { self.remember(); }
+                    self.edit.strokes = self.tools.count;
+                    match e { Event.PointerDown(_, _, _, _) => { try self.request(f); }, Event.PointerUp(_, _, _, _) => { try self.request(f); }, Event.Hover(_, _, _) => { try self.request(f); }, Event.PointerCancel => { try self.request(f); }, _ => {} }
+                }
+            }
+        }
+        match e {
+            Event.Poll => return Ok(false), Event.Resize(_, _) => return Ok(false),
+            Event.Dismiss(_) => { self.close(); },
+            Event.KeyDown(code, mods) => {
+                if code == 65307u32 { self.close(); f.consume_key(); }
+                else if !self.saving && (mods & 2u32) != 0u32 && (code == 122u32 || code == 90u32 || code == 121u32) { try self.history(f, code == 121u32 || (mods & 1u32) != 0u32); f.consume_key(); }
+                else if self.tool == 0usize && code >= 65361u32 && code <= 65364u32 {
+                    var c = self.edit.rect; let step = if (mods & 1u32) != 0u32 { 0.05f32 } else { 0.015f32 };
+                    if code == 65361u32 || code == 65363u32 { c.x = clamp(c.x + if code == 65361u32 { -step } else { step }, 0.0f32, 1.0f32 - c.w); } else { c.y = clamp(c.y + if code == 65362u32 { -step } else { step }, 0.0f32, 1.0f32 - c.h); }
+                    if c != self.edit.rect { self.remember(); self.edit.rect = c; } f.consume_key(); }
+            },
+            Event.Press(id) => { try self.press(f, id); },
+            Event.PointerDown(id, b, x, y) => { if !self.saving && self.tool == 0usize && id == self.keys[11usize].id() && b == 0u32 { self.begin(f, x, y); } },
+            Event.Hover(_, x, y) => { self.drag(f, x, y); },
+            Event.PointerUp(_, _, x, y) => { self.drag(f, x, y); self.gesture = None; },
+            Event.PointerCancel => { self.gesture = None; },
+            _ => {}
+        }
+        return Ok(true);
+    }
+}
+impl Preview {
+    pub fn apply(own self, inout item: Item) can(Alloc) {
+        let Preview { name, encoded, img, w: _, h: _ } = move self;
+        if let Some(bytes) = encoded { item.meta.size = bytes.len() as i64; }
+        let old = replace::[StrBuf](inout item.path, move name); (move old).dispose();
+        if let Some(v) = replace::[Option[Vec[u8]]](inout item.encoded, move encoded) { (move v).dispose(); }
+        if let Some(old) = replace::[Option[ImageHandle]](inout item.image, Some(move img)) { (move old).dispose(); }
+    }
+}
+fn box_at(f: Frame, x: f32, y: f32, w: f32, h: f32, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if w <= 0.0f32 || h <= 0.0f32 { return Ok(()); }
+    try f.begin_styled(UiStyle { absolute: Some(Point { x, y }), width: w, height: h, bg_rgba: color, ..default }); return f.end();
+}
+fn grid(f: Frame, c: Crop, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let x = c.x * w; let y = c.y * h; let a = c.w * w; let b = c.h * h;
+    let shade = 0x080a0f94u32;
+    try box_at(f, 0.0f32, 0.0f32, w, y, shade); try box_at(f, 0.0f32, y + b, w, h - y - b, shade);
+    try box_at(f, 0.0f32, y, x, b, shade); try box_at(f, x + a, y, w - x - a, b, shade);
+    for i in [1.0f32, 2.0f32] {
+        try box_at(f, x + a * i / 3.0f32, y, 1.0f32, b, 0xffffff47u32); try box_at(f, x, y + b * i / 3.0f32, a, 1.0f32, 0xffffff47u32);
+    }
+    let dx = clamp(min(a, b) * 0.22f32, 14.0f32, 28.0f32); let dy = dx; let bar = clamp(min(a, b) * 0.16f32, 12.0f32, 24.0f32);
+    for r in [false, true] {
+        try box_at(f, (if r { x + a } else { x }) - 1.5f32, y + (b - bar) * 0.5f32, 3.0f32, bar, 0xffffffffu32);
+        try box_at(f, x + (a - bar) * 0.5f32, (if r { y + b } else { y }) - 1.5f32, bar, 3.0f32, 0xffffffffu32);
+        try box_at(f, if r { x + a - 1.5f32 } else { x }, y, 1.5f32, b, 0xffffffebu32);
+        try box_at(f, x, if r { y + b - 1.5f32 } else { y }, a, 1.5f32, 0xffffffffu32);
+        for bottom in [false, true] {
+            try box_at(f, if r { x + a - dx } else { x }, if bottom { y + b - 1.5f32 } else { y - 1.5f32 }, dx, 3.0f32, 0xffffffffu32);
+            try box_at(f, if r { x + a - 1.5f32 } else { x - 1.5f32 }, if bottom { y + b - dy } else { y }, 3.0f32, dy, 0xffffffffu32);
+        }
+    }
+    return Ok(());
+}
+impl Editor {
+    fn edge(self, f: Frame, p: Theme, key: usize, label: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.hover_button_begin(self.keys[key], label, UiStyle { height: 44.0f32, pad_x: 8.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, ..default }, p.hover, p.active);
+        try f.label_styled(label, UiStyle { font_size: 14.0f32, fg_rgba: if key == 5usize { p.accent } else { p.muted }, ..default }); return f.end();
+    }
+    fn icon(self, f: Frame, icons: Icons, p: Theme, key: usize, label: Slice[u8], glyph: Icon, active: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.hover_button_begin(self.keys[key], label, UiStyle { width: 44.0f32, height: 44.0f32, align: 1u8, justify: 1u8, radius: 22.0f32, bg_rgba: if active { p.field } else { 0u32 }, ..default }, p.hover, p.active);
+        try icons.draw(f, glyph, 20.0f32);
+        if (key == 1usize && self.past.len() == 0usize) || (key == 2usize && self.future.len() == 0usize) { try box_at(f, 0.0f32, 0.0f32, 44.0f32, 44.0f32, if p.light { (p.canvas & 0xffffff00u32) | 178u32 } else { 0x1d1d20b2u32 }); }
+        return f.end();
+    }
+    fn toolbar(self, f: Frame, icons: Icons, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { dir: 1u8, height: 44.0f32, gap: 4.0f32, align: 1u8, ..default });
+        try self.icon(f, icons, p, 6usize, "Crop", Icon.Crop, self.tool == 0usize);
+        if self.tool == 0usize { try self.icon(f, icons, p, 7usize, "Rotate", Icon.Rotate, false);
+            try self.icon(f, icons, p, 8usize, "Flip", Icon.Flip, false); }
+        try self.icon(f, icons, p, 9usize, "Draw", Icon.Pencil, self.tool == 1usize);
+        try self.icon(f, icons, p, 10usize, "Adjust", Icon.Appearance, self.tool == 2usize);
+        return f.end();
+    }
+    fn presets(self, f: Frame, p: Theme, w: f32, wrap: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let labels = ["Free", "Original", "1:1", "4:3", "16:9", "3:4", "9:16"];
+        let split = if w >= 306.0f32 { 6usize } else if w >= 259.0f32 { 5usize } else { 4usize };
+        let widths = [46.0f32, 66.0f32, 35.0f32, 41.0f32, 47.0f32, 41.0f32, 47.0f32];
+        try f.begin_styled(UiStyle { width: w, height: if wrap { 66.0f32 } else { 56.0f32 }, gap: 6.0f32, align: 1u8, justify: 1u8, ..default });
+        for i in 0usize..7usize {
+            if i == 0usize || (wrap && i == split) { try f.begin_styled(UiStyle { dir: 1u8, height: 30.0f32, gap: 6.0f32, align: 1u8, ..default }); }
+            let active = self.edit.aspect == i;
+            try f.hover_button_begin(self.keys[12usize + i], labels[i], UiStyle { width: widths[i], height: 30.0f32, align: 1u8, justify: 1u8, radius: 15.0f32, bg_rgba: if active { p.active } else { p.field }, border_rgba: if active { (p.accent & 0xffffff00u32) | 115u32 } else { 0u32 }, border_width: if active { 1.0f32 } else { 0.0f32 }, ..default }, p.hover, p.active);
+            try f.label_styled(labels[i], UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: if active { p.accent } else { p.muted }, ..default }); try f.end();
+            if i == 6usize || (wrap && i + 1usize == split) { try f.end(); }
+        }
+        return f.end();
+    }
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.open { return Ok(()); }
+        let small = w <= 600.0f32;
+        let width = min(1120.0f32, w) - (if small { 16.0f32 } else { 48.0f32 });
+        let height = if small { h - 8.0f32 } else { min(960.0f32, h) - 24.0f32 };
+        let preset_width = width - (if small { 16.0f32 } else { 0.0f32 }); let wrap = self.tool == 0usize && preset_width < 359.0f32;
+        let avail = max(1.0f32, height - (if self.tool == 2usize { 132.0f32 } else { 112.0f32 }) - (if small { 88.0f32 } else { 56.0f32 }) - (if wrap { 10.0f32 } else { 0.0f32 }));
+        try f.modal_begin("", UiStyle { width: w, height: h, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }), radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 0.0f32, bottom_right: 0.0f32 }), bg_rgba: if p.light { p.canvas } else { 0x1d1d20ffu32 }, clip: true, align: 1u8, justify: if small { 0u8 } else { 1u8 }, ..default });
+        try f.begin_styled(UiStyle { width, height, align: 1u8, ..default });
+        try f.begin_styled(UiStyle { width, height: 56.0f32, dir: 1u8, align: 1u8, gap: 4.0f32, ..default });
+        try self.edge(f, p, 0usize, "Reset");
+        if let Some(img) = self.current {
+            if width > 310.0f32 {
+                var dims = StrBuf.new(); defer (move dims).dispose();
+                dims.write_u64(scale(self.edit.rect.w, img.w) as u64); dims.append(" × "); dims.write_u64(scale(self.edit.rect.h, img.h) as u64); dims.append(" px");
+                try f.begin_styled(UiStyle { width: 4.0f32, ..default }); try f.end();
+                try f.begin_styled(UiStyle { height: 24.0f32, pad_x: 10.0f32, bg_rgba: p.field, radius: 12.0f32, justify: 1u8, ..default });
+                try f.label_styled(dims.as_slice(), UiStyle { font_size: 12.0f32, fg_rgba: p.muted, ..default }); try f.end();
+        } }
+        try f.spacer(1.0f32);
+        try self.icon(f, icons, p, 1usize, "Undo", Icon.Undo, false); try self.icon(f, icons, p, 2usize, "Redo", Icon.Redo, false);
+        try f.spacer(1.0f32); try self.icon(f, icons, p, 3usize, "Close", Icon.Close, false); try f.end();
+        try f.begin_styled(UiStyle { width, height: avail, align: 1u8, justify: 1u8, clip: true, ..default });
+        if let Some(img) = self.current {
+            let natural_w = if self.tool == 0usize { img.w } else { scale(self.edit.rect.w, img.w) };
+            let natural_h = if self.tool == 0usize { img.h } else { scale(self.edit.rect.h, img.h) };
+            let factor = min(1.0f32, min(width / (natural_w as f32), max(1.0f32, avail - (if small { 16.0f32 } else { 32.0f32 })) / (natural_h as f32)));
+            let iw = factor * (natural_w as f32); let ih = factor * (natural_h as f32);
+            try f.button_begin(self.keys[11usize], "Image", UiStyle { width: iw, height: ih, clip: true, radius: 6.0f32, ..default });
+            try f.image_handle(img.img, 0u8, UiStyle { width: iw, height: ih, radius: 6.0f32, ..default });
+            if self.tool == 0usize { try grid(f, self.edit.rect, iw, ih); }
+            try f.end();
+        } else if !self.failed { try f.label_styled("Loading…", UiStyle { font_size: 14.0f32, fg_rgba: p.muted, ..default }); }
+        if self.failed { try f.label_styled("Cannot edit image", UiStyle { font_size: 14.0f32, fg_rgba: 0xff9c9cffu32, ..default }); }
+        try f.end();
+        if self.tool == 0usize { try self.presets(f, p, preset_width, wrap); } else { try self.tools.draw(f, icons, p, min(576.0f32, width), self.tool, self.edit.filters); }
+        if small { try self.toolbar(f, icons, p); }
+        try f.begin_styled(UiStyle { width, height: if small { 44.0f32 } else { 56.0f32 }, dir: 1u8, align: 1u8, ..default });
+        try self.edge(f, p, 4usize, "Cancel"); try f.spacer(1.0f32); if !small { try self.toolbar(f, icons, p); try f.spacer(1.0f32); }
+        try self.edge(f, p, 5usize, if self.saving { "Saving…" } else { "Done" });
+        try f.end(); try f.end(); return f.modal_end();
+    }
+}
+@test
+fn image_edit_history_gestures() can(Alloc, Ffi, Block, Panic) {
+    var editor = Editor.new(); defer (move editor).dispose();
+    for level in 100usize..150usize { editor.adjust([level as u32, 100u32, 100u32], Phase.Preview); }
+    assert(editor.past.len() == 0usize && editor.edit.filters[0usize] == 149u32);
+    editor.adjust([150u32, 100u32, 100u32], Phase.Commit);
+    assert(editor.past.len() == 1usize && editor.edit.filters[0usize] == 150u32);
+    editor.adjust([180u32, 100u32, 100u32], Phase.Preview); editor.adjust([180u32, 100u32, 100u32], Phase.Cancel);
+    assert(editor.past.len() == 1usize && editor.edit.filters[0usize] == 150u32);
+    let old = editor.past.pop() ?? panic("missing undo entry"); assert(old.filters == [100u32; 3]);
+}
+@test
+fn image_edit_rotation_and_inline_png() can(Alloc, Ffi, Block, Panic) {
+    let bytes = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8];
+    let src = ImageView { width: 2u32, height: 2u32, stride: 8usize, pixels: bytes[..] };
+    var edit = default_edit(); edit.turn = 1usize; edit.flip = true; edit.rect.h = 0.5f32;
+    let out = try transform(src, edit) else |e| panic("transform"); defer (move out).dispose();
+    assert(out.width() == 2u32 && out.height() == 1u32);
+    assert(slice_eq(out.pixels()[..4usize], bytes[..4usize]));
+    assert(slice_eq(out.pixels()[4usize..], bytes[8usize..12usize]));
+    var name = StrBuf.new(); defer (move name).dispose();
+    let data = try encode_image(out, "photo.png", inout name) else |e| panic("encode"); defer (move data).dispose();
+    var spec = StrBuf.new(); defer (move spec).dispose(); spec.append(name.as_slice()); spec.append("\0edited:"); spec.write_u64(data.len() as u64); spec.append("\0"); spec.append(data.as_slice());
+    let decoded = try source_pixels(spec.as_slice()) else |e| panic("decode"); defer (move decoded).dispose();
+    assert(slice_eq(decoded.pixels(), out.pixels()));
+    let rect = center(aspect(4usize), 512.0f32, 512.0f32);
+    assert(scale(rect.h, 512u32) == 288u32 && rect.y == 0.21875f32);
+}

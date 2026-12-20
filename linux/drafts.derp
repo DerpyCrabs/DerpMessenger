@@ -1,0 +1,411 @@
+import std.core.text.{ slice_eq, parse_u64 };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.storage.{ replace };
+import std.core.time.{ Duration, Instant };
+import std.linux.time.{ monotonic };
+import std.linux.reactor.{ Cancellation, wait_until };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import http_client.{ HttpPool };
+import rune.{ Frame, UiError };
+import api.{ save_draft, WriteResult, Failure };
+import load.{ launch, Pending };
+
+fn timer(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let now = try monotonic() else |e| return Err(Failure.Transport);
+    let span = Duration.from_ms(750u64) ?? return Err(Failure.Transport);
+    try wait_until(now.after(span), stop) else |e| return Err(Failure.Transport);
+    return Ok(JsonDoc.new());
+}
+
+pub linear struct DraftNotice { pub text: StrBuf, due: Option[Instant] = None, pub changed: bool = false }
+impl DraftNotice {
+    pub fn new() -> DraftNotice { return DraftNotice { text: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) {
+        let DraftNotice { text, due: _, changed: _ } = move self;
+        (move text).dispose();
+    }
+    pub fn clear(inout self) can(Alloc) { self.text.clear(); self.due = None; }
+    pub fn ready(inout self) can(Alloc) { if self.due != None { self.clear(); } }
+    pub fn report(inout self, f: Frame, status: u16, reason: Slice[u8], online: bool) can(Alloc,Ffi) {
+        let transient = status == 0u16 || status >= 500u16 || status == 408u16 || status == 429u16;
+        if transient && !online { return; }
+        self.clear(); self.text.append(reason); self.changed = true;
+        if transient {
+            if let Ok(now) = monotonic() { self.due = now.after(Duration.from_ns(6000000000u64)); f.arm(now,self.due); }
+        }
+    }
+    fn tick(inout self, f: Frame) can(Alloc,Ffi) {
+        self.changed = false;
+        let due = self.due ?? return;
+        let now = try monotonic() else |e| return;
+        if now.before(due) { f.arm(now,self.due); }
+        else { self.clear(); self.changed = true; }
+    }
+}
+
+pub linear struct Draft {
+    chat: StrBuf, thread: StrBuf, editing: StrBuf, text: StrBuf, tags: Vec[Tag],
+    delay: Option[Pending[JsonDoc]], write: Option[Pending[WriteResult]], dirty: bool, failed: bool,
+}
+
+fn stop[linear T: Send](inout job: Option[Pending[T]]) can(Alloc, Ffi, Block, T.dispose) {
+    if let Some(task) = replace::[Option[Pending[T]]](inout job, None) { (move task).dispose(); }
+}
+
+impl Draft {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Draft { chat, thread, editing, text, tags, delay, write, dirty: _, failed: _ } = move self;
+        (move thread).dispose(); (move editing).dispose(); (move chat).dispose();
+        (move text).dispose(); (move tags).dispose();
+        if let Some(task) = move delay { (move task).dispose(); }
+        if let Some(task) = move write { (move task).dispose(); }
+    }
+    fn edit(inout self, f: Frame, value: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        stop(inout self.delay);
+        shift(inout self.tags, self.text.as_slice(), value);
+        self.text.clear();
+        try self.text.push_slice(value) else |e| return Err(UiError.Application);
+        self.dirty = true;
+        self.failed = false;
+        // A cleared edit must reach the server even when the thread closes
+        // before the next typing debounce. Keep writes ordered in poll().
+        if value.is_empty() && !self.editing.is_empty() {
+            let wake=f.waker(); wake.signal(); (move wake).dispose();
+            return Ok(());
+        }
+        let job = try launch::[JsonDoc](f, "", "", timer);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.delay, Some(move job)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn body(self) -> Result[StrBuf, UiError] can(Alloc) {
+        var body = StrBuf.new();
+        errdefer (move body).dispose();
+        body.append("{\"thread\":"); try json_quote(self.thread.as_slice(), inout body) else |e| return Err(UiError.Application);
+        body.append(",\"editing\":");
+        try json_quote(self.editing.as_slice(), inout body) else |e| return Err(UiError.Application);
+        body.append(",\"text\":");
+        try json_quote(self.text.as_slice(), inout body) else |e| return Err(UiError.Application);
+        if !self.tags.is_empty() {
+            body.append(",\"mentions\":");
+            write_tags(self.tags, inout body);
+        }
+        try body.push_byte('}') else |e| return Err(UiError.Application);
+        return Ok(move body);
+    }
+    fn flush(inout self) -> bool can(Alloc, Block, Ffi) {
+        stop(inout self.delay);
+        if let Some(job) = self.write {
+            self.failed = !job.finish();
+            if let Some(result) = job.take() {
+                if let Some(doc) = move result { self.failed = !doc.error.is_empty(); (move doc).dispose(); }
+                else { self.failed = true; }
+            }
+        }
+        if !self.failed && !self.dirty { return true; }
+        let pool = try HttpPool.new() else |e| return false;
+        defer (move pool).dispose();
+        let body = try self.body() else |e| return false;
+        defer (move body).dispose();
+        let doc = try save_draft(pool, self.chat.as_slice(), body.as_slice(), Cancellation.none()) else |e| return false;
+        let saved = doc.error.is_empty();
+        // Closing before the debounce fires makes this the first PUT.
+        // Give a transient failure the same retry as a pending deletion.
+        let retry = self.dirty && self.text.is_empty() && doc.status == 503u16;
+        (move doc).dispose();
+        if saved || !retry { return saved; }
+        let again = try save_draft(pool, self.chat.as_slice(), body.as_slice(), Cancellation.none()) else |e| return false;
+        defer (move again).dispose();
+        return again.error.is_empty();
+    }
+    fn poll(inout self, f: Frame, inout notice: DraftNotice, online: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if let Some(job) = self.write {
+            let result = job.take() ?? return Ok(false);
+            let retry = self.failed;
+            if let Some(doc) = move result {
+                self.failed = !doc.error.is_empty() && !self.dirty;
+                if self.failed && !retry { notice.report(f,doc.status,doc.error.as_slice(),online); }
+                (move doc).dispose();
+            } else {
+                self.failed = !self.dirty;
+                if self.failed && !retry { notice.report(f,0u16,"Failed to fetch",online); }
+            }
+            stop(inout self.write);
+        }
+        if let Some(job) = self.delay {
+            let result = job.take() ?? return Ok(false);
+            if let Some(doc) = move result { (move doc).dispose(); }
+            stop(inout self.delay);
+        }
+        if !self.dirty { return Ok(!self.failed && self.tags.is_empty()); }
+        let body = try self.body();
+        defer (move body).dispose();
+        let job = try launch::[WriteResult](f, self.chat.as_slice(), body.as_slice(), save_draft);
+        if let Some(old) = replace::[Option[Pending[WriteResult]]](inout self.write, Some(move job)) { (move old).dispose(); }
+        self.dirty = false;
+        return Ok(false);
+    }
+}
+
+fn index(list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], editing: Slice[u8]) -> Option[usize] {
+    for i in 0usize..list.len() {
+        if list.with::[bool](i, |d: Draft| d.chat.eq_slice(chat) && d.thread.eq_slice(thread) && d.editing.eq_slice(editing)) == Some(true) { return Some(i); }
+    }
+    return None;
+}
+
+fn ensure_draft(inout list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], editing: Slice[u8]) -> Result[usize, UiError] can(Alloc, Block, Ffi) {
+    var i = list.len();
+    if let Some(pos) = index(list, chat, thread, editing) { i = pos; } else {
+        let key = try StrBuf.from_slice(chat) else |e| return Err(UiError.Application);
+        let message = try StrBuf.from_slice(editing) else |e| { (move key).dispose(); return Err(UiError.Application); };
+        let scope = try StrBuf.from_slice(thread) else |e| { (move key).dispose(); (move message).dispose(); return Err(UiError.Native); };
+        let row = Draft { thread: move scope, chat: move key, editing: move message, text: StrBuf.new(), tags: Vec::[Tag].new(), delay: None, write: None, dirty: false, failed: false };
+        try list.push_or_dispose(move row) else |e| return Err(UiError.Application);
+    }
+    return Ok(i);
+}
+
+pub fn begin_edit(inout list: LinearVec[Draft], f: Frame, chat: Slice[u8], thread: Slice[u8], doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+    let i = try ensure_draft(inout list, chat, thread, doc.obj_get_str_slice(m,"id"));
+    return list.with_mut::[Result[(), UiError]](i, |inout d: Draft| {
+        let text = doc.obj_get_str_slice(m,"text");
+        d.tags.clear();
+        try d.edit(f,text);
+        let formats = doc.obj_get(m,"formats") ?? return Ok(());
+        var next = doc.array_first_child(formats);
+        while let Some(n) = next {
+            next = doc.node_next_sibling(n);
+            let kind = doc.obj_get_str_slice(n,"kind");
+            if !slice_eq(kind,"mentionName") && !slice_eq(kind,"mention") {continue;}
+            let offset = doc.obj_get_u64(n,"offset") ?? continue;
+            let length = doc.obj_get_u64(n,"length") ?? continue;
+            try add_tag(inout d.tags,text,doc.obj_get_str_slice(n,"userId"),offset as usize,length as usize);
+        }
+        return Ok(());
+    }) ?? Err(UiError.Application);
+}
+
+pub fn edit(inout list: LinearVec[Draft], f: Frame, chat: Slice[u8], thread: Slice[u8], editing: Slice[u8], text: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+    if chat.len() == 0usize { return Ok(()); }
+    let i = try ensure_draft(inout list, chat, thread, editing);
+    return list.with_mut::[Result[(), UiError]](i, |inout d: Draft| d.edit(f, text)) ?? Err(UiError.Application);
+}
+
+pub fn retry_clears(inout list: LinearVec[Draft], f: Frame, inout notice: DraftNotice) -> Result[(),UiError] can(Alloc,Block,Ffi) {
+    notice.ready();
+    for i in 0usize..list.len() {
+        let result = list.with_mut::[Result[(),UiError]](i, |inout d: Draft| {
+            if d.failed && !d.dirty && d.text.is_empty() {
+                if let Some(job) = d.write { return Ok(()); }
+                d.dirty = true;
+                let _ = try d.poll(f,inout notice,true);
+            }
+            return Ok(());
+        }) ?? Err(UiError.Application);
+        try result;
+    }
+    return Ok(());
+}
+pub fn poll(inout list: LinearVec[Draft], f: Frame, inout notice: DraftNotice, online: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+    notice.tick(f);
+    var i = list.len();
+    while i > 0usize {
+        i -= 1usize;
+        let done = list.with_mut::[Result[bool, UiError]](i, |inout d: Draft| d.poll(f,inout notice,online)) ?? Err(UiError.Application);
+        if try done { if let Some(row) = list.remove(i) { (move row).dispose(); } }
+    }
+    return Ok(());
+}
+
+fn saved_row(doc: JsonDoc, thread: Slice[u8]) -> Option[u32] {
+    let rows = doc.obj_get(doc.root(), "drafts") ?? return None;
+    var next = doc.array_first_child(rows);
+    while let Some(node) = next {
+        if slice_eq(doc.obj_get_str_slice(node, "thread"), thread) && doc.obj_get_str_slice(node, "editing").len() == 0usize {
+            return Some(node);
+        }
+        next = doc.node_next_sibling(node);
+    }
+    return None;
+}
+pub fn restore(inout list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], doc: JsonDoc, inout text: StrBuf) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    text.clear();
+    if let Some(i) = index(list, chat, thread, "") {
+        let _ = list.with::[()](i, |d: Draft| { let _ = text.push_slice(d.text.as_slice()); });
+    } else if let Some(node) = saved_row(doc, thread) {
+        let saved = doc.obj_get_str_slice(node, "text");
+        text.append(saved);
+        if let Some(tags) = doc.obj_get(node, "mentions") {
+            if doc.array_len(tags) > 0usize {
+                let i = try ensure_draft(inout list, chat, thread, "");
+                let hydrated = list.with_mut::[Result[(), UiError]](i, |inout d| {
+                        d.text.append(saved);
+                        ensure(!d.text.failed(), UiError.Native);
+                        var next = doc.array_first_child(tags);
+                        while let Some(n) = next {
+                            next = doc.node_next_sibling(n);
+                            let offset = doc.obj_get_u64(n, "offset") ?? continue;
+                            let length = doc.obj_get_u64(n, "length") ?? continue;
+                            try add_tag(inout d.tags, saved, doc.obj_get_str_slice(n, "peerId"), offset as usize, length as usize);
+                        }
+                        return Ok(());
+                    });
+                try (hydrated ?? Err(UiError.Application));
+            }
+        }
+    }
+    ensure(!text.failed(), UiError.Application);
+    return Ok(());
+}
+pub fn has_local(list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8]) -> bool { return index(list, chat, thread, "") != None; }
+
+pub fn flush_drafts(inout list: LinearVec[Draft]) -> bool can(Alloc, Ffi, Block) {
+    var ok = true;
+    for i in 0usize..list.len() {
+        if list.with_mut::[bool](i, |inout d: Draft| d.flush()) != Some(true) { ok = false; }
+    }
+    return ok;
+}
+
+@test
+fn select_main_draft() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"drafts\":[{\"thread\":\"1\",\"text\":\"thread\"},{\"editing\":\"2\",\"text\":\"edit\"},{\"thread\":\"\",\"editing\":\"\",\"text\":\"main\"}]}") else |e| panic("draft json");
+    defer (move doc).dispose();
+    assert(slice_eq(doc.obj_get_str_slice(saved_row(doc, "") ?? panic("main"), "text"), "main"));
+    assert(slice_eq(doc.obj_get_str_slice(saved_row(doc, "1") ?? panic("thread"), "text"), "thread"));
+}
+
+// Rune uses UTF-8 byte positions. Telegram and saved drafts count UTF-16 code units.
+struct Tag { peer: u64, offset: usize, length: usize }
+fn boundary(text: Slice[u8], i: usize) -> bool {
+    return i == text.len() || (i < text.len() && (text[i] & 192u8) != 128u8);
+}
+fn units(text: Slice[u8]) -> usize {
+    var count = 0usize;
+    for i in 0usize..text.len() {
+        if boundary(text, i) { count += if text[i] >= 240u8 { 2usize } else { 1usize }; }
+    }
+    return count;
+}
+fn valid_range(text: Slice[u8], offset: usize, length: usize) -> bool {
+    if length == 0usize || offset > text.len() || length > text.len() - offset { return false; }
+    var count = 0usize;
+    for i in 0usize..text.len() {
+        if !boundary(text, i) { continue; }
+        if text[i] >= 240u8 {
+            count += 1usize;
+            if count == offset || count == offset + length { return false; }
+        }
+        count += 1usize;
+        if count == offset + length { return true; }
+    }
+    return false;
+}
+fn add_tag(inout tags: Vec[Tag], text: Slice[u8], peer: Slice[u8], offset: usize, length: usize) -> Result[(), UiError] can(Alloc) {
+    if peer.len() < 3usize || !slice_eq(peer[..2usize], "u:") || peer[2usize] == '0' || !valid_range(text, offset, length) { return Ok(()); }
+    let id = parse_u64(peer[2usize..]) ?? return Ok(());
+    for i in 0usize..tags.len() {
+        let t = tags.as_slice()[i];
+        if t.offset < offset + length && offset < t.offset + t.length { return Ok(()); }
+    }
+    try tags.push(Tag { peer: id, offset, length }) else |e| return Err(UiError.Native);
+    tags.sort_by(|a, b| a.offset < b.offset);
+    return Ok(());
+}
+
+// Keep the unchanged prefix and suffix. A partial UTF-8 scalar cannot be an entity boundary.
+fn shift(inout tags: Vec[Tag], before: Slice[u8], after: Slice[u8]) can(Alloc) {
+    if tags.is_empty() || slice_eq(before, after) { return; }
+    var start = 0usize;
+    while start < before.len() && start < after.len() && before[start] == after[start] { start += 1usize; }
+    while start > 0usize && !boundary(before, start) { start -= 1usize; }
+    var a = before.len(); var b = after.len();
+    while a > start && b > start && before[a - 1usize] == after[b - 1usize] { a -= 1usize; b -= 1usize; }
+    while !boundary(before, a) { a += 1usize; b += 1usize; }
+    let prefix = units(before[..start]);
+    let old_end = prefix + units(before[start..a]); let new_end = prefix + units(after[start..b]);
+    var i = tags.len();
+    while i > 0usize {
+        i -= 1usize;
+        var t = tags.as_slice()[i];
+        if t.offset + t.length <= prefix { continue; }
+        if t.offset >= old_end {
+            t.offset = t.offset - old_end + new_end; let _ = tags.set(i, t);
+        } else { let _ = tags.remove(i); }
+    }
+}
+fn write_tags(tags: Vec[Tag], inout data: StrBuf) can(Alloc) {
+    if tags.is_empty() { return; }
+    data.append("[");
+    for i in 0usize..tags.len() {
+        let t = tags.as_slice()[i];
+        if i > 0usize { data.append(","); }
+        data.append("{\"peerId\":\"u:"); data.write_u64(t.peer);
+        data.append("\",\"offset\":"); data.write_u64(t.offset as u64);
+        data.append(",\"length\":"); data.write_u64(t.length as u64); data.append("}");
+    }
+    data.append("]");
+}
+
+pub fn add_mention(inout list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], editing: Slice[u8], text: Slice[u8], peer: Slice[u8], start: usize, len: usize) -> Result[(), UiError] can(Alloc) {
+    if peer.is_empty() || !boundary(text, start) || len > text.len() - start || !boundary(text, start + len) { return Ok(()); }
+    let i = index(list, chat, thread, editing) ?? return Ok(());
+    return list.with_mut::[Result[(), UiError]](i, |inout d| {
+            if !d.text.eq_slice(text) { return Ok(()); }
+            return add_tag(inout d.tags, text, peer, units(text[..start]), units(text[start..start + len]));
+        }) ?? Err(UiError.Application);
+}
+pub fn entities(list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], editing: Slice[u8], inout data: StrBuf) can(Alloc) {
+    let i = index(list, chat, thread, editing) ?? return;
+    let _ = list.with::[()](i, |d| { write_tags(d.tags, inout data); });
+}
+pub fn mentioned(list: LinearVec[Draft], chat: Slice[u8], thread: Slice[u8], editing: Slice[u8], start: usize) -> bool can(Alloc) {
+    let i = index(list, chat, thread, editing) ?? return false;
+    return list.with::[bool](i, |d| {
+            if d.tags.is_empty() || !boundary(d.text.as_slice(), start) { return false; }
+            let offset = units(d.text.as_slice()[..start]);
+            for j in 0usize..d.tags.len() {
+                let t = d.tags.as_slice()[j];
+                if offset >= t.offset && offset < t.offset + t.length { return true; }
+            }
+            return false;
+        }) ?? false;
+}
+
+@test
+fn draft_mentions_roundtrip() can(Alloc, Ffi, Block, Panic) {
+    let doc = try JsonDoc.parse("{\"drafts\":[{\"thread\":\"7\",\"text\":\"🙂 Юля @alex \",\"mentions\":[{\"peerId\":\"u:4\",\"offset\":7,\"length\":5}]}]}") else |e| panic("drafts");
+    defer (move doc).dispose();
+    var list = LinearVec::[Draft].new(); defer (move list).dispose();
+    var text = StrBuf.new(); defer (move text).dispose();
+    try restore(inout list, "room", "7", doc, inout text) else |e| panic("restore");
+    assert(text.eq_slice("🙂 Юля @alex "));
+    assert(mentioned(list, "room", "7", "", 12usize));
+    assert(!mentioned(list, "room", "7", "", 17usize));
+    assert(!mentioned(list, "room", "", "", 12usize));
+    assert(!mentioned(list, "room", "7", "edit", 12usize));
+    try add_mention(inout list, "room", "7", "", text.as_slice(), "u:23", 5usize, 6usize) else |e| panic("add");
+    var data = StrBuf.new(); defer (move data).dispose();
+    entities(list, "room", "7", "", inout data);
+    assert(data.eq_slice("[{\"peerId\":\"u:23\",\"offset\":3,\"length\":3},{\"peerId\":\"u:4\",\"offset\":7,\"length\":5}]"));
+    assert(list.with::[bool](0usize, |d| {
+            let body = try d.body() else |e| return false; defer (move body).dispose();
+            return body.eq_slice("{\"thread\":\"7\",\"editing\":\"\",\"text\":\"🙂 Юля @alex \",\"mentions\":[{\"peerId\":\"u:23\",\"offset\":3,\"length\":3},{\"peerId\":\"u:4\",\"offset\":7,\"length\":5}]}");
+        }) == Some(true));
+}
+@test
+fn draft_mentions_shift() can(Alloc, Panic) {
+    var tags = Vec::[Tag].new(); defer (move tags).dispose();
+    try add_tag(inout tags, "A 🙂 B", "u:1", 0usize, 1usize) else |e| panic("first");
+    try add_tag(inout tags, "A 🙂 B", "u:2", 5usize, 1usize) else |e| panic("second");
+    try add_tag(inout tags, "A 🙂 B", "u:3", 3usize, 1usize) else |e| panic("invalid surrogate");
+    assert(tags.len() == 2usize);
+    shift(inout tags, "A 🙂 B", "A 😉 B"); assert(tags.len() == 2usize);
+    shift(inout tags, "A 😉 B", "A X B"); assert(tags.as_slice()[1usize].offset == 4usize);
+    shift(inout tags, "A X B", "A X 💡B"); assert(tags.as_slice()[1usize].offset == 6usize);
+    shift(inout tags, "A X 💡B", "C X 💡B"); assert(tags.len() == 1usize && tags.as_slice()[0usize].peer == 2u64);
+    shift(inout tags, "C X 💡B", ""); assert(tags.is_empty());
+    var data = StrBuf.new(); defer (move data).dispose();
+    write_tags(tags, inout data); assert(data.is_empty());
+}

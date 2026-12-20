@@ -1,0 +1,29 @@
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiError, UiStyle };
+import rune.scene.{ Point, TextRequest, TextStyle, TextWidth, FontWeight };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import std.core.registration.{ Target };
+
+pub fn banner(f: Frame, p: Theme, icons: Icons, w: f32, h: f32, inout engine: TextEngine, text: Slice[u8], follow: Option[Target], dismiss: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    if text.is_empty() { return Ok(()); }
+    let style = TextStyle { size: 14.0f32, line_height: 21.0f32, tracking: 0.0f32, weight: FontWeight.Regular, ..default };
+    let max = if w < 444.0f32 { w - 24.0f32 } else { 420.0f32 };
+    let linked = follow != None;
+    var extra = 69.125f32;
+    if linked {
+        let link = try engine.measure_size(TextRequest { spans: [], text: "Open link", scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style }) else |e| return Err(UiError.Native);
+        extra += link.width + 8.0f32;
+    }
+    if max <= extra { return Ok(()); }
+    let size = try engine.measure_size(TextRequest { spans: [], text: text, scale: 2.0f32, wrap: true, width: TextWidth.Definite(max - extra), style }) else |e| return Err(UiError.Native);
+    let width = if size.width + extra + 0.5f32 > max { max } else { size.width + extra + 0.5f32 };
+    let height = 17.125f32 + (if size.height < 36.0f32 { 36.0f32 } else { size.height });
+    try f.begin_styled(UiStyle { absolute: Some(Point { x: w - width - 12.0f32, y: h - height - 12.0f32 }), width, height, pad_x: 8.5625f32, dir: 1u8, gap: 8.0f32, align: 1u8, border_width: 0.5625f32, border_rgba: p.line, bg_rgba: p.panel, radius: 8.0f32, ..default });
+    try f.begin_styled(UiStyle { width: width - extra + 8.0f32, dir: 1u8, justify: 2u8, ..default });
+    try f.label_styled(text, UiStyle { width: width - extra, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+    try f.end();
+    if let Some(action) = follow { try f.button_styled(action, "Open link", UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); }
+    try icons.tool(f, Icon.Close, if linked { "Dismiss" } else { "Dismiss error" }, dismiss, 36.0f32, 0u32);
+    return f.end();
+}

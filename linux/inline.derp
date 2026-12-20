@@ -1,0 +1,226 @@
+import avatars.{ Avatars };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import rune.{ ImageHandle };
+import links.{ boundary };
+import std.core.text.{ slice_eq };
+import std.core.registration.{ Target };
+import std.codec.json_dom.{ JsonDoc };
+import std.alloc.vec.{ Vec };
+import rune.{ Frame, UiStyle, UiError, TextSpan };
+import rune.scene.{ TextRequest, TextStyle, TextWidth, FontWeight, Point };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+
+struct Fold { node: u32, start: usize, end: usize, key: Target, open: bool }
+pub linear struct Spoilers { items: Vec[Fold] }
+impl Spoilers {
+    pub fn new() -> Spoilers { return Spoilers { items: Vec::[Fold].new() }; }
+    pub fn dispose(own self) can(Alloc) { let Spoilers { items } = move self; (move items).dispose(); }
+    pub fn clear(inout self) { self.items.clear(); }
+    pub fn add(inout self, doc: JsonDoc, node: u32) -> Result[(), UiError] can(Alloc) {
+        let formats = doc.obj_get(node, "formats") ?? return Ok(());
+        let text = doc.obj_get_str(node,"text") ?? doc.obj_get_str_slice(node,"caption");
+        var at = doc.array_first_child(formats);
+        while let Some(r) = at {
+            at = doc.node_next_sibling(r);
+            if !slice_eq(doc.obj_get_str_slice(r, "kind"), "spoiler") { continue; }
+            let off = doc.obj_get_u64(r, "offset") ?? continue;
+            let n = doc.obj_get_u64(r, "length") ?? continue;
+            if off >= text.len() as u64 || n > 9007199254740991u64 { continue; }
+            let start = boundary(text, off) ?? continue;
+            let end = boundary(text, off + n) ?? continue;
+            if end <= start { continue; }
+            let key = Target.fresh(self.items.len()) ?? return Err(UiError.Native);
+            try self.items.push(Fold { node, start, end, key, open: false }) else |e| return Err(UiError.Native);
+        }
+        return Ok(());
+    }
+    pub fn restore(inout self, d: JsonDoc, old: JsonDoc, prior: Spoilers) {
+        for index in 0usize..self.items.len() { var item = self.items.as_slice()[index];
+            for prev in prior.items.as_slice() {
+                if !prev.open || item.start != prev.start || item.end != prev.end { continue; }
+                let id=d.obj_get_str_slice(item.node,"id");
+                if !id.is_empty() {
+                    if !slice_eq(id,old.obj_get_str_slice(prev.node,"id")) {continue;}
+                } else {
+                    let sid=d.obj_get_u64(item.node,"id") ?? continue;
+                    if old.obj_get_u64(prev.node,"id")!=Some(sid) || !slice_eq(d.obj_get_str_slice(item.node,"peerId"),old.obj_get_str_slice(prev.node,"peerId")) {continue;}
+                }
+                let text=d.obj_get_str(item.node,"text") ?? d.obj_get_str_slice(item.node,"caption");
+                let before=old.obj_get_str(prev.node,"text") ?? old.obj_get_str_slice(prev.node,"caption");
+                if slice_eq(text,before) {item.open=true;let _=self.items.set(index,item);break;}
+            }
+        }
+    }
+    pub fn toggle(inout self, id: u64) -> bool {
+        for index in 0usize..self.items.len() { var item = self.items.as_slice()[index]; if item.key.id() == id { item.open = !item.open; let _ = self.items.set(index, item); return true; } }
+        return false;
+    }
+    pub fn has(self, node: u32) -> bool {
+        for item in self.items.as_slice() { if item.node == node { return true; } }
+        return false;
+    }
+}
+const BUTTON: f32 = 51.6f32;
+struct Picture { start:usize, end:usize }
+struct Piece { picture:Option[usize], start: usize, end: usize, fold: Option[Fold], code: bool, w: f32, h: f32, x: f32, y: f32 }
+pub linear struct Flow { pictures:Vec[Picture], images:LinearVec[ImageHandle], parts: Vec[Piece], pub width: f32, pub height: f32, pub badge_y: f32 }
+fn clipped(all: Slice[TextSpan], start: usize, end: usize, inout local: Vec[TextSpan]) -> Result[(), UiError] can(Alloc) {
+    local.clear();
+    for s in all {
+        if s.start >= end { break; }
+        if s.end <= start { continue; }
+        var part = s;
+        part.start = if s.start > start { s.start - start } else { 0usize };
+        part.end = (if s.end < end { s.end } else { end }) - start;
+        try local.push(part) else |e| return Err(UiError.Native);
+    }
+    return Ok(());
+}
+impl Flow {
+    pub fn new() -> Flow { return Flow { pictures:Vec::[Picture].new(), images:LinearVec::[ImageHandle].new(), parts: Vec::[Piece].new(), width: 0.0f32, height: 0.0f32, badge_y: 0.0f32 }; }
+    pub fn dispose(own self) can(Alloc) { let Flow { pictures, images, parts, width: _, height: _, badge_y: _ } = move self; (move pictures).dispose(); (move images).dispose(); (move parts).dispose(); }
+    pub fn custom(inout self,f:Frame,inout photos:Avatars,text:Slice[u8],all:Slice[TextSpan])->Result[bool,UiError] can(Alloc,Ffi,Block) {
+        var url=StrBuf.new(); defer(move url).dispose();
+        var i=0usize;
+        while i<text.len(){
+            let start=i; i+=1usize;
+            if text[start]!=58u8 {continue;}
+            var end=i;
+            while end<text.len() && text[end]>32u8 && text[end]!=58u8 {end+=1usize;}
+            if end==i || end==text.len() || text[end]!=58u8 {continue;}
+            var literal=false;
+            for span in all { if span.monospace && span.start<=start && span.end>start {literal=true;break;} }
+            if literal || !photos.emoji.url(text[i..end],inout url){continue;}
+            i=end+1usize;
+            if let Some(image)=try photos.picture(f,url.as_slice(),true){
+                try self.images.push_or_dispose(move image) else |e| return Err(UiError.Native);
+                try self.pictures.push(Picture{start,end:i}) else |e| return Err(UiError.Native);
+            }
+        }
+        return Ok(self.pictures.len()>0usize);
+    }
+    fn finish_line(inout self, first: usize, h: f32) {
+        for i in first..self.parts.len() { var part = self.parts.as_slice()[i]; part.y = self.height + h - part.h; let _ = self.parts.set(i, part); }
+        self.badge_y = self.height + 9.0f32;
+        self.height += h;
+    }
+    pub fn layout(inout self, inout engine: TextEngine, state: Spoilers, node: u32, base: usize, text: Slice[u8], all: Slice[TextSpan], limit: f32, font: f32, line: f32, badge: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        var local = Vec::[TextSpan].new(); defer (move local).dispose();
+        var start = 0usize;
+        var x = 0.0f32; var h = line; var first = 0usize;
+        while start < text.len() {
+            var picture:Option[usize]=None;
+            var end = text.len(); var fold: Option[Fold] = None; var code = false;
+            for item in state.items.as_slice() {
+                if item.node != node || item.end <= base + start || item.start >= base + end { continue; }
+                if item.start <= base + start { fold = Some(item); end = if item.end - base < text.len() { item.end - base } else { text.len() }; break; }
+                end = item.start - base;
+            }
+            for index in 0usize..self.pictures.len(){
+                let at=self.pictures.as_slice()[index];
+                if at.start<start {continue;}
+                if at.start==start {picture=Some(index);end=at.end;} else if at.start<end {end=at.start;}
+                break;
+            }
+            if fold == None && picture==None {
+                for s in all {
+                    if !s.monospace || s.end <= start || s.start >= end { continue; }
+                    if s.start <= start { code = true; if s.end < end { end = s.end; } } else { end = s.start; }
+                    break;
+                }
+                if !code {
+                    var i = start;
+                    while i < end && text[i] != 10u8 { i += 1usize; if text[i - 1usize] == 32u8 { break; } }
+                    if i == start { self.finish_line(first, h); first = self.parts.len(); h = line; x = 0.0f32; start += 1usize; continue; }
+                    end = i;
+                }
+            }
+            var w = BUTTON; var ph = line;
+            let visible = if let Some(item) = fold { item.open } else { true };
+            if picture!=None {w=font*1.25f32;} else if visible {
+                try clipped(all, start, end, inout local);
+                let inset = if code { 11.125f32 } else { 0.0f32 };
+                let sz = try engine.measure_size(TextRequest { text: text[start..end], spans: local.as_slice(), scale: 2.0f32, width: TextWidth.Definite(limit - inset), wrap: true, style: TextStyle { size: if code { font * 0.86f32 } else { font }, weight: FontWeight.Regular, line_height: if code { 16.25f32 } else { line }, tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+                w = sz.width + inset;
+                ph = if code { sz.height + 4.47f32 } else { sz.height };
+                if fold != None { if w < BUTTON { w = BUTTON; } ph += line; }
+            }
+            // A quote adds then subtracts its inset in f32 during intrinsic sizing.
+            if x + w > limit + 0.001f32 && x > 0.0f32 { self.width = limit; self.finish_line(first, h); first = self.parts.len(); h = line; x = 0.0f32; }
+            try self.parts.push(Piece { picture, start, end, fold, code, w, h: ph, x, y: 0.0f32 }) else |e| return Err(UiError.Native);
+            if ph > h { h = ph; }
+            x += w;
+            if x > self.width { self.width = x; }
+            start = end;
+        }
+        if badge {
+            if x + 17.0f32 > limit { self.width = limit; self.finish_line(first, h); first = self.parts.len(); h = 17.0f32; }
+            else if x + 17.0f32 > self.width { self.width = x + 17.0f32; }
+        }
+        self.finish_line(first, h);
+        return Ok(());
+    }
+    pub fn draw(self, f: Frame, p: Theme, text: Slice[u8], all: Slice[TextSpan], font: f32, line: f32, ink: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var local = Vec::[TextSpan].new(); defer (move local).dispose();
+        try f.begin_styled(UiStyle { width: self.width, height: self.height, ..default });
+        for part in self.parts.as_slice() {
+            var y = part.y;
+            if let Some(index)=part.picture {
+                let rect=UiStyle{absolute:Some(Point{x:part.x,y:y+(line-part.w)*0.5f32}),width:part.w,height:part.w,..default};
+                try (self.images.with::[Result[(),UiError]](index,|image:ImageHandle| f.image_handle(image,0u8,rect)) ?? return Err(UiError.Invalid));
+                continue;
+            }
+            if let Some(item) = part.fold {
+                try f.button_begin(item.key, "Spoiler", UiStyle { absolute: Some(Point { x: part.x, y: y + line - 17.75f32 }), width: BUTTON, height: 16.8f32, align: 1u8, justify: 1u8, radius: 5.0f32, bg_rgba: (p.ink & 0xffffff00u32) | 36u32, ..default });
+                try f.label_styled("Spoiler", UiStyle { font_size: 12.0f32, line_height: 16.8f32, fg_rgba: p.muted, ..default }); try f.end();
+                if !item.open { continue; }
+                y += line;
+            }
+            try clipped(all, part.start, part.end, inout local);
+            let code = part.code;
+            if code { try f.begin_styled(UiStyle { absolute: Some(Point { x: part.x, y: y + 0.69f32 }), width: part.w, pad_x: 5.56f32, pad_y: 1.55f32, border_width: 0.56f32, border_rgba: (p.ink & 0xffffff00u32) | 26u32, bg_rgba: (p.ink & 0xffffff00u32) | 23u32, radius: 5.0f32, ..default }); }
+            try f.label_spans(text[part.start..part.end], local.as_slice(), UiStyle { absolute: if code { None } else { Some(Point { x: part.x, y }) }, max_width: Some(part.w + (if code { -11.12f32 } else { 0.05f32 })), font_size: if code { font * 0.86f32 } else { font }, line_height: if code { 16.25f32 } else { line }, fg_rgba: ink, ..default });
+            if code { try f.end(); }
+        }
+        return f.end();
+    }
+}
+
+@test
+fn independent_spoilers() can(Alloc, Ffi, Panic) {
+    let d = try JsonDoc.parse("{\"id\":\"1\",\"text\":\"🎬 ABC DEF\",\"formats\":[{\"kind\":\"spoiler\",\"offset\":7,\"length\":3},{\"kind\":\"spoiler\",\"offset\":3,\"length\":3},{\"kind\":\"spoiler\",\"offset\":1,\"length\":2}]}") else |e| panic("parse");
+    defer (move d).dispose();
+    var state = Spoilers.new(); defer (move state).dispose();
+    try state.add(d, d.root()) else |e| panic("formats");
+    assert(state.items.len() == 2usize);
+    let id = state.items.as_slice()[1usize].key.id();
+    assert(state.toggle(id));
+    var fresh = Spoilers.new(); defer (move fresh).dispose();
+    try fresh.add(d, d.root()) else |e| panic("formats");
+    fresh.restore(d, d, state);
+    assert(!fresh.toggle(id));
+    assert(!fresh.items.as_slice()[0usize].open && fresh.items.as_slice()[1usize].open);
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    var flow = Flow.new(); defer (move flow).dispose();
+    try flow.layout(inout engine, fresh, d.root(), 0usize, d.obj_get_str_slice(d.root(), "text"), [], 300.0f32, 14.0f32, 20.72f32, false) else |e| panic("flow");
+    let a = flow.parts.as_slice();
+    assert(a.len() == 4usize && a[1usize].start == 5usize && a[3usize].start == 9usize);
+    assert(a[1usize].y == 0.0f32 && a[3usize].y == 20.72f32 && flow.height == 41.44f32);
+    assert(state.toggle(id) && !state.items.as_slice()[1usize].open);
+}
+@test
+fn quote_spoiler_intrinsic_width() can(Alloc, Ffi, Panic) {
+    let d = try JsonDoc.parse("{\"text\":\"Hint: blue door\",\"formats\":[{\"kind\":\"spoiler\",\"offset\":6,\"length\":9}]}") else |e| panic("parse"); defer (move d).dispose();
+    var state = Spoilers.new(); defer (move state).dispose();
+    try state.add(d, d.root()) else |e| panic("formats");
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    var limit = 400.0f32;
+    for pass in 0usize..2usize {
+        var flow = Flow.new(); defer (move flow).dispose();
+        try flow.layout(inout engine, state, d.root(), 0usize, d.obj_get_str_slice(d.root(), "text"), [], limit, 13.5f32, 19.575f32, false) else |e| panic("flow");
+        assert(flow.height == 19.575f32 && flow.width < 90.0f32);
+        limit = (flow.width + 22.3f32) - 22.3f32;
+    }
+}

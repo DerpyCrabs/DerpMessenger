@@ -1,0 +1,88 @@
+import api.{ patch_chat, mark_unread, telegram };
+import load.{ Pending, launch };
+import rune.{ Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+
+enum Route { Patch, Telegram, Unread }
+
+fn payload(inout data: StrBuf, ws: JsonDoc, chat: u32, action: Slice[u8], body: Slice[u8]) -> Option[Route] can(Alloc) {
+    if slice_eq(action, "patch") {
+        if body.len() == 0usize { return None; }
+        data.append(body);
+        return Some(Route.Patch);
+    }
+    if slice_eq(action, "unread") {
+        data.append("{}");
+        return Some(Route.Unread);
+    }
+    let pin = slice_eq(action, "pinned");
+    if pin {
+        if !slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram") { return None; }
+        data.append("{\"action\":\"pin-dialog\",\"selected\":");
+    } else if slice_eq(action, "muted") || slice_eq(action, "archived") {
+        data.append("{\""); data.append(action); data.append("\":");
+    } else { return None; }
+    data.append(if ws.obj_get_bool(chat, action) == Some(true) { "false}" } else { "true}" });
+    return Some(if pin { Route.Telegram } else { Route.Patch });
+}
+
+pub linear struct RoomSettings { task: Option[Pending[JsonDoc]] }
+impl RoomSettings {
+    pub fn new() -> RoomSettings { return RoomSettings { task: None }; }
+    pub fn busy(self) -> bool { return match self.task { Some(t) => true, None => false }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let RoomSettings { task } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+    }
+    pub fn start(inout self, f: Frame, ws: JsonDoc, chat: u32, action: Slice[u8], body: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.busy() { return Ok(()); }
+        let id = ws.obj_get_str_slice(chat, "id");
+        ensure(id.len() > 0usize, UiError.Application);
+        var data = StrBuf.new(); defer (move data).dispose();
+        let route = payload(inout data, ws, chat, action, body) ?? return Err(UiError.Application);
+        ensure(!data.failed(), UiError.Application);
+        let task = try launch::[JsonDoc](f, id, data.as_slice(), match route { Route.Patch => patch_chat, Route.Telegram => telegram, Route.Unread => mark_unread });
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> Option[bool] can(Alloc, Block, Ffi) {
+        let result = match self.task { Some(task) => task.take(), None => None };
+        if let Some(response) = move result {
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move old).dispose(); }
+            if let Some(doc) = move response { (move doc).dispose(); return Some(true); }
+            return Some(false);
+        }
+        return None;
+    }
+}
+
+@test
+fn room_settings_actions() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Telegram\",\"muted\":true,\"pinned\":true}") else |e| panic("chat");
+    defer (move ws).dispose();
+    var b = StrBuf.new(); defer (move b).dispose();
+    assert(payload(inout b, ws, ws.root(), "muted", "") == Some(Route.Patch));
+    assert(b.eq_slice("{\"muted\":false}")); b.clear();
+    assert(payload(inout b, ws, ws.root(), "archived", "") == Some(Route.Patch));
+    assert(b.eq_slice("{\"archived\":true}")); b.clear();
+    assert(payload(inout b, ws, ws.root(), "pinned", "") == Some(Route.Telegram));
+    assert(b.eq_slice("{\"action\":\"pin-dialog\",\"selected\":false}")); b.clear();
+    assert(payload(inout b, ws, ws.root(), "unread", "") == Some(Route.Unread));
+    assert(b.eq_slice("{}"));
+}
+
+@test
+fn room_settings_patch() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Rocket.Chat\"}") else |e| panic("chat");
+    defer (move ws).dispose();
+    var b = StrBuf.new(); defer (move b).dispose();
+    assert(payload(inout b, ws, ws.root(), "pinned", "") == None);
+    assert(payload(inout b, ws, ws.root(), "invalid", "") == None);
+    assert(payload(inout b, ws, ws.root(), "patch", "") == None);
+    let patch = "{\"notifications\":\"mentions\",\"showPreviews\":null,\"muteUntil\":null}";
+    assert(payload(inout b, ws, ws.root(), "patch", patch) == Some(Route.Patch));
+    assert(b.eq_slice(patch));
+}

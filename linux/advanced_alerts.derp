@@ -1,0 +1,574 @@
+import calendar.{Calendar};
+import api.{ patch_chat, request_json, segment };
+import load.{ launch, Pending };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with };
+import std.linux.time.{ wall_clock };
+import rune.{ Frame, Event, UiStyle, UiError };
+import rune.scene.{ CornerRadii, FontWeight, Edges, Point, ShadowSpec, ColorRgba };
+
+fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("notification editor"); }
+fn now() -> i64 can(Ffi) { let t = try wall_clock() else |e| return 0i64; return t.unix_ms() ?? 0i64; }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn copy(inout out: StrBuf, text: Slice[u8]) can(Alloc) { out.clear(); out.append(text); }
+fn exception(i: usize) -> Slice[u8] { let names = ["directMentions", "threadRepliesParticipating", "repliesToMe", "broadcastMentions"]; return names[i]; }
+fn summary(d: JsonDoc, inout out: StrBuf) can(Alloc) {
+    let eff = d.obj_get(d.root(), "effective") ?? return; let mode = d.obj_get_str_slice(eff, "mode");
+    out.clear(); out.append("Effective: "); out.append(if d.obj_get_bool(eff, "muted") == Some(true) { "Muted" } else if slice_eq(mode, "none") { "Off" } else if slice_eq(mode, "mentions") { "Mentions" } else { "All" });
+    if let Some(ex) = d.obj_get(eff, "exceptions") {
+        let labels = ["@me", "my threads", "replies", "@all/@here"]; var first = true;
+        for i in 0usize..4usize { if d.obj_get_bool(ex, exception(i)) == Some(true) { out.append(if first { " · allows " } else { ", " }); out.append(labels[i]); first = false; } }
+    }
+    let state = d.obj_get(eff, "scheduleState") ?? eff; let plan = d.obj_get(eff, "schedule") ?? eff;
+    if d.obj_get_bool(state, "suppressed") == Some(true) { out.append(if slice_eq(d.obj_get_str_slice(state, "kind"), "active_hours") { " · outside work hours" } else { " · quiet hours now" }); }
+    else if d.obj_get_bool(plan, "enabled") == Some(true) { out.append(if slice_eq(d.obj_get_str_slice(plan, "kind"), "active_hours") { " · work hours" } else { " · quiet hours" }); }
+    let ai = d.obj_get_str_slice(eff, "aiTriage"); if ai.len() > 0usize && !slice_eq(ai, "off") { out.append(" · AI: "); out.append(ai); }
+    if let Some(s) = d.obj_get(d.root(), "sources") { var next = d.obj_first_child(s); while let Some(n) = next { let source = d.str_slice(n); if slice_starts_with(source, "folder:") { out.append(" · from folder "); out.append(source[7usize..]); break; } next = d.node_next_sibling(n); } }
+}
+fn valid_time(t: Slice[u8]) -> bool {
+    if t.len() != 5usize || t[2usize] != 58u8 { return false; }
+    for i in [0usize, 1usize, 3usize, 4usize] { if t[i] < 48u8 || t[i] > 57u8 { return false; } }
+    return t[3usize] <= 53u8 && (t[0usize] < 50u8 || t[0usize] == 50u8 && t[1usize] <= 51u8);
+}
+fn keywords(inout j: JsonWriter, value: Slice[u8]) can(Alloc) {
+    j.begin_field_array("keywords"); var count = 0usize; var start = 0usize;
+    for i in 0usize..(value.len() + 1usize) {
+        if i < value.len() && value[i] != 44u8 { continue; }
+        let part = slice_trim(value[start..i]); start = i + 1usize;
+        if part.len() > 0usize { j.elem_str(part); count += 1usize; if count == 32usize { break; } }
+    }
+    j.end_array();
+}
+fn window(d: JsonDoc, s: u32) -> Option[u32] {
+    let windows = d.obj_get(s, "windows") ?? return None; return d.array_first_child(windows);
+}
+fn day_on(d: JsonDoc, s: u32, day: u64) -> bool {
+    let win = window(d, s) ?? return true; let list = d.obj_get(win, "days") ?? return true;
+    var next = d.array_first_child(list); while let Some(n) = next { if d.as_u64(n) == Some(day) { return true; } next = d.node_next_sibling(n); } return false;
+}
+fn mode_key(folder: bool) -> Slice[u8] { return if folder { "mode" } else { "notifications" }; }
+fn exceptions_key(folder: bool) -> Slice[u8] { return if folder { "exceptions" } else { "notificationExceptions" }; }
+fn schedule_key(folder: bool) -> Slice[u8] { return if folder { "schedule" } else { "notificationSchedule" }; }
+fn schedule(folder: bool, d: JsonDoc, inout j: JsonWriter, k: usize, text: Slice[u8]) can(Alloc) {
+    if k == 19usize { j.field_null(schedule_key(folder)); return; }
+    let s = d.obj_get(d.root(), schedule_key(folder)) ?? d.root();
+    let win = window(d, s); let zone = d.obj_get_str_slice(s, "timezone");
+    let preset = k >= 23usize && k < 26usize;
+    let work = if preset { k == 24usize } else if k == 21usize || k == 22usize { k == 22usize } else { slice_eq(d.obj_get_str_slice(s, "kind"), "active_hours") };
+    let allow = d.obj_get_bool(s, "allowExceptionsDuringQuiet");
+    j.begin_field_object(schedule_key(folder));
+    j.field_bool("enabled", k != 20usize); j.field_str("kind", if work { "active_hours" } else { "quiet_hours" });
+    if zone.len() > 0usize && k != 20usize { j.field_str("timezone", zone); }
+    j.field_bool("allowExceptionsDuringQuiet", if k == 33usize { allow != Some(true) } else { allow ?? true });
+    j.begin_field_array("windows");
+    let muting = k == 33usize;
+    var next = win; var first = true;
+    while first || muting && next != None {
+        let current = next ?? s;
+        j.begin_object(); j.begin_field_array("days");
+        let list = d.obj_get(current, "days");
+        let toggle = k >= 26usize && k <= 32usize; let day = if toggle { (k - 26usize) as u64 } else { 7u64 };
+        if k == 24usize { for n in 1usize..6usize { j.elem_usize(n); } }
+        else if k == 25usize { j.elem_u64(0u64); j.elem_u64(6u64); }
+        else if list == None || preset { for n in 0usize..7usize { if (n as u64) != day { j.elem_usize(n); } } }
+        else if let Some(days) = list {
+            var cursor = d.array_first_child(days); var found = false; var any = false;
+            while let Some(n) = cursor {
+                if let Some(value) = d.as_u64(n) { if value == day { found = true; } else { j.elem_u64(value); any = true; } }
+                cursor = d.node_next_sibling(n);
+            }
+            if toggle && (!found || !any) { j.elem_u64(day); }
+        }
+        j.end_array();
+        let start = if k == 25usize { "00:00" } else if work { "09:00" } else { "22:00" };
+        let stop = if k == 25usize { "00:00" } else if work { "19:00" } else { "09:00" };
+        j.field_str("start", if k == 40usize { text } else if preset { start } else { d.obj_get_str(current, "start") ?? start });
+        j.field_str("end", if k == 41usize { text } else if preset { stop } else { d.obj_get_str(current, "end") ?? stop });
+        j.end_object(); first = false; next = if let Some(n) = next { d.node_next_sibling(n) } else { None };
+    }
+    j.end_array(); j.end_object();
+}
+pub fn patch(folder: bool, d: JsonDoc, k: usize, text: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc, Ffi) {
+    var j = JsonWriter.new(); j.begin_object();
+    if k == 0usize { j.field_null(mode_key(folder)); }
+    else if k < 4usize { j.field_str(mode_key(folder), if k == 1usize { "all" } else if k == 2usize { "mentions" } else { "none" }); }
+    else if k == 4usize && folder { j.field_null("muted"); j.field_null("muteUntil"); }
+    else if k == 6usize || k == 7usize { if folder { j.field_bool("muted", true); } j.field_i64("muteUntil", now() + if k == 6usize { 3600000i64 } else { 28800000i64 }); }
+    else if k < 9usize { j.field_bool("muted", k == 8usize); j.field_null("muteUntil"); }
+    else if k < 15usize { let key = if k < 12usize { "sound" } else { "showPreviews" }; if k % 3usize == 0usize { j.field_null(key); } else { j.field_bool(key, k % 3usize == 1usize); } }
+    else if k < 19usize || k == 38usize {
+        let ex = d.obj_get(d.root(), exceptions_key(folder)) ?? d.root();
+        j.begin_field_object(exceptions_key(folder));
+        for n in 0usize..4usize { let name = exception(n); let current = d.obj_get_bool(ex, name); if k == 15usize + n { j.field_bool(name, current != Some(true)); } else if let Some(v) = current { j.field_bool(name, v); } }
+        if k == 38usize { keywords(inout j, text); } else if let Some(list) = d.obj_get(ex, "keywords") {
+            j.begin_field_array("keywords"); var next = d.array_first_child(list); while let Some(n) = next { j.elem_str(d.str_slice(n)); next = d.node_next_sibling(n); } j.end_array();
+        }
+        j.end_object();
+    }
+    else if k < 34usize || k == 40usize || k == 41usize { schedule(folder, d, inout j, k, text); }
+    else if k == 34usize { j.field_null("aiTriage"); }
+    else if k < 38usize { j.field_str("aiTriage", if k == 35usize { "off" } else if k == 36usize { "on" } else { "override" }); }
+    else if k == 39usize { if slice_trim(text).len() == 0usize { j.field_null("aiPrompt"); } else { j.field_str("aiPrompt", text); } }
+    else if k == 42usize { for key in ["muteUntil", mode_key(folder), "showPreviews", "sound", "urgency", exceptions_key(folder), schedule_key(folder), "aiTriage", "aiPrompt"] { j.field_null(key); } }
+    j.end_object(); let body = try (move j).finish() else |e| return Err(UiError.Native); return Ok(move body);
+}
+pub fn apply(inout d: JsonDoc, body: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    let changes = try JsonDoc.parse(body) else |e| return Err(UiError.Native); defer (move changes).dispose();
+    var next = changes.obj_first_child(changes.root()); let root = d.root();
+    while let Some(n) = next {
+        var raw = StrBuf.new(); defer (move raw).dispose(); try changes.serialize(n, inout raw) else |e| return Err(UiError.Native);
+        let name = changes.node_key_slice(n);
+        if raw.eq_slice("null") { let _ = d.obj_remove(root, name); }
+        else { let value = try d.parse_node(raw.as_slice()) else |e| return Err(UiError.Native); let _ = try d.obj_set(root, name, value) else |e| return Err(UiError.Native); }
+        next = changes.node_next_sibling(n);
+    }
+    return Ok(());
+}
+linear struct Save { room: StrBuf, body: StrBuf }
+impl Save { pub fn dispose(own self) can(Alloc) { let Save { room, body } = move self; (move room).dispose(); (move body).dispose(); } }
+fn cancel(inout job: Option[Pending[JsonDoc]]) can(Alloc, Ffi, Block) { if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout job, None) { (move old).dispose(); } }
+pub linear struct AlertEditor {
+    pub times: Calendar, pub small:bool = false, pub keys: [Target; 51], pub model: JsonDoc, draft: StrBuf, editing: usize = 0usize, folder: bool
+}
+impl AlertEditor {
+    pub fn new(folder: bool) -> AlertEditor can(Panic) {
+        var keys = [target(0usize); 51]; for i in 1usize..51usize { keys[i] = target(i); }
+        return AlertEditor { times:Calendar.clocks(), keys, model: JsonDoc.new(), draft: StrBuf.new(), folder, ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let AlertEditor { times, small:_, keys: _, model, draft, editing: _, folder: _ } = move self;
+        (move times).dispose(); (move model).dispose(); (move draft).dispose();
+    }
+    pub fn sync_times(inout self, small:bool) can(Ffi) {
+        self.small = small;
+        let s = self.model.obj_get(self.model.root(), schedule_key(self.folder)) ?? return;
+        let win = window(self.model,s) ?? s;
+        if self.editing != 40usize { self.times.sync(0usize,self.model.obj_get_str(win,"start") ?? "22:00"); }
+        if self.editing != 41usize { self.times.sync(1usize,self.model.obj_get_str(win,"end") ?? "09:00"); }
+    }
+    // The owner retains its own save policy (folder draft, chat patch or global settings).
+    pub fn time_event(inout self, f:Frame, e:Event, inout text:StrBuf) -> Result[Option[(usize,bool)],UiError] can(Alloc,Ffi) {
+        if let Some(i) = self.times.picker.field {
+            let changed = try self.times.picker.event(f,e);
+            let accepted = self.times.picker.accepted;
+            if accepted {
+                try self.times.accept(i,inout text);
+                self.times.picker.reset();
+            }
+            if self.times.picker.field == None {f.focus(self.keys[40usize+i]);}
+            if !changed {return Ok(None);}
+            return Ok(Some((if accepted && valid_time(text.as_slice()) {40usize+i} else {0usize},true)));
+        }
+        let (i,changed) = (try self.times.event(f,e,[self.keys[40usize],self.keys[41usize]],self.small)) ?? return Ok(None);
+        if changed {try self.times.write(i,inout text);}
+        return Ok(Some((if changed {40usize+i} else {0usize},false)));
+    }
+    pub fn clear_edit(inout self) can(Alloc) { self.editing = 0usize; self.draft.clear(); }
+    // Folder edits affect the local draft immediately. The dialog owns Save and Cancel.
+    pub fn local_change(inout self, k: usize, text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        if k >= 38usize {
+            self.editing = k; copy(inout self.draft, text);
+            if k >= 40usize && !valid_time(text) { return Ok(()); }
+        } else { self.clear_edit(); }
+        let body = try patch(self.folder, self.model, k, text); defer (move body).dispose();
+        try apply(inout self.model, body.as_slice());
+        // JsonDoc detaches overwritten nodes but retains their storage. Do not
+        // retain every intermediate version of a prompt until the dialog closes.
+        if k >= 38usize {
+            var raw = StrBuf.new(); defer (move raw).dispose();
+            try self.model.serialize(self.model.root(), inout raw) else |e| return Err(UiError.Native);
+            let current = try JsonDoc.parse(raw.as_slice()) else |e| return Err(UiError.Native);
+            let old = replace::[JsonDoc](inout self.model, move current); (move old).dispose();
+        }
+        return Ok(());
+    }
+    pub fn local_event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi) {
+        var value=StrBuf.new(); defer (move value).dispose();
+        if let Some((key,_)) = try self.time_event(f,e,inout value) {
+            if key != 0usize {try self.local_change(key,value.as_slice());}
+            return Ok(true);
+        }
+        if self.times.picker.field != None {return Ok(false);}
+        match e {
+            Event.Input(input) => { for k in 38usize..40usize { if input.id == self.keys[k].id() { try self.local_change(k, input.value); return Ok(true); } } },
+            Event.Press(id) => { self.clear_edit(); for k in 0usize..38usize { if id == self.keys[k].id() { try self.local_change(k, ""); return Ok(true); } } },
+            Event.PointerDown(id, _, _, _) => { if self.editing != 0usize && id != self.keys[self.editing].id() { self.clear_edit(); } },
+            Event.Submit(_) => { self.clear_edit(); },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+pub linear struct Advanced {
+    pub open: bool = false, editor: AlertEditor, committed: StrBuf, banner: StrBuf,
+    queue: LinearVec[Save], save: Option[Pending[JsonDoc]], explain: Option[Pending[JsonDoc]], failed: bool = false
+}
+impl Advanced {
+    pub fn new() -> Advanced can(Panic) {
+        return Advanced { editor: AlertEditor.new(false), committed: StrBuf.new(), banner: StrBuf.new(), queue: LinearVec::[Save].new(), save: None, explain: None, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Advanced { open: _, editor, committed, banner, queue, save, explain, failed: _ } = move self;
+        (move editor).dispose(); (move committed).dispose(); (move banner).dispose(); (move queue).dispose();
+        if let Some(task) = move save { (move task).dispose(); } if let Some(task) = move explain { (move task).dispose(); }
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.open = false; self.editor.times.reset(); self.editor.clear_edit(); self.banner.clear(); cancel(inout self.explain);
+    }
+    fn room(self) -> Slice[u8] { return self.editor.model.obj_get_str_slice(self.editor.model.root(), "id"); }
+    fn load(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        cancel(inout self.explain);
+        var path = StrBuf.new(); defer (move path).dispose(); path.append("notifications/explain?chatId="); segment(inout path, self.room());
+        let task = try launch::[JsonDoc](f, path.as_slice(), "", request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.explain, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    // The head stays in the queue until its PATCH completes. Rebuild the local view
+    // from acknowledged state on failure, keeping later edits and other chats separate.
+    fn rebuild(inout self, room: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        var d = try JsonDoc.parse(self.committed.as_slice()) else |e| return Err(UiError.Native);
+        errdefer (move d).dispose();
+        for i in 0usize..self.queue.len() {
+            let status = self.queue.with::[Result[(), UiError]](i, |item: Save| {
+                    if item.room.eq_slice(room) { return apply(inout d, item.body.as_slice()); }
+                    return Ok(());
+                }) ?? return Err(UiError.Native);
+            try status;
+        }
+        let old = replace::[JsonDoc](inout self.editor.model, move d); (move old).dispose();
+        return Ok(());
+    }
+    pub fn show(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide();
+        self.committed.clear(); try ws.serialize(chat, inout self.committed) else |e| return Err(UiError.Native);
+        try self.rebuild(ws.obj_get_str_slice(chat, "id"));
+        self.open = true; self.failed = false; try self.load(f); return Ok(());
+    }
+    fn next(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if let Some(active) = self.save { return Ok(()); }
+        if let Some(result) = self.queue.with::[Result[Pending[JsonDoc], UiError]](0usize, |item: Save| launch::[JsonDoc](f, item.room.as_slice(), item.body.as_slice(), patch_chat)) {
+            let task = try move result;
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.save, Some(move task)) { (move old).dispose(); }
+        }
+        return Ok(());
+    }
+    fn settle(inout self, own response: Option[JsonDoc]) -> Result[(), UiError] can(Alloc) {
+        defer { if let Some(d) = move response { (move d).dispose(); } }
+        let item = self.queue.remove(0usize) ?? return Err(UiError.Native); defer (move item).dispose();
+        if !self.open || !item.room.eq_slice(self.room()) { return Ok(()); }
+        if let Some(reply) = response {
+            var d = try JsonDoc.parse(self.committed.as_slice()) else |e| return Err(UiError.Native); defer (move d).dispose();
+            try apply(inout d, item.body.as_slice());
+            if let Some(muted) = reply.obj_get_bool(reply.root(), "muted") {
+                try apply(inout d, if muted { "{\"muted\":true}" } else { "{\"muted\":false}" });
+            }
+            self.committed.clear(); try d.serialize(d.root(), inout self.committed) else |e| return Err(UiError.Native);
+        } else { self.failed = true; }
+        return self.rebuild(item.room.as_slice());
+    }
+    fn change(inout self, f: Frame, k: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let room = try StrBuf.from_slice(self.room()) else |e| return Err(UiError.Native);
+        let body = try patch(false, self.editor.model, k, self.editor.draft.as_slice()) else |e| { (move room).dispose(); return Err(e); };
+        try apply(inout self.editor.model, body.as_slice()) else |e| { (move room).dispose(); (move body).dispose(); return Err(e); };
+        try self.queue.push_or_dispose(Save { room: move room, body: move body }) else |e| return Err(UiError.Native);
+        self.failed = false; try self.next(f); return Ok(());
+    }
+    fn commit(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let k = self.editor.editing; if k == 0usize { return Ok(()); }
+        if k < 40usize || valid_time(self.editor.draft.as_slice()) { try self.change(f, k); }
+        self.editor.clear_edit(); return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout refresh: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        var changed = false;
+        if let Some(task) = self.explain {
+            if let Some(result) = task.take() {
+                cancel(inout self.explain);
+                if let Some(d) = move result { summary(d, inout self.banner); (move d).dispose(); changed = true; }
+            }
+        }
+        if let Some(task) = self.save {
+            if let Some(result) = task.take() {
+                cancel(inout self.save);
+                if let Some(doc) = result { refresh = true; } try self.settle(move result);
+                if self.open && self.queue.len() == 0usize { try self.load(f); } try self.next(f); changed = true;
+            }
+        }
+        return Ok(changed);
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc, chat: u32) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if !slice_eq(self.room(), ws.obj_get_str_slice(chat, "id")) { self.hide(); return Ok(true); }
+        // A segment can consume PointerDown before the normal blur handler runs.
+        if self.editor.times.picker.field == None {
+            if let Event.PointerDown(id, _, _, _) = e {
+                if self.editor.editing != 0usize && id != self.editor.keys[self.editor.editing].id() { try self.commit(f); }
+            }
+        }
+        var time_text=StrBuf.new(); defer (move time_text).dispose();
+        if let Some((key,accepted)) = try self.editor.time_event(f,e,inout time_text) {
+            if key != 0usize {
+                if self.editor.editing != key {try self.commit(f);}
+                self.editor.editing = key; copy(inout self.editor.draft,time_text.as_slice());
+                if accepted {try self.commit(f);}
+            }
+            return Ok(true);
+        }
+        if self.editor.times.picker.field != None {return Ok(false);}
+        match e {
+            Event.Input(input) => {
+                for k in 38usize..40usize {
+                    if input.id != self.editor.keys[k].id() { continue; }
+                    if self.editor.editing != k { try self.commit(f); }
+                    self.editor.editing = k; copy(inout self.editor.draft, input.value); return Ok(true);
+                }
+            },
+            Event.Press(id) => {
+                try self.commit(f);
+                if id == self.editor.keys[43usize].id() { self.hide(); return Ok(true); }
+                for k in 0usize..43usize { if id == self.editor.keys[k].id() && (k < 38usize || k == 42usize) { try self.change(f, k); return Ok(true); } }
+            },
+            Event.Submit(_) => { try self.commit(f); return Ok(true); },
+            Event.KeyDown(code, mods) => {
+                if code == 65307u32 { f.consume_key(); try self.commit(f); self.hide(); return Ok(true); }
+                if self.editor.editing != 0usize {
+                    if code == 65289u32 || code == 65056u32 { try self.commit(f); return Ok(true); }
+                    if (code == 65293u32 || code == 65421u32) && (self.editor.editing != 39usize || mods == 2u32) { f.consume_key(); try self.commit(f); return Ok(true); }
+                }
+            },
+            Event.Dismiss(_) => { try self.commit(f); self.hide(); return Ok(true); },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn current(folder: bool, d: JsonDoc, start: usize) -> usize can(Ffi) {
+    let root = d.root();
+    if start == 0usize { let v = d.obj_get_str_slice(root, mode_key(folder)); return if slice_eq(v, "all") { 1usize } else if slice_eq(v, "mentions") { 2usize } else if slice_eq(v, "none") { 3usize } else { 0usize }; }
+    if start == 4usize {
+        let until = d.obj_get_i64(root, "muteUntil") ?? 0i64;
+        if until != 0i64 { return if until > now() { 6usize } else { 99usize }; }
+        return match d.obj_get_bool(root, "muted") { Some(true) => 8usize, Some(false) => 5usize, None => 4usize };
+    }
+    if start == 9usize || start == 12usize { return start + match d.obj_get_bool(root, if start == 9usize { "sound" } else { "showPreviews" }) { Some(true) => 1usize, Some(false) => 2usize, None => 0usize }; }
+    if start == 19usize {
+        let s = d.obj_get(root, schedule_key(folder)) ?? return 19usize;
+        let enabled = d.obj_get_bool(s, "enabled") ?? return 19usize;
+        return if !enabled { 20usize } else if slice_eq(d.obj_get_str_slice(s, "kind"), "active_hours") { 22usize } else { 21usize };
+    }
+    let mode = d.obj_get_str_slice(root, "aiTriage");
+    return if slice_eq(mode, "off") { 35usize } else if slice_eq(mode, "on") { 36usize } else if slice_eq(mode, "override") { 37usize } else { 34usize };
+}
+pub fn group(f: Frame, p: Theme, title: Slice[u8], w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: w, gap: 4.0f32, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 12.0f32, bottom: 0.0f32 }), ..default });
+    try f.begin_styled(UiStyle { width: w, height: 18.5f32, pad_x: 8.0f32, ..default });
+    try f.label_styled(title, UiStyle { font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, ..default }); try f.end();
+    return f.begin_styled(UiStyle { width: w, pad_x: 4.55f32, pad_y: 4.55f32, border_width: 0.55f32, border_rgba: p.line, radius: 12.0f32, gap: 2.0f32, bg_rgba: p.card, ..default });
+}
+pub fn line(f: Frame, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) { try f.begin_styled(UiStyle { width: w, height: 1.0f32, bg_rgba: p.line, ..default }); return f.end(); }
+pub fn chip(f: Frame, p: Theme, key: Target, title: Slice[u8], w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(key, title, UiStyle { width: w, height: 24.4f32, radius: 12.2f32, border_width: 0.55f32, border_rgba: p.line, bg_rgba: (p.ink & 0xffffff00u32) | 15u32, align: 1u8, justify: 1u8, ..default }, p.active, p.hover);
+    try f.label_styled(title, UiStyle { font_size: 11.5f32, line_height: 17.25f32, fg_rgba: p.muted, font_weight: Some(FontWeight.Medium), ..default }); return f.end();
+}
+impl AlertEditor {
+    fn pills(self, f: Frame, p: Theme, w: f32, small: bool, row: usize, last: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let captions = ["Mode", "Mute", "Sound", "Previews", "Mode", "AI gate"];
+        let starts = [0usize, 4usize, 9usize, 12usize, 19usize, 34usize]; let ends = [4usize, 9usize, 12usize, 15usize, 23usize, 38usize];
+        let labels = ["Inherit", "All", "Mentions", "Off", "Inherit", "Unmute", "1h", "8h", "Always", "Inherit", "On", "Off", "Inherit", "Show", "Hide", "Inherit", "Always", "Quiet", "Active", "Inherit", "Off", "Filter", "Override"];
+        let widths = [51.0f32, 29.9f32, 67.0f32, 33.1f32, 51.0f32, 59.0f32, 27.7f32, 30.2f32, 55.6f32, 51.0f32, 31.7f32, 33.1f32, 51.0f32, 47.0f32, 41.0f32, 51.0f32, 55.6f32, 45.1f32, 51.0f32, 51.0f32, 33.1f32, 42.5f32, 65.0f32];
+        let a = starts[row]; let end = ends[row]; let selected = current(self.folder, self.model, a);
+        let skip = if row == 4usize { 4usize } else if row == 5usize { 15usize } else { 0usize };
+        var size = 5.1f32; for k in a..end { size += widths[k - skip]; if k > a { size += 2.0f32; } }
+        let padding = if small { 10.0f32 } else { 12.0f32 }; let inner = w - 2.0f32 * padding; let text = inner - size - 8.0f32;
+        let stack = small && text < (if row == 3usize { 57.0f32 } else if row == 5usize { 45.0f32 } else { 37.0f32 });
+        try f.begin_styled(UiStyle { width: w, ..default });
+        try f.begin_styled(UiStyle { width: w, pad_x: padding, pad_y: if last { 9.0f32 } else { 8.775f32 }, dir: if stack { 0u8 } else { 1u8 }, gap: if stack { 6.0f32 } else { 8.0f32 }, align: if stack { 0u8 } else { 1u8 }, ..default });
+        if stack || text > 0.0f32 { try f.label_styled(captions[row], UiStyle { width: if stack { inner } else { text }, font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.ink, ellipsis: true, ..default }); }
+        let style = UiStyle { width: min(inner, size), height: 28.4f32, dir: 1u8, gap: 2.0f32, align: 1u8, pad_x: 2.55f32, pad_y: 2.55f32, border_width: 0.55f32, border_rgba: if p.light { p.line } else { 0x45454affu32 }, radius: 7.0f32, bg_rgba: p.field, overlay_scrollbar: true, ..default };
+        if size > inner { try f.hscroll_begin(self.keys[45usize + row], style); } else { try f.begin_styled(style); }
+        for k in a..end {
+            let active = selected == k || (selected == 6usize && k == 7usize);
+            try f.button_styled(self.keys[k], labels[k - skip], UiStyle { width: widths[k - skip], height: 23.3f32, radius: 5.0f32, align: 1u8, justify: 1u8, font_size: 11.5f32, line_height: 17.25f32, font_weight: Some(FontWeight.Medium),
+                    fg_rgba: if active { if p.light { p.ink } else { 0xffffffffu32 } } else { p.muted }, bg_rgba: if active { if p.light { 0xe7e7ebffu32 } else { 0x3a3a41ffu32 } } else { p.field }, ..default });
+        }
+        if size > inner { try f.scroll_end(); } else { try f.end(); }
+        try f.end(); if !last { try line(f, p, w); } return f.end();
+    }
+    pub fn toggle(self, f: Frame, p: Theme, k: usize, w: f32, on: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let names = ["Direct @mentions", "My threads", "Replies to me", "@all / @here mentions", "Allow exceptions during quiet time"];
+        let subtitles = ["Personal mentions of you (excludes @all / @here)", "Replies in threads you started or participated in", "Direct replies to your messages", "Allow channel-wide broadcast mentions", "Direct @mentions and my threads can still notify"];
+        let slot = if k == 33usize { 4usize } else { k - 15usize }; let pad = if k == 33usize { 0.0f32 } else { 12.0f32 };
+        try f.begin_styled(UiStyle { width: w, ..default }); if k != 15usize { try line(f, p, w); }
+        try f.hover_button_begin(self.keys[k], names[slot], UiStyle { width: w, padding: Some(Edges { left: pad, right: pad, top: if k == 33usize { 5.55f32 } else if k == 15usize { 8.0f32 } else { 7.55f32 }, bottom: if k == 33usize { 0.0f32 } else { 8.0f32 } }), gap: 10.0f32, dir: 1u8, align: 1u8, radius: 8.0f32, ..default }, p.hover, p.active);
+        let text = w - 2.0f32 * pad - 44.0f32;
+        try f.begin_styled(UiStyle { width: text, gap: 2.0f32, ..default });
+        try f.label_styled(names[slot], UiStyle { width: text, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        try f.label_styled(subtitles[slot], UiStyle { width: text, font_size: 11.5f32, line_height: 14.95f32, fg_rgba: p.muted, ..default }); try f.end();
+        try f.begin_styled(UiStyle { width: 34.0f32, height: 20.0f32, pad_x: 2.0f32, pad_y: 2.0f32, radius: 10.0f32, align: if on { 2u8 } else { 0u8 }, bg_rgba: if on { p.accent } else if p.light { 0xc6c6ccffu32 } else { 0x333336ffu32 }, ..default });
+        try f.begin_styled(UiStyle { width: 16.0f32, height: 16.0f32, radius: 8.0f32, bg_rgba: 0xffffffffu32, ..default }); try f.end(); try f.end(); try f.end(); return f.end();
+    }
+    pub fn field(self, f: Frame, p: Theme, icons:Icons, w: f32, k: usize, small: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let labels = ["Keywords (comma-separated)", if self.folder { "AI prompt override for this folder" } else { "AI prompt override for this chat" }, "From", "To"];
+        let prompt = k == 39usize; let time = k >= 40usize;
+        let hint = if prompt { "e.g. Notify me if production is down, someone invites me to a call, or asks me a direct question." } else { "prod, incident, deploy" };
+        let inner = if time { w } else { w - 24.0f32 };
+        try f.begin_styled(UiStyle { width: w, ..default }); if k == 38usize { try line(f, p, w); }
+        try f.begin_styled(UiStyle { width: w, pad_x: if time { 0.0f32 } else { 12.0f32 }, pad_y: if time { 0.0f32 } else if k == 38usize { 8.775f32 } else { 9.0f32 }, gap: if time { 3.0f32 } else { 5.0f32 }, ..default });
+        try f.label_styled(labels[k - 38usize], UiStyle { font_size: 11.5f32, line_height: 17.25f32, fg_rgba: p.muted, font_weight: Some(if time { FontWeight.Regular } else { FontWeight.Medium }), ..default });
+        let font = if small { 16.0f32 } else { 12.5f32 }; let lh = font * (if prompt { 1.35f32 } else { 1.5f32 });
+        let style = UiStyle { width: inner, height: 13.1f32 + lh * (if prompt { 3.0f32 } else { 1.0f32 }), font_size: font, line_height: lh, pad_x: 9.55f32, pad_y: 6.55f32, radius: 8.0f32, bg_rgba: p.card, border_rgba: p.line, focus_target_border: Some((self.keys[k].id(), p.accent)), border_width: 0.55f32, fg_rgba: p.ink, placeholder_rgba: Some(0x93939fffu32), focus_width: 0.0f32, ..default };
+        if time {try self.times.field(f,icons,p,self.keys[k],k==41usize,style);}
+        else {
+            var initial = StrBuf.new(); defer (move initial).dispose(); let root = self.model.root();
+            if self.editing == k { initial.append(self.draft.as_slice()); }
+            else if prompt { initial.append(self.model.obj_get_str_slice(root, "aiPrompt")); }
+            else if let Some(ex) = self.model.obj_get(root, exceptions_key(self.folder)) {
+                if let Some(list) = self.model.obj_get(ex, "keywords") { var next = self.model.array_first_child(list); while let Some(n) = next { if !initial.is_empty() { initial.append(", "); } initial.append(self.model.str_slice(n)); next = self.model.node_next_sibling(n); } }
+            }
+            if prompt { try f.multiline_input(self.keys[k], initial.as_slice(), hint, style); } else { try f.input_styled(self.keys[k], initial.as_slice(), hint, style); }
+        }
+        try f.end(); return f.end();
+    }
+}
+impl AlertEditor {
+    pub fn schedule_body(self, f: Frame, p: Theme, icons:Icons, width: f32, small: bool, s: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let w = width - 24.0f32;
+        try f.begin_styled(UiStyle { width, padding: Some(Edges { left: 12.0f32, right: 12.0f32, top: 8.55f32, bottom: 10.0f32 }), gap: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 5.0f32, flex_wrap: true, ..default });
+        let names = ["Night 22–09", "Workdays 09–19", "Weekends quiet"]; let sizes = [86.0f32, 110.0f32, 107.0f32];
+        for i in 0usize..3usize { try chip(f, p, self.keys[23usize + i], names[i], sizes[i]); } try f.end();
+        let labels = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]; let day_width = (w - 24.0f32) / 7.0f32;
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 4.0f32, ..default });
+        for i in 0usize..7usize {
+            let day = (i + 1usize) % 7usize; let selected = day_on(self.model, s, day as u64);
+            try f.button_styled(self.keys[26usize + day], labels[i], UiStyle { width: day_width, height: 28.35f32, radius: 7.0f32, border_width: 0.55f32, border_rgba: if selected { (p.accent & 0xffffff00u32) | 115u32 } else { p.line }, bg_rgba: if selected { (p.accent & 0xffffff00u32) | 51u32 } else { p.card }, fg_rgba: if selected { p.accent } else { p.muted }, font_size: 11.5f32, line_height: 17.25f32, font_weight: Some(FontWeight.SemiBold), align: 1u8, justify: 1u8, ..default });
+        }
+        try f.end(); try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 8.0f32, ..default });
+        for k in 40usize..42usize { try self.field(f, p, icons, (w - 8.0f32) * 0.5f32, k, small); }
+        try f.end(); try self.toggle(f, p, 33usize, w, self.model.obj_get_bool(s, "allowExceptionsDuringQuiet") == Some(true)); return f.end();
+    }
+    pub fn delivery(self, f: Frame, p: Theme, icons:Icons, w: f32, small: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let inner = w - 9.1f32;
+        try f.begin_styled(UiStyle { width: w, gap: if self.folder { 12.0f32 } else { 14.0f32 }, ..default });
+        try group(f, p, "DELIVERY", w);
+        for i in 0usize..4usize { try self.pills(f, p, inner, small, i, i == 3usize); } try f.end(); try f.end();
+        try group(f, p, "EXCEPTIONS (EVEN WHEN MUTED)", w);
+        let ex = self.model.obj_get(self.model.root(), exceptions_key(self.folder)) ?? self.model.root();
+        for i in 0usize..4usize { try self.toggle(f, p, 15usize + i, inner, self.model.obj_get_bool(ex, exception(i)) == Some(true)); }
+        try self.field(f, p, icons, inner, 38usize, small); try f.end(); try f.end(); return f.end();
+    }
+    pub fn rules(self, f: Frame, p: Theme, icons:Icons, w: f32, small: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let inner = w - 9.1f32;
+        try f.begin_styled(UiStyle { width: w, gap: if self.folder { 12.0f32 } else { 14.0f32 }, ..default });
+        try group(f, p, "SCHEDULE", w);
+        let s = self.model.obj_get(self.model.root(), schedule_key(self.folder)) ?? self.model.root();
+        let enabled = self.model.obj_get_bool(s, "enabled") == Some(true);
+        try self.pills(f, p, inner, small, 4usize, !enabled); if enabled { try self.schedule_body(f, p, icons, inner, small, s); }
+        try f.end(); try f.end();
+        try group(f, p, "AI NOTIFICATION TRIAGE", w);
+        let off = current(self.folder, self.model, 34usize) == 35usize; try self.pills(f, p, inner, small, 5usize, off);
+        if !off { try self.field(f, p, icons, inner, 39usize, small); }
+        try f.end(); try f.end(); return f.end();
+    }
+}
+impl Advanced {
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(()); }
+        self.editor.sync_times(w <= 640.0f32);
+        let small = w <= 640.0f32; let narrow = w <= 780.0f32;
+        let width = if small { w - 16.0f32 } else { min(w - 44.0f32, 920.0f32) };
+        let pad = if small { 14.0f32 } else { 20.0f32 };
+        let head = if small { 65.3f32 } else { 73.3f32 }; let status = self.failed || !self.banner.is_empty();
+        let full = 708.4f32 + (if status { 48.0f32 } else { 0.0f32 });
+        let height = if small { h - 16.0f32 } else { min(h - 44.0f32, if narrow { 820.0f32 } else { full }) };
+        let inner = width - 1.1f32; let body = inner - 2.0f32 * pad; let column = if narrow { body } else { (body - 18.0f32) * 0.5f32 };
+        try f.modal_begin("", UiStyle { width, height, pad_x: 0.55f32, pad_y: 0.55f32, clip: true, radius: if small { 14.0f32 } else { 16.0f32 }, bg_rgba: p.card, border_rgba: p.line, border_width: 0.55f32, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 24.0f32 }, blur: 64.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x0000008cu32) }), ..default });
+        let radius = if small { 13.5f32 } else { 15.5f32 };
+        try f.begin_styled(UiStyle { width: inner, height: head - 1.0f32, radii: Some(CornerRadii { top_left: radius, top_right: radius, bottom_left: 0.0f32, bottom_right: 0.0f32 }), dir: 1u8, align: 1u8, pad_x: pad, gap: 8.0f32, bg_rgba: p.panel, ..default });
+        var title = StrBuf.new(); defer (move title).dispose(); title.append("Notifications · "); title.append(ws.obj_get_str_slice(chat, "name"));
+        let caption = max(1.0f32, body - 146.5f32);
+        try f.begin_styled(UiStyle { width: caption, gap: 2.0f32, ..default });
+        try f.label_styled(title.as_slice(), UiStyle { width: caption, font_size: 16.0f32, line_height: 20.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ellipsis: true, ..default });
+        title.clear(); let source = ws.obj_get_str_slice(chat, "source"); let kind = ws.obj_get_str_slice(chat, "type"); title.append(source); title.append(" · "); title.append(if kind.len() > 0usize { kind } else { source });
+        try f.label_styled(title.as_slice(), UiStyle { width: caption, font_size: 12.5f32, line_height: 18.75f32, fg_rgba: p.muted, ellipsis: true, ..default }); try f.end();
+        try chip(f, p, self.editor.keys[42usize], "Reset overrides", 102.5f32);
+        try icons.tool(f, Icon.Close, "Close notifications", self.editor.keys[43usize], 28.0f32, 0u32); try f.end(); try line(f, p, inner);
+        try f.scroll_begin(self.editor.keys[44usize], UiStyle { width: inner, height: max(1.0f32, height - head - 1.1f32), overlay_scrollbar: true, ..default });
+        try f.begin_styled(UiStyle { width: inner, padding: Some(Edges { left: pad, right: pad, top: if small { 12.0f32 } else { 18.0f32 }, bottom: if small { 16.0f32 } else { 22.0f32 } }), gap: 12.0f32, ..default });
+        if status {
+            try f.begin_styled(UiStyle { width: body, pad_x: 11.55f32, pad_y: 9.55f32, gap: 8.0f32, dir: 1u8, radius: 10.0f32, border_rgba: (p.accent & 0xffffff00u32) | 66u32, border_width: 0.55f32, bg_rgba: (p.accent & 0xffffff00u32) | 31u32, ..default });
+            try icons.draw(f, Icon.Info, 15.0f32);
+            try f.label_styled(if self.failed { "Could not save notification settings" } else { self.banner.as_slice() }, UiStyle { width: body - 46.1f32, font_size: 12.5f32, line_height: 16.875f32, fg_rgba: p.ink, ..default }); try f.end();
+        }
+        try f.begin_styled(UiStyle { width: body, dir: if narrow { 0u8 } else { 1u8 }, gap: 18.0f32, ..default });
+        try self.editor.delivery(f, p, icons, column, small); try self.editor.rules(f, p, icons, column, small);
+        try f.end(); try f.end(); try f.scroll_end(); try f.modal_end();
+        return self.editor.times.picker.draw(f,p,icons,w,h);
+    }
+}
+@test
+fn scoped_notification_patches() can(Alloc, Ffi, Panic) {
+    var d = try JsonDoc.parse("{\"id\":\"tg:3\",\"notificationExceptions\":{\"broadcastMentions\":true,\"keywords\":[\"deploy\"]},\"notificationSchedule\":{\"enabled\":true,\"kind\":\"active_hours\",\"windows\":[{\"days\":[1],\"start\":\"09:00\",\"end\":\"18:00\"}],\"timezone\":\"Europe/Moscow\",\"allowExceptionsDuringQuiet\":false}}") else |e| panic("policy");
+    defer (move d).dispose();
+    for k in [15usize, 38usize, 27usize, 26usize, 40usize, 33usize, 23usize, 24usize, 25usize, 19usize, 22usize, 35usize, 39usize, 42usize] {
+        let body = try patch(false, d, k, if k == 38usize { " one ,, two  ," } else if k == 40usize { "10:00" } else { "always \"urgent\"" }) else |e| panic("patch");
+        defer (move body).dispose(); assert(apply(inout d, body.as_slice()) == Ok(()));
+        if k == 15usize || k == 38usize {
+            let ex = d.obj_get(d.root(), "notificationExceptions") ?? panic("exceptions"); assert(d.obj_get_bool(ex, "directMentions") == Some(true)); assert(d.obj_get_bool(ex, "broadcastMentions") == Some(true));
+            let words = d.obj_get(ex, "keywords") ?? panic("words"); assert(d.array_len(words) == (if k == 38usize { 2usize } else { 1usize }));
+            assert(d.str_eq(d.array_first_child(words) ?? panic("first"), if k == 38usize { "one" } else { "deploy" }));
+        }
+        if k == 27usize || k == 26usize || k == 40usize || k == 33usize || k == 23usize || k == 24usize || k == 25usize {
+            let s = d.obj_get(d.root(), "notificationSchedule") ?? panic("schedule"); assert(slice_eq(d.obj_get_str_slice(s, "timezone"), "Europe/Moscow"));
+            let win = window(d, s) ?? panic("missing window");
+            if k == 27usize { assert(day_on(d, s, 1u64) && !day_on(d, s, 0u64)); }
+            if k == 26usize { assert(day_on(d, s, 1u64) && day_on(d, s, 0u64)); }
+            if k == 40usize { assert(slice_eq(d.obj_get_str_slice(win, "start"), "10:00")); }
+            if k == 33usize { assert(d.obj_get_bool(s, "allowExceptionsDuringQuiet") == Some(true)); }
+            if k == 23usize { assert(day_on(d, s, 0u64) && slice_eq(d.obj_get_str_slice(win, "start"), "22:00")); }
+            if k == 24usize { assert(!day_on(d, s, 0u64) && current(false, d, 19usize) == 22usize); }
+            if k == 25usize { assert(day_on(d, s, 0u64) && !day_on(d, s, 1u64) && current(false, d, 19usize) == 21usize); }
+        }
+        if k == 19usize { assert(current(false, d, 19usize) == 19usize); }
+        if k == 22usize { assert(current(false, d, 19usize) == 22usize); }
+        if k == 35usize { assert(current(false, d, 34usize) == 35usize); }
+        if k == 39usize { assert(slice_eq(d.obj_get_str_slice(d.root(), "aiPrompt"), "always \"urgent\"")); }
+        if k == 42usize { assert(d.obj_len(d.root()) == 1usize); }
+    }
+}
+@test
+fn scoped_delivery_and_explain() can(Alloc, Ffi, Panic) {
+    var d = try JsonDoc.parse("{}") else |e| panic("start"); defer (move d).dispose();
+    for k in 0usize..15usize {
+        let payload = try patch(false, d, k, "") else |e| panic("patch"); defer (move payload).dispose(); assert(apply(inout d, payload.as_slice()) == Ok(()));
+        let active = current(false, d, if k < 4usize { 0usize } else if k < 9usize { 4usize } else if k < 12usize { 9usize } else { 12usize });
+        assert(active == (if k == 4usize { 5usize } else if k == 7usize { 6usize } else { k }));
+    }
+    assert(valid_time("00:00") && valid_time("23:59") && !valid_time("24:00") && !valid_time("09:60") && !valid_time("0:00"));
+    let e = try JsonDoc.parse("{\"effective\":{\"mode\":\"mentions\",\"exceptions\":{\"directMentions\":true,\"repliesToMe\":true},\"scheduleState\":{\"suppressed\":true,\"kind\":\"active_hours\"},\"aiTriage\":\"override\"},\"sources\":{\"x\":\"folder:work\"}}") else |err| panic("explain"); defer (move e).dispose();
+    var label = StrBuf.new(); defer (move label).dispose(); summary(e, inout label);
+    assert(label.eq_slice("Effective: Mentions · allows @me, replies · outside work hours · AI: override · from folder work"));
+}
+@test
+fn scoped_pending_changes_survive_failed_save() can(Alloc, Ffi, Block, Panic) {
+    var a = Advanced.new(); defer (move a).dispose(); a.open = true;
+    a.committed.append("{\"id\":\"sample\",\"notifications\":\"all\"}");
+    for k in [3usize, 10usize, 14usize] {
+        let room = try StrBuf.from_slice(if k == 14usize { "other" } else { "sample" }) else |e| panic("room");
+        let body = try patch(false, a.editor.model, k, "") else |e| panic("patch");
+        let _ = a.queue.push_or_dispose(Save { room: move room, body: move body });
+    }
+    assert(a.rebuild("sample") == Ok(()));
+    assert(current(false, a.editor.model, 0usize) == 3usize && current(false, a.editor.model, 9usize) == 10usize && current(false, a.editor.model, 12usize) == 12usize);
+    assert(a.settle(None) == Ok(())); assert(a.failed);
+    assert(current(false, a.editor.model, 0usize) == 1usize && current(false, a.editor.model, 9usize) == 10usize);
+    let reply = try JsonDoc.parse("{\"muted\":false}") else |e| panic("reply");
+    assert(a.settle(Some(move reply)) == Ok(())); assert(current(false, a.editor.model, 4usize) == 5usize);
+    a.failed = false; assert(a.settle(None) == Ok(()) && !a.failed);
+}

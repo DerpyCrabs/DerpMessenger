@@ -1,0 +1,146 @@
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.codec.url.{ component_encode };
+import std.core.text.{ ascii_to_lower, slice_eq, slice_eq_ascii_ci, slice_starts_with, trim_unicode, slice_rfind_byte };
+import std.protocol.url.{ parse_url };
+
+pub fn provider_name(ws: JsonDoc, chat: u32) -> Slice[u8] {
+    let kind = ws.obj_get_str_slice(chat, "type");
+    return if kind.is_empty() { ws.obj_get_str_slice(chat, "source") } else { kind };
+}
+
+fn account_url(ws: JsonDoc, id: Slice[u8]) -> Slice[u8] {
+    let accounts = ws.obj_get(ws.root(), "accounts") ?? return "";
+    var node = ws.array_first_child(accounts);
+    while let Some(a) = node {
+        if slice_eq(ws.obj_get_str_slice(a, "id"), id) { return trim_unicode(ws.obj_get_str_slice(a, "url")); }
+        node = ws.node_next_sibling(a);
+    }
+    return "";
+}
+
+// Keep the account's origin and subpath. Never copy credentials, queries or fragments.
+fn rocket_base(raw: Slice[u8], inout base: StrBuf) -> bool can(Alloc) {
+    let secure = raw.len() >= 8usize && slice_eq_ascii_ci(raw[..8usize], "https://");
+    let start = if secure { 8usize } else if raw.len() >= 7usize && slice_eq_ascii_ci(raw[..7usize], "http://") { 7usize } else { return false; };
+    var host = start;
+    for i in start..raw.len() {
+        if raw[i] == '/' || raw[i] == '?' || raw[i] == '#' { break; }
+        if raw[i] == 92u8 { return false; }
+        if raw[i] == '@' { host = i + 1usize; }
+    }
+    var clean = StrBuf.new(); defer (move clean).dispose();
+    if host != start { clean.append(raw[..start]); clean.append(raw[host..]); if clean.failed() { return false; } }
+    let text = if host == start { raw } else { clean.as_slice() };
+    let parts = parse_url(text) ?? return false;
+    let ipv6 = text[start] == '[';
+    if ipv6 { base.append("["); }
+    for c in parts.host(text) {
+        if c <= 32u8 || c == 127u8 || c == '<' || c == '>' || c == '[' || c == ']' || c == '|' || c == '^' || c == '%' { return false; }
+        let _ = base.push_byte(ascii_to_lower(c));
+    }
+    if ipv6 { base.append("]"); }
+    if parts.has_port && parts.port != (if secure { 443u16 } else { 80u16 }) { base.append(":"); base.write_u64(parts.port as u64); }
+    let path = parts.path(text);
+    let origin = base.len();
+    var i = 0usize;
+    while i < path.len() {
+        i += 1usize; let first = i;
+        while i < path.len() && path[i] != '/' && path[i] != 92u8 { i += 1usize; }
+        let segment = path[first..i];
+        if slice_eq(segment, ".") || slice_eq_ascii_ci(segment, "%2e") { continue; }
+        if slice_eq(segment, "..") || slice_eq_ascii_ci(segment, ".%2e") || slice_eq_ascii_ci(segment, "%2e.") || slice_eq_ascii_ci(segment, "%2e%2e") {
+            if let Some(last) = slice_rfind_byte(base.as_slice()[origin..], 47u8) { base.truncate(origin + last); }
+            continue;
+        }
+        base.append("/");
+        for j in 0usize..segment.len() {
+            let c = segment[j];
+            if c <= 32u8 || c >= 127u8 || c == 34u8 || c == '<' || c == '>' || c == '`' || c == '{' || c == '}' {
+                try component_encode(segment[j..j + 1usize], inout base) else |e| return false;
+            } else { let _ = base.push_byte(c); }
+        }
+    }
+    while base.len() > origin && base.as_slice()[base.len() - 1usize] == '/' { base.truncate(base.len() - 1usize); }
+    return !base.failed();
+}
+
+pub fn telegram_user(raw: Slice[u8]) -> Slice[u8] {
+    let username = trim_unicode(raw);
+    var n = 0usize; while n < username.len() && username[n] == '@' { n += 1usize; }
+    return username[n..];
+}
+
+pub fn needs_profile(ws: JsonDoc, chat: u32) -> bool {
+    let kind = ws.obj_get_str_slice(chat, "type");
+    return slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram") &&
+        (slice_eq(kind, "Direct message") || slice_eq(kind, "Bot")) &&
+        telegram_user(ws.obj_get_str_slice(chat, "username")).is_empty();
+}
+
+pub fn room_link(ws: JsonDoc, chat: u32, inout url: StrBuf, inout label: StrBuf, inout handle: StrBuf) can(Alloc) {
+    let source = ws.obj_get_str_slice(chat, "source");
+    let kind = ws.obj_get_str_slice(chat, "type");
+    let account = ws.obj_get_str_slice(chat, "accountId");
+    let id = ws.obj_get_str_slice(chat, "id");
+    let peer = if slice_starts_with(id, account) && id.len() > account.len() && id[account.len()] == ':' { id[account.len() + 1usize..] } else { id };
+    let user = telegram_user(ws.obj_get_str_slice(chat, "username"));
+    if slice_eq(source, "Telegram") {
+        if !user.is_empty() {
+            url.append("https://t.me/");
+            try component_encode(user, inout url) else |e| { url.clear(); return; };
+            label.append("@"); label.append(user); handle.append(user);
+        } else if slice_eq(kind, "Direct message") || slice_eq(kind, "Bot") {
+            if !slice_starts_with(peer, "u:") || peer.len() < 3usize || peer[2usize] == '0' { return; }
+            for c in peer[2usize..] { if c < '0' || c > '9' { return; } }
+            url.append("tg://user?id="); url.append(peer[2usize..]); label.append(url.as_slice());
+        }
+    } else if slice_eq(source, "Rocket.Chat") {
+        let raw = trim_unicode(peer);
+        let direct = slice_eq(kind, "Direct message");
+        var target = if direct { raw } else { "" };
+        if target.is_empty() { target = trim_unicode(ws.obj_get_str_slice(chat, "slug")); }
+        if target.is_empty() { target = user; }
+        if target.is_empty() { target = trim_unicode(ws.obj_get_str_slice(chat, "name")); }
+        if target.is_empty() { target = raw; }
+        if target.is_empty() { return; }
+        let base = account_url(ws, account);
+        var origin = StrBuf.new(); defer (move origin).dispose();
+        if !rocket_base(base, inout origin) { return; }
+        label.append(origin.as_slice());
+        label.append(if direct { "/direct/" } else if slice_eq(kind, "Channel") { "/channel/" } else { "/group/" });
+        try component_encode(target, inout label) else |e| { label.clear(); return; };
+        url.append(if ascii_to_lower(base[4usize]) == 's' { "https://" } else { "http://" }); url.append(label.as_slice());
+    }
+    if url.failed() || label.failed() || handle.failed() { url.clear(); label.clear(); handle.clear(); }
+}
+fn verify(chat: Slice[u8], expected: Slice[u8], caption: Slice[u8], username: Slice[u8], provider: Slice[u8]) can(Alloc, Panic) {
+    var input = StrBuf.new(); defer (move input).dispose();
+    input.append("{\"accounts\":[{\"id\":\"rc\",\"url\":\"HTTPS://Chat.Example:443/team/ops/../chat///?ignored#anchor\"},{\"id\":\"dev\",\"url\":\"http://localhost:3000\"},{\"id\":\"bad\",\"url\":\"ftp://example.com/\"}],\"chat\":");
+    input.append(chat); input.append("}");
+    let ws = try JsonDoc.parse(input.as_slice()) else |e| panic("room fixture"); defer (move ws).dispose();
+    let node = ws.obj_get(ws.root(), "chat") ?? panic("missing chat");
+    var url = StrBuf.new(); defer (move url).dispose(); var label = StrBuf.new(); defer (move label).dispose(); var handle = StrBuf.new(); defer (move handle).dispose();
+    room_link(ws, node, inout url, inout label, inout handle);
+    assert(url.eq_slice(expected)); assert(label.eq_slice(caption)); assert(handle.eq_slice(username)); assert(slice_eq(provider_name(ws, node), provider));
+}
+@test
+fn details_telegram_share_link() can(Alloc, Panic) {
+    verify("{\"source\":\"Telegram\",\"type\":\"Bot\",\"username\":\" @@bot_name \"}", "https://t.me/bot_name", "@bot_name", "bot_name", "Bot");
+    verify("{\"source\":\"Telegram\",\"username\":\"@@a/б!*()\"}", "https://t.me/a%2F%D0%B1!*()", "@a/б!*()", "a/б!*()", "Telegram");
+    verify("{\"source\":\"Telegram\",\"accountId\":\"my:tg\",\"type\":\"Direct message\",\"id\":\"my:tg:u:312\"}", "tg://user?id=312", "tg://user?id=312", "", "Direct message");
+    verify("{\"source\":\"Telegram\",\"type\":\"Bot\",\"id\":\"u:999\",\"username\":\"@@\"}", "tg://user?id=999", "tg://user?id=999", "", "Bot");
+    verify("{\"source\":\"Telegram\",\"type\":\"Group\",\"id\":\"u:312\"}", "", "", "", "Group");
+    verify("{\"source\":\"Telegram\",\"type\":\"Bot\",\"id\":\"u:09\"}", "", "", "", "Bot");
+    verify("{\"source\":\"Telegram\",\"type\":\"Bot\",\"id\":\"u:12a\"}", "", "", "", "Bot");
+    verify("{\"source\":\"Other\",\"username\":\"user\"}", "", "", "", "Other");
+}
+@test
+fn details_rocket_share_link() can(Alloc, Panic) {
+    verify("{\"source\":\"Rocket.Chat\",\"type\":\"Channel\",\"slug\":\" general \",\"username\":\"skip\",\"accountId\":\"rc\"}", "https://chat.example/team/chat/channel/general", "chat.example/team/chat/channel/general", "", "Channel");
+    verify("{\"source\":\"Rocket.Chat\",\"type\":\"Direct message\",\"id\":\"dev:rid/42\",\"slug\":\"skip\",\"accountId\":\"dev\"}", "http://localhost:3000/direct/rid%2F42", "localhost:3000/direct/rid%2F42", "", "Direct message");
+    verify("{\"source\":\"Rocket.Chat\",\"accountId\":\"dev\",\"name\":\"Ops Team\"}", "http://localhost:3000/group/Ops%20Team", "localhost:3000/group/Ops%20Team", "", "Rocket.Chat");
+    verify("{\"source\":\"Rocket.Chat\",\"accountId\":\"dev\",\"username\":\"@@foo\",\"name\":\"skip\"}", "http://localhost:3000/group/foo", "localhost:3000/group/foo", "", "Rocket.Chat");
+    verify("{\"source\":\"Rocket.Chat\",\"accountId\":\"bad\",\"name\":\"Ops\"}", "", "", "", "Rocket.Chat");
+    verify("{\"source\":\"Rocket.Chat\",\"accountId\":\"missing\",\"name\":\"Ops\"}", "", "", "", "Rocket.Chat");
+}

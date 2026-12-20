@@ -1,0 +1,598 @@
+import settings.{ mention_style };
+import telegram_link.{invite, external_collection, valid as telegram_link};
+import rune.{ TextSpan, Frame, UiStyle, UiError };
+import std.core.text.{ trim_unicode, slice_eq_ascii_ci, slice_trim, slice_eq, slice_starts_with };
+import std.codec.url.{ percent_encode, percent_decode, PercentMode };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import dbus.{ DbusConnection, DbusMessage, Iter };
+import std.linux.proc.{ spawn_detached };
+import std.codec.json_dom.{ JsonDoc, JSON_STR };
+
+pub fn url_end(text: Slice[u8], start: usize) -> Option[usize] {
+    return http_end(text,start,true);
+}
+// Only bare URLs can be followed by sentence punctuation. Markdown
+// delimiters and entity bounds already specify the complete destination.
+fn http_end(text:Slice[u8],start:usize,bare:bool)->Option[usize] {
+    if start >= text.len() { return None; }
+    let rest = text[start..];
+    let angle = start > 0usize && text[start - 1usize] == 60u8;
+    let scheme = if rest.len() > 8usize && slice_eq_ascii_ci(rest[..8usize], "https://") { 8usize }
+    else if rest.len() > 7usize && slice_eq_ascii_ci(rest[..7usize], "http://") { 7usize } else { return None; };
+    var i = scheme;
+    var authority = true;
+    var paren = false;
+    var balanced = i;
+    while i < rest.len() {
+        let c = rest[i];
+        if (angle && c == 124u8) || c <= 32u8 || c == 60u8 || c == 62u8 || c == 127u8 { break; }
+        if authority {
+            if c == 64u8 || c == 92u8 { return None; }
+            if c == 47u8 || c == 63u8 || c == 35u8 {
+                if i == scheme { return None; }
+                authority = false;
+            }
+        }
+        if bare && c == 40u8 { if paren { break; } paren = true; }
+        if bare && c == 41u8 { if !paren { break; } paren = false; }
+        i += 1usize;
+        if !paren { balanced = i; }
+    }
+    if !bare {return if i>scheme {Some(start+i)} else {None};}
+    i = balanced;
+    while i > scheme {
+        let c = rest[i - 1usize];
+        if c != 46u8 && c != 44u8 && c != 59u8 && c != 58u8 && c != 33u8 && c != 63u8 { return Some(start + i); }
+        i -= 1usize;
+    }
+    return None;
+}
+
+pub fn explicit_http_end(text:Slice[u8],start:usize)->Option[usize] {
+    return http_end(text,start,false);
+}
+pub fn explicit_url(url:Slice[u8])->bool {
+    return explicit_http_end(url,0usize)==Some(url.len()) ||
+        (url.len()>5usize && slice_eq_ascii_ci(url[..5usize],"tg://") && message_url_end(url,0usize)==Some(url.len()));
+}
+fn target_end(text:Slice[u8],start:usize)->Option[usize] {
+    if start<text.len() && start>0usize {
+        let angle=text[start-1usize]=='<';
+        if angle || start>=2usize && text[start-2usize]==']' && text[start-1usize]=='(' {
+            for i in start..text.len() {
+                let c=text[i];
+                if c<=32u8 {break;}
+                if (angle && (c=='|' || c=='>')) || (!angle && c==')') {
+                    if explicit_url(text[start..i]) {return Some(i);}
+                    break;
+                }
+            }
+        }
+    }
+    return message_url_end(text,start);
+}
+
+struct Range { start: usize, end: usize, style: TextSpan, mention: bool, command: bool }
+
+// Telegram offsets count UTF-16 code units. A boundary inside a surrogate
+// pair cannot be represented as a valid Rune byte offset.
+pub fn boundary(text: Slice[u8], units: u64) -> Option[usize] {
+    var pos = 0usize;
+    var left = units;
+    while left > 0u64 && pos < text.len() {
+        let n = if text[pos] >= 240u8 { 2u64 } else { 1u64 };
+        if n > left { return None; }
+        left -= n;
+        pos += 1usize;
+        while pos < text.len() && (text[pos] & 192u8) == 128u8 { pos += 1usize; }
+    }
+    return Some(pos);
+}
+const URL_TAG: u64 = 0xffffffffu64;
+pub fn message_url_end(text:Slice[u8],start:usize)->Option[usize] {
+    if start>=text.len() {return None;}
+    let rest=text[start..];
+    if rest.len()<=5usize || !slice_eq_ascii_ci(rest[..5usize],"tg://") {return url_end(text,start);}
+    var end=start;
+    while end<text.len() {
+        let c=text[end]; if c<=32u8 || c==')' || c=='>' || c=='<' || c=='|' {break;} end+=1usize;
+    }
+    while end>start && (text[end-1usize]=='.' || text[end-1usize]==',') {end-=1usize;}
+    let url = text[start..end];
+    return if telegram_link(url) || external_collection(url) {Some(end)}else{None};
+}
+const USER_TAG:u64=0xfffffffeu64;
+fn numeric_id(d:JsonDoc,node:u32)->Slice[u8] {
+    let value=d.obj_get_str_slice(node,"userId");
+    let digits=if value.len()>2usize && slice_eq_ascii_ci(value[..2usize],"u:"){value[2usize..]}else{value};
+    if digits.is_empty() || digits[0usize]=='0' {return "";}
+    for c in digits {if c<'0'||c>'9' {return "";}}
+    return digits;
+}
+fn link_text(doc:JsonDoc,node:u32)->Slice[u8] {
+    if doc.kind(node)==JSON_STR {return doc.str_slice(node);}
+    return doc.obj_get_str(node,"text") ?? doc.obj_get_str_slice(node,"caption");
+}
+// Keep the full format node alongside the message node. A bold or italic
+// subrange can split the visual span, but the action uses the entire entity.
+const ENTITY_TAG:u64=0x80000000u64;
+const DOMAIN_TAG:u64=0x90000000u64;
+
+// Only server-supplied link entities infer a scheme (mergeFormatsAndLinks).
+// Keep the entity index so a split style still resolves the entire URL.
+fn domain_link(raw:Slice[u8],inout url:StrBuf) can(Alloc) {
+    var dot=0usize;
+    var end=0usize;
+    while end<raw.len() {
+        let c=raw[end];
+        if c=='/' || c==':' || c=='?' || c=='#' {break;}
+        if c=='.' {dot=end;}
+        else if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='-') {return;}
+        end+=1usize;
+    }
+    if dot==0usize || end<dot+3usize {return;}
+    for c in raw[dot+1usize..end] {
+        if !(c>='a' && c<='z' || c>='A' && c<='Z') {return;}
+    }
+    url.append("https://");url.append(raw);
+    if url.failed() || !explicit_url(url.as_slice()) {url.clear();}
+}
+fn domain_target(d:JsonDoc,tag:u64,inout out:StrBuf) can(Alloc) {
+    let r=(tag & 0x0fffffffu64) as u32;
+    let text=link_text(d,(tag>>32u64) as u32);
+    let (a,b)=entity_bounds(d,r,text) ?? return;
+    let url=d.obj_get_str_slice(r,"url");
+    let raw=trim_unicode(if url.is_empty() {text[a..b]} else {url});
+    if explicit_url(raw) {out.append(raw);} else {domain_link(raw,inout out);}
+}
+fn entity_bounds(doc:JsonDoc,r:u32,text:Slice[u8])->Option[(usize,usize)] {
+    let offset = doc.obj_get_u64(r, "offset") ?? return None;
+    let length = doc.obj_get_u64(r, "length") ?? return None;
+    if offset >= text.len() as u64 || length == 0u64 || length > 9007199254740991u64 { return None; }
+    let start = boundary(text, offset) ?? return None;
+    let end = boundary(text, offset + length) ?? return None;
+    return if start < end { Some((start,end)) } else { None };
+}
+fn entity(d:JsonDoc,tag:u64,kind:Slice[u8])->Slice[u8] {
+    if (tag & 0xf0000000u64)!=ENTITY_TAG {return "";}
+    let r=(tag & 0x0fffffffu64) as u32;
+    if !slice_eq(d.obj_get_str_slice(r,"kind"),kind) {return "";}
+    let text=link_text(d,(tag>>32u64) as u32);
+    let (a,b)=entity_bounds(d,r,text) ?? return "";
+    return trim_unicode(text[a..b]);
+}
+pub fn bot_command(d:JsonDoc,tag:u64)->Slice[u8] {
+    let raw=entity(d,tag,"botCommand");
+    return if slice_starts_with(raw,"/") {raw} else {""};
+}
+fn username(raw:Slice[u8])->bool {
+    if raw.len()<4usize || raw.len()>65usize || raw[0usize]!='@' {return false;}
+    for c in raw[1usize..] {
+        if !(c>='a' && c<='z' || c>='A' && c<='Z' || c>='0' && c<='9' || c=='_') {return false;}
+    }
+    return true;
+}
+fn mention_href(d:JsonDoc,tag:u64,inout out:StrBuf) can(Alloc) {
+    let raw=entity(d,tag,"mention");
+    if username(raw) {out.append("https://t.me/");out.append(raw[1usize..]);}
+}
+pub fn telegram_target(d:JsonDoc,tag:u64,inout out:StrBuf) can(Alloc) {
+    let node=(tag>>32u64) as u32;
+    let offset=tag & 0xffffffffu64;
+    if (offset & 0xf0000000u64)==DOMAIN_TAG {
+        var url=StrBuf.new();defer (move url).dispose();
+        domain_target(d,tag,inout url);
+        if telegram_link(url.as_slice()) {out.append(url.as_slice());}
+        return;
+    }
+    if (offset & 0xf0000000u64)==ENTITY_TAG {
+        var url=StrBuf.new();defer (move url).dispose();
+        mention_href(d,tag,inout url);
+        if telegram_link(url.as_slice()) {out.append(url.as_slice());}
+        return;
+    }
+    if offset==USER_TAG {
+        let id=numeric_id(d,node);if id.is_empty(){return;}
+        out.append("tg://user?id=");out.append(id);return;
+    }
+    if offset==URL_TAG {
+        let url=slice_trim(d.obj_get_str_slice(node,"url"));if telegram_link(url){out.append(url);}return;
+    }
+    if offset==0u64 || offset>=0x10000000u64 {return;}
+    let start=(offset-1u64) as usize;
+    let text=link_text(d,node);
+    if let Some(end)=target_end(text,start) {if telegram_link(text[start..end]) {out.append(text[start..end]);}}
+}
+
+fn collect(doc: JsonDoc, node: u32, text: Slice[u8], links: bool, inout ranges: Vec[Range]) -> Result[(), UiError] can(Alloc) {
+    let list = doc.obj_get(node, if links { "links" } else { "formats" }) ?? return Ok(());
+    var it = doc.array_first_child(list);
+    while let Some(r) = it {
+        it = doc.node_next_sibling(r);
+        let (start,end)=entity_bounds(doc,r,text) ?? continue;
+        let kind = doc.obj_get_str_slice(r, "kind");
+        var style = TextSpan { start, end, color: 0u32, ..default };
+        let named=slice_eq(kind,"mentionName");
+        let command=slice_eq(kind,"botCommand");
+        let mention=named || command || slice_eq(kind,"mention");
+        if mention {
+            if named {
+                if !numeric_id(doc,r).is_empty() {style.tag=((r as u64)<<32u64)|USER_TAG;}
+            } else {
+                let raw=trim_unicode(text[start..end]);
+                let valid=if command {slice_starts_with(raw,"/")} else {username(raw)};
+                if valid && r<0x10000000u32 {style.tag=((node as u64)<<32u64)|ENTITY_TAG|(r as u64);}
+            }
+        } else if links || slice_eq(kind, "textUrl") || slice_eq(kind, "link") {
+            let url = slice_trim(doc.obj_get_str_slice(r, "url"));
+            if explicit_url(url) {
+                style.tag = ((r as u64) << 32u64) | URL_TAG;
+            } else if links && url.len() == 0usize && message_url_end(text, start) == Some(end) {
+                style.tag = ((node as u64) << 32u64) | ((start as u64) + 1u64);
+            } else if links && r<0x10000000u32 {
+                style.tag=((node as u64)<<32u64)|DOMAIN_TAG|(r as u64);
+                var target=StrBuf.new();defer (move target).dispose();
+                domain_target(doc,style.tag,inout target);
+                if target.is_empty() {continue;}
+            } else { continue; }
+            style.underline = true;
+        } else if slice_eq(kind, "code") { style.monospace = true; } else if slice_eq(kind, "bold") { style.bold = true; }
+        else if slice_eq(kind, "italic") { style.italic = true; }
+        else if slice_eq(kind, "strike") || slice_eq(kind, "diffDelete") { style.strike = true; }
+        else if slice_eq(kind, "underline") || slice_eq(kind, "diffInsert") { style.underline = true; }
+        else if slice_eq(kind, "marked") || slice_eq(kind, "diff") || slice_eq(kind, "diffReplace") { style.background = 0xffff00ffu32; }
+        else { continue; }
+        try ranges.push(Range { start, end, style, mention, command }) else |e| return Err(UiError.Native);
+    }
+    return Ok(());
+}
+
+pub fn inline_styles(doc: JsonDoc, node: u32, light: bool, ink: u32, accent: u32, inout spans: Vec[TextSpan]) -> Result[(), UiError] can(Alloc) {
+    let text = doc.obj_get_str(node,"text") ?? doc.obj_get_str_slice(node,"caption");
+    let link = if light { 0x0069b5ffu32 } else { 0xb7deffffu32 };
+    var ranges = Vec::[Range].new(); defer (move ranges).dispose();
+    try collect(doc, node, text, false, inout ranges);
+    try collect(doc, node, text, true, inout ranges);
+    if ranges.len() > 0usize {
+        let outgoing=doc.obj_get_bool(node,"mine")==Some(true);
+        var start = 0usize;
+        while start < text.len() {
+            var span = TextSpan { start, end: text.len(), color: ink, ..default };
+            var used = false;
+            var mentioned = false;
+            var button = false;
+            for r in ranges.as_slice() {
+                if r.end <= start { continue; }
+                if r.start > start { if r.start < span.end { span.end = r.start; } continue; }
+                used = true;
+                if r.mention && start>r.start {span.join_previous=true;}
+                mentioned=mentioned || r.mention;
+                button=button || (r.command && r.style.tag!=0u64);
+                if r.end < span.end { span.end = r.end; }
+                span.monospace = span.monospace || r.style.monospace;
+                span.bold = span.bold || r.style.bold;
+                span.italic = span.italic || r.style.italic;
+                span.strike = span.strike || r.style.strike;
+                span.underline = span.underline || r.style.underline;
+                if r.style.background != 0u32 { span.background = r.style.background; span.color = 0x000000ffu32; }
+                if span.tag == 0u64 && r.style.tag != 0u64 { span.tag = r.style.tag; }
+            }
+            if mentioned {
+                mention_style(inout span,accent,outgoing,false,false);
+                // The web command button inherits the surrounding font.
+                if button {span.weight=None;span.background_height=22.72f32;}
+            }
+            else if span.tag != 0u64 { span.color = link; }
+            if used { try spans.push(span) else |e| return Err(UiError.Native); }
+            start = span.end;
+        }
+        return Ok(());
+    }
+    return plain_links(text,node,0usize,light,inout spans);
+}
+
+// Layout includes a field label, while the link tag indexes the original value.
+pub fn plain_links(text:Slice[u8],node:u32,prefix:usize,light:bool,inout spans:Vec[TextSpan])->Result[(),UiError] can(Alloc) {
+    var i = 0usize;
+    while i < text.len() {
+        if text[i] == 104u8 || text[i] == 72u8 || text[i]==116u8 || text[i]==84u8 {
+            if let Some(end) = message_url_end(text, i) {
+                let tag = ((node as u64) << 32u64) | ((i as u64) + 1u64);
+                try spans.push(TextSpan { start: prefix+i, end: prefix+end, color: if light { 0x0069b5ffu32 } else { 0xb7deffffu32 }, underline: true, tag: tag, ..default }) else |e| return Err(UiError.Native);
+                i = end;
+                continue;
+            }
+        }
+        i += 1usize;
+    }
+    return Ok(());
+}
+
+// Ordinary link tags have a one-based byte offset. A zero offset identifies
+// the message_link on a Rocket.Chat attachment.
+pub fn quote_stamp(f: Frame, doc: JsonDoc, a: u32, label: Slice[u8], color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let url = doc.obj_get_str_slice(a, "message_link");
+    let style = UiStyle { font_size: 11.0f32, fg_rgba: color, tabular_nums: true, ..default };
+    if explicit_http_end(url, 0usize) != Some(url.len()) {
+        if slice_eq(label, "Jump") { return Ok(()); }
+        return f.label_styled(label, style);
+    }
+    let link = [TextSpan { start: 0usize, end: label.len(), color, tag: (a as u64) << 32u64, ..default }];
+    return f.label_spans(label, link[..], style);
+}
+fn message_id(url: Slice[u8], inout id: StrBuf) can(Alloc) {
+    if explicit_http_end(url, 0usize) != Some(url.len()) { return; }
+    var start = 0usize;
+    for i in 0usize..url.len() {
+        if url[i] == 35u8 { break; }
+        if url[i] == 63u8 || url[i] == 38u8 { start = i + 1usize; continue; }
+        if start == i && i > 0usize && slice_starts_with(url[i..], "msg=") {
+            let first = i + 4usize;
+            var end = first;
+            while end < url.len() && url[end] != 38u8 && url[end] != 35u8 { end += 1usize; }
+            try percent_decode(url[first..end], PercentMode.Strict, inout id) else |e| { id.clear(); return; };
+            return;
+        }
+    }
+}
+pub fn quote_id(doc: JsonDoc, tag: u64, inout id: StrBuf) can(Alloc) {
+    if (tag & 0xffffffffu64) == 0u64 { message_id(doc.obj_get_str_slice((tag >> 32u64) as u32, "message_link"), inout id); }
+}
+// A portal request is asynchronous. Only fall back when the method is
+// unavailable, never on a timeout or a user rejecting the request.
+fn portal_open(url: Slice[u8]) -> bool can(Alloc, Ffi, Block) {
+    let bus = try DbusConnection.connect_session_private() else |e| return false;
+    defer (move bus).dispose();
+    let msg = try DbusMessage.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.OpenURI", "OpenURI") else |e| return false;
+    defer (move msg).dispose();
+    var out = Iter.writer(msg);
+    out.append_str(""); out.append_str(url);
+    var guard = out.container(); guard.open_array("{sv}");
+    var options = guard.cursor(); (move guard).end(options.finish());
+    if out.failed {return false;}
+    var name=StrBuf.new(); defer (move name).dispose();
+    var reason=StrBuf.new(); defer (move reason).dispose();
+    let reply=try bus.call_blocking_error(msg,500i32,inout name,inout reason) else |e| {
+        return !(name.eq_slice("org.freedesktop.DBus.Error.UnknownMethod") ||
+            name.eq_slice("org.freedesktop.DBus.Error.UnknownInterface") ||
+            name.eq_slice("org.freedesktop.DBus.Error.ServiceUnknown") ||
+            name.eq_slice("org.freedesktop.DBus.Error.UnknownObject"));
+    };
+    (move reply).dispose();
+    return true;
+}
+pub fn open_link(url: Slice[u8]) can(Alloc, Ffi, Block) {
+    if explicit_http_end(url, 0usize) != Some(url.len()) && invite(url)==None && !external_collection(url) {return;}
+    if !portal_open(url) {
+        let args = ["/usr/bin/gio", "open", url];
+        let _ = spawn_detached(args[..], [], [], "");
+    }
+}
+pub fn link_address(doc: JsonDoc, tag: u64, inout url: StrBuf) can(Alloc) {
+    if tag == 0u64 { return; }
+    let node = (tag >> 32u64) as u32;
+    let offset = (tag & 0xffffffffu64) as usize;
+    if (tag & 0xf0000000u64)==DOMAIN_TAG {domain_target(doc,tag,inout url);return;}
+    if (tag & 0xf0000000u64)==ENTITY_TAG {mention_href(doc,tag,inout url);return;}
+    if offset == URL_TAG as usize {url.append(slice_trim(doc.obj_get_str_slice(node, "url")));return;}
+    if offset>=0x10000000usize {return;}
+    let start = if offset == 0usize { 0usize } else { offset - 1usize };
+    let text = if offset == 0usize {doc.obj_get_str_slice(node,"message_link")} else {link_text(doc,node)};
+    if offset==0usize && explicit_http_end(text,0usize)==Some(text.len()) {url.append(text);return;}
+    if let Some(end) = target_end(text, start) { url.append(text[start..end]); }
+}
+pub fn follow(doc: JsonDoc, tag: u64) can(Alloc, Ffi, Block) {
+    var url=StrBuf.new();defer (move url).dispose();
+    link_address(doc,tag,inout url);
+    if !url.failed() && !url.is_empty() {open_link(url.as_slice());}
+}
+
+@test fn collection_links_are_external_only() can(Panic) {
+    for url in ["tg://addstickers?set=Cats_Pack", "tg://addlist?slug=Flight-01",
+        "tg://addstickers/?s%65t=Orbit%5F2", "tg://addlist?slug=ABC%2D12"] {
+        assert(message_url_end(url,0usize)==Some(url.len()));
+        assert(external_collection(url) && !telegram_link(url));
+    }
+    for url in ["tg://addstickers?set=", "tg://addstickers?set=Cats&set=Dogs", "tg://addlist?slug=A&x=B",
+        "tg://addstickers?set=../Cats", "tg://addstickers?set=Cats-Dogs", "tg://addlist?slug=One%26Two",
+        "tg://addstickers?set=12345678901234567890123456789012345678901234567890123456789012345",
+        "tg://user@addstickers?set=Cats", "tg://addstickers:80?set=Cats", "tg://addlist/path?slug=Flight",
+        "tg://addemoji?set=Cats", "tg://addlist?slug=Flight#test", "tg://addlist?slug=%"] {
+        assert(!external_collection(url) && message_url_end(url,0usize)==None);
+    }
+}
+
+@test
+fn link_boundaries() can(Panic) {
+    assert(url_end("A HTTPS://example.org/a(b).", 2usize) == Some(26usize));
+    assert(url_end("https://example.org/a(b", 0usize) == Some(21usize));
+    assert(url_end("https://user@example.org", 0usize) == None);
+    assert(url_end("https:///path", 0usize) == None);
+    assert(url_end("javascript:alert(1)", 0usize) == None);
+}
+
+@test
+fn quote_targets() can(Alloc, Panic) {
+    var id = StrBuf.new(); defer (move id).dispose();
+    message_id("https://example.org/group/ops?tmid=1&msg=abc%2F123#end", inout id);
+    assert(id.eq_slice("abc/123"));
+    id.clear();
+    message_id("javascript:alert(1)?msg=1", inout id);
+    assert(id.is_empty());
+    message_id("https://example.org/group/ops?msg=bad%xx", inout id);
+    assert(id.is_empty());
+}
+
+fn room_link(ws: JsonDoc, chat: u32, inout url: StrBuf) can(Alloc) {
+    let account = ws.obj_get_str_slice(chat, "accountId");
+    let list = ws.obj_get(ws.root(), "accounts") ?? return;
+    var at = ws.array_first_child(list);
+    while let Some(node) = at {
+        at = ws.node_next_sibling(node);
+        if !slice_eq(ws.obj_get_str_slice(node, "id"), account) { continue; }
+        let base = slice_trim(ws.obj_get_str_slice(node, "url"));
+        var end = base.len();
+        for i in 0usize..base.len() { if base[i] == 63u8 || base[i] == 35u8 { end = i; break; } }
+        while end > 0usize && base[end - 1usize] == 47u8 { end -= 1usize; }
+        if url_end(base[..end], 0usize) != Some(end) { return; }
+        let id = ws.obj_get_str_slice(chat, "id");
+        let raw = slice_trim(if slice_starts_with(id, account) && id.len() > account.len() && id[account.len()] == 58u8 { id[account.len() + 1usize..] } else { id });
+        let kind = ws.obj_get_str_slice(chat, "type");
+        let direct = slice_eq(kind, "Direct message");
+        let user = slice_trim(ws.obj_get_str_slice(chat, "username"));
+        var n = 0usize;
+        while n < user.len() && user[n] == 64u8 { n += 1usize; }
+        var target = if direct { raw } else { "" };
+        if target.len() == 0usize { target = slice_trim(ws.obj_get_str_slice(chat, "slug")); }
+        if target.len() == 0usize { target = user[n..]; }
+        if target.len() == 0usize { target = slice_trim(ws.obj_get_str_slice(chat, "name")); }
+        if target.len() == 0usize { target = raw; }
+        if target.len() == 0usize { return; }
+        url.append(base[..end]);
+        url.append(if direct { "/direct/" } else if slice_eq(kind, "Channel") { "/channel/" } else { "/group/" });
+        try percent_encode(target, inout url) else |e| { url.clear(); return; };
+        return;
+    }
+}
+pub fn message_link(ws: JsonDoc, chat: u32, thread: Slice[u8], message: Slice[u8], inout url: StrBuf) can(Alloc) {
+    room_link(ws, chat, inout url);
+    if url.is_empty() { return; }
+    if thread.len() > 0usize {
+        url.append("/thread/");
+        try percent_encode(thread, inout url) else |e| { url.clear(); return; };
+        if slice_eq(message, thread) { return; }
+        url.append("/");
+    } else { url.append("?msg="); }
+    try percent_encode(message, inout url) else |e| { url.clear(); return; };
+}
+
+@test
+fn rocket_message_links() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"accounts\":[{\"id\":\"rc\",\"url\":\"https://example.org/chat/\"}],\"id\":\"rc:123\",\"accountId\":\"rc\",\"name\":\"Dev team\"}") else |e| panic("ws");
+    defer (move ws).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    message_link(ws, ws.root(), "", "m/1", inout url);
+    assert(url.eq_slice("https://example.org/chat/group/Dev%20team?msg=m%2F1"));
+    url.clear(); message_link(ws, ws.root(), "1", "1", inout url);
+    assert(url.eq_slice("https://example.org/chat/group/Dev%20team/thread/1"));
+    url.clear(); message_link(ws, ws.root(), "1", "2", inout url);
+    assert(url.eq_slice("https://example.org/chat/group/Dev%20team/thread/1/2"));
+}
+
+@test
+fn mixed_telegram_formats() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"🚀 Привет!\",\"formats\":[{\"kind\":\"strike\",\"offset\":4,\"length\":3},{\"kind\":\"bold\",\"offset\":3,\"length\":6},{\"kind\":\"italic\",\"offset\":1,\"length\":4},{\"kind\":\"underline\",\"offset\":7,\"length\":90}],\"links\":[{\"offset\":3,\"length\":4,\"url\":\"https://example.org/help\"},{\"offset\":7,\"length\":2,\"url\":\"javascript:bad\"}]}") else |e| panic("parse"); defer (move doc).dispose();
+    var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    try inline_styles(doc, doc.root(), false, 0xffffffffu32, 0x5599ccffu32, inout spans) else |e| panic("style");
+    let a = spans.as_slice();
+    assert(a.len() == 4usize);
+    assert(a[0usize].start == 5usize && a[0usize].end == 7usize && a[0usize].bold && !a[0usize].italic);
+    assert(a[1usize].bold && a[1usize].strike && a[1usize].underline && !a[1usize].italic);
+    assert(a[0usize].tag != 0u64 && a[0usize].tag == a[1usize].tag && a[2usize].tag == 0u64);
+    assert(slice_eq(doc.obj_get_str_slice((a[1usize].tag >> 32u64) as u32, "url"), "https://example.org/help"));
+    assert(a[3usize].underline && !a[3usize].bold && a[3usize].end == 18usize);
+}
+
+@test fn telegram_entity_targets() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"text\":\"🚀 Jane post bad\",\"formats\":[{\"kind\":\"mentionName\",\"offset\":3,\"length\":4,\"userId\":\"u:4455\"},{\"kind\":\"textUrl\",\"offset\":8,\"length\":4,\"url\":\"tg://privatepost?channel=3366&post=4201\"},{\"kind\":\"textUrl\",\"offset\":13,\"length\":3,\"url\":\"tg://evil\"}]}") else |e| panic("entities");
+    defer (move d).dispose();
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    assert(inline_styles(d,d.root(),false,0xffffffffu32,0x5599ccffu32,inout spans)==Ok(()));
+    assert(spans.len()==2usize);
+    var href=StrBuf.new();defer (move href).dispose();
+    telegram_target(d,spans.as_slice()[0usize].tag,inout href);
+    assert(href.eq_slice("tg://user?id=4455"));
+    href.clear();telegram_target(d,spans.as_slice()[1usize].tag,inout href);
+    assert(href.eq_slice("tg://privatepost?channel=3366&post=4201"));
+    assert(url_end(href.as_slice(),0usize)==None);
+    assert(message_url_end("tg://evil",0usize)==None);
+}
+
+@test
+fn provider_field_link_offset() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"value\":\"See https://example.org/flight for details\"}") else |e| panic("field");
+    defer (move d).dispose();
+    let node=d.obj_get(d.root(),"value") ?? panic("missing");
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    try plain_links(d.str_slice(node),node,5usize,false,inout spans) else |e| panic("links");
+    assert(spans.len()==1usize);
+    let span=spans.as_slice()[0usize];
+    assert(span.start==9usize && (span.tag & 0xffffffffu64)==5u64);
+    let text=link_text(d,(span.tag>>32u64) as u32);
+    let start=((span.tag & 0xffffffffu64)-1u64) as usize;
+    let end=url_end(text,start) ?? panic("url");
+    assert(slice_eq(text[start..end],"https://example.org/flight"));
+}
+
+@test
+fn telegram_mention_commands() can(Alloc,Panic) {
+    let doc=try JsonDoc.parse("{\"caption\":\"🚀 @user_1 /go@bot \",\"formats\":[{\"kind\":\"mention\",\"offset\":3,\"length\":7},{\"kind\":\"botCommand\",\"offset\":10,\"length\":9},{\"kind\":\"bold\",\"offset\":12,\"length\":2}]}") else |e| panic("caption");
+    defer (move doc).dispose();
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    assert(inline_styles(doc,doc.root(),false,0xffffffffu32,0x5599ccffu32,inout spans)==Ok(()));
+    let items=spans.as_slice();
+    assert(items.len()==4usize);
+    let name=items[0usize];
+    assert(name.start==5usize && name.color==0x5599ccffu32 && name.background==0x5599cc24u32 && !name.underline);
+    assert(name.pad_x==5.0f32 && name.hover_background!=0u32 && bot_command(doc,name.tag).is_empty());
+    var url=StrBuf.new();defer (move url).dispose();
+    telegram_target(doc,name.tag,inout url);
+    assert(url.eq_slice("https://t.me/user_1"));
+    url.clear();
+    assert(items[2usize].bold && items[2usize].join_previous && items[3usize].join_previous);
+    for part in items[1usize..] {
+        assert(part.tag==items[1usize].tag && part.weight==None && slice_eq(bot_command(doc,part.tag),"/go@bot"));
+        telegram_target(doc,part.tag,inout url);
+        assert(url.is_empty());
+    }
+}
+
+@test
+fn telegram_invalid_mentions_still_styled() can(Alloc,Panic) {
+    let doc=try JsonDoc.parse("{\"mine\":true,\"text\":\"@ab A go\",\"formats\":[{\"kind\":\"mention\",\"offset\":0,\"length\":3},{\"kind\":\"mentionName\",\"offset\":4,\"length\":1,\"userId\":\"u:01\"},{\"kind\":\"botCommand\",\"offset\":6,\"length\":2}]}") else |e| panic("invalid mentions");
+    defer (move doc).dispose();
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    assert(inline_styles(doc,doc.root(),true,0xffffffffu32,0x5599ccffu32,inout spans)==Ok(()));
+    assert(spans.len()==3usize);
+    for part in spans.as_slice() {
+        assert(part.tag==0u64 && part.hover_background==0u32 && part.background==0x5599cc38u32);
+    }
+    assert(username("@123") && !username("@name.x") && !username("@друг"));
+    assert(!username("@12345678901234567890123456789012345678901234567890123456789012345"));
+}
+
+@test fn telegram_domain_links() can(Alloc,Panic) {
+    let doc=try JsonDoc.parse("{\"caption\":\"🚀 t.me/user_1! Notes\",\"links\":[{\"offset\":3,\"length\":11},{\"offset\":16,\"length\":5,\"url\":\"example.org/notes\"}],\"formats\":[{\"offset\":4,\"length\":2,\"kind\":\"bold\"}]}") else |e| panic("caption");
+    defer (move doc).dispose();
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    assert(inline_styles(doc,doc.root(),false,0xffffffffu32,0x5599ccffu32,inout spans)==Ok(()));
+    let items=spans.as_slice();
+    assert(items.len()==4usize && items[1usize].bold);
+    var url=StrBuf.new();defer (move url).dispose();
+    for span in items[..3usize] {
+        url.clear();link_address(doc,span.tag,inout url);
+        assert(url.eq_slice("https://t.me/user_1"));
+        url.clear();telegram_target(doc,span.tag,inout url);
+        assert(url.eq_slice("https://t.me/user_1"));
+    }
+    url.clear();link_address(doc,items[3usize].tag,inout url);
+    assert(url.eq_slice("https://example.org/notes"));
+    for raw in ["user@example.org","javascript:bad","a.b","example.org:12@else.net","example.org/a b"] {
+        url.clear();domain_link(raw,inout url);assert(url.is_empty());
+    }
+}
+
+@test
+fn markdown_link_destinations() can(Panic) {
+    assert(explicit_http_end("See <https://example.org/plan!|Go>",5usize)==Some(30usize));
+    assert(explicit_http_end("<https://|empty>",1usize)==None);
+    for s in ["https://example.org/plan!", "https://example.org/notes?", "https://example.org/a(b)!", "https://example.org/page."] {
+        assert(explicit_url(s));
+        assert(url_end(s,0usize)==Some(s.len()-1usize));
+    }
+    assert(!explicit_url("https://user@example.org/path!") && !explicit_url("https:///path!"));
+    assert(target_end("[go](https://example.org/plan!)",5usize)==Some(30usize));
+    assert(target_end("<https://example.org/notes?|Notes>",1usize)==Some(27usize));
+}

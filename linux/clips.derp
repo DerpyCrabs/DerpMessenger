@@ -1,0 +1,458 @@
+import playback.{ Input as Movie, prepare };
+import std.core.text.{ slice_eq, slice_contains, slice_starts_with };
+import tgs.{ Stickers };
+import api.{ MediaLoad, Failure };
+import load.{ Pending, launch };
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import std.linux.effect_runtime.{ Program, RunOptions };
+import std.linux.posix.{ Rejected };
+import std.linux.time.{ monotonic };
+import std.core.time.{ Duration, Instant };
+import image.{ resize_rgba_bilinear };
+import std.core.storage.{ replace };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import rune.{ Frame, ImageHandle, UiError };
+import gstreamer.{ gst_element_get_factory, gst_object_get_name, g_free, gst_element_factory_get_metadata, gst_element_factory_make, g_signal_connect_data, gst_pad_get_current_caps, gst_structure_get_name, cstr_slice, gst_parse_bin_from_description, gst_element_get_static_pad, gst_bin_add, gst_pad_link, gst_element_sync_state_with_parent, gst_bin_remove, gst_util_set_object_arg, gst_element_query_position, gst_element_query_duration, gst_app_sink_try_pull_preroll, GstMapInfo, GST_STATE_NULL, GST_STATE_PLAYING, GST_STATE_PAUSED, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH_ACCURATE, GST_MESSAGE_ERROR, GST_MESSAGE_EOS, GST_MAP_READ, gst_object_unref, gst_bin_get_by_name, gst_element_set_state, gst_element_get_bus, gst_bus_pop_filtered, message_type, gst_element_seek_simple, gst_mini_object_unref, gst_app_sink_try_pull_sample, gst_sample_get_buffer, gst_sample_get_caps, gst_caps_get_structure, gst_structure_get_int, gst_buffer_map, gst_buffer_unmap };
+
+fn fetch(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[Movie, Failure] can(Alloc, Ffi, Block) {
+    let load = if slice_eq(body, "auto") { MediaLoad.Animation } else if slice_eq(body, "preview") { MediaLoad.Preview } else { MediaLoad.Play };
+    return prepare(pool, url, stop, load);
+}
+pub fn pixels(sample: *mut u8) -> Option[ImageHandle] can(RawPtr, Alloc, Ffi) {
+    let buffer = gst_sample_get_buffer(sample);
+    let caps = gst_sample_get_caps(sample);
+    if ptr_is_null(buffer) || ptr_is_null(caps) { return None; }
+    let info = gst_caps_get_structure(caps, 0u32);
+    if ptr_is_null(info) { return None; }
+    var w = 0i32; var h = 0i32;
+    trust(RawPtr) {
+        if gst_structure_get_int(info, c_literal("width"), raw_mut(inout w)) == 0i32 || gst_structure_get_int(info, c_literal("height"), raw_mut(inout h)) == 0i32 || w < 1i32 || h < 1i32 || w > 4096i32 || h > 4096i32 { return None; }
+        var map = GstMapInfo { memory: null_mut::[u8](), flags: 0u32, data: null_mut::[u8](), size: 0usize, maxsize: 0usize, user: [0usize; 4], reserved: [0usize; 4] };
+        if gst_buffer_map(buffer, raw_mut(inout map), GST_MAP_READ) == 0i32 { return None; }
+        defer gst_buffer_unmap(buffer, raw_mut(inout map));
+        let stride = (w as usize) * 4usize;
+        if map.size != stride * (h as usize) || ptr_is_null(map.data) { return None; }
+        var data = Vec::[u8].new();
+        if let Err(e) = data.extend_from_slice(slice_from_raw(map.data as *u8, map.size)) { (move data).dispose(); return None; }
+        return ImageHandle.new(w as u32, h as u32, stride, move data);
+    }
+}
+
+// The owner holds strong GStreamer references. Only the owner accesses the
+// pipeline here, and shutdown runs after the final UI read.
+@trusted_send
+linear struct Decoder { file: Movie, pipe: *mut u8, sink: *mut u8, bus: *mut u8 }
+impl Decoder {
+    fn start(own file: Movie, mode: Mode, paused: bool) -> Option[Decoder] can(Alloc, Ffi, Block) {
+        trust(RawPtr) {
+            let pipe = file.pipeline(" ! decodebin name=decoder ! queue max-size-buffers=3 ! videoscale ! videoconvert ! video/x-raw,format=RGBA,width=(int)[1,1920],height=(int)[1,1920],pixel-aspect-ratio=(fraction)1/1 ! appsink name=frames sync=true max-buffers=1 drop=true wait-on-eos=false enable-last-sample=false");
+            if ptr_is_null(pipe) { (move file).dispose(); return None; }
+            let sink = gst_bin_get_by_name(pipe, c_literal("frames"));
+            let bus = gst_element_get_bus(pipe);
+            if ptr_is_null(sink) || ptr_is_null(bus) {
+                if !ptr_is_null(sink) { gst_object_unref(sink); }
+                if !ptr_is_null(bus) { gst_object_unref(bus); }
+                gst_object_unref(pipe); (move file).dispose(); return None;
+            }
+            let d = Decoder { file: move file, pipe, sink, bus };
+            let dec = gst_bin_get_by_name(pipe, c_literal("decoder"));
+            if !ptr_is_null(dec) {
+                defer gst_object_unref(dec);
+                if mode == Mode.Animation {
+                    limit_preview_threads(dec);
+                    let h264 = gst_element_factory_make(c_literal("avdec_h264"), null_ptr::[u8]());
+                    if !ptr_is_null(h264) {
+                        gst_object_unref(h264);
+                        let _ = g_signal_connect_data(dec, c_literal("autoplug-select"), prefer_cpu_h264 as usize, pipe, null_ptr::[u8](), 0u32);
+                    }
+                }
+                let vpx = gst_element_factory_make(c_literal("vp9dec"), null_ptr::[u8]());
+                if !ptr_is_null(vpx) {
+                    gst_object_unref(vpx);
+                    let _ = g_signal_connect_data(dec, c_literal("autoplug-select"), prefer_vpx as usize, pipe, null_ptr::[u8](), 0u32);
+                }
+                if mode != Mode.Animation { let _ = g_signal_connect_data(dec, c_literal("pad-added"), sound_pad as usize, pipe, null_ptr::[u8](), 0u32); }
+            }
+            if gst_element_set_state(pipe, if paused { GST_STATE_PAUSED } else { GST_STATE_PLAYING }) == 0i32 { (move d).dispose(); return None; }
+            return Some(move d);
+        }
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Decoder { file, pipe, sink, bus } = move self;
+        file.stop();
+        trust(RawPtr) {
+            let _ = gst_element_set_state(pipe, GST_STATE_NULL);
+            gst_object_unref(bus); gst_object_unref(sink); gst_object_unref(pipe); (move file).dispose();
+        }
+    }
+    fn read(self, paused: bool, looped: bool, inout ended: bool) -> Result[Option[ImageHandle], Failure] can(Alloc, Ffi) {
+        trust(RawPtr) {
+            let msg = gst_bus_pop_filtered(self.bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+            if !ptr_is_null(msg) {
+                defer gst_mini_object_unref(msg);
+                if message_type(msg) == GST_MESSAGE_ERROR || self.file.failed() { return Err(Failure.InvalidData); }
+                if !looped { ended = true; let _ = gst_element_set_state(self.pipe, GST_STATE_PAUSED); return Ok(None); }
+                if gst_element_seek_simple(self.pipe, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH_ACCURATE, 0i64) == 0i32 { return Err(Failure.InvalidData); }
+            }
+            let sample = if paused { gst_app_sink_try_pull_preroll(self.sink, 0u64) } else { gst_app_sink_try_pull_sample(self.sink, 0u64) };
+            if ptr_is_null(sample) { return Ok(None); }
+            defer gst_mini_object_unref(sample);
+            return Ok(pixels(sample));
+        }
+    }
+}
+// GST_STATE_NULL joins decoder threads. Release hidden animations together
+// off the frame loop, keeping each pipeline and its input alive as a unit.
+fn retire(own batch: LinearVec[Decoder]) can(Alloc, Ffi, Block) {
+    if batch.is_empty() { (move batch).dispose(); return; }
+    let program = Program::[LinearVec[Decoder], (), Failure] {
+        state: move batch, run: |inout state, rt, inout group| Ok(()),
+        defect: |e| Failure.Transport, finalize: |inout state, exit| Ok(()),
+        on_exit: |own items: LinearVec[Decoder], exit| { (move items).dispose(); }
+    };
+    let fiber = try (move program).fork_detach(RunOptions.root(), Cancellation.none()) else |e| {
+        let Rejected { item, code: _ } = move e;
+        (move item).dispose(); return;
+    };
+    (move fiber).dispose();
+}
+pub enum Mode { Animation, GifViewer, Video(u64), Sticker(u32) }
+linear struct Clip { picker:bool, resume:Option[Instant], preview: bool, mute: Option[bool], mode: Mode, ended: bool, waiting: bool, paused: bool, seek: Option[f32], url: StrBuf, job: Option[Pending[Movie]], decoder: Option[Decoder], image: Option[ImageHandle], used: u64 }
+impl Clip {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Clip { picker:_, resume:_, preview: _, mute: _, mode: _, ended: _, waiting: _, paused: _, seek: _, url, job, decoder, image, used: _ } = move self; (move url).dispose();
+        if let Some(p) = move job { (move p).discard(); }
+        if let Some(d) = move decoder { (move d).dispose(); }
+        if let Some(img) = move image { (move img).dispose(); }
+    }
+    fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        if let Some(at)=self.resume {
+            if let Ok(now)=monotonic() {
+                if now.before(at) {f.arm(now,Some(at)); return false;}
+            }
+            self.resume=None;
+            let job=try launch::[Movie](f,self.url.as_slice(),"auto",fetch) else |e| return false;
+            if let Some(old)=replace::[Option[Pending[Movie]]](inout self.job,Some(move job)) {(move old).discard();}
+        }
+        if let Some(p) = self.job {
+            let ready = p.take() ?? return false;
+            if let Some(old) = replace::[Option[Pending[Movie]]](inout self.job, None) { (move old).dispose(); }
+            let file = move ready ?? return true;
+            if let Some(old) = replace::[Option[Decoder]](inout self.decoder, Decoder.start(move file, self.mode, self.paused)) { (move old).dispose(); }
+        }
+        if let Some(d) = self.decoder {
+            trust(RawPtr) {
+                if let Some(silent) = self.mute { let v = gst_bin_get_by_name(d.pipe, c_literal("sound")); if !ptr_is_null(v) { gst_util_set_object_arg(v, c_literal("mute"), if silent { c_literal("true") } else { c_literal("false") }); gst_object_unref(v); self.mute = None; } else if self.image != None { self.mute = None; } }
+                if self.paused && !self.waiting && self.seek == None { return false; }
+                if let Some(r) = self.seek { let duration = d.duration(); if duration > 0i64 { let _ = gst_element_seek_simple(d.pipe, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH_ACCURATE, (r * (duration as f32)) as i64); self.seek = None; self.waiting = true; self.ended = false; } }
+            }
+            var ended = false; let next = try d.read(self.paused, self.mode == Mode.Animation || self.mode == Mode.GifViewer, inout ended) else |e| {
+                if let Some(old) = replace::[Option[Decoder]](inout self.decoder, None) { (move old).dispose(); }
+                return true;
+            };
+            if ended { if let Some(frame) = move next { (move frame).dispose(); } self.ended = true; self.paused = true; self.waiting = false; return true; }
+            if let Ok(now) = monotonic() { f.arm(now, now.after(Duration.from_ns(16000000u64))); }
+            if let Some(img) = move next { self.waiting = false;
+                let patched=if let Some(old)=self.image {self.mode==Mode.Animation && f.update_image(old,img)} else {false};
+                if let Some(old) = replace::[Option[ImageHandle]](inout self.image, Some(move img)) { (move old).dispose(); }
+                return !patched;
+            }
+        }
+        return false;
+    }
+}
+pub fn sticker_mode(size: u32) -> Mode { return Mode.Sticker(size); }
+// Keep only a small still for each immutable, account-scoped picker URL.
+// Never retain a decoder or a full-size movie frame outside the viewport.
+linear struct Poster { url:StrBuf, image:ImageHandle }
+impl Poster {
+    pub fn dispose(own self) can(Alloc) {
+        let Poster{url,image}=move self;
+        (move url).dispose(); (move image).dispose();
+    }
+}
+fn still(image:ImageHandle)->Option[ImageHandle] can(Alloc) {
+    let v=image.view();
+    let side=if v.width>v.height {v.width} else {v.height};
+    if side<=144u32 {return image.clone();}
+    let w=(v.width*144u32+side/2u32)/side;
+    let h=(v.height*144u32+side/2u32)/side;
+    let thumb=try resize_rgba_bilinear(v,if w==0u32 {1u32} else {w},if h==0u32 {1u32} else {h}) else |e| return None;
+    let (width,height,bytes)=(move thumb).into_parts();
+    return ImageHandle.new(width,height,width as usize*4usize,move bytes);
+}
+fn poster_index(cache:LinearVec[Poster],url:Slice[u8])->Option[usize] {
+    for i in 0usize..cache.len() {if cache.at[i].url.eq_slice(url) {return Some(i);}}
+    return None;
+}
+fn remember(inout cache:LinearVec[Poster],url:Slice[u8],image:ImageHandle) can(Alloc) {
+    if poster_index(cache,url)!=None {return;}
+    let thumb=still(image) ?? return;
+    let key=try StrBuf.from_slice(url) else |e| { (move thumb).dispose();return; };
+    // 200 items in the GIF catalog, at most 16 MiB of RGBA posters.
+    if cache.len()>=200usize {if let Some(old)=cache.remove(0usize) {(move old).dispose();}}
+    let _=cache.push_or_dispose(Poster{url:move key,image:move thumb});
+}
+pub linear struct Clips { posters:LinearVec[Poster], items: LinearVec[Clip], stickers: Stickers }
+impl Clips {
+    pub fn sticker_width(self, url: Slice[u8]) -> Option[u32] { return self.stickers.intrinsic_width(url); }
+    pub fn new() -> Clips { return Clips { posters:LinearVec::[Poster].new(), items: LinearVec::[Clip].new(), stickers: Stickers.new() }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Clips { posters, items, stickers } = move self; (move posters).dispose(); (move items).dispose(); (move stickers).dispose(); }
+    pub fn poll(inout self, f: Frame, epoch: u64) -> bool can(Alloc, Ffi, Block) {
+        var batch = LinearVec::[Decoder].new();
+        var changed = self.stickers.poll(f, epoch); var i = self.items.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.items.with::[bool](i, |c: Clip| c.used != epoch) == Some(true) {
+                if let Some(item) = self.items.remove(i) {
+                    var old = move item;
+                    if old.picker {
+                        if let Some(img)=old.image { remember(inout self.posters,old.url.as_slice(),img); }
+                    }
+                    if old.mode == Mode.Animation {
+                        if let Some(decoder) = replace::[Option[Decoder]](inout old.decoder, None) {
+                            let _ = batch.push_or_dispose(move decoder);
+                        }
+                    }
+                    (move old).dispose(); changed = true;
+                }
+            } else {
+                if self.items.with_mut::[bool](i, |inout c: Clip| c.poll(f)) == Some(true) { changed = true; }
+                // A paused inline loop needs only its preroll frame. Release the
+                // pipeline off the UI thread, keeping the full-resolution image.
+                if f.motion_reduced() {
+                    let _=self.items.with_mut::[()](i, |inout c: Clip| {
+                        if c.mode==Mode.Animation && c.paused && !c.waiting && c.image!=None {
+                            if let Some(d)=replace::[Option[Decoder]](inout c.decoder,None) {
+                                let _=batch.push_or_dispose(move d);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        retire(move batch);
+        return changed;
+    }
+    pub fn picture(inout self, f: Frame, url: Slice[u8], epoch: u64, mode: Mode, initial_seek: Option[f32], silent: bool, preview: bool, picker: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) {
+        if let Mode.Sticker(side) = mode { return self.stickers.picture(f, url, epoch, side); }
+        for i in 0usize..self.items.len() {
+            if self.items.with::[bool](i, |c: Clip| c.mode == mode && c.url.eq_slice(url)) != Some(true) { continue; }
+            if !preview && self.items.with::[bool](i, |c: Clip| c.preview) == Some(true) {
+                let ready = self.items.with_mut::[bool](i, |inout c: Clip| {
+                    if let Some(d) = c.decoder {
+                        if d.file.partial() { return false; }
+                        if trust(RawPtr) { gst_element_set_state(d.pipe, GST_STATE_PLAYING) } == 0i32 { return false; }
+                    } else { return false; }
+                    c.preview = false;
+                    c.paused = false;
+                    c.seek = initial_seek;
+                    c.mute = Some(silent);
+                    return true;
+                }) ?? false;
+                if !ready {
+                    // Preserve the poster and its layout while the full file is fetched.
+                    let _ = self.items.with_mut::[()](i, |inout c: Clip| {
+                        if let Some(d) = replace::[Option[Decoder]](inout c.decoder, None) { (move d).dispose(); }
+                        if let Some(old) = replace::[Option[Pending[Movie]]](inout c.job, None) { (move old).dispose(); }
+                        c.preview = false;
+                        c.paused = false;
+                        c.ended = false;
+                        c.waiting = true;
+                        c.mute = Some(silent);
+                        c.seek = initial_seek;
+                        if let Ok(job) = launch::[Movie](f, url, "", fetch) {
+                            if let Some(old) = replace::[Option[Pending[Movie]]](inout c.job, Some(move job)) { (move old).dispose(); }
+                        }
+                    });
+                }
+            }
+            return Ok(self.items.with_mut::[Option[ImageHandle]](i, |inout c: Clip| { c.used = epoch; if let Some(img) = c.image { return img.clone(); } return None; }) ?? None);
+        }
+        if mode == Mode.Animation && !slice_starts_with(url,"/api/") { return Ok(None); }
+        // The expression grid submits only visible cells and releases them on scroll.
+        if !picker && self.items.len() >= 4usize && (preview || mode == Mode.Animation) { return Ok(None); }
+        let key = try StrBuf.from_slice(url) else |e| return Err(UiError.Native);
+        // Match the web client's reduced-motion policy for inline loops.
+        // The separate viewer remains under explicit playback control.
+        let still=mode==Mode.Animation && f.motion_reduced();
+        if picker {
+            if let Some(i)=poster_index(self.posters,url) {
+                if let Ok(now)=monotonic() {
+                    let resume=now.after(Duration.from_ns(200000000u64));
+                    let cached=self.posters.at[i].image.clone();
+                    if let Some(item)=self.posters.remove(i) {let _=self.posters.push_or_dispose(move item);}
+                    if let Some(img)=move cached {
+                        let visible=img.clone();
+                        f.arm(now,resume);
+                        if self.items.push_or_dispose(Clip{picker,resume,preview:false,mute:None,mode,ended:false,waiting:true,paused:still,
+                            seek:None,url:move key,job:None,decoder:None,image:Some(move img),used:epoch})!=Ok(()) {
+                            if let Some(v)=move visible {(move v).dispose();}
+                            return Err(UiError.Native);
+                        }
+                        return Ok(move visible);
+                    }
+                }
+            }
+        }
+        let job = try launch::[Movie](f, url, if mode == Mode.Animation { "auto" } else if preview { "preview" } else { "" }, fetch) else |e| { (move key).dispose(); return Ok(None); };
+        try self.items.push_or_dispose(Clip { picker,resume:None,preview, mute: if silent { None } else { Some(false) }, mode, ended: false, waiting: true, paused: preview || still, seek: initial_seek, url: move key, job: Some(move job), decoder: None, image: None, used: epoch }) else |e| return Err(UiError.Native);
+        return Ok(None);
+    }
+}
+
+pub struct Playback { pub waiting:bool=false, pub failed:bool=false, pub paused: bool = false, pub at: u64 = 0u64, pub duration: u64 = 0u64 }
+impl Decoder {
+    fn duration(self) -> i64 can(Ffi) {
+        var ns = 0i64;
+        if trust(RawPtr) { gst_element_query_duration(self.pipe, GST_FORMAT_TIME, raw_mut(inout ns)) } == 0i32 || ns < 0i64 { return 0i64; }
+        return ns;
+    }
+    fn position(self) -> u64 can(Ffi) {
+        var ns = 0i64;
+        if trust(RawPtr) { gst_element_query_position(self.pipe, GST_FORMAT_TIME, raw_mut(inout ns)) } == 0i32 || ns < 0i64 { return 0u64; }
+        return (ns as u64) / 1000000u64;
+    }
+}
+pub struct FrameSize { pub width: u32, pub height: u32 }
+impl Clips {
+    pub fn frame_size(self, url: Slice[u8], mode: Mode) -> Option[FrameSize] {
+        for i in 0usize..self.items.len() {
+            if let Some(size) = self.items.with::[Option[FrameSize]](i, |c: Clip| {
+                if c.mode != mode || !c.url.eq_slice(url) { return None; }
+                if let Some(img) = c.image {
+                    let view = img.view();
+                    return Some(FrameSize { width: view.width, height: view.height });
+                }
+                return None;
+            }) ?? None { return Some(size); }
+        }
+        return None;
+    }
+    pub fn playback(self, url: Slice[u8], mode: Mode) -> Playback can(Ffi) {
+        for i in 0usize..self.items.len() {
+            if let Some(p) = self.items.with::[Option[Playback]](i, |c: Clip| {
+                    if c.mode != mode || !c.url.eq_slice(url) { return None; }
+                    if let Some(d) = c.decoder { return Some(Playback { failed:false, waiting:c.waiting, paused: c.paused, at: if c.ended { (d.duration() as u64) / 1000000u64 } else { d.position() }, duration: (d.duration() as u64) / 1000000u64 }); }
+                    let loading=if let Some(job)=c.job {true} else {false};return Some(Playback{waiting:loading,failed:!loading,..default});
+                }) ?? None { return p; }
+        }
+        return Playback { ..default };
+    }
+    pub fn retry(inout self,url:Slice[u8],mode:Mode) can(Alloc,Ffi,Block) {
+        for i in 0usize..self.items.len() {
+            if self.items.with::[bool](i,|c:Clip| c.mode==mode && c.url.eq_slice(url))==Some(true) {
+                if let Some(old)=self.items.remove(i) {(move old).dispose();}
+                return;
+            }
+        }
+    }
+    pub fn control(inout self, url: Slice[u8], mode: Mode, seek: Option[f32], mute: Option[bool]) can(Ffi, Block) {
+        for i in 0usize..self.items.len() {
+            let _ = self.items.with_mut::[()](i, |inout c: Clip| {
+                    if c.mode == mode && c.url.eq_slice(url) {
+                        if mute != None { c.mute = mute; } else if seek != None { c.seek = seek; } else if let Some(d) = c.decoder {
+                            trust(RawPtr) {
+                                if c.ended {
+                                    if gst_element_seek_simple(d.pipe, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH_ACCURATE, 0i64) == 0i32 &&
+                                        !d.file.rewind_cached(d.pipe) { return; }
+                                    c.ended = false; c.waiting = true;
+                                }
+                                if gst_element_set_state(d.pipe, if c.paused { GST_STATE_PLAYING } else { GST_STATE_PAUSED }) != 0i32 { c.paused = !c.paused; }
+                            }
+                        }
+                    }
+                });
+        }
+    }
+}
+
+// A silent animation has no audio pad. Adding a sink before discovery
+// would make the playback clock wait forever for its first buffer.
+fn sound_pad(dec: *mut u8, pad: *mut u8, pipe: *mut u8) can(RawPtr, Ffi) {
+    let caps = gst_pad_get_current_caps(pad); if ptr_is_null(caps) { return; }
+    defer gst_mini_object_unref(caps);
+    let desc = gst_caps_get_structure(caps, 0u32);
+    if ptr_is_null(desc) || !slice_eq(cstr_slice(gst_structure_get_name(desc)), "audio/x-raw") { return; }
+    let exists = gst_bin_get_by_name(pipe, c_literal("audio_branch"));
+    if !ptr_is_null(exists) {
+        defer gst_object_unref(exists);
+        let sink = gst_element_get_static_pad(exists, c_literal("sink"));
+        if !ptr_is_null(sink) { let _ = gst_pad_link(pad, sink); gst_object_unref(sink); }
+        return;
+    }
+    let branch = gst_parse_bin_from_description(c_literal("queue ! audioconvert ! audioresample ! volume name=sound mute=true ! autoaudiosink"), 1i32, null_mut::[u8]());
+    if ptr_is_null(branch) { return; }
+    gst_util_set_object_arg(branch, c_literal("name"), c_literal("audio_branch"));
+    let sink = gst_element_get_static_pad(branch, c_literal("sink"));
+    if ptr_is_null(sink) { gst_object_unref(branch); return; }
+    defer gst_object_unref(sink);
+    if gst_bin_add(pipe, branch) == 0i32 { gst_object_unref(branch); return; }
+    if gst_pad_link(pad, sink) != 0i32 || gst_element_sync_state_with_parent(branch) == 0i32 {
+        let _ = gst_element_set_state(branch, GST_STATE_NULL); let _ = gst_bin_remove(pipe, branch);
+    }
+}
+
+// A picker runs many decoders at once. Automatic thread counts assume a
+// single full-size video and multiply the number of workers per visible tile.
+pub fn limit_preview_threads(dec: *mut u8) can(RawPtr, Ffi) {
+    let _ = g_signal_connect_data(dec, c_literal("deep-element-added"), preview_element as usize, dec, null_ptr::[u8](), 0u32);
+}
+
+fn preview_element(bin: *mut u8, parent: *mut u8, element: *mut u8, data: *mut u8) can(RawPtr, Ffi) {
+    let factory = gst_element_get_factory(element);
+    if ptr_is_null(factory) { return; }
+    let raw = gst_object_get_name(factory);
+    if ptr_is_null(raw) { return; }
+    defer g_free(raw);
+    let name = cstr_slice(raw);
+    if slice_eq(name, "vp9dec") || slice_eq(name, "vp8dec") {
+        gst_util_set_object_arg(element, c_literal("threads"), c_literal("1"));
+    } else if slice_starts_with(name, "avdec_") {
+        let klass = gst_element_factory_get_metadata(factory, c_literal("klass"));
+        if !ptr_is_null(klass) && slice_contains(cstr_slice(klass), "Video") {
+            gst_util_set_object_arg(element, c_literal("max-threads"), c_literal("1"));
+        }
+    }
+}
+
+// A grid of short MP4 loops otherwise creates a separate decoder context
+// per cell, then copies every frame back to system memory for Rune.
+fn prefer_cpu_h264(dec: *mut u8, pad: *mut u8, caps: *mut u8, factory: *mut u8, pipe: *mut u8) -> i32 can(RawPtr, Ffi) {
+    let desc = gst_caps_get_structure(caps, 0u32);
+    if ptr_is_null(desc) || !slice_eq(cstr_slice(gst_structure_get_name(desc)), "video/x-h264") { return 0i32; }
+    let klass = gst_element_factory_get_metadata(factory, c_literal("klass"));
+    if !ptr_is_null(klass) && slice_contains(cstr_slice(klass), "Decoder/Video/Hardware") { return 2i32; }
+    return 0i32;
+}
+
+// Small VP9 animations need CPU pixels for Rune. Avoid a separate CUDA
+// context and device-to-host copies per clip when libvpx is available.
+// GstAutoplugSelectResult TRY=0, SKIP=2.
+pub fn prefer_vpx(dec: *mut u8, pad: *mut u8, caps: *mut u8, factory: *mut u8, pipe: *mut u8) -> i32 can(RawPtr, Ffi) {
+    let desc = gst_caps_get_structure(caps, 0u32);
+    if ptr_is_null(desc) || !slice_eq(cstr_slice(gst_structure_get_name(desc)), "video/x-vp9") { return 0i32; }
+    let klass = gst_element_factory_get_metadata(factory, c_literal("klass"));
+    if !ptr_is_null(klass) && slice_contains(cstr_slice(klass), "/Hardware") { return 2i32; }
+    return 0i32;
+}
+
+@test fn picker_posters_are_small_and_account_scoped() can(Alloc,Panic) {
+    var cache=LinearVec::[Poster].new();
+    defer (move cache).dispose();
+    let pixels=try Vec::[u8].filled(320usize*160usize*4usize,255u8) else |e| {assert(false);return;};
+    let frame=ImageHandle.new(320u32,160u32,1280usize,move pixels) ?? {assert(false);return;};
+    defer (move frame).dispose();
+    let url="/api/accounts/a/telegram-media/1";
+    remember(inout cache,url,frame);
+    remember(inout cache,url,frame);
+    assert(cache.len()==1usize);
+    assert(poster_index(cache,"/api/accounts/b/telegram-media/1")==None);
+    if let Some(copy)=cache.at[0usize].image.clone() {
+        defer (move copy).dispose();
+        let view=copy.view();
+        assert(view.width==144u32 && view.height==72u32);
+    } else {assert(false);}
+}

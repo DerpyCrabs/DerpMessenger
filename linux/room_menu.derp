@@ -1,0 +1,276 @@
+import std.core.storage.{ replace };
+import advanced_alerts.{ Advanced };
+import api.{ mark_read };
+import forward.{ Room };
+import icons.{ Icons };
+import load.{ Pending, launch };
+import room_links.{ room_link };
+import room_settings.{ RoomSettings };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ ColorRgba, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+
+fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("room menu"); }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn find(ws: JsonDoc, rooms: Slice[Room], id: Slice[u8]) -> Option[Room] {
+    for r in rooms { if slice_eq(ws.obj_get_str_slice(r.node, "id"), id) { return Some(r); } }
+    return None;
+}
+struct Anchor { right: f32, top: f32, bottom: f32 }
+fn position(a: Anchor, w: f32, h: f32, width: f32, height: f32) -> Point {
+    return Point { x: max(8.0f32, min(w - width - 8.0f32, a.right - width)), y: if a.bottom + 4.0f32 + height <= h - 8.0f32 { a.bottom + 4.0f32 } else { max(8.0f32, a.top - 4.0f32 - height) } };
+}
+fn has_unread(ws: JsonDoc, node: u32) -> bool {
+    if ws.obj_get_bool(node, "unreadMark") == Some(true) || (ws.obj_get_u64(node, "unread") ?? 0u64) > 0u64 { return true; }
+    let list = ws.obj_get(node, "unreadThreads") ?? return false; return ws.array_len(list) > 0usize;
+}
+fn action(k: usize) -> Slice[u8] {
+    let names = ["unread", "pinned", "muted", "", "", "archived"]; return names[k];
+}
+fn caption(ws: JsonDoc, node: u32, k: usize) -> Slice[u8] {
+    let on = ws.obj_get_bool(node, action(k)) == Some(true);
+    if k == 0usize { return if has_unread(ws, node) { "Mark as read" } else { "Mark as unread" }; }
+    if k == 1usize { return if on { "Unpin chat" } else { "Pin chat" }; }
+    if k == 2usize { return if on { "Unmute" } else { "Mute" }; }
+    if k == 3usize { return "Copy link"; }
+    if k == 4usize { return "Notifications…"; }
+    return if on { "Unarchive chat" } else { "Archive chat" };
+}
+fn read_body(ws: JsonDoc, node: u32, inout out: StrBuf) can(Alloc) {
+    out.append("{\"readThreads\":true");
+    if slice_eq(ws.obj_get_str_slice(node, "source"), "Telegram") {
+        if let Some(last) = ws.obj_get(node, "lastMessage") {
+            if let Some(head) = ws.obj_get(last, "id") {
+                var number = StrBuf.new(); defer (move number).dispose();
+                var id = ws.str_slice(head); if id.is_empty() { if let Ok(_) = ws.serialize(head, inout number) { id = number.as_slice(); } }
+                var valid = id.len() > 0usize && id[0usize] != '0'; for b in id { if b < '0' || b > '9' { valid = false; } }
+                if valid { out.append(",\"maxMessageId\":\""); out.append(id); out.append("\""); }
+            }
+        }
+    }
+    out.append("}");
+}
+fn put(inout ws: JsonDoc, node: u32, key: Slice[u8], value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    let n = try ws.parse_node(value) else |e| return Err(UiError.Native);
+    let _ = try ws.obj_set(node, key, n) else |e| return Err(UiError.Native); return Ok(());
+}
+// Record only the affected keys. Rolling back a failed request must not revert
+// other changes to the room, or a new message delivered during the request.
+fn apply(inout ws: JsonDoc, node: u32, k: usize, reading: bool, inout before: StrBuf) -> Result[(), UiError] can(Alloc) {
+    let fields = ["unreadMark", "unread", "unreadThreads", "unreadReactions", "unreadMentions", "userMentions", "groupMentions"];
+    let n = if reading { 7usize } else { 1usize };
+    before.append("{");
+    for i in 0usize..n {
+        let key = if k == 0usize { fields[i] } else { action(k) };
+        if i != 0usize { before.append(","); }
+        before.append("\""); before.append(key); before.append("\":");
+        if let Some(v) = ws.obj_get(node, key) { try ws.serialize(v, inout before) else |e| return Err(UiError.Native); } else { before.append("null"); }
+        let next = if reading && i == 2usize { "[]" } else if reading && i > 0usize { "0" } else if reading || ws.obj_get_bool(node, key) == Some(true) { "false" } else { "true" };
+        try put(inout ws, node, key, next);
+    }
+    before.append("}"); ensure(!before.failed(), UiError.Native); return Ok(());
+}
+fn rollback(inout ws: JsonDoc, node: u32, before: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    let d = try JsonDoc.parse(before) else |e| return Err(UiError.Native); defer (move d).dispose();
+    var next = d.obj_first_child(d.root());
+    while let Some(n) = next {
+        let key = d.node_key_slice(n); next = d.node_next_sibling(n);
+        if (ws.obj_get_u64(node, key) ?? 0u64) > 0u64 { continue; }
+        if let Some(v) = ws.obj_get(node, key) { if ws.array_len(v) > 0usize { continue; } }
+        var raw = StrBuf.new(); defer (move raw).dispose();
+        try d.serialize(n, inout raw) else |e| return Err(UiError.Native);
+        if raw.eq_slice("null") { let _ = ws.obj_remove(node, key); } else { try put(inout ws, node, key, raw.as_slice()); }
+    }
+    return Ok(());
+}
+linear struct Job { key: usize, id: StrBuf, previous: StrBuf, manual: bool, request: RoomSettings, read: Option[Pending[JsonDoc]] }
+impl Job {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Job { key: _, id, previous, manual: _, request, read } = move self;
+        (move id).dispose(); (move previous).dispose(); (move request).dispose(); if let Some(op) = move read { (move op).dispose(); }
+    }
+    fn result(inout self) -> Option[bool] can(Alloc, Ffi, Block) {
+        if let Some(op) = self.read { if let Some(r) = op.take() { if let Some(doc) = move r { (move doc).dispose(); return Some(true); } return Some(false); } return None; }
+        return self.request.poll();
+    }
+}
+pub linear struct RoomMenu {
+    pub open: bool = false, pub failed: bool = false, keys: [Target; 6], scroll: Target,
+    anchor: Anchor, focus: bool = false, id: StrBuf, link: StrBuf, advanced: Advanced,
+    jobs: LinearVec[Job], marked: LinearVec[StrBuf]
+}
+impl RoomMenu {
+    pub fn new() -> RoomMenu can(Panic) {
+        var keys = [target(0usize); 6]; for i in 1usize..6usize { keys[i] = target(i); }
+        return RoomMenu { keys, scroll: target(6usize), anchor: Anchor { right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }, id: StrBuf.new(), link: StrBuf.new(), advanced: Advanced.new(), jobs: LinearVec::[Job].new(), marked: LinearVec::[StrBuf].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let RoomMenu { open: _, failed: _, keys: _, scroll: _, anchor: _, focus: _, id, link, advanced, jobs, marked } = move self;
+        (move id).dispose(); (move link).dispose(); (move advanced).dispose(); (move jobs).dispose(); (move marked).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) { self.open = false; self.focus = false; self.advanced.hide(); }
+    fn index(self, id: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.marked.len() { if self.marked.with::[bool](i, |v: StrBuf| v.eq_slice(id)) == Some(true) { return Some(i); } } return None;
+    }
+    pub fn manual(self, id: Slice[u8]) -> bool { return self.index(id) != None; }
+    pub fn enter(inout self, id: Slice[u8]) can(Alloc) {
+        if let Some(i) = self.index(id) { if let Some(old) = self.marked.remove(i) { (move old).dispose(); } }
+    }
+    fn mark(inout self, id: Slice[u8], on: bool) -> Result[(), UiError] can(Alloc) {
+        if !on { self.enter(id); } else if !self.manual(id) {
+            let copy = try StrBuf.from_slice(id) else |e| return Err(UiError.Native);
+            try self.marked.push_or_dispose(move copy) else |e| return Err(UiError.Native);
+        }
+        return Ok(());
+    }
+    fn start(inout self, f: Frame, inout ws: JsonDoc, node: u32, k: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        for i in 0usize..self.jobs.len() {
+            if self.jobs.with::[bool](i, |j: Job| j.key == k && j.id.eq_slice(self.id.as_slice())) == Some(true) { return Ok(()); }
+        }
+        let reading = k == 0usize && has_unread(ws, node);
+        let id = try StrBuf.from_slice(self.id.as_slice()) else |e| return Err(UiError.Native);
+        var job = Job { key: k, id: move id, previous: StrBuf.new(), manual: self.manual(self.id.as_slice()), request: RoomSettings.new(), read: None };
+        if reading {
+            var body = StrBuf.new(); defer (move body).dispose(); read_body(ws, node, inout body);
+            let op = try launch::[JsonDoc](f, job.id.as_slice(), body.as_slice(), mark_read) else |e| { (move job).dispose(); return Err(e); };
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout job.read, Some(move op)) { (move old).dispose(); }
+        } else { try job.request.start(f, ws, node, action(k), "") else |e| { (move job).dispose(); return Err(e); }; }
+        try apply(inout ws, node, k, reading, inout job.previous) else |e| { (move job).dispose(); return Err(e); };
+        if k == 0usize { try self.mark(job.id.as_slice(), !reading) else |e| { (move job).dispose(); return Err(e); }; }
+        try self.jobs.push_or_dispose(move job) else |e| return Err(UiError.Native);
+        self.failed = false; return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout refresh: bool, inout ws: JsonDoc, rooms: Slice[Room]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        var changed = try self.advanced.poll(f, inout refresh);
+        var i = 0usize;
+        while i < self.jobs.len() {
+            let result = self.jobs.with_mut::[Option[bool]](i, |inout j: Job| j.result()) ?? None;
+            if let Some(ok) = result {
+                let job = self.jobs.remove(i) ?? return Err(UiError.Native); defer (move job).dispose();
+                if !ok {
+                    if let Some(room) = find(ws, rooms, job.id.as_slice()) {
+                        try rollback(inout ws, room.node, job.previous.as_slice());
+                        if job.key == 0usize { try self.mark(job.id.as_slice(), job.manual); }
+                    }
+                    self.failed = true;
+                }
+                changed = true; refresh = true;
+            } else { i += 1usize; }
+        }
+        return Ok(changed);
+    }
+    fn show(inout self, ws: JsonDoc, rooms: Slice[Room], id: u64, a: Anchor) -> bool can(Alloc) {
+        for room in rooms {
+            if room.target.id() != id { continue; }
+            self.id.clear(); self.id.append(ws.obj_get_str_slice(room.node, "id"));
+            self.anchor = a; self.focus = true; self.open = true; return true;
+        }
+        return false;
+    }
+    pub fn event(inout self, f: Frame, e: Event, inout ws: JsonDoc, rooms: Slice[Room]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open {
+            match e {
+                Event.PointerDown(id, b, x, y) => { if b == 1u32 { return Ok(self.show(ws, rooms, id, Anchor { right: x, top: y, bottom: y })); } },
+                Event.KeyDown(code, mods) => {
+                    if code == 65383u32 || code == 65479u32 && (mods & 1u32) != 0u32 {
+                        for r in rooms { if f.focused_id() != Some(r.target.id()) { continue; }
+                            let b = f.bounds(r.target) ?? return Ok(false);
+                            f.consume_key(); return Ok(self.show(ws, rooms, r.target.id(), Anchor { right: b.x + b.width, top: b.y, bottom: b.y + b.height }));
+                        }
+                    }
+                },
+                _ => {}
+            }
+            return Ok(false);
+        }
+        let room = find(ws, rooms, self.id.as_slice()) ?? { self.hide(); return Ok(true); };
+        if self.advanced.open {
+            let changed = try self.advanced.event(f, e, ws, room.node); self.open = self.advanced.open; return Ok(changed);
+        }
+        match e {
+            Event.Dismiss(_) => { self.hide(); return Ok(true); },
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); self.hide(); f.focus(room.target); return Ok(true); } },
+            Event.Press(id) => {
+                for i in 0usize..6usize {
+                    if id != self.keys[i].id() { continue; }
+                    if i == 4usize { try self.advanced.show(f, ws, room.node); return Ok(true); }
+                    self.hide();
+                    if i == 3usize { try f.copy(self.link.as_slice()); } else { try self.start(f, inout ws, room.node, i); }
+                    return Ok(true);
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc, rooms: Slice[Room]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(()); }
+        let r = find(ws, rooms, self.id.as_slice()) ?? { self.hide(); return Ok(()); };
+        if self.advanced.open { return self.advanced.panel(f, p, icons, w, h, ws, r.node); }
+        var title = StrBuf.new(); defer (move title).dispose(); var handle = StrBuf.new(); defer (move handle).dispose();
+        self.link.clear(); room_link(ws, r.node, inout self.link, inout title, inout handle);
+        let pin = slice_eq(ws.obj_get_str_slice(r.node, "source"), "Telegram");
+        let copy = !self.link.is_empty(); let count = 4usize + (if pin { 1usize } else { 0usize }) + (if copy { 1usize } else { 0usize });
+        let width = min(200.0f32, max(20.0f32, w - 16.0f32)); let full = 9.1f32 + (count as f32) * 32.0f32;
+        let height = min(full, max(12.0f32, h - 16.0f32));
+        let pos = position(self.anchor, w, h, width, height);
+        let shadow = ShadowSpec { offset: Point { x: 0.0f32, y: if p.light { 12.0f32 } else { 18.0f32 } }, blur: if p.light { 32.0f32 } else { 48.0f32 }, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(if p.light { 0x00000029u32 } else { 0x0000008au32 }) };
+        try f.context_menu(r.target, UiStyle { absolute: Some(pos), width, height, pad_x: 4.55f32, pad_y: 4.55f32, radius: 12.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.55f32, shadow: Some(shadow), ..default }) else |err| {
+            if err == UiError.Invalid { self.hide(); return Ok(()); } return Err(err);
+        };
+        if height < full { try f.scroll_begin(self.scroll, UiStyle { width: width - 9.1f32, height: height - 9.1f32, overlay_scrollbar: true, ..default }); }
+        for i in 0usize..6usize {
+            if i == 1usize && !pin || i == 3usize && !copy { continue; }
+            let label = caption(ws, r.node, i);
+            try f.hover_button_begin(self.keys[i], label, UiStyle { width: width - 9.1f32, height: 32.0f32, pad_x: 9.0f32, dir: 1u8, align: 1u8, radius: 8.0f32, ..default }, p.hover, p.active);
+            try f.label_styled(label, UiStyle { font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.ink, ..default }); try f.end();
+        }
+        if height < full { try f.scroll_end(); } try f.end();
+        if self.focus { f.focus(self.keys[0usize]); self.focus = false; }
+        return Ok(());
+    }
+}
+@test
+fn room_menu_read() can(Alloc, Panic) {
+    var ws = try JsonDoc.parse("{\"source\":\"Telegram\",\"lastMessage\":{\"id\":42},\"unreadThreads\":[\"thread\"],\"unreadMentions\":3}") else |e| panic("ws");
+    defer (move ws).dispose(); let node = ws.root();
+    var body = StrBuf.new(); defer (move body).dispose(); read_body(ws, node, inout body);
+    assert(body.eq_slice("{\"readThreads\":true,\"maxMessageId\":\"42\"}"));
+    assert(slice_eq(caption(ws, node, 0usize), "Mark as read"));
+    var previous = StrBuf.new(); defer (move previous).dispose();
+    try apply(inout ws, node, 0usize, true, inout previous) else |e| panic("apply");
+    assert(slice_eq(caption(ws, node, 0usize), "Mark as unread"));
+    assert(ws.obj_get_u64(node, "unreadMentions") == Some(0u64));
+    try put(inout ws, node, "unread", "1") else |e| panic("put");
+    try rollback(inout ws, node, previous.as_slice()) else |e| panic("rollback");
+    assert(ws.obj_get_u64(node, "unread") == Some(1u64));
+    assert(ws.obj_get_u64(node, "unreadMentions") == Some(3u64));
+    assert(ws.array_len(ws.obj_get(node, "unreadThreads") ?? panic("threads")) == 1usize);
+}
+@test
+fn room_menu_toggles() can(Alloc, Ffi, Block, Panic) {
+    var ws = try JsonDoc.parse("{\"source\":\"Rocket.Chat\",\"lastMessage\":{\"id\":\"123\"},\"unreadMentions\":1}") else |e| panic("ws"); defer (move ws).dispose(); let node = ws.root();
+    var previous = StrBuf.new(); defer (move previous).dispose();
+    read_body(ws, node, inout previous); assert(previous.eq_slice("{\"readThreads\":true}")); previous.clear();
+    assert(!has_unread(ws, node));
+    try apply(inout ws, node, 2usize, false, inout previous) else |e| panic("mute");
+    assert(slice_eq(caption(ws, node, 2usize), "Unmute"));
+    try rollback(inout ws, node, previous.as_slice()) else |e| panic("rollback");
+    assert(slice_eq(caption(ws, node, 2usize), "Mute"));
+    var menu = RoomMenu.new(); defer (move menu).dispose();
+    try menu.mark("tg:one", true) else |e| panic("flag");
+    assert(menu.manual("tg:one")); menu.enter("rc:two"); assert(menu.manual("tg:one")); menu.enter("tg:one"); assert(!menu.manual("tg:one"));
+}
+@test
+fn room_menu_position() can(Panic) {
+    let p = position(Anchor { right: 90.0f32, top: 700.0f32, bottom: 750.0f32 }, 1200.0f32, 768.0f32, 200.0f32, 201.0f32);
+    assert(p.x == 8.0f32 && p.y == 495.0f32);
+    let q = position(Anchor { right: 300.0f32, top: 50.0f32, bottom: 100.0f32 }, 300.0f32, 768.0f32, 200.0f32, 201.0f32);
+    assert(q.x == 92.0f32 && q.y == 104.0f32);
+}

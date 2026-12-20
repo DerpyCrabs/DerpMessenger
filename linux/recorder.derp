@@ -1,0 +1,193 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.storage.{ replace };
+import std.core.time.{ Instant, Duration };
+import std.core.text.{ slice_contains, slice_starts_with };
+import std.linux.time.{ monotonic, sleep };
+import std.linux.ffi.{ CString };
+import rune.{ Frame };
+import gstreamer.{ init, gst_parse_launch, gst_bin_get_by_name, gst_element_get_bus, gst_element_set_state, gst_object_unref, gst_mini_object_unref, gst_bus_pop_filtered, message_type, gst_app_sink_try_pull_sample, gst_sample_get_buffer, gst_buffer_map, gst_buffer_unmap, GstMapInfo, GST_STATE_PLAYING, GST_STATE_NULL, GST_MAP_READ, GST_MESSAGE_ERROR, GST_MESSAGE_EOS };
+
+@extern("C") fn g_error_free(error: *mut u8);
+@extern("C") fn gst_event_new_eos() -> *mut u8;
+@extern("C") fn gst_element_send_event(element: *mut u8, event: *mut u8) -> i32;
+
+pub enum Capture { Idle, Recording, Finishing, Ready, Failed }
+const LIMIT_MS: u64 = 600000u64;
+const FLUSH_MS: u64 = 1500u64;
+
+linear struct Pipeline { pipe: *mut u8, sink: *mut u8, bus: *mut u8 }
+impl Pipeline {
+    fn open(audio: Slice[u8]) -> Option[Pipeline] can(Alloc, Ffi, Block) {
+        if !init() { return None; }
+        var spec = StrBuf.new(); defer (move spec).dispose();
+        spec.append(audio);
+        spec.append(" ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1,format=S16LE ! opusenc audio-type=voice bitrate=32000 frame-size=20 ! identity eos-after=30001 ! oggmux");
+        spec.append(" ! appsink name=recording sync=false wait-on-eos=false enable-last-sample=false");
+        if spec.failed() { return None; }
+        let c = try CString.from_slice(spec.as_slice()) else |err| return None; defer (move c).dispose();
+        // parse_launch can return an incomplete pipeline when a plugin is missing.
+        trust(RawPtr) {
+            var error = null_mut::[u8]();
+            let pipe = gst_parse_launch(c.as_ptr(), raw_mut(inout error) as *mut u8);
+            if !ptr_is_null(error) {
+                g_error_free(error); if !ptr_is_null(pipe) { gst_object_unref(pipe); } return None;
+            }
+            if ptr_is_null(pipe) { return None; }
+            let sink = gst_bin_get_by_name(pipe, c_literal("recording")); let bus = gst_element_get_bus(pipe);
+            if ptr_is_null(sink) || ptr_is_null(bus) {
+                if !ptr_is_null(sink) { gst_object_unref(sink); } if !ptr_is_null(bus) { gst_object_unref(bus); }
+                gst_object_unref(pipe); return None;
+            }
+            let pipeline = Pipeline { pipe, sink, bus };
+            if gst_element_set_state(pipe, GST_STATE_PLAYING) == 0i32 { (move pipeline).dispose(); return None; }
+            return Some(move pipeline);
+        }
+    }
+    pub fn dispose(own self) can(Ffi, Block) {
+        let Pipeline { pipe, bus, sink } = move self;
+        trust(RawPtr) {
+            let _ = gst_element_set_state(pipe, GST_STATE_NULL);
+            gst_object_unref(bus); gst_object_unref(sink); gst_object_unref(pipe);
+        }
+    }
+    fn finish(self) -> bool can(Ffi, Block) {
+        trust(RawPtr) {
+            let event = gst_event_new_eos(); if ptr_is_null(event) { return false; }
+            // send_event takes ownership even if the source cannot finish.
+            return gst_element_send_event(self.pipe, event) != 0i32;
+        }
+    }
+    fn drain(self, inout bytes: Vec[u8], limit: usize) -> Capture can(Alloc, Ffi) {
+        var result = Capture.Recording;
+        trust(RawPtr) {
+            let msg = gst_bus_pop_filtered(self.bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
+            if !ptr_is_null(msg) {
+                defer gst_mini_object_unref(msg);
+                if message_type(msg) == GST_MESSAGE_ERROR { return Capture.Failed; }
+                result = Capture.Ready;
+            }
+            // Only finalize once the EOS message and every queued buffer have arrived.
+            loop {
+                let sample = gst_app_sink_try_pull_sample(self.sink, 0u64); if ptr_is_null(sample) { break; }
+                defer gst_mini_object_unref(sample);
+                let buffer = gst_sample_get_buffer(sample); if ptr_is_null(buffer) { return Capture.Failed; }
+                var map = GstMapInfo { memory: null_mut::[u8](), flags: 0u32, data: null_mut::[u8](), size: 0usize, maxsize: 0usize, user: [0usize; 4], reserved: [0usize; 4] };
+                if gst_buffer_map(buffer, raw_mut(inout map), GST_MAP_READ) == 0i32 { return Capture.Failed; }
+                defer gst_buffer_unmap(buffer, raw_mut(inout map));
+                if ptr_is_null(map.data) || map.size > limit - bytes.len() { return Capture.Failed; }
+                try bytes.extend_from_slice(slice_from_raw(map.data as *u8, map.size)) else |err| return Capture.Failed;
+            }
+        }
+        return result;
+    }
+}
+
+// Verify a complete final Ogg page and some encoded audio, not just stream headers.
+fn complete(data: Slice[u8]) -> bool {
+    var i = 0usize; var pages = 0usize;
+    while i < data.len() {
+        if data.len() - i < 27usize || !slice_starts_with(data[i..], "OggS") { return false; }
+        let end = i + 27usize + (data[i + 26usize] as usize); if end > data.len() { return false; }
+        var next = end;
+        for size in data[i + 27usize..end] { next += size as usize; }
+        if next > data.len() { return false; }
+        if pages == 0usize && !slice_starts_with(data[end..next], "OpusHead") { return false; }
+        if (data[i + 5usize] & 4u8) != 0u8 { return pages >= 2usize && next == data.len() && end < next; }
+        pages += 1usize; i = next;
+    }
+    return false;
+}
+pub linear struct Recorder {
+    pub status: Capture = Capture.Idle, pub elapsed_ms: u64 = 0u64,
+    stream: Option[Pipeline], bytes: Vec[u8], since: Instant
+}
+impl Recorder {
+    pub fn new() -> Recorder { return Recorder { stream: None, bytes: Vec::[u8].new(), since: Instant.at_ns(0u64), ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Recorder { status: _, elapsed_ms: _, stream, bytes, since: _ } = move self;
+        if let Some(s) = move stream { (move s).dispose(); } (move bytes).dispose();
+    }
+    fn end(inout self, state: Capture) can(Alloc, Ffi, Block) {
+        if let Some(s) = replace::[Option[Pipeline]](inout self.stream, None) { (move s).dispose(); }
+        self.status = state;
+        if state != Capture.Ready { let old = replace::[Vec[u8]](inout self.bytes, Vec::[u8].new()); (move old).dispose(); self.elapsed_ms = 0u64; }
+    }
+    pub fn cancel(inout self) can(Alloc, Ffi, Block) { self.end(Capture.Idle); }
+    fn begin(inout self, audio: Slice[u8]) -> bool can(Alloc, Ffi, Block) {
+        self.cancel(); self.status = Capture.Failed;
+        let now = try monotonic() else |e| return false;
+        let stream = Pipeline.open(audio) ?? return false;
+        if let Some(old) = replace::[Option[Pipeline]](inout self.stream, Some(move stream)) { (move old).dispose(); }
+        self.since = now; self.status = Capture.Recording; return true;
+    }
+    fn arm(self, f: Frame) can(Ffi) {
+        if self.status == Capture.Recording || self.status == Capture.Finishing {
+            if let Ok(now) = monotonic() { f.arm(now, now.after(Duration.from_ns(if self.status == Capture.Recording { 100000000u64 } else { 10000000u64 }))); }
+        }
+    }
+    pub fn start(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        let ok = self.begin("autoaudiosrc"); self.arm(f); return ok;
+    }
+    fn finish(inout self, now: Instant) can(Alloc, Ffi, Block) {
+        if self.status != Capture.Recording { return; }
+        if let Some(s) = self.stream {
+            if s.finish() {
+                let age = now.since(self.since) ?? Duration.from_ns(0u64);
+                self.elapsed_ms = if age.as_ms() > LIMIT_MS { LIMIT_MS } else { age.as_ms() };
+                self.status = Capture.Finishing; self.since = now; return;
+            }
+        }
+        self.end(Capture.Failed);
+    }
+    pub fn stop(inout self, f: Frame) can(Alloc, Ffi, Block) {
+        if self.status != Capture.Recording { return; }
+        if let Ok(now) = monotonic() { self.finish(now); self.arm(f); } else { self.end(Capture.Failed); }
+    }
+    fn tick(inout self, now: Instant) -> bool can(Alloc, Ffi, Block) {
+        let state = if let Some(s) = self.stream { s.drain(inout self.bytes, 16777216usize) } else { return false; };
+        let age = now.since(self.since) ?? Duration.from_ns(0u64);
+        let prev = self.elapsed_ms;
+        if self.status == Capture.Recording { self.elapsed_ms = if age.as_ms() > LIMIT_MS { LIMIT_MS } else { age.as_ms() }; }
+        if state == Capture.Ready {
+            let valid = complete(self.bytes.as_slice());
+            self.end(if valid { Capture.Ready } else { Capture.Failed }); return true;
+        }
+        if state == Capture.Failed || self.status == Capture.Finishing && age.as_ms() >= FLUSH_MS { self.end(Capture.Failed); return true; }
+        if self.status == Capture.Recording && age.as_ms() >= LIMIT_MS { self.finish(now); return true; }
+        return prev / 1000u64 != self.elapsed_ms / 1000u64;
+    }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        if self.status != Capture.Recording && self.status != Capture.Finishing { return false; }
+        let now = try monotonic() else |e| { self.end(Capture.Failed); return true; };
+        let changed = self.tick(now); self.arm(f); return changed;
+    }
+    pub fn take(inout self) -> Option[Vec[u8]] {
+        if self.status != Capture.Ready { return None; }
+        self.status = Capture.Idle;
+        return Some(replace::[Vec[u8]](inout self.bytes, Vec::[u8].new()));
+    }
+}
+@test
+fn recorder_synthetic_ogg() can(Alloc, Ffi, Block, Panic) {
+    var r = Recorder.new(); defer (move r).dispose();
+    assert(r.begin("audiotestsrc is-live=true wave=silence")); assert(r.status == Capture.Recording);
+    let _ = sleep(Duration.from_ns(250000000u64));
+    let end = try monotonic() else |e| panic("clock");
+    r.finish(end); assert(r.status == Capture.Finishing);
+    for i in 0usize..150usize {
+        let _ = sleep(Duration.from_ns(10000000u64));
+        let _ = r.tick(try monotonic() else |e| panic("clock")); if r.status != Capture.Finishing { break; }
+    }
+    assert(r.status == Capture.Ready);
+    let bytes = r.take() ?? panic("missing Ogg"); defer (move bytes).dispose();
+    assert(r.status == Capture.Idle && complete(bytes.as_slice()) && slice_contains(bytes.as_slice(), "OpusTags"));
+    assert(!complete(bytes.as_slice()[..bytes.len() - 1usize]));
+    assert(r.begin("audiotestsrc is-live=true wave=silence"));
+    let limit = r.since.after(Duration.from_ns(600000000000u64)) ?? panic("clock");
+    assert(r.tick(limit) && r.status == Capture.Finishing && r.elapsed_ms == LIMIT_MS);
+    r.cancel(); assert(r.status == Capture.Idle && r.bytes.is_empty());
+    // A failed construction has no live pipeline left to stop.
+    assert(!r.begin("audiotestsrc is-live=true wave=silence unknown-property=1"));
+    assert(r.status == Capture.Failed); r.cancel(); assert(r.status == Capture.Idle);
+}

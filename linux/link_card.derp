@@ -1,0 +1,206 @@
+import avatars.{ Avatars };
+import conference_join.{ host };
+import image.{ ImageView };
+import controls.{ Controls };
+import files.{ attachment };
+import icons.{ Icons };
+import rune.{ Frame, ImageHandle, UiError, UiStyle };
+import rune.scene.{ Edges, FontWeight, Point, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, trim_unicode };
+
+pub fn url(d: JsonDoc, m: u32) -> Slice[u8] {
+    let n = d.obj_get(m, "linkPreview") ?? return "";
+    let value = trim_unicode(d.obj_get_str_slice(n, "url"));
+    if host(value).is_empty() { return ""; }
+    return value;
+}
+fn title(d: JsonDoc, n: u32, telegram: bool) -> Slice[u8] {
+    let text = d.obj_get_str_slice(n, "title"); if !text.is_empty() { return text; }
+    let site = d.obj_get_str_slice(n, "siteName"); if !telegram && !site.is_empty() { return site; }
+    return d.obj_get_str_slice(n, "url");
+}
+fn large(d: JsonDoc, n: u32) -> bool {
+    if slice_eq(d.obj_get_str_slice(n, "photoSize"), "large") { return true; }
+    let site = trim_unicode(d.obj_get_str_slice(n, "siteName"));
+    for name in ["twitter", "x", "x (formerly twitter)", "facebook"] {
+        if slice_eq_ascii_ci(site, name) { return true; }
+    }
+    return false;
+}
+fn cover(d: JsonDoc, n: u32) -> bool {
+    let kind = d.obj_get_str_slice(n, "type");
+    return slice_eq(kind, "video") || slice_eq(kind, "gif") || d.obj_get_bool(n, "hasEmbed") == Some(true);
+}
+fn photo_height(w: f32) -> f32 {
+    let h = w * 0.525f32;
+    return if h > 196.0f32 { 196.0f32 } else { h };
+}
+
+pub fn width(inout engine: TextEngine, d: JsonDoc, m: u32, telegram: bool, limit: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if limit <= 0.0f32 || url(d, m).is_empty() { return Ok(0.0f32); }
+    if telegram { return Ok(limit); }
+    let n = d.obj_get(m, "linkPreview") ?? return Ok(0.0f32);
+    let cap = if limit > 360.0f32 { 360.0f32 } else { limit };
+    var best = 0.0f32;
+    for head in [true, false] {
+        let text = if head { title(d, n, false) } else { d.obj_get_str_slice(n, "description") };
+        if text.is_empty() { continue; }
+        let size = try engine.measure_size(TextRequest { spans: [], text, scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: 14.0f32, line_height: if head { 21.0f32 } else { 20.72f32 }, tracking: 0.0f32, weight: if head { FontWeight.Bold } else { FontWeight.Regular }, ..default } }) else |e| return Err(UiError.Native);
+        if size.width > best { best = size.width; }
+    }
+    let desired = best + 33.125f32;
+    return Ok(if desired > cap { cap } else { desired });
+}
+fn text_block(f: Frame, p: Theme, d: JsonDoc, n: u32, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if w <= 0.0f32 { return Ok(()); }
+    let site = d.obj_get_str_slice(n, "siteName");
+    let desc = d.obj_get_str_slice(n, "description");
+    try f.begin_styled(UiStyle { width: w, gap: 2.0f32, clip: true, ..default });
+    if !site.is_empty() {
+        try f.label_styled(site, UiStyle { width: w, font_size: 11.0f32, line_height: 13.2f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default });
+    }
+    try f.label_styled(title(d, n, true), UiStyle { width: w, font_size: 13.0f32, line_height: 16.64f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, line_clamp: 2u8, clip: true, max_height: Some(33.28f32), ..default });
+    if !desc.is_empty() {
+        try f.label_styled(desc, UiStyle { width: w, font_size: 12.0f32, line_height: 15.84f32, fg_rgba: p.muted, line_clamp: 2u8, clip: true, max_height: Some(31.68f32), ..default });
+    }
+    return f.end();
+}
+pub fn copy(f: Frame, p: Theme, d: JsonDoc, m: u32, width: f32, target: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    let n = d.obj_get(m, "linkPreview") ?? return Ok(());
+    let style = UiStyle { width, padding: Some(Edges { left: 8.0f32, right: 8.0f32, top: 8.0f32, bottom: 6.0f32 }), ..default };
+    if url(d, m).is_empty() { try f.begin_styled(style); } else { try f.button_begin(target, title(d, n, true), style); }
+    try text_block(f, p, d, n, width - 16.0f32);
+    return f.end();
+}
+// CSS draws the large video cover as a white 16 x 22.4 px triangle.
+fn play(f: Frame, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    var pixels = [0u8; 5760];
+    for y in 0usize..45usize {
+        let dy = if y < 22usize { 22usize - y } else { y - 22usize };
+        for x in 0usize..32usize {
+            if dy * 32usize + x * 22usize > 704usize { continue; }
+            let i = (y * 32usize + x) * 4usize;
+            pixels[i] = 255u8; pixels[i + 1usize] = 255u8; pixels[i + 2usize] = 255u8; pixels[i + 3usize] = 235u8;
+        }
+    }
+    return f.image(ImageView { width: 32u32, height: 45u32, stride: 128usize, pixels: pixels[..] }, UiStyle { absolute: Some(Point { x: w * 0.5f32 - 6.4f32, y: h * 0.5f32 - 11.2f32 }), width: 16.0f32, height: 22.4f32, ..default });
+}
+fn picture(f: Frame, d: JsonDoc, n: u32, w: f32, big: bool, inout photos: Avatars, visible: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let h = if big { photo_height(w) } else { 56.0f32 };
+    try f.begin_styled(UiStyle { width: w, height: h, radius: 6.0f32, bg_rgba: 0xffffff0bu32, clip: true, ..default });
+    let poster = d.obj_get_str_slice(n, "poster");
+    if let Some(img) = try photos.linked_picture(f, poster, visible) {
+        defer (move img).dispose();
+        try f.image_handle(img, 0u8, UiStyle { width: w, height: h, radius: 6.0f32, image_cover: true, ..default });
+    }
+    if big && cover(d, n) { try play(f, w, h); }
+    return f.end();
+}
+fn rocket(f: Frame, p: Theme, d: JsonDoc, n: u32, w: f32, target: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    let box = if w > 360.0f32 { 360.0f32 } else { w };
+    if box <= 33.125f32 { return Ok(()); }
+    let text = title(d, n, false);
+    let desc = d.obj_get_str_slice(n, "description");
+    try f.button_begin(target, text, UiStyle { width: box, pad_x: 16.5625f32, pad_y: 12.5625f32, radius: 8.0f32, gap: 8.0f32, border_rgba: p.line, border_width: 0.5625f32, bg_rgba: p.panel, ..default });
+    try f.label_styled(text, UiStyle { width: box - 33.125f32, font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.accent, ..default });
+    if !desc.is_empty() { try f.label_styled(desc, UiStyle { width: box - 33.125f32, font_size: 14.0f32, line_height: 20.72f32, fg_rgba: p.ink, ..default }); }
+    return f.end();
+}
+fn colors(p: Theme, mine: bool) -> (u32, u32) {
+    let bg = if p.light { 0x0f172a0du32 } else if mine { 0x0000003du32 } else { 0x00000038u32 };
+    let border = if p.light { 0x0f172a14u32 } else if mine { 0xffffff12u32 } else { 0xffffff0fu32 };
+    return (bg, border);
+}
+
+fn movie_height(d: JsonDoc, media: u32, w: f32, viewport: f32) -> f32 {
+    let x = d.obj_get_u64(media, "width") ?? 0u64; let y = d.obj_get_u64(media, "height") ?? 0u64;
+    var h = if x > 0u64 && y > 0u64 { w * (y as f32) / (x as f32) } else { w * 0.5625f32 };
+    if h > 448.0f32 { h = 448.0f32; }
+    if h > viewport * 0.62f32 { h = viewport * 0.62f32; }
+    return h;
+}
+
+fn contain(f: Frame, img: ImageHandle, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.image_handle(img, 0u8, UiStyle { width: w, height: h, image_contain: true, radius: 7.4375f32, ..default });
+}
+
+pub fn movie(f: Frame, p: Theme, icons: Icons, d: JsonDoc, m: u32, width: f32, target: Target, player: Controls, inout photos: Avatars, visible: bool, viewport: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let n = d.obj_get(m, "linkPreview") ?? return Ok(());
+    let media = d.obj_get(n, "media") ?? return Ok(());
+    if width <= 21.125f32 || viewport <= 0.0f32 { return Ok(()); }
+    let w = width - 1.125f32;
+    let h = movie_height(d, media, w, viewport);
+    let source = attachment(d, m);
+    let animation = slice_eq(d.obj_get_str_slice(media, "kind"), "animation");
+    let (bg, border) = colors(p, d.obj_get_bool(m, "mine") == Some(true));
+    try f.begin_styled(UiStyle { width, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 6.0f32, bottom: 0.0f32 }), ..default });
+    try f.begin_styled(UiStyle { width, pad_x: 0.5625f32, pad_y: 0.5625f32, clip: true, bg_rgba: bg, border_rgba: border, border_width: 0.5625f32, radius: 8.0f32, ..default });
+    try f.begin_styled(UiStyle { width: w, height: h, align: 1u8, justify: 1u8, clip: true, radius: 7.4375f32, bg_rgba: 0x000000ffu32, ..default });
+    let image = if !player.started || source.is_empty() { None } else if animation { try photos.clip(f, source, visible) } else { try player.picture(inout photos, f, source, visible) };
+    if let Some(frame) = move image {
+        defer (move frame).dispose(); try contain(f, frame, w, h);
+    } else {
+        let poster = d.obj_get_str_slice(n, "poster");
+        if let Some(still) = try photos.linked_picture(f, poster, visible) {
+            defer (move still).dispose(); try contain(f, still, w, h);
+        }
+    }
+    if !player.started { try player.preview_play(f, icons, w, h); }
+    else if !animation && !player.full && !source.is_empty() { try player.draw_video(f, icons, photos, d, n, source, w, h, 7.4375f32); }
+    try f.end();
+    try copy(f, p, d, m, w, target);
+    try f.end();
+    return f.end();
+}
+
+pub fn draw(f: Frame, p: Theme, d: JsonDoc, m: u32, telegram: bool, width: f32, target: Target, inout photos: Avatars, visible: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let n = d.obj_get(m, "linkPreview") ?? return Ok(());
+    if width <= 21.125f32 || url(d, m).is_empty() { return Ok(()); }
+    try f.begin_styled(UiStyle { width, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 6.0f32, bottom: if telegram { 0.0f32 } else { 6.0f32 } }), ..default });
+    if !telegram { try rocket(f, p, d, n, width, target); return f.end(); }
+    let mine = d.obj_get_bool(m, "mine") == Some(true);
+    let (bg, border) = colors(p, mine);
+    let photo = d.obj_get_bool(n, "hasPhoto") == Some(true);
+    let big = large(d, n) || (photo && width <= 85.125f32);
+    let small = photo && !big;
+    let x = if big { 8.5625f32 } else { 10.5625f32 };
+    let right = if photo || big { 8.5625f32 } else { x };
+    let bottom = if big { 6.5625f32 } else { 8.5625f32 };
+    try f.button_begin(target, title(d, n, true), UiStyle { width, padding: Some(Edges { left: x, right, top: 8.5625f32, bottom }), dir: if small { 1u8 } else { 0u8 }, align: 1u8, gap: if small { 10.0f32 } else { 6.0f32 }, clip: true, bg_rgba: bg, border_rgba: border, border_width: 0.5625f32, radius: 8.0f32, ..default });
+    try text_block(f, p, d, n, width - x - right - (if small { 66.0f32 } else { 0.0f32 }));
+    if photo {
+        if big { try f.begin_styled(UiStyle { width: width - x - right, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 0.0f32, bottom: 2.0f32 }), ..default }); }
+        try picture(f, d, n, if big { width - x - right } else { 56.0f32 }, big, inout photos, visible);
+        if big { try f.end(); }
+    }
+    try f.end(); return f.end();
+}
+
+@test
+fn link_card_sources() can(Alloc, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let d = try JsonDoc.parse("{\"linkPreview\":{\"url\":\"https://demo.invalid/\",\"siteName\":\"Sample\",\"description\":\"A message that wraps onto several lines on a narrow phone screen.\"}}") else |e| panic("preview");
+    defer (move d).dispose();
+    let node = d.obj_get(d.root(), "linkPreview") ?? panic("link");
+    assert(slice_eq(title(d, node, true), "https://demo.invalid/") && slice_eq(title(d, node, false), "Sample"));
+    assert(width(inout engine, d, d.root(), true, 430.8f32) == Ok(430.8f32));
+    assert(width(inout engine, d, d.root(), false, 420.0f32) == Ok(360.0f32));
+    assert(width(inout engine, d, d.root(), false, 182.0f32) == Ok(182.0f32));
+    let unsafe = try JsonDoc.parse("{\"linkPreview\":{\"url\":\"javascript:bad\"}}") else |e| panic("unsafe");
+    defer (move unsafe).dispose();
+    assert(url(unsafe, unsafe.root()).is_empty() && width(inout engine, unsafe, unsafe.root(), true, 300.0f32) == Ok(0.0f32));
+}
+@test
+fn link_card_media() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[{\"siteName\":\" X (formerly Twitter) \",\"type\":\"gif\"},{\"photoSize\":\"large\",\"hasEmbed\":true},{\"type\":\"photo\"}]") else |e| panic("photo");
+    defer (move d).dispose();
+    for i in 0usize..3usize {
+        let n = d.array_get(d.root(), i) ?? panic("row");
+        assert(large(d, n) == (i < 2usize) && cover(d, n) == (i < 2usize));
+    }
+    assert(photo_height(400.0f32) == 196.0f32 && photo_height(200.0f32) > 104.9f32 && photo_height(200.0f32) < 105.1f32);
+}

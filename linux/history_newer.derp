@@ -1,0 +1,273 @@
+import api.{ Failure, message_path, history_get, segment };
+import http_client.{ HttpPool };
+import rune.{ UiError };
+import std.alloc.map.{ fnv1a_64, StrMap };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JSON_ARRAY, JSON_NULL, json_quote };
+import std.core.text.{ parse_u64, slice_eq, slice_starts_with };
+import std.linux.reactor.{ Cancellation };
+
+pub fn fetch_newer(pool: HttpPool, chat: Slice[u8], boundary: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    ensure(!chat.is_empty() && !boundary.is_empty(), Failure.InvalidData);
+    var path = StrBuf.new(); defer (move path).dispose();
+    message_path(inout path, chat, boundary, "around?count=100");
+    ensure(!path.failed(), Failure.Memory);
+    let around = try history_get(pool, path.as_slice(), "", stop); if around.obj_get(around.root(), "historyFailure") != None { return Ok(move around); } defer (move around).dispose();
+    path.clear(); path.append("chats/"); segment(inout path, chat); path.append("/messages?count=50");
+    ensure(!path.failed(), Failure.Memory);
+    let latest = try history_get(pool, path.as_slice(), "", stop); if latest.obj_get(latest.root(), "historyFailure") != None { return Ok(move latest); } defer (move latest).dispose();
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    buf.append("{\"around\":"); try around.serialize(around.root(), inout buf) else |e| return Err(Failure.Memory);
+    buf.append(",\"latest\":"); try latest.serialize(latest.root(), inout buf) else |e| return Err(Failure.Memory);
+    buf.append("}"); ensure(!buf.failed(), Failure.Memory);
+    return Ok(try JsonDoc.parse(buf.as_slice()) else |e| return Err(Failure.InvalidData));
+}
+
+struct Origin { old: bool, node: u32 }
+struct Item { source: Origin, parent: Option[Origin], hash: u64, numeric: u64, time: i64, pending: bool, order: usize }
+fn item(d: JsonDoc, node: u32, old: bool, order: usize) -> Item {
+    let id = d.obj_get_str_slice(node, "id");
+    let number = parse_u64(id) ?? 0u64;
+    let pending = !d.obj_get_str_slice(node, "delivery").is_empty() || slice_starts_with(id, "outbox:") || slice_starts_with(id, "upload:");
+    return Item { source: Origin { old, node }, parent: None, hash: fnv1a_64(id), numeric: if number <= 9007199254740991u64 { number } else { 0u64 }, time: d.obj_get_i64(node, "timestamp") ?? 0i64, pending, order };
+}
+fn before(a: Item, b: Item) -> bool {
+    if a.pending != b.pending { return !a.pending; }
+    if !a.pending && a.numeric > 0u64 && b.numeric > 0u64 && a.numeric != b.numeric { return a.numeric < b.numeric; }
+    if a.time != b.time { return a.time < b.time; }
+    return a.order < b.order;
+}
+fn equal_id(old: JsonDoc, fresh: JsonDoc, row: Item, wanted: Slice[u8]) -> bool {
+    if row.source.old { return slice_eq(old.obj_get_str_slice(row.source.node, "id"), wanted); }
+    return slice_eq(fresh.obj_get_str_slice(row.source.node, "id"), wanted);
+}
+fn find_id(old: JsonDoc, fresh: JsonDoc, rows: Vec[Item], target: Item, wanted: Slice[u8]) -> Option[usize] {
+    for i in 0usize..rows.len() {
+        let row = rows.as_slice()[i];
+        if row.hash == target.hash && equal_id(old, fresh, row, wanted) { return Some(i); }
+    }
+    return None;
+}
+fn index(old: JsonDoc, fresh: JsonDoc, rows: Vec[Item], target: Item) -> Option[usize] {
+    if target.source.old { return find_id(old, fresh, rows, target, old.obj_get_str_slice(target.source.node, "id")); }
+    return find_id(old, fresh, rows, target, fresh.obj_get_str_slice(target.source.node, "id"));
+}
+fn present(d: JsonDoc, node: u32, key: Slice[u8]) -> bool {
+    let field = d.obj_get(node, key) ?? return false;
+    return d.kind(field) != JSON_NULL && (d.kind(field) != JSON_ARRAY || d.array_len(field) > 0usize);
+}
+fn put(old: JsonDoc, fresh: JsonDoc, inout rows: Vec[Item], row: Item) -> Result[(), UiError] can(Alloc) {
+    let prior = index(old, fresh, rows, row);
+    return put_at(old,fresh,inout rows,row,prior);
+}
+fn put_at(old: JsonDoc, fresh: JsonDoc, inout rows: Vec[Item], row: Item, prior: Option[usize]) -> Result[(), UiError] can(Alloc) {
+    if let Some(i) = prior {
+        let prev = rows.as_slice()[i];
+        var updated = row;
+        if !present(fresh, row.source.node, "parent") {
+            if let Some(origin) = prev.parent { updated.parent = Some(origin); }
+            else if (if prev.source.old { present(old, prev.source.node, "parent") } else { present(fresh, prev.source.node, "parent") }) { updated.parent = Some(prev.source); }
+        }
+        let _ = rows.set(i, updated);
+    } else { try rows.push(row) else |e| return Err(UiError.Native); }
+    return Ok(());
+}
+fn page(d: JsonDoc, node: u32, order: usize) -> Result[Vec[Item], UiError] can(Alloc) {
+    let list = d.obj_get(node, "messages") ?? return Err(UiError.Invalid);
+    ensure(d.kind(list) == JSON_ARRAY, UiError.Invalid);
+    var rows = Vec::[Item].new(); errdefer (move rows).dispose();
+    var positions = StrMap::[usize].new(); defer (move positions).dispose();
+    var next = d.array_first_child(list); var seq = order;
+    var ordered = true;
+    while let Some(n) = next {
+        let row = item(d,n,false,seq);
+        let id = d.obj_get_str_slice(n,"id");
+        let prior = positions.get(id);
+        if prior == None {
+            let _ = try positions.insert(id,rows.len()) else |err| return Err(UiError.Native);
+        }
+        if prior != None || (rows.len() > 0usize && before(row,rows.as_slice()[rows.len()-1usize])) { ordered = false; }
+        try put_at(d,d,inout rows,row,prior);
+        seq += 1usize; next = d.node_next_sibling(n);
+    }
+    if !ordered { rows.sort_by(|a, b| before(a, b)); }
+    return Ok(move rows);
+}
+fn copy_field(d: JsonDoc, node: u32, inout buf: StrBuf) -> Result[(), UiError] can(Alloc) {
+    buf.append(","); try json_quote(d.node_key_slice(node), inout buf) else |e| return Err(UiError.Native);
+    buf.append(":"); try d.serialize(node, inout buf) else |e| return Err(UiError.Native);
+    return Ok(());
+}
+fn fields(d: JsonDoc, node: u32, skip: Slice[u8], clear: bool, inout buf: StrBuf) -> Result[(), UiError] can(Alloc) {
+    var next = d.obj_first_child(node);
+    while let Some(n) = next {
+        next = d.node_next_sibling(n);
+        let key = d.node_key_slice(n);
+        if slice_eq(key, skip) || (clear && slice_eq(key, "anchorParent")) { continue; }
+        try copy_field(d, n, inout buf);
+    }
+    return Ok(());
+}
+fn inherited(d: JsonDoc, node: u32, fresh: JsonDoc, updated: u32, inout buf: StrBuf) -> Result[(), UiError] can(Alloc) {
+    let parent = d.obj_get(node, "parent") ?? return Err(UiError.Invalid);
+    buf.append("{\"parent\":"); try d.serialize(parent, inout buf) else |e| return Err(UiError.Native);
+    for key in ["replyQuote", "formats"] {
+        if present(d, node, key) && !present(fresh, updated, key) { try copy_field(d, d.obj_get(node, key) ?? return Err(UiError.Invalid), inout buf); }
+    }
+    var next = fresh.obj_first_child(updated);
+    while let Some(n) = next {
+        next = fresh.node_next_sibling(n);
+        let key = fresh.node_key_slice(n);
+        if slice_eq(key, "parent") { continue; }
+        if (slice_eq(key, "replyQuote") || slice_eq(key, "formats")) && present(d, node, key) && !present(fresh, updated, key) { continue; }
+        try copy_field(fresh, n, inout buf);
+    }
+    buf.append("}"); return Ok(());
+}
+fn merged(current: JsonDoc, history: u32, response: JsonDoc, rows: Vec[Item], reached: bool) -> Result[JsonDoc, UiError] can(Alloc) {
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    if history != current.root() { buf.append("{\"history\":"); }
+    buf.append("{\"messages\":[");
+    for i in 0usize..rows.len() {
+        let row = rows.as_slice()[i];
+        if i != 0usize { buf.append(","); }
+        if let Some(prior) = row.parent {
+            if prior.old { try inherited(current, prior.node, response, row.source.node, inout buf); }
+            else { try inherited(response, prior.node, response, row.source.node, inout buf); }
+        } else if row.source.old { try current.serialize(row.source.node, inout buf) else |e| return Err(UiError.Native); }
+        else { try response.serialize(row.source.node, inout buf) else |e| return Err(UiError.Native); }
+    }
+    buf.append("]"); try fields(current, history, "messages", reached, inout buf); buf.append("}");
+    if history != current.root() { try fields(current, current.root(), "history", reached, inout buf); buf.append("}"); }
+    ensure(!buf.failed(), UiError.Native);
+    return Ok(try JsonDoc.parse(buf.as_slice()) else |e| return Err(UiError.Invalid));
+}
+// Keep node indices monotonic for Replies.row and the timeline's sibling
+// traversal. Only rebuild a document when mergeMessages changes its order.
+pub fn ordered_history(own data: JsonDoc) -> Result[JsonDoc,UiError] can(Alloc) {
+    let history = data.obj_get(data.root(),"history") ?? data.root();
+    let messages = data.obj_get(history,"messages") ?? return Ok(move data);
+    if data.array_len(messages)<2usize { return Ok(move data); }
+    let rows = try page(data,history,0usize) else |err| { (move data).dispose(); return Err(err); };
+    defer (move rows).dispose();
+    var changed = rows.len()!=data.array_len(messages);
+    for i in 0usize..rows.len() {
+        if rows.as_slice()[i].order!=i { changed=true; break; }
+    }
+    if !changed { return Ok(move data); }
+    defer (move data).dispose();
+    return merged(data,history,data,rows,false);
+}
+
+fn greater_id(a: Slice[u8], b: Slice[u8]) -> bool {
+    for i in 0usize..a.len() {
+        if i >= b.len() { return true; }
+        if a[i] != b[i] { return a[i] > b[i]; }
+    }
+    return false;
+}
+pub fn append_newer(current: JsonDoc, response: JsonDoc, inout reached: bool) -> Result[JsonDoc, UiError] can(Alloc) {
+    reached = false;
+    let history = current.obj_get(current.root(), "history") ?? current.root();
+    let messages = current.obj_get(history, "messages") ?? return Err(UiError.Invalid);
+    var rows = Vec::[Item].new(); defer (move rows).dispose();
+    var next = current.array_first_child(messages);
+    while let Some(n) = next {
+        let row = item(current, n, true, rows.len());
+        try rows.push(row) else |e| return Err(UiError.Native);
+        next = current.node_next_sibling(n);
+    }
+    let count = rows.len(); ensure(count > 0usize, UiError.Invalid);
+    var boundary = rows.as_slice()[count - 1usize];
+    let around = response.obj_get(response.root(), "around") ?? return Err(UiError.Invalid);
+    let latest = response.obj_get(response.root(), "latest") ?? return Err(UiError.Invalid);
+    let incoming = try page(response, around, count); defer (move incoming).dispose();
+    let edge = index(current, response, incoming, boundary);
+    // When the boundary was deleted, compare without insertion-order tie breaking.
+    for i in 0usize..incoming.len() {
+        let row = incoming.as_slice()[i];
+        if let Some(at) = edge { if i <= at { continue; } }
+        else {
+            boundary.order = row.order;
+            if before(row, boundary) || (!before(boundary, row) && !greater_id(response.obj_get_str_slice(row.source.node, "id"), current.obj_get_str_slice(boundary.source.node, "id"))) { continue; }
+        }
+        try put(current, response, inout rows, row);
+    }
+    var overlap = false;
+    if response.obj_get_bool(latest, "offline") != Some(true) {
+        let head = try page(response, latest, count + response.array_len(response.obj_get(around, "messages") ?? return Err(UiError.Invalid)));
+        defer (move head).dispose();
+        for row in head.as_slice() {
+            if !overlap { overlap = index(current, response, rows, row) != None; }
+            if overlap { try put(current, response, inout rows, row); }
+        }
+    }
+    ensure(overlap || rows.len() > count, UiError.Invalid);
+    rows.sort_by(|a, b| before(a, b));
+    let out = try merged(current, history, response, rows, overlap); reached = overlap;
+    return Ok(move out);
+}
+
+fn doc(text: Slice[u8]) -> JsonDoc can(Alloc, Panic) {
+    return try JsonDoc.parse(text) else |e| panic("history data");
+}
+@test
+fn newer_overlaps_and_preserves_reply() can(Alloc, Panic) {
+    let a = doc("{\"history\":{\"messages\":[{\"id\":\"7\"},{\"id\":\"8\"}],\"cursor\":\"opaque\",\"anchorParent\":\"5\"},\"drafts\":[1],\"outbox\":[2]}");
+    defer (move a).dispose();
+    let b = doc("{\"around\":{\"messages\":[{\"id\":\"9\",\"parent\":{\"id\":\"7\"},\"formats\":[1],\"replyQuote\":\"q\"},{\"id\":\"8\"},{\"id\":\"6\"}]},\"latest\":{\"messages\":[{\"id\":\"9\",\"text\":\"edited\",\"formats\":[]},{\"id\":\"10\"},{\"id\":\"10\",\"text\":\"last\"}]}}");
+    defer (move b).dispose();
+    var reached = false;
+    let out = try append_newer(a, b, inout reached) else |e| panic("merge"); defer (move out).dispose();
+    let h = out.obj_get(out.root(), "history") ?? panic("history");
+    let list = out.obj_get(h, "messages") ?? panic("messages");
+    assert(reached && out.array_len(list) == 4usize && out.obj_get(h, "anchorParent") == None);
+    assert(slice_eq(out.obj_get_str_slice(h, "cursor"), "opaque"));
+    assert(out.obj_get(out.root(), "drafts") != None && out.obj_get(out.root(), "outbox") != None);
+    let nine = out.array_get(list, 2usize) ?? panic("nine");
+    assert(out.obj_get(nine, "parent") != None && slice_eq(out.obj_get_str_slice(nine, "replyQuote"), "q"));
+    assert(out.array_len(out.obj_get(nine, "formats") ?? panic("formats")) == 1usize && slice_eq(out.obj_get_str_slice(nine, "text"), "edited"));
+    assert(slice_eq(out.obj_get_str_slice(out.array_get(list, 3usize) ?? panic("ten"), "text"), "last"));
+}
+
+@test
+fn newer_deleted_edge_and_no_progress() can(Alloc, Panic) {
+    let a = doc("{\"messages\":[{\"id\":\"xyz\",\"timestamp\":4}],\"anchorParent\":\"p\"}"); defer (move a).dispose();
+    let b = doc("{\"around\":{\"messages\":[{\"id\":\"ab\",\"timestamp\":5},{\"id\":\"xyz2\",\"timestamp\":2}]},\"latest\":{\"messages\":[{\"id\":\"k\",\"timestamp\":50}]}}"); defer (move b).dispose();
+    var reached = true;
+    let out = try append_newer(a, b, inout reached) else |e| panic("deleted"); defer (move out).dispose();
+    let list = out.obj_get(out.root(), "messages") ?? panic("rows");
+    assert(!reached && out.array_len(list) == 2usize && out.obj_get(out.root(), "anchorParent") != None);
+    assert(slice_eq(out.obj_get_str_slice(out.array_get(list, 1usize) ?? panic("end"), "id"), "ab"));
+    let c = doc("{\"around\":{\"messages\":[]},\"latest\":{\"offline\":true,\"messages\":[{\"id\":\"ab\"}]}}"); defer (move c).dispose();
+    match append_newer(out, c, inout reached) {
+        Ok(value) => { (move value).dispose(); panic("offline overlap"); },
+        Err(e) => assert(e == UiError.Invalid)
+    }
+    let d = doc("{\"around\":{\"messages\":[]},\"latest\":{\"messages\":[{\"id\":\"ab\",\"timestamp\":5}]}}"); defer (move d).dispose();
+    let latest = try append_newer(out, d, inout reached) else |e| panic("already latest"); defer (move latest).dispose();
+    assert(reached && latest.obj_get(latest.root(), "anchorParent") == None);
+}
+
+@test
+fn ordered_delivery_history() can(Alloc,Panic) {
+    let d=try ordered_history(doc("{\"history\":{\"cursor\":\"prev\",\"messages\":[{\"id\":\"b\",\"timestamp\":2,\"parent\":\"root\",\"replyQuote\":\"old\",\"formats\":[{\"kind\":\"bold\"}]},{\"id\":\"a\",\"timestamp\":1},{\"id\":\"b\",\"timestamp\":2,\"text\":\"edited\"},{\"id\":\"z\",\"timestamp\":2},{\"id\":\"y\",\"timestamp\":2}]},\"outbox\":[{\"id\":\"pending\"}],\"drafts\":[{\"text\":\"draft\"}]}")) else |e| panic("history");
+    defer (move d).dispose();
+    let h=d.obj_get(d.root(),"history") ?? panic("history");
+    assert(slice_eq(d.obj_get_str_slice(h,"cursor"),"prev"));
+    for key in ["drafts","outbox"] { assert(d.array_len(d.obj_get(d.root(),key) ?? panic("missing"))==1usize); }
+    let rows=d.obj_get(h,"messages") ?? panic("messages");
+    assert(d.array_len(rows)==4usize);
+    var next=d.array_first_child(rows);
+    for id in ["a","b","z","y"] {
+        let n=next ?? panic("row"); next=d.node_next_sibling(n);
+        assert(slice_eq(d.obj_get_str_slice(n,"id"),id));
+        if slice_eq(id,"b") {
+            assert(slice_eq(d.obj_get_str_slice(n,"text"),"edited"));
+            assert(slice_eq(d.obj_get_str_slice(n,"parent"),"root"));
+            assert(slice_eq(d.obj_get_str_slice(n,"replyQuote"),"old"));
+            assert(d.array_len(d.obj_get(n,"formats") ?? panic("formats"))==1usize);
+        }
+    }
+}

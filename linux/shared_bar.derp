@@ -1,0 +1,185 @@
+import avatars.{ Avatars };
+import icons.{ Icons, Icon };
+import messages.{ avatar };
+import rune.{ Frame, UiStyle, UiError, HorizontalWheel };
+import rune.motion.{ Easing, sample };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import tgs.{ desktop_motion };
+import rune.scene.{ ColorRgba, CornerRadii, Edges, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+
+fn fresh(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("shared media"); }
+fn compact(inout text: StrBuf, count: u64) can(Alloc) {
+    if count < 1000u64 { text.write_u64(count); return; }
+    if count < 10000u64 {
+        // Match (count / 1000).toFixed(1), including binary half-way cases such as 1.15.
+        let unit = 4503599627370496u64;
+        let scaled = (((count as f64) / 1000.0f64) * (unit as f64)) as u64;
+        let value = (scaled * 10u64 + unit / 2u64) / unit;
+        text.write_u64(value / 10u64);
+        if value % 10u64 != 0u64 { text.append("."); text.write_u64(value % 10u64); }
+    } else { text.write_u64(count / 1000u64 + if count % 1000u64 >= 500u64 { 1u64 } else { 0u64 }); }
+    text.append("k");
+}
+fn alpha(color: u32, opacity: u32) -> u32 { return (color & 0xffffff00u32) | opacity; }
+pub fn category(i: usize) -> Slice[u8] {
+    let labels = ["Photos", "Videos", "Files", "Audio", "Links", "Voice", "GIFs"];
+    return labels[i];
+}
+pub fn append_count(inout text: StrBuf, count: u64) can(Alloc) {
+    var digits = StrBuf.new(); defer (move digits).dispose();
+    digits.write_u64(count);
+    text.append(" (");
+    for i in 0usize..digits.len() {
+        if i > 0usize && (digits.len() - i) % 3usize == 0usize { text.append(","); }
+        text.append(digits.as_slice()[i..i + 1usize]);
+    }
+    text.append(")");
+}
+fn count_at(counts: Slice[u64], i: usize) -> Option[u64] {
+    if i >= counts.len() || counts[i] == 0xffffffffffffffffu64 { return None; }
+    return Some(counts[i]);
+}
+struct FocusTransition {
+    start: Option[Instant] = None, focused: bool = false,
+    width: f32 = 0.0f32, ring: f32 = 0.0f32,
+    from_width: f32 = 0.0f32, from_ring: f32 = 0.0f32
+}
+pub fn interpolate(from: f32, to: f32, elapsed: f64, duration: f64) -> f32 {
+    if to == from { return to; }
+    // A reversal only needs to travel the distance already covered.
+    let remaining = (if from < to { to - from } else { from - to }) as f64;
+    let t = elapsed / (duration * remaining);
+    if t >= 1.0 { return to; }
+    let curve = Easing.CubicBezier(0.2, 0.8, 0.2, 1.0);
+    return from + (to - from) * (sample(curve, t).value as f32);
+}
+fn search_border(p: Theme, t: f32) -> u32 {
+    // Both endpoints are composited onto the same opaque card.
+    let weight = ((t * 255.0f32 + 0.5f32) as u32);
+    var result = 255u32;
+    for shift in [8u32, 16u32, 24u32] {
+        let a = (p.line >> shift) & 255u32;
+        let b = (p.accent >> shift) & 255u32;
+        result |= ((a * (255u32 - weight) + b * weight + 127u32) / 255u32) << shift;
+    }
+    return result;
+}
+pub struct SharedBar {
+    pub tabs: [Target; 7], pub input: Target, pub close: Target, pub clear: Target, rail: Target, transition: FocusTransition
+}
+impl SharedBar {
+    pub fn new() -> SharedBar can(Panic) {
+        var tabs = [fresh(0usize); 7]; for i in 1usize..7usize { tabs[i] = fresh(i); }
+        return SharedBar { tabs, input: fresh(7usize), close: fresh(8usize), clear: fresh(9usize), rail: fresh(10usize), transition: FocusTransition { ..default } };
+    }
+    pub fn reset_focus(inout self) { self.transition = FocusTransition { ..default }; }
+    pub fn poll_focus(inout self, f: Frame) -> Result[bool, UiError] can(Ffi) {
+        let focus = f.focused_id() == Some(self.input.id()) || f.focused_id() == Some(self.clear.id());
+        var state = self.transition;
+        if state.focused == focus && state.start == None { return Ok(false); }
+        let now = try monotonic() else |e| return Err(UiError.Native);
+        let target = if focus { 1.0f32 } else { 0.0f32 };
+        if state.focused != focus {
+            state.focused = focus;
+            state.start = Some(now);
+            state.from_width = state.width;
+            state.from_ring = state.ring;
+            if !desktop_motion() { state.from_width = target; state.from_ring = target; }
+        }
+        let age = now.since(state.start ?? now) ?? Duration.from_ns(0u64);
+        let ms = (age.as_ns() as f64) / 1000000.0;
+        state.width = interpolate(state.from_width, target, ms, 160.0);
+        state.ring = interpolate(state.from_ring, target, ms, 140.0);
+        if state.width == target && state.ring == target { state.start = None; }
+        else { f.arm(now, now.after(Duration.from_ns(16000000u64))); }
+        self.transition = state;
+        return Ok(true);
+    }
+    pub fn height(self, viewport: f32) -> f32 { return if viewport <= 820.0f32 { 90.55f32 } else { 50.55f32 }; }
+    fn categories(self, f: Frame, p: Theme, icons: Icons, kind: usize, counts: Slice[u64], rocket: bool, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let normal = [Icon.Media, Icon.Video, Icon.FileText, Icon.PlayMuted, Icon.Link, Icon.Mic, Icon.Sticker];
+        let selected = [Icon.MediaAccent, Icon.VideoAccent, Icon.FileTextAccent, Icon.PlayAccent, Icon.LinkAccent, Icon.MicAccent, Icon.StickerAccent];
+        try f.hscroll_begin(self.rail, UiStyle { horizontal_wheel: HorizontalWheel.DominantVertical, width, height: 32.0f32, flex_grow: if width > 0.0f32 { 0.0f32 } else { 1.0f32 }, gap: 3.0f32, align: 1u8, dir: 1u8, overlay_scrollbar: true, scrollbar_rgba: Some(0u32), ..default });
+        let end = if rocket { 6usize } else { 7usize };
+        for i in 0usize..end {
+            let active = i == kind; let n = count_at(counts, i); let dim = !active && n == Some(0u64);
+            let ink = if active { if p.light { 0x005596ffu32 } else { 0xb7deffffu32 } } else if dim { alpha(p.muted, 173u32) } else { p.muted };
+            let fill = if active { alpha(p.accent, if p.light { 31u32 } else { 41u32 }) } else { 0u32 };
+            let hover = if active { fill } else { alpha(p.ink, 18u32) };
+            try f.hover_button_begin(self.tabs[i], category(i), UiStyle { hover_ms: 140u32, animate_hover_text: true, hover_fg_rgba: if active { None } else { Some(p.ink) }, height: 32.0f32, pad_x: 8.55f32, gap: 4.0f32, dir: 1u8, align: 1u8, radius: 8.0f32, border_rgba: if active { alpha(p.accent, 71u32) } else { 0u32 }, border_width: 0.55f32, bg_rgba: fill, ..default }, hover, hover);
+            try icons.draw(f, if active { selected[i] } else { normal[i] }, 14.0f32);
+            try f.label_styled(category(i), UiStyle { font_size: 12.5f32, line_height: 18.75f32, font_weight: Some(FontWeight.Medium), fg_rgba: ink, ..default });
+            if let Some(value) = n {
+                var text = StrBuf.new(); defer (move text).dispose(); compact(inout text, value);
+                try f.begin_styled(UiStyle { height: 17.0f32, pad_x: 5.0f32, align: 1u8, justify: 1u8, bg_rgba: if active { alpha(p.accent, 51u32) } else { alpha(p.ink, if dim { 9u32 } else { 23u32 }) }, radius: 8.5f32, ..default });
+                try f.label_styled(text.as_slice(), UiStyle { font_weight: Some(FontWeight.SemiBold), font_size: 11.0f32, tabular_nums: true, line_height: 17.0f32, fg_rgba: if dim { alpha(p.muted, 104u32) } else { ink }, ..default }); try f.end();
+            }
+            try f.end();
+        }
+        return f.scroll_end();
+    }
+    fn search(self, f: Frame, p: Theme, icons: Icons, kind: usize, query: Slice[u8], width: f32, phone: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let prompts = ["Search photos…", "Search videos…", "Search files…", "Search audio…", "Search links…", "Search voice…", "Search GIFs…"];
+        let ring = self.transition.ring;
+        let field = if width > 0.0f32 { width - 42.0f32 } else { 185.0f32 + 45.0f32 * self.transition.width };
+        let opacity = (ring * (if p.light { 31.0f32 } else { 41.0f32 }) + 0.5f32) as u32;
+        try f.begin_styled(UiStyle { width: field + 42.0f32, height: 34.0f32, dir: 1u8, align: 1u8, gap: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: field, height: 32.0f32, dir: 1u8, align: 1u8, gap: 7.0f32, padding: Some(Edges { left: 10.55f32, right: 8.55f32, top: 0.55f32, bottom: 0.55f32 }), radius: 8.0f32, bg_rgba: p.card, border_rgba: search_border(p, ring), border_width: 0.55f32, shadow: if opacity > 0u32 { Some(ShadowSpec { offset: Point { x: 0.0f32, y: 0.0f32 }, blur: 0.0f32, spread: 2.0f32 * ring, color: ColorRgba.from_srgb(alpha(p.accent, opacity)), inset: false }) } else { None }, ..default });
+        try icons.draw(f, Icon.Search, 14.0f32);
+        let font = if phone { 16.0f32 } else { 12.5f32 };
+        let line = font * 1.5f32;
+        try f.input_styled(self.input, query, prompts[kind], UiStyle { width: field - 40.1f32 - (if query.len() > 0usize { 27.0f32 } else { 0.0f32 }), height: 30.9f32, pad_y: (30.9f32 - line) / 2.0f32, font_size: font, line_height: line, fg_rgba: p.ink, placeholder_rgba: Some(p.muted), focus_width: 0.0f32, ..default });
+        if query.len() > 0usize {
+            try f.hover_button_begin(self.clear, "Clear search", UiStyle { width: 20.0f32, height: 20.0f32, radius: 10.0f32, align: 1u8, justify: 1u8, ..default }, alpha(p.accent, if p.light { 31u32 } else { 41u32 }), p.active);
+            try icons.draw(f, Icon.Close, 12.0f32); try f.end();
+        }
+        try f.end();
+        try f.hover_button_begin(self.close, "Close shared media", UiStyle { width: 34.0f32, height: 34.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+        try icons.draw(f, Icon.Close, 18.0f32); try f.end(); return f.end();
+    }
+    pub fn draw(self, f: Frame, p: Theme, icons: Icons, ws: JsonDoc, chat: u32, w: f32, viewport: f32, kind: usize, counts: Slice[u64], query: Slice[u8], inout photos: Avatars) -> Result[f32, UiError] can(Alloc, Ffi, Block) {
+        let rocket = slice_eq(ws.obj_get_str_slice(chat, "source"), "Rocket.Chat");
+        let current = if kind >= 7usize || rocket && kind == 6usize { 0usize } else { kind };
+        let h = self.height(viewport); let narrow = viewport <= 820.0f32;
+        let radius = if viewport <= 640.0f32 { 13.5f32 } else { 15.5f32 };
+        try f.begin_styled(UiStyle { width: w, height: h, ..default });
+        try f.begin_styled(UiStyle { width: w, height: h - 1.0f32, padding: Some(Edges { left: if narrow { 12.0f32 } else { 14.0f32 }, right: 8.0f32, top: 8.0f32, bottom: 7.55f32 }), dir: if narrow { 0u8 } else { 1u8 }, gap: if narrow { 8.0f32 } else { 10.0f32 }, align: 1u8, bg_rgba: p.panel, radii: Some(CornerRadii { top_left: radius, top_right: radius, bottom_left: 0.0f32, bottom_right: 0.0f32 }), ..default });
+        if viewport > 1080.0f32 {
+            let name = ws.obj_get_str_slice(chat, "name");
+            try f.begin_styled(UiStyle { height: 30.0f32, dir: 1u8, align: 1u8, gap: 7.0f32, ..default });
+            try avatar(inout photos, f, ws.obj_get_str_slice(chat, "avatar"), name, 30.0f32, true, p.light);
+            try f.label_styled(name, UiStyle { max_width: Some(97.0f32), ellipsis: true, font_size: 13.0f32, line_height: 19.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+            try f.begin_styled(UiStyle { width: 4.0f32, height: 30.0f32, align: 2u8, ..default }); try f.begin_styled(UiStyle { width: 1.0f32, height: 30.0f32, bg_rgba: p.line, ..default }); try f.end(); try f.end();
+            try f.end();
+        }
+        if narrow { try self.search(f, p, icons, current, query, w - 20.0f32, viewport <= 640.0f32); }
+        try self.categories(f, p, icons, current, counts, rocket, if narrow { w - 20.0f32 } else { 0.0f32 });
+        if !narrow { try self.search(f, p, icons, current, query, 0.0f32, false); }
+        try f.end(); try f.begin_styled(UiStyle { width: w, height: 1.0f32, bg_rgba: p.line, ..default }); try f.end(); try f.end(); return Ok(h);
+    }
+}
+@test
+fn shared_media_counts() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose();
+    let counts = [0u64, 999u64, 1000u64, 1250u64, 1150u64, 9999u64, 10500u64, 231500u64, 0xffffffffffffffffu64];
+    let expected = ["0", "999", "1k", "1.3k", "1.1k", "10k", "11k", "232k"];
+    for i in 0usize..8usize { out.clear(); compact(inout out, counts[i]); assert(out.eq_slice(expected[i])); }
+    assert(count_at(counts[..], 8usize) == None && count_at(counts[..], 9usize) == None);
+    out.clear(); out.append(category(0usize)); append_count(inout out, 1234567u64);
+    assert(out.eq_slice("Photos (1,234,567)"));
+    let bar = SharedBar.new(); assert(bar.height(820.0f32) == 90.55f32 && bar.height(821.0f32) == 50.55f32);
+}
+
+@test
+fn shared_media_search_transition() can(Panic) {
+    let width = 185.0f32 + 45.0f32 * interpolate(0.0f32, 1.0f32, 32.0, 160.0);
+    assert(width > 215.6f32 && width < 215.8f32);
+    assert(interpolate(0.0f32, 1.0f32, 140.0, 140.0) == 1.0f32);
+    assert(interpolate(0.5f32, 0.0f32, 80.0, 160.0) == 0.0f32);
+}

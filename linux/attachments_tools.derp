@@ -1,0 +1,187 @@
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ parse_u64 };
+import std.core.math.{ sqrt_f64 };
+import std.core.registration.{ Target };
+import rune.{ Frame, UiStyle, UiError, Event };
+import rune.slider.{ Slider };
+import rune.scene.{ Point, FontWeight };
+import attachments_io.{ take };
+import api.{ Failure };
+import image.{ Image };
+import icons.{ Icons };
+import settings.{ Theme };
+
+struct Mapping { turn: usize = 0usize, flip: bool = false, x: f32 = 0.0f32, y: f32 = 0.0f32, w: f32 = 1.0f32, h: f32 = 1.0f32 }
+impl Mapping {
+    fn source(self, x: f32, y: f32) -> Point {
+        let u = self.x + x * self.w; let v = self.y + y * self.h;
+        let a = if self.flip { 1.0f32 - u } else { u };
+        return if self.turn == 1usize { Point { x: v, y: 1.0f32 - a } } else if self.turn == 2usize { Point { x: 1.0f32 - a, y: 1.0f32 - v } } else if self.turn == 3usize { Point { x: 1.0f32 - v, y: a } } else { Point { x: a, y: v } };
+    }
+    fn project(self, p: Point) -> Point {
+        let a = if self.turn == 1usize { 1.0f32 - p.y } else if self.turn == 2usize { 1.0f32 - p.x } else if self.turn == 3usize { p.y } else { p.x };
+        let b = if self.turn == 1usize { p.x } else if self.turn == 2usize { 1.0f32 - p.y } else if self.turn == 3usize { 1.0f32 - p.x } else { p.y };
+        let u = if self.flip { 1.0f32 - a } else { a };
+        return Point { x: (u - self.x) / self.w, y: (b - self.y) / self.h };
+    }
+}
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("image tools"); }
+fn low(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn high(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn unit(v: f32) -> f32 { return low(1.0f32, high(0.0f32, v)); }
+struct Mark { pub point: Point, color: u32, size: f32, start: bool }
+pub linear struct Tools {
+    pub count: usize = 0usize, points: Vec[Mark], ends: Vec[usize], painting: bool = false,
+    mapping: Mapping, adjust: usize = 0usize, brush: u32 = 12u32, palette: bool = false,
+    rgb: [u32; 3] = [255u32, 82u32, 82u32], swatch: Target, thickness: Target, level: Target, choices: [Target; 3], colors: [Target; 3]
+}
+impl Tools {
+    pub fn new() -> Tools can(Panic) {
+        return Tools { mapping: Mapping { ..default }, points: Vec::[Mark].new(), ends: Vec::[usize].new(), swatch: key(0usize), thickness: key(1usize), level: key(2usize), choices: [key(3usize), key(4usize), key(5usize)], colors: [key(6usize), key(7usize), key(8usize)], ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Tools { points, ends, count: _, painting: _, mapping: _, adjust: _, brush: _, palette: _, rgb: _, swatch: _, thickness: _, level: _, choices: _, colors: _ } = move self; (move points).dispose(); (move ends).dispose();
+    }
+    pub fn clear(inout self) {
+        self.points.clear(); self.ends.clear(); self.count = 0usize; self.painting = false; self.adjust = 0usize; self.palette = false; self.brush = 12u32; self.rgb = [255u32, 82u32, 82u32];
+    }
+    pub fn transform(inout self, turn: usize, flip: bool, x: f32, y: f32, w: f32, h: f32) { self.mapping = Mapping { turn, flip, x, y, w, h }; }
+    fn color(self) -> u32 { return (self.rgb[0usize] << 24u32) | (self.rgb[1usize] << 16u32) | (self.rgb[2usize] << 8u32) | 255u32; }
+    fn end(self) -> usize { return if self.count == 0usize { 0usize } else { self.ends.as_slice()[self.count - 1usize] }; }
+    fn pen(inout self, f: Frame, canvas: Target, x: f32, y: f32, start: bool) -> Result[bool, UiError] can(Alloc) {
+        let r = f.bounds(canvas) ?? return Ok(false); if r.width <= 0.0f32 || r.height <= 0.0f32 { return Ok(false); }
+        let point = self.mapping.source(unit((x - r.x) / r.width), unit((y - r.y) / r.height));
+        if start {
+            let tail = self.end(); self.points.truncate(tail); self.ends.truncate(self.count);
+            try self.ends.push(tail) else |e| return Err(UiError.Native); self.count += 1usize; self.painting = true;
+        } else if self.count == 0usize || self.points.is_empty() || self.points.as_slice()[self.points.len() - 1usize].point == point { return Ok(false); }
+        let color = self.color(); let size = (self.brush as f32) * 0.001f32;
+        try self.points.push(Mark { point, color, size, start }) else |e| return Err(UiError.Native);
+        let _ = self.ends.set(self.count - 1usize, self.points.len()); return Ok(true);
+    }
+    pub fn event(inout self, f: Frame, e: Event, tool: usize, canvas: Target, inout filters: [u32; 3]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        match e {
+            Event.Press(id) => {
+                if tool == 1usize && id == self.swatch.id() { self.palette = !self.palette; return Ok(true); }
+                if tool == 2usize { for i in 0usize..3usize { if self.choices[i].id() == id { self.adjust = i; return Ok(true); } } }
+            },
+            Event.Slide(c) => {
+                if tool == 2usize && c.id == self.level.id() { filters[self.adjust] = c.value as u32; return Ok(true); }
+                if tool == 1usize {
+                    if c.id == self.thickness.id() { self.brush = c.value as u32; return Ok(true); }
+                    for i in 0usize..3usize { if c.id == self.colors[i].id() { self.rgb[i] = c.value as u32; return Ok(true); } }
+            } },
+            Event.PointerDown(id, b, x, y) => { if tool == 1usize && id == canvas.id() && b == 0u32 { self.palette = false; return self.pen(f, canvas, x, y, true); } },
+            Event.Hover(_, x, y) => { if tool == 1usize && self.painting { return self.pen(f, canvas, x, y, false); } },
+            Event.PointerUp(_, _, x, y) => { if self.painting { self.painting = false; return self.pen(f, canvas, x, y, false); } },
+            Event.PointerCancel => { if self.painting { self.painting = false; if self.count > 0usize { self.count -= 1usize; } return Ok(true); } },
+            _ => {}
+        } return Ok(false);
+    }
+    pub fn encode(self, inout out: StrBuf) can(Alloc) {
+        if self.end() == 0usize { return; }
+        write(inout out, fixed(self.mapping.w)); write(inout out, fixed(self.mapping.h));
+        for m in self.points.as_slice()[..self.end()] {
+            let p = self.mapping.project(m.point);
+            let size = m.size * 1000000.0f32;
+            write(inout out, if m.start { 1u64 } else { 0u64 }); write(inout out, m.color as u64); write(inout out, (size + 0.5f32) as u64);
+            write(inout out, fixed(p.x)); write(inout out, fixed(p.y));
+        }
+    }
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, w: f32, tool: usize, filters: [u32; 3]) -> Result[(), UiError] can(Alloc, Ffi) {
+        let width = low(384.0f32, w);
+        try f.begin_styled(UiStyle { width: w, height: if tool == 2usize { 76.0f32 } else { 56.0f32 }, align: 1u8, justify: 1u8, gap: 8.0f32, ..default });
+        if tool == 2usize {
+            let labels = ["Brightness", "Contrast", "Saturation"];
+            try f.begin_styled(UiStyle { width: width, height: 30.0f32, dir: 1u8, justify: 1u8, gap: 6.0f32, ..default });
+            for i in 0usize..3usize {
+                let active = i == self.adjust;
+                try f.hover_button_begin(self.choices[i], labels[i], UiStyle { height: 30.0f32, pad_x: if width > 280.0f32 { 11.0f32 } else { 4.0f32 }, radius: 15.0f32, justify: 1u8, align: 1u8, bg_rgba: if active { 0x3b4e60ffu32 } else { p.field }, border_rgba: if active { 0x527699ffu32 } else { 0u32 }, border_width: 1.0f32, ..default }, p.hover, p.active);
+                try f.label_styled(labels[i], UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: if active { p.accent } else { p.muted }, ..default }); try f.end();
+            } try f.end();
+            try f.begin_styled(UiStyle { width, height: 38.0f32, dir: 1u8, gap: 12.0f32, align: 1u8, ..default });
+            let val = filters[self.adjust]; try track(f, self.level, labels[self.adjust], val, 0u32, 200u32, width - 60.0f32, p.accent, p);
+            var value = StrBuf.new(); defer (move value).dispose(); value.write_u64(val as u64); value.append("%");
+            try f.label_styled(value.as_slice(), UiStyle { font_size: 12.8f32, fg_rgba: p.muted, ..default }); try f.end();
+        } else if tool == 1usize {
+            try f.begin_styled(UiStyle { width, height: 44.0f32, dir: 1u8, align: 1u8, gap: 12.0f32, ..default });
+            try f.button_begin(self.swatch, "Brush color", UiStyle { width: 44.0f32, height: 44.0f32, align: 1u8, justify: 1u8, ..default });
+            try f.begin_styled(UiStyle { width: 32.0f32, height: 28.0f32, bg_rgba: self.color(), ..default }); try f.end(); try f.end();
+            if self.palette {
+                let labels = ["Red", "Green", "Blue"]; let inks = [0xff5252ffu32, 0x52e284ffu32, 0x5298ffffu32];
+                for i in 0usize..3usize { try track(f, self.colors[i], labels[i], self.rgb[i], 0u32, 255u32, (width - 80.0f32) / 3.0f32, inks[i], p); }
+            } else {
+                let dot = high(4.0f32, (self.brush as f32) * 0.4f32);
+                try track(f, self.thickness, "Brush size", self.brush, 3u32, 60u32, width - 84.0f32 - dot, p.accent, p);
+                try f.begin_styled(UiStyle { width: dot, height: dot, bg_rgba: self.color(), radius: dot / 2.0f32, ..default }); try f.end();
+            }
+            try f.end();
+        }
+        return f.end();
+    }
+}
+fn track(f: Frame, t: Target, name: Slice[u8], v: u32, min: u32, max: u32, width: f32, color: u32, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width, height: 34.0f32, bg_rgba: p.field, radius: 8.0f32, pad_x: 14.0f32, justify: 1u8, ..default });
+    try f.slider(t, name, Slider { value: v as f32, minimum: min as f32, maximum: max as f32, step: 1.0f32, thumb_size: 16.0f32, accent_rgba: Some(color), ..default }, UiStyle { width: high(18.0f32, width - 28.0f32), height: 20.0f32, fg_rgba: color, ..default }); return f.end();
+}
+fn write(inout out: StrBuf, n: u64) can(Alloc) { out.write_u64(n); let _ = out.push_byte(0u8); }
+fn fixed(v: f32) -> u64 { return (((v as f64) + 1000000.0) * 1000000.0 + 0.5) as u64; }
+fn read(data: Slice[u8], inout at: usize) -> Result[u64, Failure] { return Ok(parse_u64(take(data, inout at) ?? return Err(Failure.InvalidData)) ?? return Err(Failure.InvalidData)); }
+fn coordinate(data: Slice[u8], inout at: usize) -> Result[f32, Failure] { let v = try read(data, inout at); return Ok(((v as f64) / 1000000.0 - 1000000.0) as f32); }
+pub fn paint(inout dst: Image, args: Slice[u8]) -> Result[(), Failure] can(Alloc, Ffi) {
+    let width = dst.width() as f32; let height = dst.height() as f32;
+    var at = 0usize; var before = Point { x: 0.0f32, y: 0.0f32 };
+    if args.is_empty() { return Ok(()); }
+    let crop_w = try coordinate(args, inout at); let crop_h = try coordinate(args, inout at);
+    if crop_w <= 0.0f32 || crop_h <= 0.0f32 { return Err(Failure.InvalidData); }
+    let short = low(width / crop_w, height / crop_h);
+    while at < args.len() {
+        let first = try read(args, inout at); let color = try read(args, inout at) as u32; let size = try read(args, inout at);
+        let x = try coordinate(args, inout at); let y = try coordinate(args, inout at);
+        let to = Point { x: x * width, y: y * height };
+        if first != 0u64 { before = to; }
+        let radius = (size as f32) * 0.0000005f32 * short;
+        let a = before; let dx = to.x - a.x; let dy = to.y - a.y; let len = high(0.000001f32, dx * dx + dy * dy);
+        let left = high(0.0f32, low(width, low(a.x, to.x) - radius - 1.0f32)) as usize;
+        let right = high(0.0f32, low(width, high(a.x, to.x) + radius + 1.0f32)) as usize;
+        let top = high(0.0f32, low(height, low(a.y, to.y) - radius - 1.0f32)) as usize;
+        let bottom = high(0.0f32, low(height, high(a.y, to.y) + radius + 1.0f32)) as usize;
+        let buf = dst.pixels_mut();
+        for j in top..bottom { for i in left..right {
+                let u = (i as f32) + 0.5f32 - a.x; let v = (j as f32) + 0.5f32 - a.y; let t = unit((u * dx + v * dy) / len);
+                let vx = u - t * dx; let vy = v - t * dy; let sq = vx * vx + vy * vy;
+                if sq > (radius + 0.5f32) * (radius + 0.5f32) { continue; }
+                let alpha = unit(radius + 0.5f32 - (sqrt_f64(sq as f64) as f32));
+                let base = (j * (width as usize) + i) * 4usize;
+                let old = (1.0f32 - alpha) * (buf[base + 3usize] as f32) / 255.0f32; let opacity = old + alpha;
+                if opacity <= 0.0f32 { continue; }
+                for k in 0usize..3usize { let ink = ((color >> (24u32 - 8u32 * (k as u32))) & 255u32) as f32;
+                    buf[base + k] = ((ink * alpha + (buf[base + k] as f32) * old) / opacity + 0.5f32) as u8; }
+                buf[base + 3usize] = (opacity * 255.0f32 + 0.5f32) as u8;
+        } }
+        before = to;
+    }
+    return Ok(());
+}
+@test
+fn image_mark_follows_crop_rotation_and_undo() can(Alloc, Ffi, Block, Panic) {
+    var t = Tools.new(); defer (move t).dispose();
+    for turn in 0usize..4usize {
+        for flip in [false, true] {
+            t.transform(turn, flip, 0.25f32, 0.0f32, 0.5f32, 1.0f32);
+            let p = t.mapping.source(0.25f32, 0.75f32);
+            assert(t.mapping.project(p) == Point { x: 0.25f32, y: 0.75f32 });
+    } }
+    assert(t.points.push(Mark { point: Point { x: 0.25f32, y: 0.5f32 }, color: 0xff5252ffu32, size: 0.1f32, start: true }) == Ok(()));
+    assert(t.ends.push(1usize) == Ok(()));
+    var args = StrBuf.new(); defer (move args).dispose();
+    t.encode(inout args); assert(args.is_empty());
+    t.count = 1usize; t.transform(1usize, false, 0.25f32, 0.0f32, 0.5f32, 1.0f32); t.encode(inout args);
+    var pixels = Vec::[u8].new(); for i in 0usize..4096usize { assert(pixels.push(0u8) == Ok(())); }
+    var dst = try Image.from_rgba(32u32, 32u32, move pixels) else |e| panic("image"); defer (move dst).dispose();
+    assert(paint(inout dst, args.as_slice()) == Ok(()));
+    let offset = (8usize * 32usize + 16usize) * 4usize;
+    assert(dst.pixels()[offset] == 255u8 && dst.pixels()[offset + 1usize] == 82u8);
+    assert(dst.pixels()[0usize] == 0u8);
+}

@@ -1,0 +1,169 @@
+import std.core.text.{ slice_eq };
+import std.core.time.{ Instant, Duration };
+import std.core.storage.{ replace };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+
+fn label(kind: usize) -> Slice[u8] {
+    if kind == 0usize { return "uploading"; }
+    if kind == 1usize { return "recording"; }
+    if kind == 2usize { return "recording audio"; }
+    if kind == 3usize { return "recording video"; }
+    if kind == 4usize { return "choosing a sticker"; }
+    return "typing";
+}
+fn priority(d: JsonDoc) -> usize {
+    let list = d.obj_get(d.root(),"activities") ?? return 6usize;
+    var best = 6usize;
+    var next = d.array_first_child(list);
+    while let Some(node) = next {
+        next = d.node_next_sibling(node);
+        let tag = d.str_slice(node);
+        let rank = if slice_eq(tag,"user-uploading") { 0usize }
+            else if slice_eq(tag,"user-recording") { 1usize }
+            else if slice_eq(tag,"user-recording-audio") { 2usize }
+            else if slice_eq(tag,"user-recording-video") { 3usize }
+            else if slice_eq(tag,"user-choosing-sticker") { 4usize }
+            else if slice_eq(tag,"user-typing") { 5usize } else { 6usize };
+        if rank < best { best = rank; }
+    }
+    return best;
+}
+fn sender(d: JsonDoc) -> Slice[u8] {
+    let id = d.obj_get_str_slice(d.root(),"senderId");
+    if id.is_empty() { return d.obj_get_str_slice(d.root(),"name"); }
+    return id;
+}
+linear struct Person { data: JsonDoc, kind: usize, expires: Instant }
+impl Person {
+    pub fn dispose(own self) can(Alloc) {
+        let Person { data, kind: _, expires: _ } = move self;
+        (move data).dispose();
+    }
+    fn matches(self, chat: Slice[u8], thread: Slice[u8]) -> bool {
+        return slice_eq(self.data.obj_get_str_slice(self.data.root(),"chatId"),chat)
+            && slice_eq(self.data.obj_get_str_slice(self.data.root(),"threadId"),thread);
+    }
+}
+pub linear struct People { entries: LinearVec[Person] }
+impl People {
+    pub fn new() -> People { return People { entries: LinearVec::[Person].new() }; }
+    pub fn dispose(own self) can(Alloc) {
+        let People { entries } = move self;
+        (move entries).dispose();
+    }
+    fn index(self, d: JsonDoc) -> Option[usize] {
+        let chat = d.obj_get_str_slice(d.root(),"chatId");
+        let thread = d.obj_get_str_slice(d.root(),"threadId");
+        for i in 0usize..self.entries.len() {
+            if self.entries.with::[bool](i, |p: Person| p.matches(chat,thread) && slice_eq(sender(p.data),sender(d))) == Some(true) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn receive(inout self, inout doc: JsonDoc, now: Instant) -> bool can(Alloc) {
+        if doc.obj_get_str_slice(doc.root(),"chatId").is_empty() { return false; }
+        let kind = priority(doc);
+        let expires = now.after(Duration.from_ns(15000000000u64)) ?? return false;
+        if let Some(i) = self.index(doc) {
+            if kind == 6usize {
+                if let Some(old) = self.entries.remove(i) { (move old).dispose(); }
+            } else {
+                let _ = self.entries.with_mut::[()](i, |inout p: Person| {
+                    p.kind = kind; p.expires = expires;
+                    let old = replace::[JsonDoc](inout p.data,replace::[JsonDoc](inout doc,JsonDoc.new()));
+                    (move old).dispose();
+                });
+            }
+            return true;
+        }
+        if kind == 6usize { return false; }
+        let entry = Person { data: replace::[JsonDoc](inout doc,JsonDoc.new()), kind, expires };
+        try self.entries.push_or_dispose(move entry) else |e| return false;
+        return true;
+    }
+    pub fn expire(inout self, now: Instant, inout due: Option[Instant]) -> bool can(Alloc) {
+        var i = self.entries.len();
+        var changed = false;
+        while i > 0usize {
+            i -= 1usize;
+            let end = self.entries.with::[Instant](i, |p: Person| p.expires) ?? continue;
+            if !now.before(end) {
+                if let Some(old) = self.entries.remove(i) { (move old).dispose(); }
+                changed = true;
+            } else if due == None || end.before(due ?? end) { due = Some(end); }
+        }
+        return changed;
+    }
+    pub fn status(self, chat: Slice[u8], thread: Slice[u8], direct: bool, inout text: StrBuf) can(Alloc) {
+        // Preserve first-seen group order and the arrival order within each group.
+        var seen = [false; 6];
+        for i in 0usize..self.entries.len() {
+            let kind = self.entries.with::[usize](i, |p: Person| if p.matches(chat,thread) { p.kind } else { 6usize }) ?? continue;
+            if kind == 6usize || seen[kind] { continue; }
+            if direct { text.append(label(kind)); text.append("…"); return; }
+            seen[kind] = true;
+            if !text.is_empty() { text.append(" · "); }
+            var count = 0usize;
+            for j in i..self.entries.len() {
+                let _ = self.entries.with::[()](j, |p: Person| {
+                    if p.kind == kind && p.matches(chat,thread) {
+                        if count != 0usize { text.append(", "); }
+                        text.append(p.data.obj_get_str_slice(p.data.root(),"name")); count += 1usize;
+                    }
+                });
+            }
+            text.append(if count == 1usize { " is " } else { " are " });
+            text.append(label(kind)); text.append("…");
+        }
+    }
+}
+
+@test
+fn activity_scopes_and_expiry() can(Alloc,Panic) {
+    var people = People.new(); defer (move people).dispose();
+    var text = StrBuf.new(); defer (move text).dispose();
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Anna\",\"activities\":[\"user-typing\"]}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(0u64)));
+    }
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Max\",\"activities\":[\"user-typing\",\"user-recording-audio\"]}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(1u64)));
+    }
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Leo\",\"activities\":[\"user-typing\"]}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(2u64)));
+    }
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Ada\",\"activities\":[\"user-choosing-sticker\"],\"threadId\":\"6\"}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(3u64)));
+    }
+    people.status("rc:3","",false,inout text);
+    assert(text.eq_slice("Anna, Leo are typing… · Max is recording audio…")); text.clear();
+    people.status("rc:3","6",false,inout text);
+    assert(text.eq_slice("Ada is choosing a sticker…")); text.clear();
+    people.status("rc:3","",true,inout text);
+    assert(text.eq_slice("typing…")); text.clear();
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Anna\",\"activities\":[]}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(4u64)));
+    }
+    {
+        var doc = try JsonDoc.parse("{\"chatId\":\"rc:3\",\"name\":\"Leo\",\"activities\":[\"user-typing\",\"user-uploading\"]}") else |e| panic("activity");
+        defer (move doc).dispose();
+        assert(people.receive(inout doc,Instant.at_ns(5u64)));
+    }
+    people.status("rc:3","",false,inout text);
+    assert(text.eq_slice("Max is recording audio… · Leo is uploading…"));
+    var due: Option[Instant] = None;
+    assert(people.expire(Instant.at_ns(15000000003u64),inout due));
+    assert((due ?? panic("deadline")).as_ns() == 15000000005u64);
+    assert(people.expire(Instant.at_ns(15000000005u64),inout due));
+    assert(people.entries.len() == 0usize);
+}

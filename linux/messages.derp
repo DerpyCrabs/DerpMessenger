@@ -1,0 +1,1266 @@
+import message_preview.{ synthetic };
+import message_preview.{ album_part, summarize, quote_thumb };
+import rich_document.{attachment_size,video_width,media as rich_media,url as document_url,draw as rich_draw, width as rich_width};
+import forward_source.{ navigable };
+import story.{ width as story_width, header as story_header, foot as story_foot, media as story_media };
+import link_card.{ width as link_width, draw as link_draw, movie as link_movie };
+import gallery.{ story_kind };
+import std.core.text.{ slice_trim, slice_eq_ascii_ci, trim_unicode };
+import clips.{ sticker_mode };
+import audio.{ Audio };
+import gallery.{ Box, Sticker, sticker, sticker_tile };
+import inline.{ Flow };
+import markdown.{ caption_text };
+import blocks.{ Block, block_width, draw_blocks };
+import polls.{ poll_width };
+import files.{ attachment, file_width, file_card };
+import gallery.{ source, preview, tile, album, file_album };
+import mutations.{ removed, service };
+import reactions.{ Reactions };
+import std.core.datetime.{ DateTime };
+import replies.{ Replies, is_pinned, reply_count, contact_name };
+import rune.text.{ TextEngine };
+import rune.scene.{ TextRequest, TextStyle, TextWidth };
+import outbox.{ Delivery, Entry, failure_row };
+import std.alloc.vec.{ LinearVec };
+import std.core.registration.{ Target };
+import std.codec.json_dom.{ json_quote };
+import settings.{ Preferences, Theme };
+import icons.{ Icons, Icon };
+import std.core.text.{ parse_u64, slice_starts_with };
+import std.alloc.vec.{ Vec };
+import rune.{ TextSpan };
+import links.{ inline_styles, quote_stamp, plain_links };
+import avatars.{ Avatars };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, CornerRadii, Edges, ShadowSpec, Point, ColorRgba };
+import std.core.text.{ Utf8, slice_eq };
+import std.linux.time.{ local_time, LocalTime };
+import std.codec.json_dom.{ JsonDoc, JSON_STR, JSON_NULL };
+import std.alloc.str.{ StrBuf, append_scalar };
+import unicode.{ next_scalar, to_uppercase };
+
+fn tone(name: Slice[u8], room: bool) -> usize can(Ffi) {
+    let utf = Utf8.checked(name) ?? return 0usize;
+    var at = 0usize;
+    var n = 0u32;
+    while let Some(cp) = next_scalar(utf, inout at) {
+        let c = if cp > 65535u32 { 55296u32 + (cp - 65536u32) / 1024u32 } else { cp };
+        n = (n + c) % 4u32;
+        if !room { break; }
+    }
+    return n as usize;
+}
+
+pub fn avatar(inout photos: Avatars, f: Frame, url: Slice[u8], name: Slice[u8], size: f32, room: bool, light: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if try photos.draw(f, url, size) { return Ok(()); }
+    return placeholder(f, name, size, room, light, false);
+}
+pub fn placeholder(f: Frame, name: Slice[u8], size: f32, room: bool, light: bool, hit: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    return initials_avatar(f, name, size, room, light, hit, "");
+}
+fn initials_avatar(f: Frame, name: Slice[u8], size: f32, room: bool, light: bool, hit: bool, fallback: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if hit && !light { [0x374766ffu32, 0x325145ffu32, 0x604a37ffu32, 0x4d3e61ffu32] } else if light { [0xefe2cdffu32, 0xd8ecf9ffu32, 0xd7eee2ffu32, 0xe6def5ffu32] } else { [0x494032ffu32, 0x283b49ffu32, 0x32423bffu32, 0x3f3949ffu32] };
+    let fg = if hit { if light { [0x1d4ed8ffu32, 0x15803dffu32, 0xb45309ffu32, 0x6d28d9ffu32] } else { [0xa9c7ffffu32, 0x9de8beffu32, 0xffd09affu32, 0xd4b8ffffu32] } } else if light { [0x6e4f1dffu32, 0x125888ffu32, 0x1b613dffu32, 0x543787ffu32] } else { [0xe2c9a3ffu32, 0xa6cfe7ffu32, 0xc4dbcbffu32, 0xcfc1e6ffu32] };
+    let i = tone(name, room);
+    var letters = StrBuf.new();
+    defer (move letters).dispose();
+    if let Some(utf) = Utf8.checked(name) {
+        var at = 0usize;
+        var word = true;
+        while let Some(cp) = next_scalar(utf, inout at) {
+            if cp <= 32u32 || cp == 160u32 || cp == 5760u32 || (cp >= 8192u32 && cp <= 8202u32) || cp == 8232u32 || cp == 8233u32 || cp == 8239u32 || cp == 8287u32 || cp == 12288u32 || cp == 65279u32 { word = true; continue; }
+            if word {
+                let done = !letters.is_empty();
+                append_scalar(inout letters, cp);
+                if done { break; }
+            }
+            word = false;
+        }
+    }
+    let text = Utf8.checked(letters.as_slice()) ?? return Err(UiError.Application);
+    let initials = try to_uppercase(text) else |e| return Err(UiError.Application);
+    defer (move initials).dispose();
+    try f.begin_styled(UiStyle { width: size, height: size, radius: size / 2.0f32, bg_rgba: bg[i], align: 1u8, justify: 1u8, clip: true, ..default });
+    try f.label_styled(if name.len() == 0usize { fallback } else { initials.as_slice() }, UiStyle { font_size: if hit { 12.0f32 } else if room && size == 44.0f32 { 14.0f32 } else if size == 22.0f32 { 10.0f32 } else if size <= 30.0f32 { 11.0f32 } else { 12.5f32 }, font_weight: Some(FontWeight.SemiBold), fg_rgba: fg[i], ..default });
+    return f.end();
+}
+
+fn stamp(doc: JsonDoc, m: u32) -> i64 { return doc.obj_get_i64(m, "timestamp") ?? 0i64; }
+fn day(ms: i64) -> Option[LocalTime] can(Ffi) {
+    return match local_time(ms / 1000i64) { Ok(t) => Some(t), Err(_) => None };
+}
+fn same_day(a: Option[LocalTime], b: Option[LocalTime]) -> bool {
+    let x = a ?? return false;
+    let y = b ?? return false;
+    return x.year == y.year && x.month == y.month && x.day == y.day;
+}
+fn sender(doc: JsonDoc, m: u32) -> Slice[u8] {
+    let id = doc.obj_get_str_slice(m, "senderId");
+    if id.len() > 0usize { return id; }
+    return doc.obj_get_str_slice(m, "author");
+}
+// A live Telegram update may arrive with only the peer ID. Resolve it
+// against the current history and workspace without changing the source row.
+fn identity(ws: JsonDoc, chat: u32, d: JsonDoc, m: u32) -> (Option[u32],Option[u32]) {
+    let author = d.obj_get_str_slice(m,"author");
+
+    let id = d.obj_get_str_slice(m,"senderId");
+    if id.is_empty() || !slice_eq(author,id) || !slice_eq(ws.obj_get_str_slice(chat,"source"),"Telegram") {
+        return (Some(m),None);
+    }
+    var named: Option[u32] = None;
+    let history = d.obj_get(d.root(),"history") ?? d.root();
+    if let Some(rows) = d.obj_get(history,"messages") {
+        var next = d.array_first_child(rows);
+        while let Some(row) = next {
+            next = d.node_next_sibling(row);
+            if !slice_eq(d.obj_get_str_slice(row,"senderId"),id) { continue; }
+            let known = d.obj_get_str_slice(row,"author");
+            if !slice_eq(known,id) { named = if known.is_empty() { None } else { Some(row) }; }
+        }
+    }
+
+    let account = ws.obj_get_str_slice(chat,"accountId");
+    if let Some(chats) = ws.obj_get(ws.root(),"chats") {
+        var next = ws.array_first_child(chats);
+        while let Some(peer) = next {
+            next = ws.node_next_sibling(peer);
+            let key = ws.obj_get_str_slice(peer,"id");
+            if key.len()!=account.len()+1usize+id.len() || !slice_starts_with(key,account) ||
+                key[account.len()]!=':' || !slice_eq(key[account.len()+1usize..],id) ||
+                !slice_eq(ws.obj_get_str_slice(peer,"accountId"),account) { continue; }
+            return (named,Some(peer));
+        }
+    }
+    return (named,None);
+}
+
+fn peer_name(ws: JsonDoc, peer: Option[u32]) -> Slice[u8] {
+    let person = peer ?? return "Unknown sender";
+    let name = ws.obj_get_str_slice(person,"name");
+    return if name.is_empty() { "Unknown sender" } else { name };
+}
+fn grouped(doc: JsonDoc, a: u32, b: u32) -> bool can(Ffi) {
+    let mine = doc.obj_get_bool(a, "mine") == Some(true);
+    if mine != (doc.obj_get_bool(b, "mine") == Some(true)) || (!mine && !slice_eq(sender(doc, a), sender(doc, b))) { return false; }
+    let x = stamp(doc, a);
+    let y = stamp(doc, b);
+    let delta = (x as f64) - (y as f64);
+    return delta > -300000.0 && delta < 300000.0 && same_day(day(x), day(y));
+}
+fn date_pill(f: Frame, p: Theme, t: LocalTime, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var label = StrBuf.new();
+    defer (move label).dispose();
+    let _ = label.push_slice(months[(t.month as usize) - 1usize]);
+    let _ = label.push_slice(" ");
+    let _ = label.push_u64(t.day as u64);
+    let _ = label.push_slice(", ");
+    let _ = label.push_i64(t.year as i64);
+    try f.begin_styled(UiStyle { width: w, align: 1u8, pad_y: 10.0f32, ..default });
+    try f.begin_styled(UiStyle { pad_x: 11.5625f32, height: 24.375f32, justify: 1u8, radius: 13.0f32,
+            bg_rgba: if p.light { 0xffffffe0u32 } else { 0x252529e6u32 },
+            border_width: 0.5625f32, border_rgba: if p.light { 0xd6d6dcadu32 } else { 0xffffff13u32 },
+            shadow: Some(ShadowSpec {offset: Point{x:0.0f32,y:2.0f32},blur:8.0f32,spread:0.0f32,inset:false,color:ColorRgba.from_srgb(0x0000001au32)}), ..default });
+    try f.label_styled(label.as_slice(), UiStyle { fg_rgba: p.muted, font_size: 11.5f32, font_weight: Some(FontWeight.Medium), ..default });
+    try f.end();
+    return f.end();
+}
+
+fn read(workspace: JsonDoc, chat: u32, doc: JsonDoc, m: u32) -> bool {
+    if !doc.obj_get_str_slice(m,"delivery").is_empty() { return false; }
+    let unread = if let Some(raw) = doc.obj_get(m,"raw") { doc.obj_get_bool(raw,"unread") } else { None };
+    return seen_by_peer(workspace,chat,doc.obj_get_str_slice(m,"id"),stamp(doc,m),unread);
+}
+
+fn seen_by_peer(workspace: JsonDoc, chat: u32, id: Slice[u8], timestamp: i64, unread: Option[bool]) -> bool {
+    if synthetic(id) || id.is_empty() { return false; }
+    if let Some(max_id) = workspace.obj_get_u64(chat, "readOutboxMaxId") {
+        let n = parse_u64(id) ?? return false;
+        return n > 0u64 && n <= max_id;
+    }
+    let rocket = slice_eq(workspace.obj_get_str_slice(chat, "source"), "Rocket.Chat");
+    if rocket {
+        if let Some(last) = workspace.obj_get(chat, "lastMessage") {
+            let last_id = workspace.obj_get_str_slice(last, "id");
+            if !synthetic(last_id) && workspace.obj_get_str_slice(last, "delivery").len() == 0usize {
+                let seen = if let Some(raw) = workspace.obj_get(last, "raw") { workspace.obj_get_bool(raw, "unread") != Some(true) } else { true };
+                if slice_eq(last_id, id) && seen { return true; }
+                if slice_eq(workspace.obj_get_str_slice(chat, "type"), "Direct message") && timestamp > 0i64 && stamp(workspace, last) >= timestamp && (seen || workspace.obj_get_bool(last, "mine") != Some(true)) { return true; }
+            }
+        }
+    }
+    if let Some(value) = unread { return !value; }
+    return rocket;
+}
+
+// Telegram groups consecutive attachments before deciding whether to show
+// a file list or a visual grid. Either kind may be the first item.
+// CSS uses an 8px inset (4px for media), a 0.5625px border and
+// 2px extra for paragraphs. Keep the fractional edge on both sides
+// when computing wrap limits and media widths for the entire history.
+// Two 28px buttons plus time, with an additional thread button in
+// Rocket.Chat. Incoming messages also have a gap next to the avatar.
+fn message_gutter(telegram: bool, mine: bool) -> f32 {
+    let actions = if telegram { 99.515625f32 } else { 129.515625f32 };
+    return actions + (if mine { 8.0f32 } else { 16.0f32 });
+}
+
+// Soft wraps fill the available line. Explicit breaks keep the widest
+// line, with room for the delivery status on the last one.
+fn multiline_width(content: Slice[u8], inner: f32, measured: f32, count: usize, last: f32, suffix: f32) -> f32 {
+    var lines = 1usize;
+    for byte in content { if byte == 10u8 { lines += 1usize; } }
+    if count != lines { return inner; }
+    let desired = if last + suffix > measured { last + suffix } else { measured };
+    return if desired < inner { desired } else { inner };
+}
+
+fn bubble_style(p: Theme, mine: bool, failed: bool, corners: CornerRadii, maxw: f32, width: f32, inset: bool, separated: bool, glow: f32) -> UiStyle {
+    let tint = p.accent & 0xffffff00u32;
+    return UiStyle { width: width, max_width: Some(maxw), radii: Some(corners), pad_x: if inset { 8.5625f32 } else { 10.5625f32 }, pad_y: 8.5625f32, gap: if separated { 6.0f32 } else { 4.0f32 },
+            border_width: if glow > 0.0f32 { 2.0f32 * glow } else if mine || p.light { 0.5625f32 } else { 0.0f32 }, border_rgba: if glow > 0.0f32 { tint | ((204.0f32 * glow) as u32) } else if failed { 0xf28b8b4du32 } else if p.light { if mine { 0x9ebad2ffu32 } else { 0xc4c4ccffu32 } } else { 0x68b9ff29u32 },
+            shadow: if glow > 0.0f32 { Some(ShadowSpec { offset: Point { x: 0.0f32, y: 0.0f32 }, blur: 18.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(tint | ((71.0f32 * glow) as u32)) }) } else { Some(ShadowSpec { offset: Point { x: 0.0f32, y: 1.0f32 }, blur: 2.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000014u32) }) },
+            bg_rgba: if failed { if p.light { 0xffededffu32 } else { 0x372e32ffu32 } } else if mine { p.sent } else { p.panel }, ..default };
+}
+
+pub fn timeline(inout engine: TextEngine, reactions: Reactions, replies: Replies, readonly: bool, delivery: Delivery, inout photos: Avatars, icons: Icons, prefs: Preferences, workspace: JsonDoc, chat: u32, doc: JsonDoc, f: Frame, w: f32, small: bool, narrow: bool, thread: bool, audio: Audio, accent: Option[u32]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let theme=prefs.theme();
+    let p = theme;
+    let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+    let messages = doc.obj_get(history, "messages") ?? return Ok(());
+    let size = if prefs.compact { 24.0f32 } else if small { 28.0f32 } else { 32.0f32 };
+    let colors = if p.light { [0x9a6513ffu32, 0x0b68a8ffu32, 0x1b613dffu32, 0x543787ffu32] } else { [0xe2b878ffu32, 0x7ac4f8ffu32, 0x8fd2a5ffu32, 0xc4a9f0ffu32] };
+    var prev: Option[u32] = None;
+    let telegram = slice_eq(workspace.obj_get_str_slice(chat, "source"), "Telegram");
+    if !telegram {
+        let account=workspace.obj_get_str_slice(chat,"accountId");
+        try photos.emoji.select(f,account);
+        try photos.names.select(account);
+    }
+    var history_node = doc.array_first_child(messages);
+    var queued = if let Some(list) = doc.obj_get(doc.root(), "outbox") { doc.array_first_child(list) } else { None };
+    var next = take_next(doc, telegram, inout history_node, inout queued);
+    while let Some(m) = next {
+        if !telegram {try photos.names.observe(doc,m);}
+        next = take_next(doc, telegram, inout history_node, inout queued);
+        let group = doc.obj_get_str_slice(m, "groupedId");
+        var parts = 1usize; var last = m;
+        var caption_node = m;
+        var documents = slice_eq(doc.obj_get_str_slice(m, "kind"), "file");
+        var origin = m;
+        if telegram && !group.is_empty() && !removed(doc,m) && replies.row(m)!=None && !attachment(doc,m).is_empty() {
+            while let Some(b) = next {
+                if doc.node_next_sibling(last) != Some(b) || !album_part(doc, m, b) || replies.row(b) == None { break; }
+                documents = documents && slice_eq(doc.obj_get_str_slice(b, "kind"), "file");
+                if doc.obj_get(origin, "forwardedFrom") == None && doc.obj_get(b, "forwardedFrom") != None { origin = b; }
+                if !trim_unicode(doc.obj_get_str_slice(b, "text")).is_empty() { caption_node = b; }
+                parts += 1usize; last = b; next = take_next(doc, telegram, inout history_node, inout queued);
+            }
+        }
+        let state = doc.obj_get_str_slice(m, "delivery");
+        let failed = slice_eq(state, "failed");
+        let pending = slice_eq(state, "queued") || slice_eq(state, "sending");
+        let mine = doc.obj_get_bool(m, "mine") == Some(true);
+        let (named,peer) = identity(workspace,chat,doc,m);
+        let name = if let Some(row) = named { doc.obj_get_str_slice(row,"author") } else { peer_name(workspace,peer) };
+        let original = doc.obj_get_str_slice(m,"avatar");
+        let photo = if !original.is_empty() { original } else if let Some(person) = peer { workspace.obj_get_str_slice(person,"avatar") } else { "" };
+        let before = if let Some(a) = prev { grouped(doc, a, m) } else { false };
+        let after = if let Some(b) = next { grouped(doc, m, b) } else { false };
+        let date = day(stamp(doc, m));
+        let changed = if let Some(a) = prev { !same_day(day(stamp(doc, a)), date) } else { true };
+        if changed { if let Some(t) = date { try date_pill(f, p, t, w); } }
+        let gap = if changed { 0.0f32 } else if before { if prefs.compact { 4.0f32 } else { 5.0f32 } } else if prefs.compact { 8.0f32 } else { 12.0f32 };
+        let glow = replies.highlight(m);
+        let tint = p.accent & 0xffffff00u32;
+        let row = UiStyle { radius: 10.0f32, bg_rgba: if glow > 0.0f32 { tint | ((46.0f32 * glow) as u32) } else { 0u32 }, width: w, dir: 1u8, align: 2u8, justify: if mine { 2u8 } else { 0u8 }, gap: 8.0f32,
+            padding: Some(Edges { top: gap, right: 0.0f32, left: 0.0f32, bottom: 0.0f32 }), ..default };
+        let actions = replies.row(m);
+        if let Some(r) = actions { try f.anchor_begin(r.anchor, row); } else { try f.begin_styled(row); }
+        if !mine {
+            if after { try f.begin_styled(UiStyle { width: size, height: size, ..default }); try f.end(); }
+            else { try avatar(inout photos, f, photo, name, size, false, p.light); }
+        }
+        let compact = small && !narrow && actions != None && state.len() == 0usize;
+        let disabled = readonly || service(doc,m);
+        if compact {
+            try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, gap: 8.0f32, ..default });
+            if mine { if let Some(r) = actions { try replies.compact_tools(f, icons, doc, r, p, disabled); } }
+        }
+        let limit = w - (if narrow { 10.0f32 } else if small { if mine { 62.0f32 } else if compact { 70.0f32 } else { 66.0f32 } } else if !thread && !disabled && !removed(doc, m) { message_gutter(telegram,mine) } else { 68.0f32 }) - (if mine { 0.0f32 } else { size });
+        let maxw = if limit > 560.0f32 { 560.0f32 } else { limit };
+        let top = if before { 6.0f32 } else { 16.0f32 };
+        let bottom = if after { 6.0f32 } else { 5.0f32 };
+        let corners = CornerRadii { top_left: if mine { 16.0f32 } else { top }, top_right: if mine { top } else { 16.0f32 },
+            bottom_left: if mine { 16.0f32 } else { bottom }, bottom_right: if mine { bottom } else { 16.0f32 } };
+        let player = if let Some(r) = actions { if parts == 1usize { r.player } else { None } } else { None };
+        let format = if parts == 1usize && !removed(doc, m) && actions != None && attachment(doc, m).len() > 0usize { sticker(doc, m) } else { None };
+        let floating = format == Some(Sticker.Picture);
+        let rich=if !removed(doc,m) {doc.obj_get(m,"richMessage")} else {None};
+        let system=if let Some(action)=doc.obj_get(m,"service") {doc.obj_get_str_slice(action,"text")} else {""};
+        let banner=!system.is_empty() && !slice_eq(system,doc.obj_get_str_slice(m,"text"));
+        let story = if actions!=None && !removed(doc,m) {doc.obj_get(m,"story")} else {None};
+        let illustrated = if let Some(s)=story {story_kind(doc,s)!=None && !attachment(doc,m).is_empty()} else {false};
+        let linked = actions!=None && !removed(doc,m) && doc.obj_get(m,"linkPreview")!=None;
+        let movie = linked && telegram && player!=None && doc.obj_get(m,"media")==None;
+        let url = if story!=None || movie {""} else if player != None || format != None || parts>1usize { attachment(doc, m) } else { source(doc, m) };
+        let grouped_files=documents && parts>1usize;
+        let media = !grouped_files && url.len() > 0usize && !removed(doc, m) && actions != None;
+        let kit = !telegram && replies.kit.has(m);
+        let attachments = !telegram && doc.obj_get(doc.obj_get(m, "raw") ?? 0xffffffffu32, "attachments") != None;
+        var visible = false;
+        var near_photo = false;
+        if media || illustrated || linked || kit || attachments || rich != None || (telegram && doc.obj_get_str_slice(m, "parent").len() > 0usize) { if let Some(row) = actions {
+                if let Some(b) = f.bounds(row.anchor) {
+                    let margin = if format == Some(Sticker.Vector) { 80.0f32 } else { 380.0f32 };
+                    near_photo = b.y + b.height > -120.0f32 && b.y < replies.viewport.y + 120.0f32;
+                    visible = b.y + b.height > -margin && b.y < replies.viewport.y + margin;
+                } else { photos.after_layout(f); }
+        } }
+        let animated = slice_eq(doc.obj_get_str_slice(m, "kind"), "animation");
+        let image = if format == Some(Sticker.Vector) {
+            if visible { try photos.video(f, url, sticker_mode(192u32), None, true) } else { None }
+        } else if media && parts == 1usize { if let Some(v) = player { try v.picture(inout photos, f, url, visible) } else if animated || format == Some(Sticker.Movie) { try photos.clip(f, url, visible) } else { try photos.picture(f, url, visible) } } else { None };
+        defer { if let Some(img) = move image { (move img).dispose(); } }
+        let max_media = if limit < 408.0f32 || narrow { limit } else { 408.0f32 };
+        let floor_video = if thread { 140.0f32 } else if small && !mine { 160.0f32 } else { 236.0f32 };
+        let round=player!=None && slice_eq(doc.obj_get_str_slice(m,"kind"),"round-video");
+        // TgsPlayer sizes the bubble from the SVG viewBox, then caps the player at 12rem.
+        let vector = format == Some(Sticker.Vector);
+        var vector_width = 0.0f32;
+        if vector {
+            let meta = doc.obj_get(m, "media") ?? m;
+            vector_width = if let Some(px) = photos.clips.sticker_width(url) { px as f32 }
+                else { (doc.obj_get_u64(meta, "width") ?? 192u64) as f32 };
+            if !mine && !before {
+                let header = try engine.measure_size(TextRequest { spans: [], text: name, scale: 2.0f32,
+                    wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: 13.0f32,
+                    line_height: 19.5f32, weight: FontWeight.Bold, tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+                if header.width + 4.0f32 > vector_width { vector_width = header.width + 4.0f32; }
+            }
+            if vector_width < 26.8f32 { vector_width = 26.8f32; }
+            if vector_width > maxw - 17.125f32 { vector_width = maxw - 17.125f32; }
+            if vector_width < 1.0f32 { vector_width = 1.0f32; }
+        }
+        let box = if round {
+            let side=if max_media <233.125f32 {max_media-9.125f32} else {224.0f32};
+            Box{w:side,h:side}
+        } else if format == Some(Sticker.Vector) {
+            let side = if vector_width < 192.0f32 { vector_width } else { 192.0f32 };
+            Box { w: side, h: side }
+        } else if player != None { video_box(doc, m, (if floor_video < max_media { floor_video } else { max_media }) - 9.125f32) } else { preview(doc, m, max_media - 9.125f32, image) };
+        let floor = if round {236.0f32} else if player != None { floor_video } else if thread { 140.0f32 } else { 236.0f32 };
+        let desire = if box.w + 9.125f32 < floor { floor } else { box.w + 9.125f32 };
+        let actual = if vector { vector_width + 17.125f32 } else if format != None { box.w + (if floating { 1.125f32 } else { 17.125f32 }) } else if parts > 1usize { if small || limit < 400.0f32 { limit } else { 400.0f32 } } else if desire > max_media { max_media } else { desire };
+        let keys_width = if doc.obj_get(m, "botKeyboard") != None {
+            try replies.keys.width(inout engine, doc, m, maxw - 17.125f32)
+        } else { 0.0f32 };
+        let inner = if vector { vector_width } else if format != None { box.w } else if media { actual - 21.125f32 }
+            else if kit || keys_width > 0.0f32 { maxw - 17.125f32 } else { maxw - 21.125f32 };
+        var parsed = StrBuf.new(); defer (move parsed).dispose();
+        var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+        var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+        let call = kit && replies.kit.conference(m);
+        let boilerplate = call && slice_eq_ascii_ci(slice_trim(doc.obj_get_str_slice(m,"text")),"conference call");
+        let parsed_caption = !boilerplate && try caption_text(doc, caption_node, telegram, theme, reactions.book, photos.names, inout parsed, inout spans, inout blocks);
+        let content = if boilerplate { "" } else if parsed_caption { parsed.as_slice() } else { doc.obj_get_str_slice(caption_node, "text") };
+        let caption = !content.is_empty() || blocks.len() > 0usize;
+        let formatted = blocks.len() > 0usize;
+        let code = !formatted && spans.len() == 1usize && spans.as_slice()[0usize].monospace && spans.as_slice()[0usize].start == 0usize && spans.as_slice()[0usize].end == content.len();
+        let line_height=message_line(spans.as_slice());
+        let shape = try engine.measure(TextRequest { spans: spans.as_slice(), text: content, scale: 2.0f32, wrap: true, width: TextWidth.Definite(inner),
+                style: TextStyle { size: if code { 12.04f32 } else { 14.0f32 }, line_height: line_height, tracking: 0.0f32, weight: FontWeight.Regular, ..default } }) else |e| return Err(UiError.Native);
+        let multiline=shape.last_baseline>shape.first_baseline;
+        let quoted = telegram && doc.obj_get_str_slice(m, "parent").len() > 0usize;
+        let sound = if let Some(row) = actions { !media && row.audio_seek != None } else { false }; let voice = telegram && sound && slice_eq(doc.obj_get_str_slice(m, "kind"), "voice");
+        let file = !media && actions != None && !removed(doc, m) && attachment(doc, m).len() > 0usize && (slice_eq(doc.obj_get_str_slice(m, "kind"), "file") || slice_eq(doc.obj_get_str_slice(m, "kind"), "document"));
+        let poll = if !removed(doc, m) { doc.obj_get(m, "poll") } else { None };
+        let contact = if !removed(doc, m) { doc.obj_get(m, "contact") } else { None };
+        var who = StrBuf.new(); defer (move who).dispose();
+        if let Some(c) = contact { contact_name(doc, c, inout who); }
+        let phone = if let Some(c) = contact { doc.obj_get_str_slice(c, "phoneNumber") } else { "" };
+        let reacted = reactions.has(m);
+        let pin = replies.pin_state(m) ?? is_pinned(doc, m);
+        let call_badge = call && mine && !pin && !reacted && !failed && !media;
+        let meta = if call_badge { 0.0f32 } else if mine && pin { 24.0f32 } else if pin { 10.0f32 } else if mine { 11.0f32 } else { 0.0f32 };
+        // .inline-meta has an 8px start margin and a -4px end margin.
+        let suffix = if meta > 0.0f32 { meta + 4.0f32 } else { 0.0f32 };
+        let cap = if grouped_files {422.8f32} else if mine {430.8f32} else {402.8f32};
+        let available = if (grouped_files || telegram && !small) && maxw-17.125f32>cap {cap} else {maxw-17.125f32};
+        let link = if linked {try link_width(inout engine,doc,m,telegram,available)} else {0.0f32};
+        let document=if let Some(node)=rich {try rich_width(inout engine,replies.rich,p,photos,doc,node,maxw-17.125f32)} else {0.0f32};
+        let widget = if let Some(data) = doc.obj_get(m, "widget") {
+            !removed(doc, m) && !doc.obj_get_str_slice(data, "html").is_empty()
+        } else { false };
+        let provider=if telegram || rich!=None {None} else {
+            try card_width(inout engine,replies,photos,doc,m,if media {inner}else{maxw-17.125f32},shape.size.width,small)
+        };
+        let card = if grouped_files {Some(available)} else if rich!=None {Some(if document<shape.size.width {shape.size.width} else {document})}
+            else if widget {
+                let label = try engine.measure_size(TextRequest { spans: [], text: "Open widget", scale: 2.0f32,
+                    wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: 13.0f32, line_height: 19.5f32,
+                    weight: FontWeight.SemiBold, tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+                let min_width = label.width + 2.0f32 * (11.5625f32 + 15.0f32 + 8.0f32);
+                let desired = if shape.size.width + 4.0f32 > min_width { shape.size.width + 4.0f32 } else { min_width };
+                Some(if desired > maxw - 17.125f32 { maxw - 17.125f32 } else { desired })
+            }
+            else if story!=None {Some(story_width(maxw-(if illustrated {9.125f32} else {17.125f32})))}
+            else if link>0.0f32 {Some(if !telegram && shape.size.width>link {shape.size.width} else {link})}
+            else if sound { let width = if voice { 270.0f32 } else { 300.0f32 }; Some(if width > maxw - 17.125f32 { maxw - 17.125f32 } else { width }) } else if contact != None { Some(try contact_width(inout engine, who.as_slice(), phone, maxw - 17.125f32, if caption { shape.size.width + 4.0f32 } else { 0.0f32 }, small, mine && !reacted && !failed)) } else if let Some(q) = poll { Some(try poll_width(inout engine, doc, q, maxw - 17.125f32, small)) } else if file { Some(try file_width(inout engine, doc, m, maxw - 17.125f32, shape.size.width)) } else if formatted && !media { Some(try block_width(inout engine, p, replies.spoilers, caption_node, content, blocks.as_slice(), spans.as_slice(), maxw - 17.125f32)) } else { provider };
+        let deleted = removed(doc, m);
+        var flow = Flow.new(); defer (move flow).dispose();
+        let custom = !telegram && !formatted && !code && try flow.custom(f,inout photos,content,spans.as_slice());
+        let mixed = !formatted && (custom || replies.spoilers.has(caption_node) || (!code && has_code(spans.as_slice())));
+        if mixed { try flow.layout(inout engine, replies.spoilers, caption_node, 0usize, content, spans.as_slice(), inner, 14.0f32, line_height, mine && !reacted && !failed && card == None); }
+        let count = reply_count(doc, m);
+        let bar = !thread && !telegram && count > 0u64 && actions != None;
+        // An explicit line break does not force the bubble to its maximum width.
+        var text_width = inner;
+        if !media && !quoted && !failed && card == None && !bar && !deleted && multiline && doc.obj_get(origin, "forwardedFrom") == None {
+            if let Some(run) = engine.lookup(shape.run_id) {
+                text_width = multiline_width(content,inner,shape.size.width,run.lines.len(),run.lines[run.lines.len()-1usize].width,if reacted {0.0f32} else {suffix});
+            }
+        }
+        let blocks_width = if kit { try replies.kit.width(inout engine,doc,m,inner,small) } else { 0.0f32 };
+        let kit_width = if blocks_width > shape.size.width { blocks_width } else { shape.size.width };
+        let photo_keys = media && format == None && !caption && !reacted && !failed && card == None && keys_width > 0.0f32;
+        let keyboard = if keys_width <= 0.0f32 { 0.0f32 } else if let Some(width) = card { width }
+            else if photo_keys { actual - 9.125f32 } else if media || multiline { inner }
+            else if keys_width > shape.size.width { keys_width } else { shape.size.width };
+        var bubble = bubble_style(p, mine, failed, corners, maxw,
+            if !mixed && !mine && multiline && text_width == inner { maxw } else { 0.0f32 },
+            kit || keyboard > 0.0f32 || deleted || failed || quoted || reacted || card != None,
+            deleted || failed || quoted || card != None, glow);
+        if media { bubble.width = actual; bubble.max_width = Some(actual); bubble.pad_x = 4.5625f32; bubble.pad_y = 4.5625f32; bubble.gap = 0.0f32; }
+        if format != None {
+            bubble.pad_x = if floating { 0.5625f32 } else { 8.5625f32 }; bubble.pad_y = if floating { 2.5625f32 } else { 8.5625f32 };
+            if floating { bubble.bg_rgba = 0u32; bubble.border_width = 0.0f32; bubble.shadow = None; }
+        }
+        if sound || file || poll != None || contact != None || (formatted && !media) { bubble.gap = 4.0f32; bubble.width = (card ?? 0.0f32) + 17.125f32; }
+        if rich!=None || story!=None || link>0.0f32 || widget {
+            bubble.gap=if illustrated {0.0f32} else {4.0f32};
+            if illustrated {bubble.pad_x=4.5625f32;bubble.pad_y=4.5625f32;}
+            bubble.width=(card ?? inner)+2.0f32*bubble.pad_x;
+        }
+        if bar { bubble.padding = Some(Edges { left: 10.5625f32, right: 10.5625f32, top: 8.5625f32, bottom: 0.0f32 }); }
+        if let Some(r) = actions { try f.anchor_begin(r.bubble, bubble); } else { try f.begin_styled(bubble); }
+        if !mine && !before {
+            if media || illustrated { try f.begin_styled(UiStyle { width: if vector { vector_width } else if format != None { box.w } else if illustrated {card ?? inner} else { actual - 9.125f32 }, height: if format != None { 23.5f32 } else { 27.5f32 }, pad_x: if vector { 2.0f32 } else { 6.0f32 }, pad_y: if vector { 0.0f32 } else { 4.0f32 }, ..default }); }
+            // The sender header has a 4px bottom margin even between cards with a 6px gap.
+            let inset_header = !media && !illustrated && !bar && bubble.pad_x == 8.5625f32;
+            if inset_header { try f.begin_styled(UiStyle { pad_x: 2.0f32, height: 23.5f32 - bubble.gap, ..default }); }
+            try f.label_styled(name, UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.Bold), line_height: 19.5f32, fg_rgba: colors[tone(name, false)], max_width: Some(inner), ..default });
+            if media || illustrated || inset_header { try f.end(); }
+        }
+        if deleted {
+            let saved = doc.obj_get(m, "deletedContent");
+            let expanded = if let Some(row) = actions { row.expanded } else { false };
+            try f.begin_styled(UiStyle { dir: 1u8, height: 22.0f32, gap: 6.0f32, pad_x: 2.0f32, align: 1u8, ..default });
+            try icons.draw(f, Icon.Removed, 13.0f32);
+            try f.label_styled("Message removed", UiStyle { italic: true, font_size: 12.5f32, line_height: 18.75f32, fg_rgba: 0x8b8b95ffu32, ..default });
+            if saved != None {
+                if let Some(r) = actions {
+                    let label = if expanded { "Hide saved" } else { "View saved" };
+                    try f.begin_styled(UiStyle { width: 0.1f32, ..default }); try f.end();
+                    try f.hover_button_begin(r.saved, label, UiStyle { height: 22.0f32, dir: 1u8, gap: 4.0f32, pad_x: 8.5f32, align: 1u8, radius: 6.0f32, bg_rgba: if expanded { p.active } else { p.hover }, ..default }, p.hover, p.active);
+                    try icons.draw(f, Icon.History, 12.0f32);
+                    try f.label_styled(label, UiStyle { font_size: 11.5f32, font_weight: Some(FontWeight.Medium), fg_rgba: if expanded { p.accent } else { p.muted }, ..default });
+                    try f.end();
+                }
+            }
+            try f.end();
+            if expanded {
+                if let Some(source) = saved {
+                    try f.begin_styled(UiStyle { width: if inner > 236.8f32 { 236.8f32 } else { inner }, max_width: Some(inner), pad_x: 10.55f32, pad_y: 8.55f32, radius: 8.0f32, bg_rgba: 0x00000026u32, ..default });
+                    try body(inout engine, f, doc, source, theme, replies, if inner > 236.8f32 { 215.7f32 } else { inner - 21.1f32 });
+                    try f.end();
+                }
+            }
+        } else {
+            if banner {
+                try f.label_styled(system,UiStyle{font_size:14.0f32,line_height:20.71875f32,fg_rgba:p.ink,max_width:Some(inner),..default});
+            }
+            let forward=if let Some(row)=replies.row(origin) {if telegram && navigable(doc,origin) {Some(row.forwarded)} else {None}} else {None};
+            if let Some(from) = doc.obj_get(origin, "forwardedFrom") {
+                let inset = if media {8.0f32} else {2.0f32};
+                let style = UiStyle{padding:Some(Edges{left:inset,right:inset,top:if media {3.0f32} else {0.0f32},bottom:if media {5.0f32} else {0.0f32}}),..default};
+                if let Some(t)=forward {try f.button_begin(t,"Open original chat",style);} else {try f.begin_styled(style);}
+                var title = StrBuf.new(); defer (move title).dispose(); title.append("Forwarded from "); title.append(doc.obj_get_str_slice(from, "name")); try f.label_styled(title.as_slice(), UiStyle { font_size: 11.5f32, line_height: 14.95f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.accent, max_width: Some(inner), ellipsis: true, ..default }); try f.end();
+            }
+            let quote_width = if quoted { try inline_quote(inout engine, f, p, workspace, chat, doc, m, replies, inout photos, visible, inner, shape.size.width + (if mine { 17.0f32 } else { 3.8f32 })) } else { 0.0f32 };
+            if grouped_files {
+                try file_album(f,doc,m,parts,available,replies,p,icons);
+                if caption {try f.begin_styled(UiStyle{height:2.0f32,..default});try f.end();}
+            }
+            if media {
+                if let Some(row) = actions {
+                    let badge = if !mine || caption || failed || reacted { None } else if pending { Some(Icon.Loader) } else if read(workspace, chat, doc, m) { Some(Icon.Read) } else { Some(Icon.WhiteCheck) };
+                    let upper = if (!mine && !before) || quoted { 6.0f32 } else { 12.0f32 };
+                    let tail = !after && !caption;
+                    let edges = CornerRadii { top_left: upper, top_right: upper, bottom_left: if tail && !mine { 4.0f32 } else { 12.0f32 }, bottom_right: if tail && mine { 4.0f32 } else { 12.0f32 } };
+                    if let Some(kind) = format {
+                        try sticker_tile(f, row.photo, row.download, kind, box, image, p, icons, badge, corners);
+                    } else if parts > 1usize {
+                        let area = actual - 9.125f32;
+                        let centered = area > 432.0f32;
+                        if centered { try f.begin_styled(UiStyle{width:area,align:1u8,..default}); }
+                        try album(f, doc, m, parts, if centered {432.0f32} else {area}, replies, inout photos, visible, p, icons, badge, edges);
+                        if centered { try f.end(); }
+                    } else if let Some(v) = player {
+                        let radius=if round {box.w*0.5f32} else {10.0f32};
+                        try f.begin_styled(UiStyle { width: box.w, height: box.h, clip: true, radius, bg_rgba: 0x000000ffu32, ..default });
+                        if let Some(img) = image { try f.image_handle(img, 0u8, UiStyle { copyable_image: true, width: box.w, height: box.h, radius, image_cover: true, ..default }); }
+                        if round {try v.round(f,icons,photos,url,box.w,doc.obj_get_bool(m,"mediaUnread")==Some(false));} else if !v.full { try v.draw_video(f, icons, photos, doc, m, url, box.w, box.h, radius); }
+                        try f.end(); if let Some(icon) = badge { try f.begin_styled(UiStyle { width: actual - 9.125f32, height: 17.0f32, dir: 1u8, align: 1u8, justify: 2u8, pad_x: 3.0f32, ..default }); try icons.draw(f, icon, 11.0f32); try f.end(); }
+                    } else {
+                        try f.begin_styled(UiStyle { width: actual - 9.125f32, height: box.h, align: 1u8, ..default });
+                        let elapsed = if let Some(img) = image { None } else if !animated && near_photo {
+                            photos.photo_elapsed(f, url)
+                        } else { None };
+                        try tile(f, row.photo, if animated { Some(row.download) } else { None }, actual - 9.125f32, box, image, p, icons, badge, edges, elapsed);
+                        try f.end();
+                    }
+                }
+                if photo_keys { try f.begin_styled(UiStyle { width: keyboard, ..default }); }
+                else if caption || reacted || failed || card != None || keyboard>0.0f32 { try f.begin_styled(UiStyle { width: actual - 9.125f32, pad_x: 6.0f32, padding: Some(Edges { left: 6.0f32, right: 6.0f32, top: 6.0f32, bottom: 4.0f32 }), gap: if caption_node != m { 10.0f32 } else { 4.0f32 }, ..default }); }
+            }
+            if !media || caption || reacted || failed || card != None || keyboard>0.0f32 {
+                var part = m;
+                while part != caption_node {
+                    if !trim_unicode(doc.obj_get_str_slice(part, "text")).is_empty() { try body(inout engine, f, doc, part, theme, replies, inner); }
+                    part = doc.node_next_sibling(part) ?? return Err(UiError.Application);
+                }
+                var wrapped = false;
+                var badge_y = 0.0f32;
+                var extra = 0.0f32;
+                if meta > 0.0f32 && !failed && !reacted && card == None {
+                    if mixed { wrapped = true; badge_y = flow.badge_y; text_width = if media { inner } else if quote_width > flow.width { quote_width } else { flow.width }; } else
+                    if let Some(run) = engine.lookup(shape.run_id) {
+                        if run.lines.len() > 0usize {
+                            let last = run.lines[run.lines.len() - 1usize];
+                            wrapped = run.lines.len() > 1usize || last.width + suffix > inner;
+                            if last.width + suffix > inner { extra = line_height; }
+                            badge_y = shape.size.height + extra - 12.0f32;
+                        }
+                    }
+                    if wrapped { try f.begin_styled(UiStyle { width: text_width + (if !bar && !media && bubble.pad_x == 8.5625f32 { 4.0f32 } else { 0.0f32 }), ..default }); }
+                    else { try f.begin_styled(UiStyle { width: if media { inner } else { quote_width }, dir: 1u8, align: 2u8, gap: if quote_width > 0.0f32 { 3.0f32 } else { 4.0f32 }, ..default }); }
+                }
+                if rich!=None || link>0.0f32 {try f.begin_styled(UiStyle{width:card ?? inner,..default});}
+                // Non-media paragraphs keep the same inset as their sender,
+                // even when a quote or reaction extends to the bubble padding.
+                let inset_text = !bar && !media && !illustrated && !formatted && card == None && bubble.pad_x == 8.5625f32;
+                if inset_text { try f.begin_styled(UiStyle { pad_x: 2.0f32, ..default }); }
+                if mixed { if contact != None && caption { try f.begin_styled(UiStyle { width: card ?? inner, ..default }); } try flow.draw(f, p, content, spans.as_slice(), 14.0f32, line_height, p.ink); } else if formatted {
+                    try draw_blocks(icons, telegram, inout photos, inout engine, f, p, replies.spoilers, caption_node, content, blocks.as_slice(), spans.as_slice(), card ?? inner);
+                } else if code {
+                    try f.begin_styled(UiStyle { pad_y: 0.685f32, justify: 1u8, ..default });
+                    try f.begin_styled(UiStyle { pad_x: 5.56f32, pad_y: 1.55f32, border_width: 0.56f32, border_rgba: (p.ink & 0xffffff00u32) | 26u32, bg_rgba: (p.ink & 0xffffff00u32) | 23u32, radius: 5.0f32, ..default });
+                    try f.label_spans(content, spans.as_slice(), UiStyle { font_size: 12.04f32, line_height: 16.25f32, fg_rgba: p.ink, max_width: Some(inner - 11.12f32), ..default });
+                    try f.end(); try f.end();
+                } else if widget && caption {
+                    try f.begin_styled(UiStyle { pad_x: 2.0f32, ..default });
+                    try f.label_spans(content, spans.as_slice(), UiStyle { max_width: Some((card ?? inner) - 4.0f32), font_size: 14.0f32, line_height, fg_rgba: p.ink, ..default });
+                    try f.end();
+                } else if contact != None && caption {
+                    try f.begin_styled(UiStyle { width: card ?? inner, ..default });
+                    try f.begin_styled(UiStyle { pad_x: 2.0f32, ..default });
+                    try f.label_spans(content, spans.as_slice(), UiStyle { max_width: Some((card ?? inner) - 4.0f32), font_size: 14.0f32, line_height: line_height, fg_rgba: p.ink, ..default });
+                    try f.end();
+                } else if (card==None && !banner && rich==None && story==None && !linked && !kit && !media && !file && !sound && poll == None && contact == None) || caption { try f.label_spans(content, spans.as_slice(), UiStyle { max_width: Some(inner), font_size: 14.0f32, line_height: line_height, fg_rgba: p.ink, ..default }); }
+                if inset_text { try f.end(); }
+                if let Some(width) = card {
+                    if let Some(node)=rich {
+                        try rich_draw(f,p,doc,node,width,inout engine,replies.rich,inout photos,icons,audio,visible);
+                        try f.end();
+                    } else if let Some(s)=story {
+                        if let Some(r)=actions {
+                            let badge=if reacted || failed {None} else {receipt(workspace,chat,doc,m)};
+                            try f.begin_styled(UiStyle{width,gap:6.0f32,..default});
+                            try story_header(f,p,icons,doc,s,width,illustrated,badge,inout photos,forward);
+                            if illustrated {try story_media(f,p,icons,doc,m,s,width,r.photo,player,inout photos,visible);}
+                            try story_foot(f,p,icons,doc,s,width,illustrated,badge,inout engine,replies.spoilers);
+                            try f.end();
+                        }
+                    } else if link>0.0f32 {
+                        if let Some(r)=actions {
+                            if movie {if let Some(v)=player {try link_movie(f,p,icons,doc,m,link,r.preview,v,inout photos,visible,replies.viewport.y);}}
+                            else {try link_draw(f,p,doc,m,telegram,link,r.preview,inout photos,visible);}
+                        }
+                        try f.end();
+                    } else if contact != None {
+                        let badge = if reacted || failed { None } else { receipt(workspace, chat, doc, m) };
+                        try contact_card(f, p, icons, who.as_slice(), phone, width, badge); if caption { try f.end(); }
+                    } else if let Some(q) = poll {
+                        let badge = if !mine || reacted || failed { None } else if read(workspace, chat, doc, m) { Some(Icon.Read) } else { Some(Icon.Check) };
+                        try replies.polls.draw(f, doc, m, q, p, icons, width, badge);
+                    } else if sound { if let Some(r) = actions { try audio.draw(f, p, icons, doc, r, width, telegram); } } else if file && !grouped_files {
+                        if let Some(r) = actions {
+                            try f.begin_styled(UiStyle { width, height: if caption || mine || before { 55.125f32 } else { 53.125f32 }, justify: 2u8, ..default });
+                            try file_card(f, p, icons, doc, m, r.photo, width); try f.end();
+                        }
+                    }
+                    if widget {
+                        if let Some(row) = actions { try widget_button(f, theme, icons, row.preview, width, corners); }
+                    }
+                    if let Some(cards)=provider {
+                        if let Some(raw)=doc.obj_get(m,"raw") {
+                            try rocket_cards(inout photos,f,p,doc,m,raw,if media || file || sound || linked {width}else{cards},0usize,inout engine,replies,icons,audio,reactions.book,visible);
+                        }
+                    }
+                    if story==None && mine && !failed && !reacted && poll == None && contact == None {
+                        try f.begin_styled(UiStyle { dir: 1u8, width, height: 11.0f32, justify: 2u8, ..default });
+                        try icons.draw(f, if pending { Icon.Loader } else if read(workspace, chat, doc, m) { Icon.Read } else { Icon.Check }, 11.0f32);
+                        try f.end();
+                    }
+                }
+                let after_meta = meta > 0.0f32 && !failed && !reacted && card == None;
+                if kit && !after_meta { try f.begin_styled(UiStyle { width: kit_width, ..default }); try replies.kit.draw(f,p,doc,m,kit_width,inout engine,icons,small,if !call_badge { None } else if read(workspace,chat,doc,m) { Some(Icon.Read) } else { Some(Icon.Check) },inout photos,visible); try f.end(); }
+                if !after_meta && keyboard>0.0f32 {try replies.keys.inline(f,prefs.theme(),doc,m,keyboard,if media {0.0f32} else {bubble.gap});}
+                if failed {
+                    try delivery.actions(f, doc, m, p, maxw - 18.0f32);
+                } else if reacted {
+                    let badge = if !mine { None } else if pending { Some(Icon.Loader) } else if read(workspace, chat, doc, m) { Some(Icon.Read) } else { Some(Icon.Check) };
+                    try reactions.row(inout photos, inout engine, f, icons, m, p, accent, maxw - 17.125f32, if let Some(width) = card { width } else if mixed { flow.width + 3.8f32 } else if multiline { text_width + 3.8f32 } else { shape.size.width + 3.8f32 }, badge, pin);
+                } else if meta > 0.0f32 && card == None {
+                    if wrapped {
+                        if extra > 0.0f32 { try f.begin_styled(UiStyle { height: extra, ..default }); try f.end(); }
+                        try f.begin_styled(UiStyle { absolute: Some(Point { x: text_width - meta, y: badge_y }), width: meta, height: 11.0f32, ..default });
+                    }
+                    if (media || quoted || doc.obj_get(origin, "forwardedFrom") != None) && !wrapped { try f.spacer(1.0f32); }
+                    if pin {
+                        try f.begin_styled(UiStyle { width: meta, height: 11.0f32, dir: 1u8, gap: 3.0f32, align: 1u8, ..default });
+                        try icons.draw(f, Icon.Pin, 10.0f32);
+                    }
+                    if mine { try icons.draw(f, if pending { Icon.Loader } else if read(workspace, chat, doc, m) { Icon.Read } else { Icon.Check }, 11.0f32); }
+                    if pin { try f.end(); }
+                    if wrapped { try f.end(); }
+                    try f.end();
+                }
+                if kit && after_meta { try f.begin_styled(UiStyle { width: kit_width, ..default }); try replies.kit.draw(f,p,doc,m,kit_width,inout engine,icons,small,if !call_badge { None } else if read(workspace,chat,doc,m) { Some(Icon.Read) } else { Some(Icon.Check) },inout photos,visible); try f.end(); }
+                if after_meta && keyboard>0.0f32 {try replies.keys.inline(f,prefs.theme(),doc,m,keyboard,if media {0.0f32} else {bubble.gap});}
+                if media { try f.end(); }
+            }
+        }
+        if bar {
+            if let Some(r) = actions {
+                var label = StrBuf.new(); defer (move label).dispose();
+                label.write_u64(count); label.append(if count == 1u64 { " reply" } else { " replies" });
+                let line = if multiline { inner } else if shape.size.width < 110.0f32 { 110.0f32 } else { shape.size.width };
+                try f.begin_styled(UiStyle { width: line, height: 0.7f32, bg_rgba: p.line, ..default }); try f.end();
+                try f.hover_button_begin(r.thread, label.as_slice(), UiStyle { width: line, height: 25.0f32, dir: 1u8, gap: 7.0f32, align: 1u8, ..default }, p.hover, p.active);
+                try icons.draw(f, Icon.ThreadReply, 13.0f32);
+                try f.label_styled(label.as_slice(), UiStyle { font_size: 12.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default });
+                try f.spacer(1.0f32); try icons.draw(f, Icon.RightAccent, 13.0f32); try f.end();
+            }
+        }
+        try f.end();
+        if compact {
+            if !mine { if let Some(r) = actions { try replies.compact_tools(f, icons, doc, r, p, disabled); } }
+            try f.end();
+        }
+        if let Some(r) = actions { try replies.tools(reactions, f, icons, doc, r, last, p, w, mine, narrow, compact, disabled, telegram, thread, !telegram || if let Some(perms) = workspace.obj_get(chat, "permissions") { workspace.obj_get_bool(perms, "canPinMessages") == Some(true) && !service(doc,m) } else { false }, workspace, chat); }
+        try f.end();
+        prev = Some(m);
+    }
+    return Ok(());
+}
+
+fn take_next(doc: JsonDoc, telegram: bool, inout history: Option[u32], inout queued: Option[u32]) -> Option[u32] {
+    // As in compareMessages, pending sends follow confirmed history even
+    // when the sender's clock is behind the server.
+    if let Some(h) = history {
+        history = doc.node_next_sibling(h);
+        return Some(h);
+    }
+    while let Some(q) = queued {
+        queued = doc.node_next_sibling(q);
+        if telegram || doc.obj_get_str_slice(q, "parent").is_empty() { return Some(q); }
+    }
+    return None;
+}
+
+@test
+fn merge_delivery_order() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"history\":[{\"timestamp\":1},{\"timestamp\":3}],\"outbox\":[{\"timestamp\":0,\"parent\":\"thread\"},{\"timestamp\":2},{\"timestamp\":4}]}") else |e| panic("history");
+    defer (move doc).dispose();
+    var h = doc.array_first_child(doc.obj_get(doc.root(), "history") ?? panic("missing history"));
+    var q = doc.array_first_child(doc.obj_get(doc.root(), "outbox") ?? panic("missing queue"));
+    var telegram_q = q; var telegram_h = h;
+    for expected in [1i64,3i64,0i64,2i64,4i64] {
+        let n = take_next(doc, true, inout telegram_h, inout telegram_q) ?? panic("missing reply");
+        assert(stamp(doc,n) == expected);
+    }
+    assert(take_next(doc, true, inout telegram_h, inout telegram_q) == None);
+    for expected in [1i64,3i64,2i64,4i64] {
+        let n = take_next(doc, false, inout h, inout q) ?? panic("missing message");
+        assert(stamp(doc,n) == expected);
+    }
+    assert(take_next(doc, false, inout h, inout q) == None);
+}
+
+fn inline_quote(inout engine: TextEngine, f: Frame, p: Theme, ws: JsonDoc, room: u32, doc: JsonDoc, m: u32, replies: Replies, inout photos: Avatars, visible: bool, width: f32, minimum: f32) -> Result[f32, UiError] can(Alloc, Ffi, Block) {
+    let parent = doc.obj_get_str_slice(m, "parent");
+    if parent.len() == 0usize || slice_eq(parent, doc.obj_get_str_slice(m, "topicId")) { return Ok(0.0f32); }
+    let target = if let Some(r) = replies.row(m) { Some(r.quote) } else { None };
+    return reply_card(inout engine,f,p,ws,room,doc,parent,doc.obj_get_str_slice(m,"replyQuote"),target,false,replies,inout photos,visible,width,minimum);
+}
+
+fn reply_card(inout engine: TextEngine, f: Frame, p: Theme, ws: JsonDoc, room: u32, doc: JsonDoc, parent: Slice[u8], explicit: Slice[u8], target: Option[Target], stretch: bool, replies: Replies, inout photos: Avatars, visible: bool, width: f32, minimum: f32) -> Result[f32, UiError] can(Alloc, Ffi, Block) {
+    let origin = replies.find(doc, parent);
+    let name = if let Some(r) = origin {
+        let (named,peer) = identity(ws,room,doc,r.node);
+        if let Some(row) = named { doc.obj_get_str_slice(row,"author") } else { peer_name(ws,peer) }
+    } else { "" };
+    var summary = StrBuf.new(); defer (move summary).dispose();
+    var thumb: Slice[u8] = "";
+    if let Some(r) = origin {
+        let first = replies.album_first(doc,r.node);
+        if explicit.is_empty() { summarize(doc,r.node,Some(first),inout summary); }
+        if width > 80.0f32 {thumb=quote_thumb(doc,first);}
+    }
+    let preview = if !explicit.is_empty() { explicit } else if !summary.is_empty() { summary.as_slice() } else { "Replied message" };
+    let h = if name.len() > 0usize { 31.55f32 } else { 26.0f32 };
+    let inset = if thumb.len() > 0usize { 66.0f32 } else { 26.0f32 };
+    var desired = minimum;
+    for author in [true, false] {
+        let line = if author { name } else { preview };
+        if line.len() == 0usize { continue; }
+        let size = try engine.measure_size(TextRequest { spans: [], text: line, scale: 2.0f32, wrap: false, width: TextWidth.Definite(width), style: TextStyle { size: if author { 11.5f32 } else { 12.0f32 }, line_height: 15.6f32, tracking: 0.0f32, weight: if author { FontWeight.SemiBold } else { FontWeight.Regular }, ..default } }) else |e| return Err(UiError.Native);
+        if size.width + inset > desired { desired = size.width + inset; }
+    }
+    let measured = if desired > width { width } else { desired };
+    let style = UiStyle { width: if stretch { 0.0f32 } else { measured }, dir: 1u8, pad_x: 8.0f32, pad_y: 6.0f32, align: 1u8, gap: 8.0f32, radius: 8.0f32, bg_rgba: if p.light { 0x0f172a0eu32 } else { 0x00000033u32 }, ..default };
+    if let Some(button) = target {
+        try f.hover_button_begin(button, "Go to original message", style, if p.light { 0x0f172a17u32 } else { 0x0000004du32 }, p.field);
+    } else { try f.begin_styled(style); }
+    try f.begin_styled(UiStyle { width: 2.0f32, height: h, bg_rgba: (p.accent & 0xffffff00u32) | 0xccu32, radius: 1.0f32, ..default });
+    try f.end();
+    if thumb.len() > 0usize {
+        let img = try photos.linked_picture(f, thumb, visible); defer { if let Some(pic) = move img { (move pic).dispose(); } }
+        let tile = UiStyle { width: 32.0f32, height: 32.0f32, radius: 5.0f32, image_cover: true, bg_rgba: p.field, ..default };
+        if let Some(pic) = img { try f.image_handle(pic, 0u8, tile); } else { try f.begin_styled(tile); try f.end(); }
+    }
+    try f.begin_styled(UiStyle { gap: 1.0f32, ..default });
+    if name.len() > 0usize {
+        try f.label_styled(name, UiStyle { font_size: 11.5f32, line_height: 14.95f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if p.light { p.accent } else { 0xb7deffffu32 }, max_width: Some(measured - inset), ellipsis: true, ..default });
+    }
+    try f.label_styled(preview, UiStyle { font_size: 12.0f32, line_height: 15.6f32, fg_rgba: if p.light { p.ink } else { 0xe8e8ecffu32 }, max_width: Some(measured - inset), ellipsis: true, ..default });
+    try f.end();
+    try f.end(); return Ok(measured);
+}
+
+fn quote_time(ts: Slice[u8]) -> Option[LocalTime] can(Ffi) {
+    if ts.len() < 20usize || ts[4usize] != 45u8 || ts[7usize] != 45u8 || ts[10usize] != 84u8 || ts[ts.len() - 1usize] != 90u8 { return None; }
+    let date = DateTime { year: (parse_u64(ts[..4usize]) ?? return None) as i64, month: (parse_u64(ts[5usize..7usize]) ?? return None) as u8, day: (parse_u64(ts[8usize..10usize]) ?? return None) as u8, hour: (parse_u64(ts[11usize..13usize]) ?? return None) as u8, minute: (parse_u64(ts[14usize..16usize]) ?? return None) as u8, second: (parse_u64(ts[17usize..19usize]) ?? return None) as u8, millis: 0u16, weekday: 0u8 };
+    let sec = date.to_unix_secs() ?? return None;
+    return match local_time(sec) { Ok(t) => Some(t), Err(_) => None };
+}
+fn is_quote(doc: JsonDoc, a: u32) -> bool {
+    return doc.obj_get_str_slice(a, "author_name").len() > 0usize || doc.obj_get_str_slice(a, "message_link").len() > 0usize || doc.obj_get_str_slice(a, "author_icon").len() > 0usize;
+}
+
+fn redundant(d:JsonDoc,m:u32,a:u32)->bool {
+    let url=d.obj_get_str_slice(m,"attachment");
+    if url.is_empty() || !d.obj_get_str_slice(a,"text").is_empty() || !d.obj_get_str_slice(a,"author_name").is_empty() ||
+        d.array_len(d.obj_get(a,"fields") ?? 0xffffffffu32)>0usize {return false;}
+    let image=d.obj_get_str_slice(a,"image_url");
+    let link=d.obj_get_str_slice(a,"title_link");
+    if !image.is_empty() || !link.is_empty() {return slice_eq(image,url) || slice_eq(link,url);}
+    let title=d.obj_get_str_slice(a,"title");
+    return !title.is_empty() && slice_eq(title,d.obj_get_str_slice(m,"fileName"));
+}
+
+fn card_content(d:JsonDoc,a:u32)->bool {
+    for key in ["text","title","description","image_url","title_link","audio_url","video_url"] {
+        if !d.obj_get_str_slice(a,key).is_empty() {return true;}
+    }
+    for key in ["fields","attachments"] {
+        if d.array_len(d.obj_get(a,key) ?? 0xffffffffu32)>0usize {return true;}
+    }
+    return false;
+}
+
+pub fn proxy_file(d:JsonDoc,a:u32)->bool {
+    for key in ["image_url","video_url","audio_url"] {if !d.obj_get_str_slice(a,key).is_empty() {return false;}}
+    let node=d.obj_get(a,"title_link") ?? return false;
+    return slice_starts_with(document_url(d,node),"/api/chats/");
+}
+
+fn card_width(inout engine:TextEngine,replies:Replies,photos:Avatars,doc:JsonDoc,m:u32,inner:f32,body_width:f32,small:bool)->Result[Option[f32],UiError] can(Alloc,Ffi) {
+    let raw=doc.obj_get(m,"raw") ?? return Ok(None);
+    return group_width(inout engine,replies,photos,doc,m,raw,inner,body_width,0usize,small);
+}
+
+fn group_width(inout engine:TextEngine,replies:Replies,photos:Avatars,d:JsonDoc,m:u32,parent:u32,limit:f32,body:f32,depth:usize,small:bool)->Result[Option[f32],UiError] can(Alloc,Ffi) {
+    if depth>2usize {return Ok(None);}
+    let list=d.obj_get(parent,"attachments") ?? return Ok(None);
+    var next=d.array_first_child(list);
+    var width=body;
+    var found=false;
+    while let Some(a)=next {
+        next=d.node_next_sibling(a);
+        if !card_content(d,a) {continue;}
+        let duplicate=depth==0usize && redundant(d,m,a);
+        let desc=d.obj_get_str_slice(a,"description");
+        if duplicate && (desc.is_empty() || slice_eq(desc,d.obj_get_str_slice(m,"text"))) {continue;}
+        found=true;
+        var desired=0.0f32;
+        for key in ["author_name","title","text","description","image_url","video_url","audio_url"] {
+            if duplicate && !slice_eq(key,"description") {continue;}
+            let value=d.obj_get_str_slice(a,key);
+            if value.is_empty() {continue;}
+            if slice_eq(key,"image_url") {
+                let dims=d.obj_get(a,"image_dimensions") ?? 0xffffffffu32;
+                let box=attachment_size(limit,(d.obj_get_u64(dims,"width") ?? 0u64) as f32,(d.obj_get_u64(dims,"height") ?? 0u64) as f32);
+                if box.0>desired {desired=box.0;}
+                continue;
+            }
+            if slice_eq(key,"video_url") {
+                let node = d.obj_get(a,key) ?? continue;
+                let player = replies.rich.player(node) ?? continue;
+                var video = 300.0f32;
+                if let Some(size) = photos.clips.frame_size(document_url(d,node), player.mode()) {
+                    video = video_width(size.width, size.height, 320u32);
+                }
+                if video > desired { desired = video; }
+                continue;
+            }
+            if slice_eq(key,"audio_url") {if desired<300.0f32 {desired=300.0f32;}continue;}
+            let head=slice_eq(key,"author_name");
+            let size=try engine.measure_size(TextRequest{spans:[],text:value,scale:2.0f32,wrap:false,width:TextWidth.Definite(limit),style:TextStyle{
+                size:if head {12.5f32}else if slice_eq(key,"text") {13.5f32}else{14.0f32},line_height:20.0f32,tracking:0.0f32,weight:if head {FontWeight.Bold}else{FontWeight.Regular},..default}}) else |e| return Err(UiError.Native);
+            let line=size.width+(if head {64.0f32}else{0.0f32});
+            if line>desired {desired=line;}
+        }
+        if proxy_file(d,a) {desired=try file_width(inout engine,d,a,limit,0.0f32);}
+        else if !duplicate {
+            if let Some(child)=try group_width(inout engine,replies,photos,d,m,a,limit,0.0f32,depth+1usize,small) {if child>desired {desired=child;}}
+            if desired<160.0f32 && d.obj_get(a,"fields")!=None {desired=160.0f32;}
+            if is_quote(d,a) {
+                desired+=21.1f32;
+                if !small && desired<224.0f32 {desired=224.0f32;}
+            } else if depth==0usize || !is_quote(d,parent) {desired+=22.8f32;}
+        }
+        if desired>width {width=desired;}
+    }
+    if !found {return Ok(None);}
+    return Ok(Some(if width>limit {limit}else{width}));
+}
+
+fn provider_line(f:Frame,p:Theme,d:JsonDoc,node:u32,key:Slice[u8],title:Slice[u8],style:UiStyle)->Result[(),UiError] can(Alloc,Ffi) {
+    var text=StrBuf.new();defer (move text).dispose();
+    var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+    if !title.is_empty() {
+        text.append(title);text.append(" ");
+        try spans.push(TextSpan{start:0usize,end:title.len(),bold:true,color:p.ink,..default}) else |e| return Err(UiError.Native);
+    }
+    if let Some(value)=d.obj_get(node,key) {
+        if d.kind(value)==JSON_STR {
+            let raw=d.str_slice(value);
+            try plain_links(raw,value,text.len(),p.light,inout spans);
+            text.append(raw);
+        } else if d.kind(value)!=JSON_NULL {try d.serialize(value,inout text) else |e| return Err(UiError.Native);}
+    }
+    return f.label_spans(text.as_slice(),spans.as_slice(),style);
+}
+
+fn rocket_cards(inout photos:Avatars,f:Frame,p:Theme,doc:JsonDoc,m:u32,parent:u32,width:f32,depth:usize,
+    inout engine:TextEngine,replies:Replies,icons:Icons,audio:Audio,book:JsonDoc,visible:bool)->Result[(),UiError] can(Alloc,Ffi,Block) {
+    if depth>2usize || width<=24.0f32 {return Ok(());}
+    let list=doc.obj_get(parent,"attachments") ?? return Ok(());
+    var next=doc.array_first_child(list);
+    while let Some(a)=next {
+        next=doc.node_next_sibling(a);
+        if !card_content(doc,a) {continue;}
+        let desc=doc.obj_get_str_slice(a,"description");
+        if depth==0usize && redundant(doc,m,a) {
+            if !desc.is_empty() && !slice_eq(desc,doc.obj_get_str_slice(m,"text")) {
+                try f.label_styled(desc,UiStyle{max_width:Some(width),font_size:14.0f32,line_height:20.71875f32,fg_rgba:p.ink,..default});
+            }
+            continue;
+        }
+        let title=doc.obj_get_str_slice(a,"title");
+        let link=doc.obj_get(a,"title_link") ?? doc.obj_get(a,"author_link") ?? 0xffffffffu32;
+        let target=replies.rich.media(link);
+        if proxy_file(doc,a) {
+            if let Some(t)=target {
+                try f.begin_styled(UiStyle{width,height:59.125f32,justify:2u8,..default});
+                try file_card(f,p,icons,doc,a,t,width);try f.end();
+            }
+            continue;
+        }
+        let quote=is_quote(doc,a);
+        let nested=!quote && depth>0usize && is_quote(doc,parent);
+        let inner=if nested {width} else if quote {width-21.1f32}else{width-22.8f32};
+        try f.begin_styled(UiStyle{width,pad_y:if quote || nested {0.0f32}else{5.0f32},..default});
+        var style_card=UiStyle{width,gap:4.0f32,..default};
+        if quote {
+            style_card.pad_x=10.55f32;style_card.pad_y=8.55f32;style_card.gap=6.0f32;
+            style_card.radius=8.0f32;style_card.bg_rgba=if p.light {0x0f172a0du32}else{0x00000033u32};
+            style_card.border_width=0.55f32;style_card.border_rgba=p.line;
+        } else if !nested {
+            style_card.padding=Some(Edges{left:12.25f32,right:10.55f32,top:8.55f32,bottom:8.55f32});
+            style_card.bg_rgba=(p.ink & 0xffffff00u32)|13u32;
+            style_card.radius=10.0f32;style_card.border_rgba=p.line;style_card.border_width=0.55f32;
+            style_card.shadow=Some(ShadowSpec{offset:Point{x:2.25f32,y:0.0f32},blur:0.0f32,spread:0.0f32,inset:true,color:ColorRgba.from_srgb((p.accent & 0xffffff00u32)|189u32)});
+        }
+        try f.begin_styled(style_card);
+        if quote {
+            let name=doc.obj_get_str_slice(a,"author_name");
+            try f.begin_styled(UiStyle{width:inner,dir:1u8,gap:6.0f32,align:1u8,..default});
+            try avatar(inout photos,f,"",name,20.0f32,false,p.light);
+            try f.label_styled(name,UiStyle{flex_grow:1.0f32,font_weight:Some(FontWeight.Bold),font_size:12.5f32,fg_rgba:p.ink,ellipsis:true,..default});
+            let time=if let Some(ms)=doc.obj_get_i64(a,"ts") {day(ms)} else {quote_time(doc.obj_get_str_slice(a,"ts"))};
+            if let Some(t)=time {
+                let digits=[48u8+t.hour/10u8,48u8+t.hour%10u8,58u8,48u8+t.minute/10u8,48u8+t.minute%10u8];
+                try quote_stamp(f,doc,a,digits[..],p.muted);
+            } else {try quote_stamp(f,doc,a,"Jump",p.muted);}
+            try f.end();
+        }
+        let photo=doc.obj_get(a,"image_url")!=None;
+        let heading=if title.is_empty() && !photo && doc.obj_get(a,"video_url")==None && doc.obj_get(a,"audio_url")==None {doc.obj_get_str_slice(a,"title_link")} else {title};
+        if !heading.is_empty() {
+            if let Some(t)=target {try f.button_begin(t,heading,UiStyle{max_width:Some(inner),..default});}
+            let video_title = !photo && !doc.obj_get_str_slice(a,"video_url").is_empty();
+            let line = if video_title { if nested {18.0f32} else {21.0f32} } else {17.0f32};
+            try f.label_styled(heading,UiStyle{max_width:Some(inner),ellipsis:true,font_size:if photo {11.5f32}else{12.0f32},line_height:line,
+                font_weight:Some(if photo {FontWeight.Medium}else{FontWeight.Bold}),fg_rgba:if photo {p.muted}else if target!=None {p.accent}else{p.ink},..default});
+            if target!=None {try f.end();}
+        }
+        for key in ["image_url","video_url","audio_url"] {
+            let node=doc.obj_get(a,key) ?? continue;
+            if replies.rich.media(node)==None {continue;}
+            // The nested flex card adds its gap to the video's own margin.
+            let margin = slice_eq(key,"video_url") && (nested || heading.is_empty());
+            if margin { try f.begin_styled(UiStyle { width: inner, padding: Some(Edges { top: 4.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }), ..default }); }
+            try rich_media(f,p,doc,node,inner,inout engine,replies.rich,inout photos,icons,audio,visible);
+            if margin { try f.end(); }
+        }
+        let style=UiStyle{max_width:Some(inner),font_size:14.0f32,line_height:20.3f32,fg_rgba:p.ink,..default};
+        let raw=doc.obj_get_str_slice(a,"text");
+        if !raw.is_empty() {
+            var text=StrBuf.new();defer (move text).dispose();
+            var spans=Vec::[TextSpan].new();defer (move spans).dispose();
+            var blocks=Vec::[Block].new();defer (move blocks).dispose();
+            let parsed=try caption_text(doc,a,false,p,book,photos.names,inout text,inout spans,inout blocks);
+            var body_style=style;
+            body_style.font_size=13.5f32;body_style.line_height=19.575f32;
+            try f.label_spans(if parsed {text.as_slice()}else{raw},spans.as_slice(),body_style);
+        }
+        if !desc.is_empty() {try provider_line(f,p,doc,a,"description","",style);}
+        if let Some(fields)=doc.obj_get(a,"fields") {
+            var at=doc.array_first_child(fields);
+            while let Some(field)=at {
+                at=doc.node_next_sibling(field);
+                try provider_line(f,p,doc,field,"value",doc.obj_get_str_slice(field,"title"),style);
+            }
+        }
+        try rocket_cards(inout photos,f,p,doc,m,a,inner,depth+1usize,inout engine,replies,icons,audio,book,visible);
+        try f.end();try f.end();
+    }
+    return Ok(());
+}
+
+// Keep the message visible without loading HTML or running bot scripts.
+fn widget_button(f: Frame, p: Theme, icons: Icons, target: Target, width: f32, corners: CornerRadii) -> Result[(), UiError] can(Alloc, Ffi) {
+    let tint = p.accent & 0xffffff00u32;
+    try f.disabled_button_begin(target, "Open widget", UiStyle {
+        width, height: 36.625f32, dir: 1u8, align: 1u8, gap: 8.0f32, pad_x: 11.5625f32, clip: true,
+        bg_rgba: tint | (if p.light { 31u32 } else { 41u32 }), border_rgba: tint | 61u32, border_width: 0.5625f32,
+        radii: Some(CornerRadii { top_left: 8.0f32, top_right: 8.0f32,
+            bottom_left: if corners.bottom_left > 11.0f32 { corners.bottom_left - 8.0f32 } else { 3.0f32 },
+            bottom_right: if corners.bottom_right > 11.0f32 { corners.bottom_right - 8.0f32 } else { 3.0f32 } }), ..default });
+    try icons.draw(f, Icon.Widget, 15.0f32);
+    try f.label_styled("Open widget", UiStyle { font_size: 13.0f32, line_height: 19.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ellipsis: true, flex_grow: 1.0f32, ..default });
+    try icons.draw(f, Icon.RightAccent, 15.0f32);
+    return f.end();
+}
+
+fn contact_width(inout engine: TextEngine, name: Slice[u8], phone: Slice[u8], limit: f32, caption: f32, small: bool, badge: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    var w = if !small && caption < 210.0f32 { 210.0f32 } else { caption };
+    for head in [true, false] {
+        let run = try engine.measure_size(TextRequest { spans: [], text: if head { name } else { phone }, scale: 2.0f32, wrap: false, width: TextWidth.Definite(limit), style: TextStyle { size: if head { 14.0f32 } else { 12.5f32 }, line_height: if head { 21.0f32 } else { 18.5f32 }, weight: if head { FontWeight.SemiBold } else { FontWeight.Regular }, tracking: 0.0f32, tabular_nums: !head, ..default } }) else |e| return Err(UiError.Native);
+        let required = 46.0f32 + run.width + (if head && badge { 17.0f32 } else { 0.0f32 });
+        if required > w { w = required; }
+    }
+    return Ok(if w > limit { limit } else { w });
+}
+fn contact_card(f: Frame, p: Theme, icons: Icons, name: Slice[u8], phone: Slice[u8], width: f32, badge: Option[Icon]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width, dir: 1u8, gap: 10.0f32, align: 1u8, ..default });
+    try initials_avatar(f, name, 36.0f32, false, p.light, false, "C");
+    let text = if width > 47.0f32 { width - 46.0f32 } else { 1.0f32 };
+    try f.begin_styled(UiStyle { width: text, ..default });
+    if name.len() > 0usize || badge != None {
+        try f.begin_styled(UiStyle { width: text, dir: 1u8, ..default });
+        if name.len() > 0usize { try f.label_styled(name, UiStyle { max_width: Some(if badge != None && text > 18.0f32 { text - 17.0f32 } else { text }), font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default }); }
+        if let Some(icon) = badge {
+            try f.spacer(1.0f32); try f.begin_styled(UiStyle { height: if name.len() > 0usize { 21.0f32 } else { 10.0f32 }, justify: 2u8, ..default }); try icons.draw(f, icon, 10.5625f32); try f.end();
+        }
+        try f.end();
+    }
+    if phone.len() > 0usize { try f.label_styled(phone, UiStyle { max_width: Some(text), font_size: 12.5f32, line_height: 18.5f32, tabular_nums: true, fg_rgba: p.muted, ..default }); }
+    try f.end(); return f.end();
+}
+
+pub fn receipt(ws: JsonDoc, chat: u32, d: JsonDoc, m: u32) -> Option[Icon] {
+    if d.obj_get_bool(m, "mine") != Some(true) { return None; }
+    let state = d.obj_get_str_slice(m, "delivery");
+    if slice_eq(state, "queued") || slice_eq(state, "sending") { return Some(Icon.Loader); }
+    if state.len() > 0usize { return None; }
+    return Some(if read(ws, chat, d, m) { Icon.Read } else { Icon.Check });
+}
+
+fn has_code(spans: Slice[TextSpan]) -> bool {
+    for s in spans { if s.monospace { return true; } }
+    return false;
+}
+fn message_line(spans:Slice[TextSpan])->f32 {
+    var h=20.71875f32;
+    for span in spans {if span.background_height>h {h=span.background_height;}}
+    return h;
+}
+fn body(inout engine: TextEngine, f: Frame, doc: JsonDoc, node: u32, p: Theme, replies: Replies, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let text = doc.obj_get_str_slice(node, "text");
+    var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    try inline_styles(doc, node, p.light, p.ink, p.accent, inout spans);
+    let line_height=message_line(spans.as_slice());
+    if replies.spoilers.has(node) || has_code(spans.as_slice()) {
+        var flow = Flow.new(); defer (move flow).dispose();
+        try flow.layout(inout engine, replies.spoilers, node, 0usize, text, spans.as_slice(), width, 14.0f32, line_height, false);
+        return flow.draw(f, p, text, spans.as_slice(), 14.0f32, line_height, p.ink);
+    }
+    return f.label_spans(text, spans.as_slice(), UiStyle { max_width: Some(width), font_size: 14.0f32, line_height: line_height, fg_rgba: p.ink, ..default });
+}
+
+fn video_box(doc: JsonDoc, node: u32, limit: f32) -> Box {
+    var ratio = 360.0f32 / 202.0f32;
+    if let Some(media) = doc.obj_get(node, "media") {
+        let w = doc.obj_get_u64(media, "width") ?? 0u64;
+        let h = doc.obj_get_u64(media, "height") ?? 0u64;
+        if w > 0u64 && h > 0u64 { ratio = (w as f32) / (h as f32); }
+    }
+    let width = if limit < 360.0f32 * ratio { limit } else { 360.0f32 * ratio };
+    return Box { w: width, h: width / ratio };
+}
+
+@test
+fn provider_cards_suppress_duplicate_uploads() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"attachment\":\"/api/chats/r/messages/4/attachment?fileId=x\",\"fileName\":\"a.jpg\",\"raw\":{\"attachments\":[{\"image_url\":\"/api/chats/r/messages/4/attachment?fileId=x\"},{\"title\":\"a.jpg\"},{\"title\":\"a.jpg\",\"fields\":[{\"title\":\"Site\",\"value\":\"Pad 4\"}]},{\"title_link\":\"/api/chats/r/messages/4/attachment?fileId=n\"}]}}") else |e| panic("data");
+    defer (move d).dispose();
+    let raw=d.obj_get(d.root(),"raw") ?? panic("raw");
+    let list=d.obj_get(raw,"attachments") ?? panic("attachments");
+    for i in 0usize..4usize {
+        let a=d.array_get(list,i) ?? panic("card");
+        assert(redundant(d,d.root(),a)==(i<2usize));
+        assert(proxy_file(d,a)==(i==3usize));
+    }
+}
+
+@test
+fn mixed_telegram_album() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"kind\":\"file\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"kind\":\"photo\"},{\"chatId\":\"tg:7\",\"groupedId\":\"g\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"kind\":\"video\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"kind\":\"removed\"},{\"chatId\":\"tg:6\",\"groupedId\":\"other\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"kind\":\"file\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"attachment\":\"\",\"kind\":\"file\"}]") else |e| panic("album");
+    defer (move d).dispose();
+    let file = d.array_first_child(d.root()) ?? panic("file");
+    let photo = d.node_next_sibling(file) ?? panic("photo");
+    assert(album_part(d, file, photo) && album_part(d, photo, file));
+    var other = d.node_next_sibling(photo);
+    while let Some(node) = other {
+        assert(!album_part(d, file, node));
+        other = d.node_next_sibling(node);
+    }
+}
+
+@test
+fn confirmed_sidebar_message() can(Alloc,Ffi,Block,Panic) {
+    let ws=try JsonDoc.parse("[{\"source\":\"Telegram\",\"lastMessage\":{\"id\":\"99\",\"timestamp\":12}},{\"source\":\"Telegram\",\"lastMessage\":{\"id\":\"101\",\"timestamp\":1}},{\"source\":\"Rocket.Chat\",\"lastMessage\":{\"id\":\"a\",\"mine\":true,\"timestamp\":2}},{\"source\":\"Rocket.Chat\",\"lastMessage\":{\"id\":\"b\",\"timestamp\":3}},{\"source\":\"Telegram\",\"lastMessage\":{\"id\":\"upload:a\",\"timestamp\":20}}]") else |e| panic("rooms");
+    defer (move ws).dispose();
+    let d=try JsonDoc.parse("{\"messages\":[{\"id\":\"a\",\"timestamp\":2,\"mine\":true,\"raw\":{\"unread\":true,\"tshow\":true},\"parent\":\"p\",\"text\":\"edited\"},{\"id\":\"100\",\"parent\":\"p\",\"timestamp\":3,\"kind\":\"removed\"},{\"id\":\"outbox:3\"},{\"id\":\"upload:4\"},{\"id\":\"102\",\"delivery\":\"queued\"}]}") else |e| panic("history");
+    defer (move d).dispose();
+    var replies=Replies.new();defer (move replies).dispose();
+    try replies.reset(d) else |e| panic("reset");
+    let list=d.obj_get(d.root(),"messages") ?? panic("list");
+    let edit=d.array_get(list,0usize) ?? panic("edit");
+    let removed_node=d.array_get(list,1usize) ?? panic("removed");
+    var i=0usize;
+    let heads: [Option[u32]; 5] = [Some(removed_node),None,Some(edit),None,Some(removed_node)];
+    for expected in heads {
+        let room=ws.array_get(ws.root(),i) ?? panic("room");
+        let head=replies.sidebar_head(ws,room,d);
+        assert(head==expected);
+        if i==2usize {assert(receipt(ws,room,d,edit)==Some(Icon.Read));}
+        i+=1usize;
+    }
+    replies.anchor.append("position");
+    assert(replies.sidebar_head(ws,ws.array_get(ws.root(),0usize) ?? panic("room"),d)==None);
+}
+
+// Keep local display metadata separate from the idempotent POST body.
+fn local_message(body: Slice[u8], doc: JsonDoc, replies: Replies, telegram: bool) -> Result[JsonDoc,UiError] can(Alloc) {
+    let request = try JsonDoc.parse(body) else |e| return Err(UiError.Application);
+    let node = request.root();
+    let quote = request.obj_get_str_slice(node,"quoteMessageId");
+    if quote.is_empty() && request.obj_get(node,"mentions") == None { return Ok(move request); }
+    defer (move request).dispose();
+    var data = StrBuf.new(); defer (move data).dispose();
+    data.append(body[..body.len()-1usize]); data.append(",\"mine\":true");
+    if telegram {
+        data.append(",\"formats\":[");
+        if let Some(mentions) = request.obj_get(node,"mentions") {
+            var next = request.array_first_child(mentions);
+            while let Some(t) = next {
+                data.append("{\"kind\":\"mentionName\",\"userId\":");
+                try json_quote(request.obj_get_str_slice(t,"peerId"),inout data) else |e| return Err(UiError.Native);
+                data.append(",\"offset\":"); data.write_u64(request.obj_get_u64(t,"offset") ?? 0u64);
+                data.append(",\"length\":"); data.write_u64(request.obj_get_u64(t,"length") ?? 0u64);
+                data.append("}");
+                next = request.node_next_sibling(t);
+                if next != None { data.append(","); }
+            }
+        }
+        data.append("]");
+    } else if let Some(row) = replies.find(doc,quote) {
+        var label = StrBuf.new(); defer (move label).dispose();
+        summarize(doc,row.node,None,inout label);
+        data.append(",\"raw\":{\"attachments\":[{\"author_name\":");
+        try json_quote(doc.obj_get_str_slice(row.node,"author"),inout data) else |e| return Err(UiError.Native);
+        data.append(",\"text\":"); try json_quote(label.as_slice(),inout data) else |e| return Err(UiError.Native);
+        data.append(",\"ts\":"); data.write_i64(stamp(doc,row.node)); data.append("}]}");
+    }
+    data.append("}"); ensure(!data.failed(),UiError.Native);
+    return Ok(try JsonDoc.parse(data.as_slice()) else |e| return Err(UiError.Native));
+}
+
+pub fn pending_text(queue: LinearVec[Entry], f: Frame, ws: JsonDoc, room: u32, thread: Slice[u8], topic: Slice[u8], w: f32, p: Theme, icons: Icons, doc: JsonDoc, small: bool, narrow: bool, replies: Replies, reactions: Reactions, inout engine: TextEngine, inout photos: Avatars, audio: Audio) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+    let chat = ws.obj_get_str_slice(room,"id");
+    let telegram = slice_eq(ws.obj_get_str_slice(room,"source"),"Telegram");
+    let limit = w - (if narrow { 10.0f32 } else if small { 62.0f32 } else { message_gutter(telegram,true) });
+    let width = if limit > 560.0f32 { 560.0f32 } else { limit };
+    let inner = width - 21.125f32;
+    var prior_mine = if let Some(last) = replies.latest_node() { doc.obj_get_bool(last,"mine") == Some(true) } else { false };
+    var previous = if let Some(last) = replies.latest_node() { stamp(doc,last) } else { 0i64 };
+    for i in 0usize..queue.len() {
+        let result = queue.with::[Result[(),UiError]](i, |item: Entry| {
+            if !item.visible(doc,chat,thread) { return Ok(()); }
+            let d = try local_message(item.body.as_slice(),doc,replies,telegram);
+            defer (move d).dispose();
+            let m = d.root();
+            let parent = d.obj_get_str_slice(m,"threadId");
+            let quoted = telegram && !parent.is_empty() && !slice_eq(parent,topic);
+            var parsed = StrBuf.new(); defer (move parsed).dispose();
+            var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+            var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+            let converted = try caption_text(d,m,telegram,p,reactions.book,photos.names,inout parsed,inout spans,inout blocks);
+            // Tags in this temporary document do not index the live history.
+            for j in 0usize..spans.len() { spans.as_mut_slice()[j].tag = 0u64; }
+            let text = if converted { parsed.as_slice() } else { d.obj_get_str_slice(m,"text") };
+            let line = message_line(spans.as_slice());
+            let shape = try engine.measure(TextRequest { spans: spans.as_slice(), text, scale: 2.0f32, wrap: true, width: TextWidth.Definite(inner),
+                style: TextStyle { size: 14.0f32, line_height: line, tracking: 0.0f32, weight: FontWeight.Regular, ..default } }) else |e| return Err(UiError.Native);
+            let cards = try card_width(inout engine,replies,photos,d,m,inner,shape.size.width,small);
+            let when = if item.started > previous { item.started } else { previous };
+            let date = day(when);
+            let changed = previous == 0i64 || !same_day(day(previous),date);
+            if changed { if let Some(t) = date { try date_pill(f,p,t,w); } }
+            let grouped = prior_mine && !changed && when - previous < 300000i64;
+            prior_mine = true;
+            previous = when;
+            try f.begin_styled(UiStyle { width: w, align: 2u8, padding: Some(Edges { top: if changed { 0.0f32 } else if grouped { 5.0f32 } else { 12.0f32 }, bottom: 0.0f32, left: 0.0f32, right: 0.0f32 }), ..default });
+            let corners = CornerRadii { top_left: 16.0f32, top_right: if grouped { 6.0f32 } else { 16.0f32 }, bottom_left: 16.0f32, bottom_right: 5.0f32 };
+            let separated = item.failed || quoted || cards != None;
+            var bubble = bubble_style(p,true,item.failed,corners,width,0.0f32,separated,separated,0.0f32);
+            bubble.align = 3u8;
+            try f.begin_styled(bubble);
+            if quoted { let _ = try reply_card(inout engine,f,p,ws,room,doc,parent,"",Some(item.quote),item.failed,replies,inout photos,true,inner,shape.size.width + 17.0f32); }
+            let status = !item.failed && cards == None;
+            let tick = if !item.delivered() { Icon.Loader } else if seen_by_peer(ws,room,item.confirmed.as_slice(),item.timestamp,item.unread) { Icon.Read } else { Icon.Check };
+            var wrapped = false;
+            var text_width = inner;
+            var extra = 0.0f32;
+            if status && blocks.is_empty() {
+                if let Some(run) = engine.lookup(shape.run_id) {
+                    if run.lines.len() > 0usize {
+                        let last = run.lines[run.lines.len()-1usize].width;
+                        if last + 15.0f32 > inner { extra = line; }
+                        wrapped = run.lines.len() > 1usize || extra > 0.0f32;
+                        if wrapped && !quoted { text_width = multiline_width(text,inner,shape.size.width,run.lines.len(),last,15.0f32); }
+                    }
+                }
+            }
+            if wrapped {
+                try f.begin_styled(UiStyle { width: text_width + (if separated { 4.0f32 } else { 0.0f32 }), ..default });
+            } else {
+                try f.begin_styled(UiStyle { dir: if blocks.is_empty() { 1u8 } else { 0u8 }, align: 2u8, gap: 4.0f32, ..default });
+            }
+            if blocks.is_empty() {
+                if separated { try f.begin_styled(UiStyle { pad_x: 2.0f32, ..default }); }
+                try f.label_spans(text,spans.as_slice(),UiStyle { max_width: Some(inner), font_size: 14.0f32, line_height: line, fg_rgba: p.ink, ..default });
+                if separated { try f.end(); }
+            } else {
+                try draw_blocks(icons,telegram,inout photos,inout engine,f,p,replies.spoilers,m,text,blocks.as_slice(),spans.as_slice(),inner);
+            }
+            if wrapped {
+                if extra > 0.0f32 { try f.begin_styled(UiStyle { height: extra, ..default }); try f.end(); }
+                try f.begin_styled(UiStyle { absolute: Some(Point { x: text_width - 11.0f32, y: shape.size.height + extra - 12.0f32 }), width: 11.0f32, height: 11.0f32, ..default });
+            }
+            if status { try icons.draw(f,tick,11.0f32); }
+            if wrapped { try f.end(); }
+            try f.end();
+            if let Some(size) = cards {
+                if let Some(raw) = d.obj_get(m,"raw") {
+                    try rocket_cards(inout photos,f,p,d,m,raw,size,0usize,inout engine,replies,icons,audio,reactions.book,true);
+                }
+                if !item.failed {
+                    try f.begin_styled(UiStyle { dir: 1u8, width: size, height: 11.0f32, justify: 2u8, ..default });
+                    try icons.draw(f,tick,11.0f32);
+                    try f.end();
+                }
+            }
+            if item.failed { try failure_row(f,p,item.retry,item.cancel,item.reason.as_slice(),inner); }
+            try f.end();
+            return f.end();
+        }) ?? return Err(UiError.Application);
+        try result;
+    }
+    return Ok(());
+}
+
+@test
+fn local_quote_metadata() can(Alloc,Ffi,Block,Panic) {
+    let history = try JsonDoc.parse("{\"messages\":[{\"id\":\"6\",\"author\":\"Anna\",\"text\":\"Hello!\",\"timestamp\":1720000000000}]}") else |e| panic("history");
+    defer (move history).dispose();
+    var replies = Replies.new(); defer (move replies).dispose();
+    try replies.reset(history) else |e| panic("rows");
+    let rc = try local_message("{\"text\":\"*test*\",\"quoteMessageId\":\"6\",\"threadId\":\"5\"}",history,replies,false) else |e| panic("quote");
+    defer (move rc).dispose();
+    let raw = rc.obj_get(rc.root(),"raw") ?? panic("raw");
+    let a = rc.array_get(rc.obj_get(raw,"attachments") ?? panic("cards"),0usize) ?? panic("card");
+    assert(slice_eq(rc.obj_get_str_slice(a,"text"),"Hello!"));
+    assert(slice_eq(rc.obj_get_str_slice(a,"author_name"),"Anna"));
+    assert(stamp(history,replies.latest_node() ?? panic("row")) == (rc.obj_get_i64(a,"ts") ?? 0i64));
+    let tg = try local_message("{\"text\":\"😀 Anna\",\"mentions\":[{\"offset\":3,\"length\":4,\"peerId\":\"u:42\"}]}",history,replies,true) else |e| panic("mention");
+    defer (move tg).dispose();
+    let tag = tg.array_get(tg.obj_get(tg.root(),"formats") ?? panic("formats"),0usize) ?? panic("tag");
+    assert(slice_eq(tg.obj_get_str_slice(tag,"kind"),"mentionName"));
+    assert(slice_eq(tg.obj_get_str_slice(tag,"userId"),"u:42"));
+    assert(tg.obj_get_u64(tag,"offset") == Some(3u64) && tg.obj_get_u64(tag,"length") == Some(4u64));
+}
+
+@test
+fn telegram_live_sender() can(Alloc,Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Telegram\",\"accountId\":\"tg\",\"chats\":[{\"id\":\"other:u:1\",\"accountId\":\"other\",\"name\":\"Other\"},{\"id\":\"tg:u:1\",\"accountId\":\"tg\",\"name\":\"Alice\",\"avatar\":\"a.jpg\"}]}") else |err| panic("workspace");
+    defer (move ws).dispose();
+    let d = try JsonDoc.parse("{\"messages\":[{\"senderId\":\"u:1\",\"author\":\"u:1\"},{\"senderId\":\"u:1\",\"author\":\"Anna\"},{\"senderId\":\"u:2\",\"author\":\"u:2\"}]}") else |err| panic("history");
+    defer (move d).dispose();
+    let rows = d.obj_get(d.root(),"messages") ?? panic("messages");
+    let row = d.array_first_child(rows) ?? panic("first");
+    let known = d.node_next_sibling(row) ?? panic("known");
+    let unknown = d.node_next_sibling(known) ?? panic("unknown");
+    let (named,peer) = identity(ws,ws.root(),d,row);
+    assert(named == Some(known) && slice_eq(peer_name(ws,peer),"Alice"));
+    assert(slice_eq(ws.obj_get_str_slice(peer ?? panic("peer"),"avatar"),"a.jpg"));
+    let (missing,absent) = identity(ws,ws.root(),d,unknown);
+    assert(missing == None && slice_eq(peer_name(ws,absent),"Unknown sender"));
+}

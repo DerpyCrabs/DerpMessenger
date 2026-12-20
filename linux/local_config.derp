@@ -1,0 +1,35 @@
+import api.{ segment };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_starts_with };
+import std.linux.fs.{ atomic_write_bytes_mode, create_dir_all, read_to_strbuf, remove_file };
+import std.linux.proc.{ getenv_slice };
+
+pub fn config_dir(inout dir: StrBuf, section: Slice[u8]) can(Alloc, Ffi) {
+    dir.clear();
+    let _ = getenv_slice("XDG_CONFIG_HOME", inout dir);
+    if !slice_starts_with(dir.as_slice(), "/") {
+        dir.clear(); let _ = getenv_slice("HOME", inout dir);
+        if !slice_starts_with(dir.as_slice(), "/") { dir.clear(); return; }
+        dir.append("/.config");
+    }
+    dir.append("/derp-messenger/"); dir.append(section);
+    if dir.failed() {dir.clear();}
+}
+fn file_name(dir: Slice[u8], id: Slice[u8], inout path: StrBuf) -> bool can(Alloc) {
+    if dir.is_empty() || id.is_empty() { return false; }
+    path.append(dir); path.append("/"); segment(inout path, id); path.append(".json"); return !path.failed();
+}
+pub fn read_local(dir: Slice[u8], id: Slice[u8]) -> JsonDoc can(Alloc, Ffi, Block) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    if !file_name(dir, id, inout path) { return JsonDoc.new(); }
+    let data = try read_to_strbuf(path.as_slice()) else |err| return JsonDoc.new(); defer (move data).dispose();
+    return try JsonDoc.parse(data.as_slice()) else |e| return JsonDoc.new();
+}
+pub fn persist(dir: Slice[u8], id: Slice[u8], data: Slice[u8]) -> bool can(Alloc, Ffi, Block) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    if !file_name(dir, id, inout path) { return false; }
+    if data.is_empty() { return match remove_file(path.as_slice()) { Ok(_) => true, Err(e) => e == 2i32 }; }
+    try create_dir_all(dir, 448u32) else |e| return false;
+    return atomic_write_bytes_mode(path.as_slice(), data, 384u32) == Ok(());
+}

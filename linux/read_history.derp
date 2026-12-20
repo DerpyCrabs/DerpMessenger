@@ -1,0 +1,94 @@
+import api.{ mark_read };
+import load.{ Pending, launch };
+import std.alloc.str.{ StrBuf };
+import std.core.storage.{ replace };
+import std.core.text.{ parse_u64, slice_eq };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import std.codec.json_dom.{ JsonDoc };
+import rune.{ Frame, UiError };
+
+pub fn has_unread(ws: JsonDoc, chat: u32) -> bool {
+    if ws.obj_get_bool(chat, "unreadMark") == Some(true) { return true; }
+    for key in ["unread", "unreadReactions", "unreadMentions", "userMentions", "groupMentions"] {
+        if (ws.obj_get_u64(chat, key) ?? 0u64) > 0u64 { return true; }
+    }
+    return false;
+}
+pub fn first_unread(doc: JsonDoc, after: u64) -> Option[u32] {
+    let history = doc.obj_get(doc.root(), "history") ?? return None;
+    let messages = doc.obj_get(history, "messages") ?? return None;
+    var next = doc.array_first_child(messages);
+    var first: Option[u32] = None;
+    while let Some(node) = next {
+        let group = doc.obj_get_str_slice(node, "groupedId");
+        if group.len() == 0usize || (if let Some(start) = first { !slice_eq(group, doc.obj_get_str_slice(start, "groupedId")) } else { true }) { first = Some(node); }
+        if doc.obj_get_bool(node, "mine") != Some(true) && (parse_u64(doc.obj_get_str_slice(node, "id")) ?? 0u64) > after { return first; }
+        next = doc.node_next_sibling(node);
+    }
+    return None;
+}
+fn payload(inout body: StrBuf, rocket: bool, head: Slice[u8]) can(Alloc) {
+    if rocket { body.append("{\"readThreads\":false}"); return; }
+    if head.len() == 0usize || head[0usize] == 48u8 { body.append("{}"); return; }
+    for b in head { if b < 48u8 || b > 57u8 { body.append("{}"); return; } }
+    body.append("{\"maxMessageId\":\""); body.append(head); body.append("\"}");
+}
+
+pub linear struct HistoryRead {
+    pub focused: bool = false, task: Option[Pending[JsonDoc]], room: StrBuf, head: StrBuf,
+    due: Option[Instant] = None, delay: u64 = 2u64
+}
+impl HistoryRead {
+    pub fn new() -> HistoryRead { return HistoryRead { task: None, room: StrBuf.new(), head: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let HistoryRead { task, room, head, focused: _, due: _, delay: _ } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move room).dispose(); (move head).dispose();
+    }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Block, Ffi) {
+        let result = match self.task { Some(t) => t.take(), None => None };
+        if let Some(response) = move result {
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move old).dispose(); }
+            let now = try monotonic() else |e| { if let Some(doc) = move response { (move doc).dispose(); return true; } return false; };
+            if let Some(doc) = move response {
+                (move doc).dispose(); self.delay = 2u64; self.due = now.after(Duration.from_ns(2000000000u64)); return true;
+            }
+            self.due = now.after(Duration.from_ns(self.delay * 1000000000u64));
+            self.delay = if self.delay >= 8u64 { 15u64 } else { self.delay * 2u64 };
+            f.arm(now, self.due);
+        }
+        return false;
+    }
+    pub fn visible(inout self, f: Frame, ws: JsonDoc, chat: u32, head: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.focused || head.len() == 0usize || !has_unread(ws, chat) { return Ok(()); }
+        if let Some(job) = self.task { return Ok(()); }
+        let id = ws.obj_get_str_slice(chat, "id");
+        if self.room.eq_slice(id) && self.head.eq_slice(head) {
+            if let Some(d) = self.due {
+                let now = try monotonic() else |e| return Ok(());
+                if now.before(d) { f.arm(now, self.due); return Ok(()); }
+            }
+        } else { self.delay = 2u64; }
+        self.room.clear(); self.head.clear(); self.room.append(id); self.head.append(head);
+        var body = StrBuf.new(); defer (move body).dispose();
+        payload(inout body, slice_eq(ws.obj_get_str_slice(chat, "source"), "Rocket.Chat"), head);
+        ensure(!body.failed() && !self.room.failed() && !self.head.failed(), UiError.Native);
+        let task = try launch::[JsonDoc](f, id, body.as_slice(), mark_read);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+}
+
+@test
+fn read_targets() can(Alloc, Panic) {
+    var b = StrBuf.new(); defer (move b).dispose();
+    payload(inout b, true, "abc"); assert(b.eq_slice("{\"readThreads\":false}")); b.clear();
+    payload(inout b, false, "123"); assert(b.eq_slice("{\"maxMessageId\":\"123\"}")); b.clear();
+    payload(inout b, false, "upload:3"); assert(b.eq_slice("{}"));
+    let doc = try JsonDoc.parse("{\"unreadThreads\":[\"x\"],\"history\":{\"messages\":[{\"id\":\"3\",\"mine\":true},{\"id\":\"4\",\"groupedId\":\"a\"},{\"id\":\"5\",\"groupedId\":\"a\"}]}}") else |e| panic("history");
+    defer (move doc).dispose(); assert(!has_unread(doc, doc.root()));
+    let start = first_unread(doc, 4u64) ?? panic("first");
+    assert(slice_eq(doc.obj_get_str_slice(start, "id"), "4"));
+    assert(first_unread(doc, 5u64) == None);
+}

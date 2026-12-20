@@ -1,0 +1,177 @@
+import api.{ Failure, request_json, segment };
+import drafts.{ Draft, edit };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, TextSpan, UiError, UiStyle };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc, JSON_ARRAY };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+
+const BODY: Slice[u8] = "{\"action\":\"commands\"}";
+
+pub fn path_for(room: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc) {
+    var path = StrBuf.new();
+    path.append("chats/");
+    segment(inout path, room);
+    path.append("/bot");
+    if path.failed() { (move path).dispose(); return Err(UiError.Native); }
+    return Ok(move path);
+}
+
+struct Entry { key: Target, node: u32 }
+pub linear struct Commands {
+    pub open: bool = false, pub chosen: StrBuf, room: StrBuf,
+    task: Option[Pending[JsonDoc]], data: JsonDoc, entries: Vec[Entry], error: StrBuf,
+    cancel: Target, scroll: Target, reset: bool = false
+}
+
+impl Commands {
+    pub fn new() -> Commands can(Panic) {
+        return Commands { chosen: StrBuf.new(), room: StrBuf.new(), task: None, data: JsonDoc.new(), entries: Vec::[Entry].new(), error: StrBuf.new(),
+            cancel: Target.fresh(0usize) ?? panic("command cancel"), scroll: Target.fresh(1usize) ?? panic("command scroll"), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Commands { open: _, chosen, room, task, data, entries, error, cancel: _, scroll: _, reset: _ } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move data).dispose(); (move entries).dispose(); (move chosen).dispose(); (move room).dispose(); (move error).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.open = false; self.reset = false;
+        self.chosen.clear(); self.entries.clear(); self.room.clear(); self.error.clear();
+        let data = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move data).dispose();
+    }
+    pub fn show(inout self, f: Frame, room: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide();
+        if room.is_empty() { return Ok(()); }
+        let path = try path_for(room); defer (move path).dispose();
+        try self.room.push_slice(room) else |e| return Err(UiError.Native);
+        let task = try launch::[JsonDoc](f, path.as_slice(), BODY, request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn failed(inout self, failure: Failure) can(Alloc) {
+        self.error.clear();
+        if let Failure.Status(code) = failure {
+            self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")");
+        } else if failure == Failure.InvalidData { self.error.append("The workspace server returned an unexpected response."); }
+        else { self.error.append("Failed to fetch"); }
+        self.open = true; self.reset = true;
+    }
+    fn accept(inout self, own data: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+        self.entries.clear(); self.error.clear();
+        let list = self.data.obj_get(self.data.root(), "commands") ?? self.data.root();
+        if self.data.kind(list) != JSON_ARRAY || list == self.data.root() { self.failed(Failure.InvalidData); return Ok(()); }
+        var next = self.data.array_first_child(list);
+        while let Some(node) = next {
+            next = self.data.node_next_sibling(node);
+            if self.data.obj_get_str_slice(node, "command").is_empty() { continue; }
+            let key = Target.fresh(2usize + self.entries.len()) ?? return Err(UiError.Native);
+            try self.entries.push(Entry { key, node }) else |e| return Err(UiError.Native);
+        }
+        self.open = true; self.reset = true; return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, room: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.room.is_empty() && !self.room.eq_slice(room) { let redraw = self.open; self.hide(); return Ok(redraw); }
+        let answer = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        var failure = Failure.Transport;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            failure = t.failure() ?? Failure.Transport; (move t).dispose();
+        }
+        if let Some(doc) = move answer { try self.accept(move doc); } else { self.failed(failure); }
+        return Ok(true);
+    }
+    fn choose(inout self, id: u64) -> Result[bool, UiError] can(Alloc) {
+        if !self.open { return Ok(false); }
+        for entry in self.entries.as_slice() {
+            if id != entry.key.id() { continue; }
+            self.chosen.clear();
+            self.chosen.append("/"); self.chosen.append(self.data.obj_get_str_slice(entry.node, "command"));
+            ensure(!self.chosen.failed(), UiError.Native);
+            self.open = false; return Ok(true);
+        }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { self.hide(); return Ok(true); },
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); self.hide(); return Ok(true); } },
+            Event.Press(id) => { if id == self.cancel.id() { self.hide(); return Ok(true); } return self.choose(id); },
+            _ => {}
+        }
+        return Ok(false);
+    }
+    // The web composer replaces its current draft, retaining reply and edit context.
+    pub fn apply(inout self, f: Frame, inout drafts: LinearVec[Draft], room: Slice[u8], editing: Slice[u8], inout text: StrBuf) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.chosen.is_empty() && self.room.eq_slice(room) {
+            try edit(inout drafts, f, room, "", editing, self.chosen.as_slice());
+            let command = replace::[StrBuf](inout self.chosen, StrBuf.new());
+            let old = replace::[StrBuf](inout text, move command); (move old).dispose();
+        }
+        self.hide(); return Ok(());
+    }
+}
+
+impl Commands {
+    fn row(self, f: Frame, p: Theme, width: f32, entry: Entry, inout line: StrBuf) -> Result[(), UiError] can(Alloc, Ffi) {
+        line.clear();
+        line.append("/"); line.append(self.data.obj_get_str_slice(entry.node, "command"));
+        let bold = line.len();
+        line.append(self.data.obj_get_str_slice(entry.node, "description"));
+        ensure(!line.failed(), UiError.Native);
+        let spans = [TextSpan { start: 0usize, end: bold, color: p.ink, bold: true, ..default }];
+        try f.button_begin(entry.key, line.as_slice(), UiStyle { width, pad_x: 12.0f32, pad_y: 6.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, ..default });
+        try f.label_spans(line.as_slice(), spans[..], UiStyle { max_width: Some(width - 24.0f32), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.open { return Ok(()); }
+        let small = w <= 640.0f32;
+        let outer = if !small { 400.0f32 } else if w < 472.0f32 { w - 32.0f32 } else { 440.0f32 };
+        let width = outer - 33.125f32;
+        let limit = h - (if small { 53.125f32 } else { 65.125f32 });
+        if width <= 24.0f32 || limit <= 0.0f32 { return Ok(()); }
+        try f.modal_begin("", UiStyle { width: outer, pad_x: 16.5625f32, pad_y: 16.5625f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 24.0f32 }, blur: 60.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x0000007au32) }), ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(limit), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        try f.label_styled("Bot commands", UiStyle { width, font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        if self.entries.len() == 0usize {
+            try f.label_styled(if self.error.is_empty() { "No commands" } else { self.error.as_slice() }, UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        } else {
+            var line = StrBuf.new(); defer (move line).dispose();
+            for entry in self.entries.as_slice() { try self.row(f, p, width, entry, inout line); }
+        }
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 2u8, ..default });
+        try f.hover_button_begin(self.cancel, "Cancel", UiStyle { height: 32.0f32, width: 71.03f32, radius: 6.0f32, border_width: 0.56f32, border_rgba: p.line, bg_rgba: p.field, align: 1u8, justify: 1u8, ..default }, p.hover, p.field);
+        try f.label_styled("Cancel", UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        try f.end(); try f.end(); try f.scroll_end();
+        if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        return f.modal_end();
+    }
+}
+
+@test fn bot_command_choices() can(Alloc, Ffi, Block, Panic) {
+    let path = try path_for("tg:u:42") else |e| panic("bot path"); defer (move path).dispose();
+    assert(path.eq_slice("chats/tg%3Au%3A42/bot"));
+    var c = Commands.new(); defer (move c).dispose();
+    let data = try JsonDoc.parse("{\"commands\":[{\"command\":\"start\",\"description\":\"Начало\"},{\"command\":\"\",\"description\":\"Empty\"},{\"command\":\"about\",\"description\":\"Bot info\"}]}") else |e| panic("commands");
+    assert(c.accept(move data) == Ok(()) && c.entries.len() == 2usize && c.open);
+    let id = c.entries.as_slice()[1usize].key.id();
+    assert(c.choose(c.cancel.id()) == Ok(false) && c.chosen.is_empty());
+    assert(c.choose(id) == Ok(true) && !c.open && c.chosen.eq_slice("/about"));
+    assert(c.choose(id) == Ok(false)); c.hide(); assert(c.chosen.is_empty());
+}
+
+@test fn bot_commands_empty_and_invalid() can(Alloc, Ffi, Block, Panic) {
+    var c = Commands.new(); defer (move c).dispose();
+    let none = try JsonDoc.parse("{\"commands\":[]}") else |e| panic("commands");
+    assert(c.accept(move none) == Ok(()) && c.open && c.entries.len() == 0usize && c.error.is_empty());
+    c.hide(); assert(!c.open);
+    let invalid = try JsonDoc.parse("{}") else |e| panic("commands");
+    assert(c.accept(move invalid) == Ok(()) && c.open && !c.error.is_empty());
+    c.hide(); c.failed(Failure.Status(503u16)); assert(c.error.eq_slice("Request failed (503)"));
+}

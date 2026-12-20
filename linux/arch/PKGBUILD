@@ -1,0 +1,23 @@
+# Package the existing Rune release without recompiling or stripping it.
+pkgname=derp-messenger
+pkgver=0.1.0
+pkgrel=48
+pkgdesc='Native Wayland client for DerpMessenger'
+arch=('x86_64')
+depends=(cairo curl dbus fontconfig freetype2 fribidi glib2 glibc gst-plugins-base-libs
+         gst-libav gst-plugins-base gst-plugins-good gstreamer harfbuzz lcms2 libjpeg-turbo libpng
+         librsvg libunibreak libutf8proc libwebp libxkbcommon openssl vulkan-icd-loader
+         wayland zlib tlottie qrencode xdg-desktop-portal)
+options=('!strip' '!debug')
+package() {
+    local root="$startdir/../.." base="$pkgdir/usr/lib/$pkgname"
+    # Icons and emoji are resolved relative to /proc/self/exe.
+    install -Dm755 "$root/linux/target/messenger" "$base/linux/target/messenger"
+    install -Dm644 "$root/linux/target/emoji.json" "$base/linux/target/emoji.json"
+    install -m644 "$root"/linux/*.svg "$base/linux/"
+    install -Dm644 -t "$base/client/ui/icons" "$root"/client/ui/icons/*.svg
+    install -d "$pkgdir/usr/bin"
+    ln -s "../lib/$pkgname/linux/target/messenger" "$pkgdir/usr/bin/$pkgname"
+    install -Dm644 "$startdir/DerpMessenger.desktop" "$pkgdir/usr/share/applications/DerpMessenger.desktop"
+    install -Dm644 "$root/public/icons/icon-512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/$pkgname.png"
+}

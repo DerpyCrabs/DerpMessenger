@@ -1,0 +1,12 @@
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Point };
+import settings.{ Theme };
+import std.core.registration.{ Target };
+
+pub fn clear_button(f: Frame, icons: Icons, p: Theme, target: Target, label: Slice[u8], x: f32, y: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let hover = (p.ink & 0xffffff00u32) | 31u32;
+    try f.hover_button_begin(target, label, UiStyle { absolute: Some(Point { x, y }), width: 22.0f32, height: 22.0f32, radius: 11.0f32, align: 1u8, justify: 1u8, ..default }, hover, hover);
+    try icons.draw(f, Icon.Close, 13.0f32);
+    return f.end();
+}

@@ -1,0 +1,133 @@
+import api.{ segment, request_json };
+import load.{ Pending, launch };
+import rune.{ Frame, UiError };
+import std.core.registration.{ Target };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.storage.{ replace };
+import std.core.text.{ ascii_to_lower, trim_unicode };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+
+fn matches(a: Slice[u8], b: Slice[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0usize..a.len() { if ascii_to_lower(a[i]) != ascii_to_lower(b[i]) { return false; } }
+    return true;
+}
+fn name(d: JsonDoc, key: Slice[u8]) -> Slice[u8] {
+    var next = d.array_first_child(d.obj_get(d.root(), "emojis") ?? return "");
+    while let Some(n) = next {
+        next = d.node_next_sibling(n);
+        let canonical = trim_unicode(d.obj_get_str_slice(n, "name"));
+        if canonical.is_empty() { continue; }
+        if matches(canonical, key) { return canonical; }
+        if let Some(aliases) = d.obj_get(n, "aliases") {
+            var at = d.array_first_child(aliases);
+            while let Some(a) = at {
+                if matches(trim_unicode(d.str_slice(a)), key) { return canonical; }
+                at = d.node_next_sibling(a);
+            }
+        }
+    }
+    return "";
+}
+struct Entry { start: usize, end: usize, target: Target }
+pub linear struct RocketEmoji {
+    names: StrBuf, entries: Vec[Entry],
+    account: StrBuf, items: JsonDoc, job: Option[Pending[JsonDoc]], due: Option[Instant]
+}
+impl RocketEmoji {
+    pub fn new() -> RocketEmoji { return RocketEmoji { names: StrBuf.new(), entries: Vec::[Entry].new(), account: StrBuf.new(), items: JsonDoc.new(), job: None, due: None }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let RocketEmoji { account, items, job, due: _, names, entries } = move self;
+        (move names).dispose(); (move entries).dispose();
+        (move account).dispose(); (move items).dispose();
+        if let Some(t) = move job { (move t).dispose(); }
+    }
+    pub fn select(inout self, f: Frame, id: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if id.is_empty() { return Ok(()); }
+        if self.account.eq_slice(id) {
+            if let Some(t) = self.job { return Ok(()); }
+            if let Some(due) = self.due { if let Ok(now) = monotonic() { if now.before(due) { return Ok(()); } } }
+        } else {
+            if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move t).dispose(); }
+            (move replace::[JsonDoc](inout self.items, JsonDoc.new())).dispose();
+            self.names.clear(); self.entries.clear(); self.due = None;
+            self.account.clear(); self.account.append(id);
+        }
+        var path = StrBuf.new(); defer (move path).dispose();
+        path.append("accounts/"); segment(inout path, id); path.append("/emojis");
+        let task = try launch::[JsonDoc](f, path.as_slice(), "", request_json);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move t).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
+        let response = match self.job { Some(t) => t.take(), None => None } ?? return false;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move t).dispose(); }
+        if let Ok(now) = monotonic() { self.due = now.after(Duration.from_ns(if let Some(d) = response { 21600000000000u64 } else { 60000000000u64 })); }
+        if let Some(items) = move response { (move replace::[JsonDoc](inout self.items, move items)).dispose(); self.index(); return true; }
+        return false;
+    }
+    fn index(inout self) can(Alloc) {
+        self.names.clear(); self.entries.clear();
+        let list = self.items.obj_get(self.items.root(), "emojis") ?? return;
+        var next = self.items.array_first_child(list);
+        while let Some(n) = next {
+            next = self.items.node_next_sibling(n);
+            let key = trim_unicode(self.items.obj_get_str_slice(n, "name"));
+            if key.is_empty() { continue; }
+            let start = self.names.len();
+            self.names.append(":"); self.names.append(key); self.names.append(":");
+            if self.names.failed() { return; }
+            let target = Target.fresh(self.entries.len()) ?? return;
+            if let Err(e) = self.entries.push(Entry { start, end: self.names.len(), target }) { return; }
+        }
+    }
+    pub fn matches_account(self, id: Slice[u8]) -> bool { return self.account.eq_slice(id); }
+    pub fn count(self) -> usize { return self.entries.len(); }
+    pub fn shortcode(self, index: usize) -> Slice[u8] {
+        let item = self.entries.as_slice()[index];
+        return self.names.as_slice()[item.start..item.end];
+    }
+    pub fn button(self, index: usize) -> Target { return self.entries.as_slice()[index].target; }
+    pub fn pressed(self, id: u64) -> Slice[u8] {
+        for entry in self.entries.as_slice() {
+            if entry.target.id() == id { return self.names.as_slice()[entry.start..entry.end]; }
+        }
+        return "";
+    }
+    pub fn indexed_url(self, index: usize, inout out: StrBuf) can(Alloc) {
+        let code = self.shortcode(index);
+        self.path(code[1usize..code.len() - 1usize], inout out);
+    }
+    fn path(self, canonical: Slice[u8], inout out: StrBuf) can(Alloc) {
+        out.clear(); out.append("/api/accounts/"); segment(inout out, self.account.as_slice());
+        out.append("/rocket-emoji?name="); segment(inout out, canonical);
+    }
+    pub fn url(self, key: Slice[u8], inout out: StrBuf) -> bool can(Alloc) {
+        let canonical = name(self.items, key);
+        if canonical.is_empty() { return false; }
+        self.path(canonical, inout out); return true;
+    }
+}
+@test fn custom_emoji_alias() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"emojis\":[{\"name\":\"Ship\",\"aliases\":[\" launch \",\"go\"]}] }") else |e| panic("parse"); defer (move d).dispose();
+    assert(matches(name(d, "LAUNCH"), "ship") && matches(name(d, "ship"), "Ship") && name(d, "gone").is_empty());
+}
+
+@test fn custom_reaction_grid() can(Alloc, Ffi, Block, Panic) {
+    var catalog = RocketEmoji.new(); defer (move catalog).dispose();
+    catalog.account.append("work");
+    let list = try JsonDoc.parse("{\"emojis\":[{\"name\":\" \"},{\"name\":\" Crew \",\"aliases\":[\"flight\"]},{\"name\":\"moon\"}]}") else |e| panic("parse");
+    (move replace::[JsonDoc](inout catalog.items, move list)).dispose();
+    catalog.index();
+    assert(catalog.count() == 2usize && matches(catalog.shortcode(0usize), ":Crew:"));
+    let id = catalog.button(1usize).id();
+    assert(matches(catalog.pressed(id), ":moon:"));
+    var url = StrBuf.new(); defer (move url).dispose();
+    catalog.indexed_url(0usize, inout url);
+    assert(url.eq_slice("/api/accounts/work/rocket-emoji?name=Crew"));
+    catalog.index();
+    assert(catalog.pressed(id).is_empty());
+}

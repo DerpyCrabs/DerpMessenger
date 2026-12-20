@@ -1,0 +1,155 @@
+import std.core.math.{sqrt_f64};
+import std.core.time.{Instant,Duration};
+import std.linux.time.{monotonic};
+import std.core.registration.{Target};
+import rune.{Frame,UiStyle,UiError};
+import rune.kit.{hover_color};
+import rune.scene.{ColorRgba};
+import rune.motion.{Easing,sample};
+import settings.{Theme};
+import pane_store.{load_split,save_split};
+
+fn unit(x:f32)->f32 {return if x<0.0f32 {0.0f32} else if x>1.0f32 {1.0f32} else {x};}
+fn intervals(available:f32)->f32 {
+    // Each stacked room is 50px high, with a 2px gap.
+    let steps=((available/104.0f32+0.5f32) as u32)*2u32;
+    return (if steps<2u32 {2u32} else if steps>10u32 {10u32} else {steps}) as f32;
+}
+fn snap(raw:f32,count:f32)->f32 {
+    return (((unit(raw)*count+0.5f32) as u32) as f32)/count;
+}
+struct Drag {
+    initial:f32, detent:f32, top:f32, available:f32, start:f32, moved:bool=false, free:bool=false,
+}
+impl Drag {
+    fn slide(inout self,y:f32,alt:bool)->f32 {
+        let raw=unit((y-self.top-35.5f32)/self.available);
+        let count=intervals(self.available);
+        let delta=raw-self.detent;
+        let distance=if delta<0.0f32 {-delta} else {delta};
+        let threshold=0.58f32/count;
+        self.free=alt;
+        if y-self.start>3.0f32 || self.start-y>3.0f32 {self.moved=true;}
+        if alt || distance>=threshold {
+            self.detent=if alt {raw} else {snap(raw,count)};
+            return self.detent;
+        }
+        let progress=distance/threshold;
+        let limit=if 0.14f32/count<10.0f32/self.available {0.14f32/count} else {10.0f32/self.available};
+        let shift=progress*(sqrt_f64(progress as f64) as f32)*limit;
+        return unit(self.detent + (if delta<0.0f32 {-shift} else {shift}));
+    }
+}
+
+pub struct Split {
+    pub previous:Option[u32]=None, pub focused:bool=false, pub clear:Target, pub archive_tg:Target, pub archive_rc:Target,
+    pub archived_tg:bool=false, pub archived_rc:bool=false, pub tg:Target, pub rc:Target, pub handle:Target,
+    pub ratio:f32, pub hide_tg:bool, pub hide_rc:bool,
+    drag:Option[Drag]=None, hover:bool=false, click:Option[(Instant,f32,f32)]=None,
+    top:f32=48.0f32, available:f32=1.0f32, anim:Option[Instant]=None,
+    from:f32=30.0f32, width:f32=30.0f32, goal:f32=30.0f32,
+    start_color:u32=0u32, color:u32=0u32, target_color:u32=0u32,
+}
+impl Split {
+    pub fn new(tg:Target,rc:Target,handle:Target,clear:Target,archive_tg:Target,archive_rc:Target)->Split can(Alloc,Ffi,Block) {
+        let (ratio,hide_tg,hide_rc)=load_split();
+        return Split{tg,rc,handle,clear,archive_tg,archive_rc,ratio,hide_tg,hide_rc,..default};
+    }
+    pub fn save(self) can(Alloc,Ffi,Block) {save_split(self.ratio,self.hide_tg,self.hide_rc);}
+    pub fn dragging(self)->bool {return self.drag!=None;}
+    pub fn animating(self)->bool {return self.anim!=None;}
+    pub fn hidden(inout self) {
+        self.cancel();self.anim=None;self.color=0u32;
+    }
+    pub fn point(inout self,over:bool,y:f32,alt:bool)->bool {
+        let changed=self.hover!=over;
+        self.hover=over;
+        if let Some(current)=self.drag {
+            var d=current;
+            self.ratio=d.slide(y,alt);
+            self.drag=Some(d);
+            return true;
+        }
+        return changed;
+    }
+    pub fn begin(inout self,y:f32) {
+        self.drag=Some(Drag{initial:self.ratio,detent:self.ratio,top:self.top,available:self.available,start:y,..default});
+        self.hover=true;
+    }
+    pub fn cancel(inout self) {
+        if let Some(d)=self.drag {self.ratio=d.initial;}
+        self.click=None;self.drag=None;self.hover=false;
+    }
+    pub fn release(inout self,x:f32,y:f32) can(Alloc,Ffi,Block) {
+        let d=self.drag ?? return;
+        self.ratio=d.detent;
+        self.drag=None;
+        let prev=self.click;
+        self.click=None;
+        if !d.moved {
+            if let Ok(now)=monotonic() {
+                self.click=Some((now,x,y));
+                if let Some(last)=prev {
+                    if let Some(age)=now.since(last.0) {
+                        let dx=x-last.1;let dy=y-last.2;
+                        if age.as_secs_f64()<=0.4 && dx*dx+dy*dy<=16.0f32 {
+                            self.ratio=0.5f32;self.click=None;
+                        }
+                    }
+                }
+            }
+        }
+        let diff=y-self.top-35.5f32-self.ratio*self.available;
+        self.hover=diff>=-3.5f32 && diff<3.5f32;
+        self.save();
+    }
+    pub fn draw(inout self,f:Frame,p:Theme,w:f32,top:f32,available:f32)->Result[(),UiError] can(Alloc,Ffi) {
+        self.top=top;self.available=if available>1.0f32 {available} else {1.0f32};
+        let hot=self.hover || self.dragging();
+        let snapped=if let Some(d)=self.drag {!d.free} else {false};
+        let width=if snapped {56.0f32} else if hot {48.0f32} else {30.0f32};
+        let color=if snapped {p.accent} else {(p.ink&0xffffff00u32)|(if hot {115u32} else {46u32})};
+        if self.color==0u32 || f.motion_reduced() {
+            self.width=width;self.color=color;self.goal=width;self.target_color=color;self.anim=None;
+        }
+        if width!=self.goal || color!=self.target_color {
+            self.anim=Some(try monotonic() else |e| return Err(UiError.Native));
+            self.from=self.width;self.goal=width;self.start_color=self.color;self.target_color=color;
+        }
+        if let Some(start)=self.anim {
+            let now=try monotonic() else |e| return Err(UiError.Native);
+            let elapsed=now.since(start) ?? Duration.from_ns(0u64);
+            let t=elapsed.as_secs_f64()/0.12;
+            if t>=1.0 {self.anim=None;self.width=width;self.color=color;}
+            else {
+                let fraction=sample(Easing.CubicBezier(0.25,0.1,0.25,1.0),t).value as f32;
+                self.width=self.from+(width-self.from)*fraction;
+                self.color=hover_color(ColorRgba.from_srgb(self.start_color),color,fraction).to_srgb();
+                f.arm(now,now.after(Duration.from_ns(16000000u64)));
+            }
+        }
+        try f.separator_begin(self.handle,"Resize Telegram and Rocket.Chat lists",false,None,
+            UiStyle{width:w,height:7.0f32,align:1u8,bg_rgba:p.canvas,..default},None);
+        try f.begin_styled(UiStyle{width:w,height:1.0f32,bg_rgba:p.hairline(),..default});try f.end();
+        try f.begin_styled(UiStyle{width:w,height:5.0f32,align:1u8,justify:1u8,..default});
+        try f.begin_styled(UiStyle{width:self.width,height:3.0f32,radius:1.5f32,bg_rgba:self.color,..default});try f.end();
+        try f.end();
+        try f.begin_styled(UiStyle{width:w,height:1.0f32,bg_rgba:p.hairline(),..default});try f.end();
+        return f.end();
+    }
+}
+@test fn split_steps_and_bounds() can(Panic) {
+    var d=Drag{initial:0.5f32,detent:0.5f32,top:48.0f32,available:753.0f32,start:460.0f32,..default};
+    assert(d.slide(0.0f32,false)==0.0f32);
+    assert(d.slide(460.0f32,false)==0.5f32);
+    assert(d.slide(610.0f32,false)==0.7f32);
+    assert(d.slide(872.0f32,false)==1.0f32);
+    assert(intervals(110.0f32)==2.0f32 && intervals(320.0f32)==6.0f32);
+}
+@test fn split_elastic_and_free() can(Panic) {
+    var d=Drag{initial:0.5f32,detent:0.5f32,top:48.0f32,available:500.0f32,start:333.5f32,..default};
+    let elastic=d.slide(361.5f32,false);
+    assert(elastic>0.51f32 && elastic<0.514f32 && d.detent==0.5f32);
+    assert(d.slide(363.5f32,false)==0.6f32);
+    assert(d.slide(403.5f32,true)==0.64f32 && d.free);
+}

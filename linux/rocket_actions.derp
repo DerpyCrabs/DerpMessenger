@@ -1,0 +1,308 @@
+import avatars.{ Avatars };
+import notice.{ banner };
+import conference_join.{ Join };
+import icons.{ Icons };
+import rocket_kit.{ Kit, Control };
+import rocket_picker.{ Picker };
+import api.{ request_json, message_path };
+import load.{ Pending, launch };
+import links.{ explicit_http_end as url_end, open_link };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_starts_with, slice_ends_with };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("Rocket.Chat action"); }
+fn label(d: JsonDoc, node: u32, field: Slice[u8]) -> Option[Slice[u8]] {
+    var value = d.obj_get(node, field) ?? return None;
+    for i in 0usize..3usize {
+        let text = d.str_slice(value);
+        if text.len() > 0usize { return Some(text); }
+        value = d.obj_get(value, "text") ?? return None;
+    }
+    return None;
+}
+fn errors(d: JsonDoc, node: u32, inout out: StrBuf) can(Alloc) {
+    var next = d.obj_first_child(node);
+    while let Some(n) = next {
+        next = d.node_next_sibling(n);
+        if d.obj_len(n) > 0usize { errors(d, n, inout out); continue; }
+        let text = d.str_slice(n);
+        if text.len() > 0usize {
+            if !out.is_empty() { out.append("; "); }
+            out.append(text);
+        }
+    }
+}
+fn valid(app: Slice[u8], block: Slice[u8], action: Slice[u8]) -> bool {
+    if app.len() == 0usize || app.len() > 1024usize || slice_eq(app, "videoconf-core") || slice_eq(app, "media-call-core") { return false; }
+    for b in app {
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8 { continue; }
+        return false;
+    }
+    return block.len() > 0usize && block.len() <= 1024usize && action.len() > 0usize && action.len() <= 1024usize;
+}
+fn dynamic(kind: Slice[u8]) -> bool {
+    let name = if slice_starts_with(kind, "multi_") { kind[6usize..] } else { kind };
+    return slice_eq(name, "users_select") || slice_eq(name, "channels_select") || slice_eq(name, "conversations_select");
+}
+pub linear struct Interactions {
+    join: Join, kit: Kit, picker: Picker, data: JsonDoc, view: Option[u32] = None, task: Option[Pending[JsonDoc]],
+    mid: StrBuf, app: StrBuf, body: StrBuf, error: StrBuf, url: StrBuf,
+    title: StrBuf, prompt: StrBuf, yes: StrBuf, no: StrBuf,
+    approve: Target, dismiss: Target, scroll: Target, link: Target,
+    confirm: bool = false, finishing: bool = false, from_view: bool = false, choice: Option[Control] = None, in_thread: bool = false
+}
+impl Interactions {
+    pub fn new() -> Interactions can(Panic) {
+        return Interactions { join: Join.new(), kit: Kit.new(), picker: Picker.new(), data: JsonDoc.new(), task: None,
+            mid: StrBuf.new(), app: StrBuf.new(), body: StrBuf.new(), error: StrBuf.new(), url: StrBuf.new(),
+            title: StrBuf.new(), prompt: StrBuf.new(), yes: StrBuf.new(), no: StrBuf.new(),
+            approve: key(0usize), dismiss: key(1usize), scroll: key(2usize), link: key(3usize), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Interactions { join, kit, picker, data, task, view: _, mid, app, body, error, url, title, prompt, yes, no, approve: _, dismiss: _, scroll: _, link: _, confirm: _, finishing: _, from_view: _, choice: _, in_thread: _ } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move join).dispose(); (move kit).dispose(); (move picker).dispose(); (move data).dispose();
+        (move mid).dispose(); (move app).dispose(); (move body).dispose(); (move error).dispose(); (move url).dispose();
+        (move title).dispose(); (move prompt).dispose(); (move yes).dispose(); (move no).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        self.join.reset();
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.kit.clear();
+        let data = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move data).dispose();
+        self.view = None; self.confirm = false; self.choice = None; self.picker.hide();
+        self.mid.clear(); self.app.clear(); self.body.clear(); self.error.clear(); self.url.clear();
+    }
+    pub fn open(self) -> bool {
+        return self.view != None || self.confirm || self.picker.open || !self.error.is_empty() || !self.url.is_empty();
+    }
+    fn send(inout self, f: Frame, chat: Slice[u8], operation: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var path = StrBuf.new(); defer (move path).dispose();
+        message_path(inout path, chat, self.mid.as_slice(), operation);
+        ensure(!path.failed() && !self.body.failed(), UiError.Native);
+        let t = try launch::[JsonDoc](f, path.as_slice(), self.body.as_slice(), request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move t)) { (move old).dispose(); }
+        self.error.clear(); return Ok(());
+    }
+    fn prepare(inout self, f: Frame, chat: Slice[u8], d: JsonDoc, c: Control, value: Slice[u8], picked: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let surface = self.view != None;
+        let element = c.element;
+        let action = d.obj_get_str_slice(element, "actionId");
+        let block = d.obj_get_str(element, "blockId") ?? (if surface { d.obj_get_str(c.block, "blockId") ?? "default" } else { "" });
+        if !surface {
+            self.mid.clear(); self.mid.append(d.obj_get_str_slice(c.message, "id"));
+            self.app.clear(); self.app.append(d.obj_get_str(element, "appId") ?? "core");
+        }
+        let app = d.obj_get_str(element, "appId") ?? self.app.as_slice();
+        if !valid(app, block, action) { return Ok(()); }
+        let url = d.obj_get_str_slice(element, "url");
+        if url.len() > 0usize && url_end(url, 0usize) != Some(url.len()) { return Ok(()); }
+        var w = JsonWriter.new(); w.begin_object(); w.field_str("appId", app); w.field_str("blockId", block); w.field_str("actionId", action);
+        if let Some(view) = self.view { w.field_str("viewId", d.obj_get_str_slice(view, "id")); }
+        let kind = d.obj_get_str_slice(element, "type");
+        if !picked && dynamic(kind) {
+            w.end_object();
+            let pointer = try (move w).finish() else |e| return Err(UiError.Native); defer (move pointer).dispose();
+            var path = StrBuf.new(); defer (move path).dispose();
+            message_path(inout path, chat, self.mid.as_slice(), "block-options");
+            self.choice = Some(c);
+            try self.picker.show(f, path.as_slice(), pointer.as_slice(), slice_starts_with(kind, "multi_"), value);
+            self.picker.title.append((label(d, element, "placeholder") ?? "Select"));
+            return Ok(());
+        }
+        let confirm = d.obj_get(element, "confirm");
+        w.field_raw("value", if value.len() == 0usize { "\"\"" } else { value });
+        w.field_bool("confirmed", confirm != None);
+        if surface { w.field_str("operation", "action"); }
+        w.end_object(); self.body.clear();
+        try (move w).finish_into(inout self.body) else |e| return Err(UiError.Native);
+        self.from_view = surface; self.finishing = false;
+        self.url.clear();
+        if let Some(n) = confirm {
+            self.title.clear(); self.title.append((label(d, n, "title") ?? "Rocket.Chat"));
+            self.prompt.clear(); self.prompt.append((label(d, n, "text") ?? ""));
+            self.yes.clear(); self.yes.append((label(d, n, "confirm") ?? "Confirm"));
+            self.no.clear(); self.no.append((label(d, n, "deny") ?? "Close"));
+            self.url.append(url); self.confirm = true;
+            return Ok(());
+        }
+        try self.send(f, chat, if surface { "block-view" } else { "block-action" });
+        if url.len() > 0usize { open_link(url); }
+        return Ok(());
+    }
+    fn finish(inout self, f: Frame, chat: Slice[u8], submit: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let view = self.view ?? { self.reset(); return Ok(()); };
+        var state = StrBuf.new(); defer (move state).dispose();
+        try self.kit.state(self.data, inout state);
+        var w = JsonWriter.new(); w.begin_object();
+        w.field_str("viewId", self.data.obj_get_str_slice(view, "id")); w.field_str("appId", self.app.as_slice());
+        w.field_str("operation", if submit { "submit" } else { "close" }); w.field_raw("state", state.as_slice()); w.end_object();
+        self.body.clear(); try (move w).finish_into(inout self.body) else |e| return Err(UiError.Native);
+        self.finishing = true; self.url.clear();
+        return self.send(f, chat, "block-view");
+    }
+    fn poll(inout self) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let result = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        let doc = move result ?? { self.url.clear(); self.error.append("Failed to fetch"); return Ok(true); };
+        let root = doc.root();
+        let kind = doc.obj_get_str_slice(root, "type");
+        if slice_eq(kind, "errors") {
+            self.url.clear();
+            if let Some(all) = doc.obj_get(root, "errors") { errors(doc, all, inout self.error); }
+            if self.error.is_empty() { self.error.append("Rocket.Chat app rejected this form"); }
+        } else if slice_ends_with(kind, ".close") || (self.finishing && kind.len() == 0usize) {
+            self.reset();
+        } else if slice_eq(kind, "modal.open") || slice_eq(kind, "modal.update") ||
+        slice_eq(kind, "contextual_bar.open") || slice_eq(kind, "contextual_bar.update") ||
+        slice_eq(kind, "banner.open") || slice_eq(kind, "banner.update") {
+            let view = doc.obj_get(root, "view") ?? root;
+            self.view = Some(view);
+            let previous = replace::[JsonDoc](inout self.data, move doc); defer (move previous).dispose();
+            try self.kit.surface(self.data, view);
+            return Ok(true);
+        }
+        (move doc).dispose(); return Ok(true);
+    }
+    fn control(inout self, f: Frame, e: Event, chat: Slice[u8], d: JsonDoc, inout k: Kit, picked: bool, thread: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if let Event.Press(id) = e { if !picked && try k.press_call(f,d,id,chat,inout self.join) { return Ok(true); } }
+        if picked {
+            let c = self.choice ?? return Ok(true);
+            self.choice = None;
+            if self.picker.value.is_empty() { return Ok(true); }
+            if self.view == None && !self.mid.eq_slice(d.obj_get_str_slice(c.message, "id")) { return Ok(true); }
+            try k.picked(d, c, self.picker.value.as_slice());
+        } else if !try k.event(f, e, d) { return Ok(false); }
+        if let Some(c) = k.activated {
+            k.activated = None;
+            self.in_thread = thread;
+            try self.prepare(f, chat, d, c, k.value.as_slice(), picked);
+        }
+        return Ok(true);
+    }
+    pub fn event(inout self, f: Frame, e: Event, chat: Slice[u8], doc: JsonDoc, inout main: Kit, threads: bool, thread_doc: JsonDoc, inout thread: Kit) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if let Event.Poll = e {
+            if try self.join.poll(f) {
+                if !self.join.url.is_empty() { open_link(self.join.url.as_slice()); self.join.reset(); }
+                return Ok(true);
+            }
+        }
+        if !self.open() && !self.join.error.is_empty() {
+            if let Event.Press(id) = e { if id == self.dismiss.id() { self.join.reset(); return Ok(true); } }
+        }
+        if let Some(task) = self.task {
+            if let Event.Poll = e { return self.poll(); }
+            return Ok(false);
+        }
+        let picking = self.picker.open;
+        if picking {
+            let changed = try self.picker.event(f, e);
+            if self.picker.open { return Ok(changed); }
+        } else if self.open() && self.kit.calendar.field==None {
+            if !self.confirm && self.view != None {
+                if let Event.Dismiss(_) = e {if try self.kit.event(f,e,self.data){return Ok(true);}}
+                if let Event.KeyDown(code, _) = e {
+                    if code == 65307u32 && try self.kit.event(f, e, self.data) { return Ok(true); }
+                }
+            }
+            let close = match e {
+                Event.Dismiss(_) => true,
+                Event.KeyDown(code, _) => code == 65307u32,
+                Event.Press(id) => id == self.dismiss.id(),
+                _ => false
+            };
+            if close {
+                if let Event.KeyDown(_, _) = e { f.consume_key(); }
+                if self.confirm { self.confirm = false; self.url.clear(); }
+                else { try self.finish(f, chat, false); }
+                return Ok(true);
+            }
+            if let Event.Press(id) = e {
+                if id == self.approve.id() {
+                    if self.confirm {
+                        self.confirm = false;
+                        try self.send(f, chat, if self.from_view { "block-view" } else { "block-action" });
+                    } else { try self.finish(f, chat, true); }
+                    return Ok(true);
+                }
+                if id == self.link.id() && !self.url.is_empty() { open_link(self.url.as_slice()); return Ok(true); }
+            }
+            if self.confirm || self.view == None { return Ok(false); }
+        }
+        if self.view != None {
+            if picking {
+                let c = self.choice ?? return Ok(true);
+                self.choice = None;
+                if self.picker.value.is_empty() { return Ok(true); }
+                try self.kit.picked(self.data, c, self.picker.value.as_slice());
+            } else if !try self.kit.event(f, e, self.data) { return Ok(false); }
+            if let Some(c) = self.kit.activated {
+                self.kit.activated = None;
+                let data = replace::[JsonDoc](inout self.data, JsonDoc.new());
+                let value = replace::[StrBuf](inout self.kit.value, StrBuf.new()); defer (move value).dispose();
+                let result = self.prepare(f, chat, data, c, value.as_slice(), picking);
+                let unused = replace::[JsonDoc](inout self.data, move data); (move unused).dispose();
+                try result;
+            }
+            return Ok(true);
+        }
+        if threads && (!picking || self.in_thread) && try self.control(f, e, chat, thread_doc, inout thread, picking, true) { return Ok(true); }
+        return self.control(f, e, chat, doc, inout main, picking, false);
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, w: f32, h: f32, inout engine: TextEngine, icons:Icons, inout photos:Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let choosing=self.kit.calendar.field!=None;
+        if self.picker.open { return self.picker.panel(f, p, w, h, self.error.as_slice()); }
+        if !self.open() { return banner(f,p,icons,w,h,inout engine,self.join.error.as_slice(),None,self.dismiss); }
+        if let Some(t) = self.task { if self.view == None { return Ok(()); } }
+        let outer = if w > 520.0f32 { 520.0f32 } else { w };
+        let width = outer - 33.125f32;
+        let height = if w <= 640.0f32 { h - 24.0f32 } else if h * 0.8f32 > 480.0f32 { 480.0f32 } else { h * 0.8f32 };
+        if width <= 32.0f32 || height <= 72.0f32 { return Ok(()); }
+        let view = self.view ?? self.data.root();
+        let dialog=UiStyle { absolute:Some(Point{x:0.0f32,y:0.0f32}), shadow: Some(ShadowSpec {offset:Point{x:0.0f32,y:12.0f32},blur:32.0f32,spread:0.0f32,inset:false,color:ColorRgba.from_srgb(0x00000044u32)}), width: outer, height, pad_x: 16.5625f32, pad_y: 16.5625f32, bg_rgba: p.card, radius: 8.0f32, border_rgba: p.line, border_width: 0.5625f32, ..default };
+        if choosing {
+            try f.begin_styled(dialog);
+        } else {try f.modal_backdrop(0x0000008fu32,4.0f32);try f.modal_begin("",dialog);}
+        try f.scroll_begin(self.scroll, UiStyle { width, height: height - 33.125f32, gap: 16.0f32, overlay_scrollbar: true, ..default });
+        let title = if self.confirm { self.title.as_slice() } else { (label(self.data, view, "title") ?? "Rocket.Chat") };
+        try f.label_styled(title, UiStyle { width, font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        let style = UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default };
+        if !self.error.is_empty() { try f.label_styled(self.error.as_slice(), style); }
+        if self.confirm {
+            try f.label_styled(self.prompt.as_slice(), style);
+        } else {
+            if self.view != None { try self.kit.draw(f, p, self.data, view, width, inout engine,icons,w<=640.0f32,None,inout photos,true); }
+            if !self.url.is_empty() { try f.button_styled(self.link, "Open link", UiStyle { font_size: 14.0f32, fg_rgba: p.accent, ..default }); }
+        }
+        try f.begin_styled(UiStyle { dir: 1u8, width, pad_x: 16.0f32, height: 64.0f32, align: 1u8, gap: 16.0f32, bg_rgba: p.panel, ..default });
+        try f.spacer(1.0f32);
+        try button(f, p, self.dismiss, if self.confirm { self.no.as_slice() } else { (label(self.data, view, "close") ?? "Close") });
+        if self.confirm { try button(f, p, self.approve, self.yes.as_slice()); }
+        else if self.view != None && self.data.obj_get(view, "submit") != None { try button(f, p, self.approve, (label(self.data, view, "submit") ?? "Submit")); }
+        try f.end(); try f.scroll_end();
+        if choosing {try f.end();return self.kit.calendar.draw(f,p,icons,w,h);}
+        return f.modal_end();
+    }
+}
+fn button(f: Frame, p: Theme, id: Target, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(id, title, UiStyle { height: 32.0f32, pad_x: 12.0f32, justify: 1u8, radius: 6.0f32, bg_rgba: p.field, border_rgba: p.line, border_width: 0.56f32, ..default }, p.hover, p.active);
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); return f.end();
+}
+@test
+fn rocket_actions() can(Alloc, Panic) {
+    assert(valid("core", "id", "a") && !valid("x/y", "id", "a") && !valid("media-call-core", "id", "a"));
+    assert(dynamic("multi_users_select") && !dynamic("static_select"));
+    let d = try JsonDoc.parse("{\"a\":{\"text\":{\"text\":\"Title\"}},\"b\":{\"field\":\"Error\"}}") else |e| panic("fixture");
+    defer (move d).dispose();
+    assert(slice_eq((label(d, d.root(), "a") ?? ""), "Title"));
+    var out = StrBuf.new(); defer (move out).dispose();
+    errors(d, d.obj_get(d.root(), "b") ?? panic("b"), inout out);
+    assert(out.eq_slice("Error"));
+}

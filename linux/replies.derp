@@ -1,0 +1,681 @@
+import rune.scene.{Rect};
+import api.{ Failure };
+import drafts.{ Draft, DraftNotice, edit };
+import message_preview.{ synthetic, updates_room, album_part, summarize, quote_thumb };
+import audio.{Audio};
+import rich_inline.{RichInline};
+import rocket_kit.{Kit};
+import bot_keys.{Keys};
+import controls.{ Controls, video };
+import avatars.{ Avatars };
+import files.{ attachment, Downloads };
+import rune.{ Event };
+import rune.scene.{ Edges, CornerRadii };
+import inline.{ Spoilers };
+import std.core.math.{ sqrt_f64 };
+import rune.motion.{ Easing, sample };
+import polls.{ Polls };
+import std.core.storage.{ replace };
+import links.{ message_link };
+import mutations.{ Mutation, SavedEdit, removed, editable, policy };
+import reactions.{ Reactions };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+import std.codec.json_dom.{ JsonDoc };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.linux.time.{ local_time };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Point, FontWeight, ShadowSpec, ColorRgba };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+
+pub struct Row { pub pinned: Option[bool] = None, reported:bool=false, pub preview:Target, pub forwarded:Target, pub audio_seek: Option[Target], pub audio_mute: Target, pub player: Option[Controls], pub download: Target, pub inline_reply: Target, pub inline_more: Target, pub item_menu: Target, pub photo: Target, pub node: u32, pub thread: Target, pub anchor: Target, pub bubble: Target, pub saved: Target, pub expanded: bool, pub quote: Target }
+// Smooth scroll duration follows the square root of the distance in CSS pixels.
+fn present_progress(distance: f32, ms: f32) -> f32 {
+    if distance <= 0.0f32 { return 1.0f32; }
+    let frames = sqrt_f64(distance as f64);
+    let duration = if frames > 90.0 { 1500.0 } else { frames * 1000.0 / 60.0 };
+    if (ms as f64) >= duration { return 1.0f32; }
+    return sample(Easing.CubicBezier(0.42, 0.0, 0.0, 1.0), (ms as f64) / duration).value as f32;
+}
+@test
+fn present_scroll_samples() can(Panic) {
+    let short = 152.0f32 * present_progress(152.0f32, 50.0f32);
+    let long = 340.0f32 * present_progress(340.0f32, 100.0f32);
+    assert(short > 49.0f32 && short < 60.0f32);
+    assert(long > 207.0f32 && long < 224.0f32);
+    assert(present_progress(340.0f32, 320.0f32) == 1.0f32);
+    assert(present_progress(0.0f32, 0.0f32) == 1.0f32);
+}
+struct Jump { tile: bool=false, node: Option[u32], start: Instant, from: f32, to: f32 }
+// Replies and unsent edits belong to a composer. Keep only
+// outstanding selections. Sending or cancelling clears the active one.
+linear struct SavedComposer { chat: StrBuf, parent: StrBuf, message: StrBuf, edit: Option[SavedEdit] }
+impl SavedComposer {
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let SavedComposer {chat,parent,message,edit}=move self;
+        if let Some(draft)=move edit { (move draft).dispose(); }
+        (move chat).dispose(); (move parent).dispose(); (move message).dispose();
+    }
+}
+
+pub linear struct Replies { pub rich:RichInline, pub kit:Kit, pub keys:Keys, pub spoilers: Spoilers, pub polls: Polls,
+    pub anchor: StrBuf, pub locate: bool, pub pointer: Option[Point], last_scroll: f32, pub latest: Target, pub far: bool, animation: Option[Jump], pub offset: Option[f32], strength: f32,
+    chat: StrBuf, parent: StrBuf, saved: LinearVec[SavedComposer],
+    rows: Vec[Row], pub chosen: StrBuf, pub hover: Option[u32], pub tile_id: u64, pub cancel: Target,
+    reply: Target, more: Target, copy: Target, copy_link: Target, notice_at: Option[Instant], copied_thread: bool, dismiss: Target, pub quick_thread: Target, pub menu_thread: Target, menu_reply: Target, pub menu: bool, context: Option[Point], pub edit: Target, pub delete: Target, pub toggle: Target, pub forward: Target, pub star: Target, pub pin: Target, pub receipts: Target, pub reactors: Target, pub tags: Target, pub expand: Target, pub expanded: bool, pub viewport: Point,
+}
+fn fresh(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("reply target"); }
+impl Replies {
+    pub fn new() -> Replies can(Panic) {
+        return Replies { chat:StrBuf.new(), parent:StrBuf.new(), saved:LinearVec::[SavedComposer].new(), rich:RichInline.new(), kit:Kit.new(), keys:Keys.new(), spoilers: Spoilers.new(), polls: Polls.new(), anchor: StrBuf.new(), locate: false, pointer: None, last_scroll: 0.0f32, latest: fresh(5usize), far: false, animation: None, offset: None, strength: 0.0f32, rows: Vec::[Row].new(), chosen: StrBuf.new(), tile_id: 0u64, hover: None, cancel: fresh(0usize), reply: fresh(1usize), more: fresh(2usize), copy: fresh(3usize), copy_link: fresh(17usize), dismiss: fresh(18usize), notice_at: None, copied_thread: false, quick_thread: fresh(16usize), menu_thread: fresh(15usize), menu_reply: fresh(4usize), menu: false, context: None, edit: fresh(10usize), delete: fresh(11usize), toggle: fresh(12usize), forward: fresh(6usize), star: fresh(7usize), pin: fresh(8usize), receipts: fresh(20usize), reactors: fresh(21usize), tags: fresh(19usize), expand: fresh(9usize), expanded: false, viewport: Point { x: 0.0f32, y: 0.0f32 } };
+    }
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let Replies { chat,parent,saved,rich,kit,keys, spoilers, polls, anchor, locate: _, pointer: _, last_scroll: _, latest: _, far: _, animation: _, strength: _, offset: _, rows, chosen, tile_id: _, hover: _, cancel: _, reply: _, more: _, copy: _, copy_link: _, dismiss: _, notice_at: _, copied_thread: _, quick_thread: _, menu_thread: _, menu_reply: _, menu: _, context: _, edit: _, delete: _, toggle: _, forward: _, star: _, pin: _, receipts: _, reactors: _, tags: _, expand: _, expanded: _, viewport: _ } = move self;
+        (move chat).dispose(); (move parent).dispose(); (move saved).dispose();
+        (move rich).dispose(); (move kit).dispose(); (move keys).dispose(); (move spoilers).dispose(); (move polls).dispose(); (move anchor).dispose(); (move rows).dispose(); (move chosen).dispose();
+    }
+    pub fn select_composer(inout self, inout mutation:Mutation, chat: Slice[u8], parent: Slice[u8]) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        if self.chat.eq_slice(chat) && self.parent.eq_slice(parent) { return Ok(()); }
+        if !self.chat.is_empty() && (!self.chosen.is_empty() || mutation.has_edit()) {
+            let item=SavedComposer { edit:mutation.suspend_edit(),
+                chat:replace::[StrBuf](inout self.chat,StrBuf.new()),
+                parent:replace::[StrBuf](inout self.parent,StrBuf.new()),
+                message:replace::[StrBuf](inout self.chosen,StrBuf.new())
+            };
+            try self.saved.push_or_dispose(move item) else |e| return Err(UiError.Application);
+        }
+        mutation.clear();
+        self.chat.clear(); self.parent.clear(); self.chosen.clear();
+        try self.chat.push_slice(chat) else |e| return Err(UiError.Application);
+        try self.parent.push_slice(parent) else |e| return Err(UiError.Application);
+        for i in 0usize..self.saved.len() {
+            if self.saved.with::[bool](i, |item:SavedComposer| item.chat.eq_slice(chat) && item.parent.eq_slice(parent))==Some(true) {
+                var item=self.saved.remove(i) ?? return Err(UiError.Application);
+                let edit=replace::[Option[SavedEdit]](inout item.edit,None);
+                defer (move item).dispose();
+                if let Some(draft)=move edit {try mutation.resume_edit(move draft);}
+                try self.chosen.push_slice(item.message.as_slice()) else |e| return Err(UiError.Application);
+                break;
+            }
+        }
+        return Ok(());
+    }
+    pub fn poll_edits(inout self, inout drafts:LinearVec[Draft], inout notice:DraftNotice, f:Frame, online:bool) -> Result[bool,UiError] can(Alloc,Ffi,Block) {
+        var completed=false;
+        var i=self.saved.len();
+        while i>0usize {
+            i-=1usize;
+            let response=self.saved.with_mut::[Option[Result[(),Failure]]](i, |inout item| {
+                if let Some(draft)=item.edit {if !draft.busy() {return None;}} else {return None;}
+                var state=replace::[Option[SavedEdit]](inout item.edit,None) ?? return None;
+                let answer=state.poll(inout notice,f,online);
+                let empty=replace::[Option[SavedEdit]](inout item.edit,Some(move state));
+                if let Some(old)=move empty {(move old).dispose();}
+                return answer;
+            }) ?? return Err(UiError.Native);
+            let result=response ?? continue;
+            completed=true;
+            if let Err(e)=result {continue;}
+            var item=self.saved.remove(i) ?? return Err(UiError.Native);
+            let state=replace::[Option[SavedEdit]](inout item.edit,None) ?? { (move item).dispose(); return Err(UiError.Native); };
+            defer (move state).dispose();
+            try edit(inout drafts,f,item.chat.as_slice(),item.parent.as_slice(),state.id(),"") else |e| { (move item).dispose(); return Err(e); };
+            if item.message.is_empty() { (move item).dispose(); }
+            else {try self.saved.push_or_dispose(move item) else |e| return Err(UiError.Native);}
+        }
+        return Ok(completed);
+    }
+    pub fn retain_composers(inout self, ws: JsonDoc, chats: u32) can(Alloc,Ffi,Block) {
+        var i=self.saved.len();
+        while i>0usize {
+            i-=1usize;
+            let keep=self.saved.with::[bool](i, |item:SavedComposer| {
+                var next=ws.array_first_child(chats);
+                while let Some(node)=next {
+                    if item.chat.eq_slice(ws.obj_get_str_slice(node,"id")) {return true;}
+                    next=ws.node_next_sibling(node);
+                }
+                return false;
+            });
+            if keep!=Some(true) { if let Some(old)=self.saved.remove(i) { (move old).dispose(); } }
+        }
+    }
+    pub fn refresh(inout self, old: JsonDoc, doc: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        var playing = Vec::[Row].new(); defer (move playing).dispose(); for row in self.rows.as_slice() { if let Some(c) = row.player { if c.started || c.full { try playing.push(row) else |e| return Err(UiError.Native); } } }
+        var expanded = Vec::[u32].new();
+        defer (move expanded).dispose();
+        for r in self.rows.as_slice() { if r.expanded { try expanded.push(r.node) else |e| return Err(UiError.Application); } }
+        let documents=replace::[RichInline](inout self.rich,RichInline.new());defer (move documents).dispose();
+        let folds = replace::[Spoilers](inout self.spoilers, Spoilers.new()); defer (move folds).dispose(); let prior = replace::[Polls](inout self.polls, Polls.new()); defer (move prior).dispose(); try self.reset(doc); self.polls.restore(doc, old, prior); self.spoilers.restore(doc, old, folds);self.rich.restore(documents,old,doc);
+        if playing.len() > 0usize { for i in 0usize..self.rows.len() { var r = self.rows.as_slice()[i]; if r.player == None { continue; } for oldrow in playing.as_slice() { if slice_eq(old.obj_get_str_slice(oldrow.node, "id"), doc.obj_get_str_slice(r.node, "id")) && slice_eq(attachment(old, oldrow.node), attachment(doc, r.node)) { r.player = oldrow.player; let _ = self.rows.set(i, r); break; } } } }
+        if expanded.len() == 0usize { return Ok(()); }
+        for i in 0usize..self.rows.len() {
+            var row = self.rows.as_slice()[i];
+            if doc.obj_get(row.node, "deletedContent") == None { continue; }
+            for node in expanded.as_slice() {
+                if slice_eq(old.obj_get_str_slice(node, "id"), doc.obj_get_str_slice(row.node, "id")) {
+                    row.expanded = true; let _ = self.rows.set(i, row); break;
+                }
+            }
+        }
+        return Ok(());
+    }
+    pub fn reset(inout self, doc: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        self.rich.clear(); try self.kit.reset(doc); try self.keys.reset(doc); self.spoilers.clear(); self.polls.clear(); self.rows.clear(); self.pointer = None; self.stop();
+        self.hover = None;
+        self.menu = false;
+        let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+        let messages = doc.obj_get(history, "messages") ?? return Ok(());
+        var next = doc.array_first_child(messages);
+        while let Some(node) = next {
+            if let Some(rich)=doc.obj_get(node,"richMessage"){try self.rich.add(doc,rich);}
+            else if let Some(raw)=doc.obj_get(node,"raw") {try self.rich.attachments(doc,raw);}
+            try self.spoilers.add(doc, node); if let Some(s)=doc.obj_get(node,"story"){try self.spoilers.add(doc,s);} if let Some(source) = doc.obj_get(node, "deletedContent") { try self.spoilers.add(doc, source); } try self.polls.add(doc, node); let slot = self.rows.len() * 4usize;
+            let anchor = Target.fresh(slot) ?? return Err(UiError.Application);
+            let quote = Target.fresh(slot + 1usize) ?? return Err(UiError.Application);
+            let bubble = Target.fresh(slot + 2usize) ?? return Err(UiError.Application);
+            let player = if video(doc, node) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some((if slice_eq(doc.obj_get_str_slice(node,"kind"),"round-video") {Controls.round_player()} else {Controls.inline_player()}) ?? return Err(UiError.Native)) } else { None };
+            let kind = doc.obj_get_str_slice(node, "kind"); let audio_seek = if (slice_eq(kind, "voice") || slice_eq(kind, "audio")) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some(Target.fresh(slot) ?? return Err(UiError.Native)) } else { None };
+            try self.rows.push(Row { pinned:None, reported:false, preview:Target.fresh(slot) ?? return Err(UiError.Native), forwarded:Target.fresh(slot) ?? return Err(UiError.Native), audio_seek, audio_mute: Target.fresh(slot) ?? return Err(UiError.Native), player, download: Target.fresh(slot) ?? return Err(UiError.Native), inline_reply: Target.fresh(slot) ?? return Err(UiError.Native), inline_more: Target.fresh(slot) ?? return Err(UiError.Native), item_menu: Target.fresh(slot) ?? return Err(UiError.Native), photo: Target.fresh(slot) ?? return Err(UiError.Native), node, thread: Target.fresh(slot) ?? return Err(UiError.Native), anchor, quote, bubble, expanded: false, saved: Target.fresh(slot + 3usize) ?? return Err(UiError.Application) }) else |e| return Err(UiError.Application);
+            next = doc.node_next_sibling(node);
+        }
+        return Ok(());
+    }
+    pub fn find(self, doc: JsonDoc, id: Slice[u8]) -> Option[Row] {
+        if id.len() == 0usize { return None; }
+        for r in self.rows.as_slice() { if slice_eq(doc.obj_get_str_slice(r.node, "id"), id) { return Some(r); } }
+        return None;
+    }
+    pub fn audio_row(self, id: u64) -> Option[Row] { for row in self.rows.as_slice() { if let Some(t) = row.audio_seek { if id == t.id() || id == row.photo.id() || id == row.download.id() || id == row.audio_mute.id() { return Some(row); } } } return None; }
+    fn row_index(self, m: u32) -> Option[usize] {
+        var lo = 0usize;
+        var hi = self.rows.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let r = self.rows.as_slice()[mid];
+            if r.node == m { return Some(mid); }
+            if r.node < m { lo = mid + 1usize; } else { hi = mid; }
+        }
+        return None;
+    }
+    pub fn row(self, m: u32) -> Option[Row] {
+        let i=self.row_index(m) ?? return None;
+        return Some(self.rows.as_slice()[i]);
+    }
+    pub fn album_first(self, doc: JsonDoc, m: u32) -> u32 {
+        if doc.obj_get_str_slice(m,"groupedId").is_empty() {return m;}
+        var i=self.row_index(m) ?? return m;
+        while i>0usize && album_part(doc,m,self.rows.as_slice()[i-1usize].node) {i-=1usize;}
+        return self.rows.as_slice()[i].node;
+    }
+    pub fn sidebar_head(self, ws: JsonDoc, chat: u32, d: JsonDoc) -> Option[u32] {
+        if !self.anchor.is_empty() { return None; }
+        let rocket = slice_eq(ws.obj_get_str_slice(chat,"source"),"Rocket.Chat");
+        var i = self.rows.len();
+        while i > 0usize {
+            i -= 1usize;
+            let m = self.rows.as_slice()[i].node;
+            if synthetic(d.obj_get_str_slice(m,"id")) || !d.obj_get_str_slice(m,"delivery").is_empty() { continue; }
+            if rocket && !d.obj_get_str_slice(m,"parent").is_empty() {
+                let raw = d.obj_get(m,"raw") ?? continue;
+                if d.obj_get_bool(raw,"tshow") != Some(true) { continue; }
+            }
+            return if updates_room(ws,chat,d,m) { Some(m) } else { None };
+        }
+        return None;
+    }
+    pub fn latest_node(self) -> Option[u32] {
+        if self.rows.len() == 0usize || !self.anchor.is_empty() { return None; }
+        return Some(self.rows.as_slice()[self.rows.len() - 1usize].node);
+    }
+    pub fn preview(self, doc: JsonDoc, inout label: StrBuf) can(Alloc) {
+        if let Some(r) = self.find(doc, self.chosen.as_slice()) { card_preview(doc, r.node, inout label); }
+        if label.is_empty() { label.append("Reply"); }
+    }
+    pub fn scrolled(inout self, f: Frame, timeline: Target) -> bool {
+        let pos = f.scroll_position(timeline) ?? return false;
+        if self.last_scroll == pos.offset { return false; }
+        self.last_scroll = pos.offset;
+        if let Some(p) = self.pointer { let _ = self.point(f, timeline, 0u64, p.x, p.y); }
+        return true;
+    }
+    pub fn context_at(inout self, f: Frame, doc: JsonDoc, timeline: Target, id: u64, x:f32, y:f32) -> bool {
+        if self.menu || id!=timeline.id() {return false;}
+        let _=self.point(f,timeline,id,x,y);
+        let m=self.hover ?? return false;
+        if removed(doc,m) && doc.obj_get(m,"deletedContent")==None {return false;}
+        let r=self.row(m) ?? return false;
+        if f.bounds(r.bubble)==None {return false;}
+        self.menu=true; self.expanded=false; self.context=Some(Point{x,y});
+        return true;
+    }
+    pub fn point(inout self, f: Frame, timeline: Target, id: u64, x: f32, y: f32) -> bool {
+        self.pointer = Some(Point { x, y });
+        if self.menu || id == self.reply.id() || id == self.quick_thread.id() || id == self.more.id() { return false; }
+        let changed_tile = self.tile_id != id; self.tile_id = id;
+        var hit: Option[u32] = None;
+        if let Some(button) = f.bounds(self.latest) {
+            if x >= button.x && y >= button.y && x < button.x + button.width && y < button.y + button.height {
+                let changed = self.hover != None;
+                self.hover = None;
+                return changed;
+            }
+        }
+        if let Some(area) = f.bounds(timeline) {
+            if y >= area.y && y < area.y + area.height && x >= area.x && x < area.x + area.width {
+                for r in self.rows.as_slice() {
+                    if let Some(b) = f.bounds(r.anchor) {
+                        if y >= b.y && y < b.y + b.height { hit = Some(r.node); break; }
+                    }
+                }
+            }
+        }
+        if self.hover == hit { return changed_tile && hit != None; }
+        self.hover = hit;
+        return true;
+    }
+    pub fn notice(self, f: Frame, icons: Icons, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.notice_at == None { return Ok(()); }
+        let w = if self.copied_thread { 197.0f32 } else { 210.0f32 };
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: self.viewport.x - w - 12.0f32, y: self.viewport.y - 65.1f32 }), width: w, height: 53.1f32, dir: 1u8, pad_x: 8.55f32, gap: 8.0f32, align: 1u8, radius: 8.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, ..default });
+        try f.label_styled(if self.copied_thread { "Thread link copied" } else { "Message link copied" }, UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, fg_rgba: p.ink, ..default });
+        try icons.tool(f, Icon.Close, "Dismiss", self.dismiss, 36.0f32, 0u32); return f.end();
+    }
+    pub fn press(inout self, f: Frame, doc: JsonDoc, id: u64, ws: JsonDoc, room: Option[u32], thread: bool) -> Result[bool, UiError] can(Alloc, Ffi) {
+        var inline_reply = false;
+        for i in 0usize..self.rows.len() {
+            var r = self.rows.as_slice()[i];
+            if id == r.inline_reply.id() { self.hover = Some(r.node); inline_reply = true; break; }
+            if id == r.item_menu.id() || id == r.inline_more.id() { self.hover = Some(r.node); self.context = None; self.menu = true; self.expanded = false; return Ok(true); }
+            if id == r.saved.id() || (id == self.toggle.id() && self.hover == Some(r.node)) {
+                r.expanded = !r.expanded;
+                let _ = self.rows.set(i, r);
+                self.menu = false;
+                return Ok(true);
+            }
+        }
+        if id == self.dismiss.id() { self.notice_at = None; return Ok(true); }
+        if id == self.cancel.id() { self.chosen.clear(); return Ok(true); }
+        let m = self.hover ?? return Ok(false);
+        if id == self.more.id() { self.context = None; self.menu = true; self.expanded = false; return Ok(true); }
+        if id == self.copy_link.id() {
+            self.menu = false;
+            let chat = room ?? return Ok(true);
+            let parent = doc.obj_get_str_slice(m, "parent");
+            let mid = doc.obj_get_str_slice(m, "id");
+            self.copied_thread = parent.len() == 0usize && (thread || reply_count(doc, m) > 0u64);
+            var url = StrBuf.new(); defer (move url).dispose();
+            message_link(ws, chat, if self.copied_thread { mid } else { parent }, mid, inout url);
+            if !url.is_empty() && !url.failed() {
+                try f.copy(url.as_slice()); let now = try monotonic() else |e| return Ok(true);
+                self.notice_at = Some(now); f.arm(now, now.after(Duration.from_ns(2000000000u64)));
+            }
+            return Ok(true);
+        }
+        if id == self.copy.id() {
+            try f.copy(doc.obj_get_str_slice(doc.obj_get(m, "deletedContent") ?? m, "text"));
+            self.menu = false;
+            return Ok(true);
+        }
+        if id != self.reply.id() && id != self.menu_reply.id() && !inline_reply { return Ok(false); }
+        self.chosen.clear();
+        try self.chosen.push_slice(doc.obj_get_str_slice(m, "id")) else |e| return Err(UiError.Application);
+        self.menu = false;
+        self.hover = None;
+        return Ok(true);
+    }
+    pub fn scroll_frame(inout self, f: Frame, timeline: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+        if let Some(y) = self.offset { try f.scroll_to(timeline, y); if self.animation == None { self.offset = None; } }
+        return Ok(());
+    }
+    pub fn stop(inout self) {
+        self.animation = None;
+        self.offset = None;
+        self.strength = 0.0f32;
+    }
+    pub fn highlight(self, m: u32) -> f32 {
+        if let Some(j) = self.animation { if j.node == Some(m) { return self.strength; } }
+        return 0.0f32;
+    }
+    pub fn download(self, id: u64) -> Option[u32] { for r in self.rows.as_slice() { if r.download.id() == id { return Some(r.node); } } return None; }
+    pub fn card_action(self,id:u64)->Option[Row] {
+        for row in self.rows.as_slice() {if row.preview.id()==id || row.forwarded.id()==id {return Some(row);}}
+        return None;
+    }
+    pub fn photo(self, id: u64) -> Option[u32] {
+        for r in self.rows.as_slice() { if r.photo.id() == id { return Some(r.node); } }
+        return None;
+    }
+    pub fn thread_id(self, doc: JsonDoc, id: u64) -> Slice[u8] {
+        for r in self.rows.as_slice() { if r.thread.id() == id { return doc.obj_get_str_slice(r.node, "id"); } }
+        return "";
+    }
+    pub fn parent(self, doc: JsonDoc, id: u64) -> Slice[u8] {
+        for r in self.rows.as_slice() {
+            if id == r.quote.id() { return doc.obj_get_str_slice(r.node, "parent"); }
+        }
+        return "";
+    }
+    pub fn jump(inout self, f: Frame, timeline: Target, origin: Row) -> bool can(Ffi) {
+        let area = f.bounds(timeline) ?? return false;
+        let pos = f.scroll_position(timeline) ?? return false;
+        // Secondary album entries have an anchor, but share the first bubble.
+        let bubble = f.bounds(origin.bubble);
+        let b = bubble ?? f.bounds(origin.anchor) ?? return false;
+        // A poll may arrive after the search panel closes but before the new timeline is laid out.
+        if area.height <= 0.0f32 || b.height <= 0.0f32 {
+            let now = try monotonic() else |e| return false;
+            f.arm(now, now.after(Duration.from_ns(16000000u64)));
+            return false;
+        }
+        let y = pos.offset + b.y - area.y + (b.height - area.height) / 2.0f32;
+        let to = if y < 0.0f32 { 0.0f32 } else if y > pos.limit { pos.limit } else { y };
+        let now = try monotonic() else |e| return false;
+        self.hover = None;
+        self.animation = Some(Jump { tile: bubble==None, node: Some(origin.node), from: pos.offset, to, start: now });
+        return self.tick(f);
+    }
+    pub fn present(inout self, f: Frame, timeline: Target) -> bool can(Ffi) {
+        let pos = f.scroll_position(timeline) ?? return false;
+        let now = try monotonic() else |e| return false;
+        self.animation = Some(Jump { tile:false, node: None, start: now, from: pos.offset, to: pos.limit });
+        return self.tick(f);
+    }
+    pub fn tick(inout self, f: Frame) -> bool can(Ffi) {
+        var expired = false;
+        if let Some(start) = self.notice_at {
+            let time = try monotonic() else |e| return false;
+            if let Some(age) = time.since(start) { if age.as_ms() >= 2000u64 { self.notice_at = None; expired = true; } else { f.arm(time, start.after(Duration.from_ns(2000000000u64))); } }
+        }
+        let a = self.animation ?? return expired;
+        let now = try monotonic() else |e| { self.stop(); return true; };
+        let age = now.since(a.start) ?? return false;
+        let ms = age.as_ms() as f32;
+        if a.node == None {
+            let t = present_progress(a.to - a.from, ms);
+            if t >= 1.0f32 {
+                self.stop(); self.far = false;
+                self.offset = Some(a.to);
+            } else {
+                self.offset = Some(a.from + (a.to - a.from) * t);
+                f.arm(now, now.after(Duration.from_ns(16000000u64)));
+            }
+            return true;
+        }
+        if ms >= (if a.tile {1200.0f32} else {1700.0f32}) { self.stop(); return true; }
+        let fade = if ms < 476.0f32 { 1.0f32 } else { (1700.0f32 - ms) / 1224.0f32 };
+        self.strength = if a.tile {
+            if f.motion_reduced() {0.0f32} else {1.0f32 - sample(Easing.CubicBezier(0.0,0.0,0.58,1.0),(ms as f64)/1200.0).value as f32}
+        } else {fade * fade};
+        let t = if ms < 280.0f32 { ms / 280.0f32 } else { 1.0f32 };
+        self.offset = Some(a.from + (a.to - a.from) * t * t * (3.0f32 - 2.0f32 * t));
+        f.arm(now, now.after(Duration.from_ns(16000000u64)));
+        return true;
+    }
+    pub fn compact_tools(self, f: Frame, icons: Icons, doc: JsonDoc, r: Row, p: Theme, readonly: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let deleted = removed(doc, r.node);
+        try f.begin_styled(UiStyle { width: 54.0f32, align: 1u8, gap: 1.0f32, ..default });
+        try f.begin_styled(UiStyle { dir: 1u8, gap: 2.0f32, ..default });
+        if !readonly && !deleted { try icons.tool(f, Icon.Reply, "Reply", r.inline_reply, 26.0f32, 0u32); }
+        if !deleted || doc.obj_get(r.node, "deletedContent") != None { try icons.tool(f, Icon.More, "Message actions", r.inline_more, 26.0f32, 0u32); }
+        try f.end();
+        if let Ok(t) = local_time((doc.obj_get_i64(r.node, "timestamp") ?? 0i64) / 1000i64) {
+            let time = [48u8 + t.hour / 10u8, 48u8 + t.hour % 10u8, 58u8, 48u8 + t.minute / 10u8, 48u8 + t.minute % 10u8];
+            try f.label_styled(time[..], UiStyle { font_size: 10.0f32, line_height: 11.5f32, tabular_nums: true, fg_rgba: (p.muted & 0xffffff00u32) | 184u32, ..default });
+        }
+        return f.end();
+    }
+    pub fn tools(self, reactions: Reactions, f: Frame, icons: Icons, doc: JsonDoc, root: Row, last: u32, p: Theme, w: f32, mine: bool, narrow: bool, compact: bool, readonly: bool, tg: bool, thread: bool, can_pin: bool, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let selected = self.hover ?? return Ok(());
+        if selected < root.node || selected > last { return Ok(()); }
+        let r = if self.menu && selected != root.node { self.row(selected) ?? return Ok(()) } else { root };
+        let a = f.bounds(root.anchor) ?? return Ok(());
+        let b = f.bounds(root.bubble) ?? return Ok(());
+        let deleted = removed(doc, r.node);
+        if !compact {
+            let size = if narrow { 26.0f32 } else { 28.0f32 };
+            let quick = !tg && !thread && !readonly && !deleted && !narrow;
+            let width = (if narrow { 105.0f32 } else if quick { 130.0f32 } else { 100.0f32 }) - (if readonly || deleted { size + 2.0f32 } else { 0.0f32 });
+            let x = if narrow { if mine { 4.0f32 } else { w - width - 4.0f32 } } else if mine { b.x - a.x - width - 8.0f32 } else { b.x + b.width - a.x + 8.0f32 };
+            let y = if narrow { -10.0f32 } else { (b.height - size) / 2.0f32 };
+            try f.begin_styled(UiStyle { absolute: Some(Point { x, y }), width, height: if narrow { 31.0f32 } else { size }, dir: 1u8, align: 1u8, gap: 2.0f32,
+                    pad_x: if narrow { 4.5f32 } else { 0.0f32 }, radius: 10.0f32, bg_rgba: if narrow { p.panel } else { 0u32 },
+                    border_width: if narrow { 0.6f32 } else { 0.0f32 }, border_rgba: p.line,
+                    shadow: if narrow { Some(ShadowSpec { offset: Point { x: 0.0f32, y: 4.0f32 }, blur: 12.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000042u32) }) } else { None }, ..default });
+            for i in 0usize..4usize {
+                let k = if mine { 3usize - i } else { i };
+                if k == 0usize {
+                    if !readonly && !deleted { try icons.tool(f, Icon.Reply, "Reply", self.reply, size, 0u32); }
+                } else if k == 1usize { if quick { try icons.tool(f, Icon.Threads, "Reply in thread", self.quick_thread, size, 0u32); } } else if k == 2usize {
+                    if !deleted || doc.obj_get(r.node, "deletedContent") != None { try icons.tool(f, Icon.More, "Message actions", self.more, size, 0u32); }
+                } else if let Ok(t) = local_time((doc.obj_get_i64(r.node, "timestamp") ?? 0i64) / 1000i64) {
+                    let time = [48u8 + t.hour / 10u8, 48u8 + t.hour % 10u8, 58u8, 48u8 + t.minute / 10u8, 48u8 + t.minute % 10u8];
+                    try f.label_styled(time[..], UiStyle { font_size: 11.0f32, tabular_nums: true, pad_x: 4.0f32, fg_rgba: p.muted, ..default });
+                }
+            }
+            try f.end();
+        }
+        if self.menu {
+            let trigger = if r.node != root.node { r.item_menu } else if compact { r.inline_more } else { self.more }; let anchor = if let Some(pt)=self.context {
+                Rect{x:pt.x,y:pt.y,width:0.0f32,height:0.0f32}
+            } else {f.bounds(trigger) ?? return Ok(())};
+            let starred = doc.obj_get_bool(r.node, "starred") == Some(true);
+            let pinned = r.pinned ?? is_pinned(doc, r.node);
+            let text = doc.obj_get_str_slice(r.node, "text").len() > 0usize || doc.obj_get(r.node, "richMessage") != None;
+            let rules = policy(ws, chat, doc, r.node);
+            let saved = doc.obj_get(r.node, "deletedContent");
+            let copy_saved = if let Some(source) = saved { doc.obj_get_str_slice(source, "text").len() > 0usize || doc.obj_get(source, "richMessage") != None } else { false };
+            let can_thread = !thread && !readonly && !deleted;
+            let receipts = tg && !deleted && doc.obj_get_bool(r.node,"mine")==Some(true);
+            let reactors = tg && !deleted && (if let Some(counts)=doc.obj_get(r.node,"emojiCounts"){doc.obj_first_child(counts)!=None}else{false});
+            let tags = tg && !deleted && doc.obj_get(r.node,"savedReactions") != None;
+            let targets = [self.menu_reply, self.menu_thread, self.edit, self.toggle, self.copy, self.copy_link, self.forward, self.star, self.expand, self.menu_thread, self.pin, self.receipts, self.reactors, self.tags, self.delete];
+            let labels = ["Reply", "Reply in thread", "Edit", "Toggle saved content", if deleted { "Copy saved text" } else { "Copy text" }, if doc.obj_get_str_slice(r.node, "parent").len() == 0usize && (thread || reply_count(doc, r.node) > 0u64) { "Copy thread link" } else { "Copy link" }, "Forward", if starred { "Remove from saved" } else { "Save message" }, "More actions", "Reply in thread", if pinned { "Unpin" } else { "Pin" }, "Read receipts", "Reactions", "Message tags", "Delete"];
+            let glyphs = [Icon.Reply, Icon.Threads, Icon.Pencil, Icon.History, Icon.Copy, Icon.Link, Icon.Forward, Icon.Bookmark, Icon.More, Icon.Threads, Icon.Pin, Icon.DoubleCheck, Icon.Heart, Icon.Bookmark, Icon.Trash];
+            let visible = [!readonly && !deleted, !tg && can_thread, editable(ws, chat, doc, r.node), deleted && saved != None, if deleted { copy_saved } else { text }, !tg && !deleted && doc.obj_get_str_slice(r.node, "delivery").len() == 0usize, tg && !deleted, !deleted, (can_pin && !deleted) || (tg && can_thread) || tags || receipts || reactors, tg && can_thread && self.expanded, can_pin && self.expanded && !deleted, receipts && self.expanded, reactors && self.expanded, tags && self.expanded, rules.local || rules.everyone];
+            var height = if deleted { 13.1f32 } else { 53.7f32 };
+            for show in visible[..] { if show { height += 34.0f32; } } if rules.local || rules.everyone { height += 4.0f32; }
+            var mx = anchor.x + anchor.width - 248.0f32;
+            if mx > self.viewport.x - 256.0f32 { mx = self.viewport.x - 256.0f32; }
+            if mx < 8.0f32 { mx = 8.0f32; }
+            var my = anchor.y + anchor.height + 4.0f32;
+            if (my + height + 0.5f32) as u32 > (self.viewport.y - 8.0f32) as u32 { my = anchor.y - height - 4.0f32; }
+            if my < 8.0f32 { my = 8.0f32; }
+            try f.context_menu(trigger, UiStyle { absolute: Some(Point { x: mx, y: my }), width: 248.0f32, height, pad_x: 6.55f32, pad_y: 6.55f32, radius: 12.0f32, bg_rgba: p.panel, border_width: 0.6f32, border_rgba: p.line, ..default });
+            if !deleted { try reactions.quick(f, icons, p, r.node); }
+            for j in 0usize..targets.len() {
+                if !visible[j] { continue; }
+                if glyphs[j] == Icon.Trash { try f.begin_styled(UiStyle { height: 3.0f32, ..default }); try f.end(); try f.begin_styled(UiStyle { height: 1.0f32, width: 234.9f32, bg_rgba: p.line, ..default }); try f.end(); }
+                let name = labels[j];
+                try f.hover_button_begin(targets[j], name, UiStyle { dir: 1u8, width: 234.9f32, height: 34.0f32, gap: 11.0f32, pad_x: 10.0f32, align: 1u8, radius: 7.0f32, bg_rgba: if targets[j].id() == self.expand.id() && self.expanded { p.field } else { 0u32 }, ..default }, p.field, p.hover);
+                try icons.draw(f, glyphs[j], 16.0f32);
+                try f.label_styled(name, UiStyle { fg_rgba: if glyphs[j] == Icon.Trash { if p.light { 0xb91c1cffu32 } else { 0xf87171ffu32 } } else { p.ink }, font_size: 13.0f32, ..default });
+                if targets[j].id() == self.expand.id() { try f.spacer(1.0f32); try icons.draw(f, if self.expanded { Icon.Down } else { Icon.Right }, 16.0f32); }
+                try f.end();
+            }
+            try f.end();
+        }
+        return Ok(());
+    }
+}
+pub fn is_pinned(doc: JsonDoc, m: u32) -> bool {
+    if doc.obj_get_bool(m, "pinned") == Some(true) { return true; }
+    let raw = doc.obj_get(m, "raw") ?? return false;
+    return doc.obj_get_bool(raw, "pinned") == Some(true);
+}
+pub fn reply_count(doc: JsonDoc, m: u32) -> u64 {
+    if let Some(c) = doc.obj_get(m, "comments") { if let Some(n) = doc.obj_get_u64(c, "count") { if n > 0u64 { return n; } } }
+    if let Some(raw) = doc.obj_get(m, "raw") { return doc.obj_get_u64(raw, "tcount") ?? 0u64; }
+    return 0u64;
+}
+pub fn contact_name(d: JsonDoc, c: u32, inout out: StrBuf) can(Alloc) {
+    let first = d.obj_get_str_slice(c, "firstName"); let last = d.obj_get_str_slice(c, "lastName");
+    out.append(first); if first.len() > 0usize && last.len() > 0usize { out.append(" "); } out.append(last);
+}
+pub fn card_preview(d: JsonDoc, m: u32, inout label: StrBuf) can(Alloc) {
+    summarize(d,m,None,inout label);
+}
+@test
+fn contact_previews() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("[{\"contact\":{\"firstName\":\"Anna\",\"lastName\":\"Lee\"}},{\"contact\":{\"lastName\":\"Иванова\"}},{\"contact\":{\"phoneNumber\":\"123\"}},{\"text\":\"Call before noon\",\"contact\":{\"firstName\":\"Max\"}},{\"poll\":{\"question\":\"Lunch?\"}}]") else |e| panic("contacts"); defer (move doc).dispose();
+    var next = doc.array_first_child(doc.root());
+    for expected in ["Contact: Anna Lee", "Contact: Иванова", "Contact", "Call before noon", "Poll: Lunch?"] {
+        let m = next ?? panic("missing"); next = doc.node_next_sibling(m);
+        var label = StrBuf.new(); defer (move label).dispose();
+        card_preview(doc, m, inout label); assert(label.eq_slice(expected));
+    }
+}
+
+impl Replies {
+    pub fn video_event(inout self, f: Frame, e: Event, inout photos: Avatars, inout downloads: Downloads, doc: JsonDoc, inout audio:Audio) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        for i in 0usize..self.rows.len() {
+            var r = self.rows.as_slice()[i]; var player = r.player ?? continue;
+            if !player.accepts(f, e) { continue; }
+            let w = player.width(f);
+            let handled = try player.event(f, e, w, inout photos, inout downloads, doc, r.node, attachment(doc, r.node));
+            r.player = Some(player); let _ = self.rows.set(i, r);
+            if handled { return Ok(true); }
+        }
+        return self.rich.media_event(f,e,inout photos,inout downloads,doc,inout audio);
+    }
+    pub fn fullscreen(self, f: Frame, icons: Icons, inout photos: Avatars, d: JsonDoc, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try self.rich.fullscreen(f,icons,inout photos,d,w,h);
+        for row in self.rows.as_slice() {
+            let player = row.player ?? continue;
+            if !player.full { continue; }
+            let url = attachment(d, row.node);
+            try f.modal_begin("", UiStyle { width: w, height: h, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }), radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 0.0f32, bottom_right: 0.0f32 }), bg_rgba: 0x000000ffu32, ..default });
+            try f.begin_styled(UiStyle { width: w, height: h, align: 1u8, justify: 1u8, ..default });
+            if let Some(img) = try player.picture(inout photos, f, url, true) {
+                defer (move img).dispose(); let view = img.view(); let ratio = (view.width as f32) / (view.height as f32);
+                try f.image_handle(img, 0u8, UiStyle { width: if h * ratio < w { h * ratio } else { w }, height: if h * ratio < w { h } else { w / ratio }, ..default });
+            }
+            try player.draw_video(f, icons, photos, d, row.node, url, w, h, 0.0f32); try f.end(); return f.modal_end();
+        }
+        return Ok(());
+    }
+}
+
+impl Replies {
+    pub fn jumping(self)->bool {return self.animation!=None;}
+    // A refresh may delete the first visible message. Keep the next surviving
+    // row in place, using the same four candidates as the web timeline.
+    pub fn surviving_visible(self, f: Frame, timeline: Target, old: JsonDoc, doc: JsonDoc) -> Option[Row] {
+        let area = f.bounds(timeline) ?? return None;
+        let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+        let messages = doc.obj_get(history, "messages") ?? return None;
+        var checked = 0usize;
+        for row in self.rows.as_slice() {
+            let b = f.bounds(row.anchor) ?? continue;
+            if b.height <= 0.0f32 || b.y + b.height <= area.y + 1.0f32 { continue; }
+            if b.y >= area.y + area.height - 1.0f32 { break; }
+            let id = old.obj_get_str_slice(row.node, "id");
+            var next = doc.array_first_child(messages);
+            while let Some(node) = next {
+                if slice_eq(doc.obj_get_str_slice(node, "id"), id) { return Some(row); }
+                next = doc.node_next_sibling(node);
+            }
+            checked += 1usize;
+            if checked == 4usize { break; }
+        }
+        return None;
+    }
+    pub fn pin_state(self, node: u32) -> Option[bool] {
+        let row = self.row(node) ?? return None;
+        return row.pinned;
+    }
+    pub fn apply_pins(inout self, doc: JsonDoc, pins: JsonDoc) {
+        for i in 0usize..self.rows.len() {
+            var row = self.rows.as_slice()[i];
+            let id = doc.obj_get_str_slice(row.node, "id");
+            var next = pins.array_first_child(pins.root());
+            row.pinned = Some(false);
+            while let Some(pin) = next {
+                if slice_eq(id, pins.obj_get_str_slice(pin, "id")) { row.pinned = Some(true); break; }
+                next = pins.node_next_sibling(pin);
+            }
+            let _ = self.rows.set(i, row);
+        }
+    }
+    pub fn first_visible(self,f:Frame,timeline:Target)->Option[Row] {
+        let area=f.bounds(timeline) ?? return None;
+        for row in self.rows.as_slice() {
+            let b=f.bounds(row.bubble) ?? continue;
+            if b.height>0.0f32 && b.y+b.height>area.y && b.y<area.y+area.height {return Some(row);}
+        }
+        return None;
+    }
+}
+
+impl Replies {
+    pub fn round_receipts(inout self,f:Frame,d:JsonDoc,photos:Avatars,inout audio:Audio) can(Alloc,Ffi,Block) {
+        for i in 0usize..self.rows.len() {
+            var row=self.rows.as_slice()[i];
+            let v=row.player ?? continue;
+            if !v.started || row.reported || !slice_eq(d.obj_get_str_slice(row.node,"kind"),"round-video") || d.obj_get_bool(row.node,"mediaUnread")!=Some(true) {continue;}
+            let state=photos.clips.playback(attachment(d,row.node),v.mode());
+            if !state.failed && !state.waiting && state.at>0u64 {
+                audio.played_round(f,d,row.node);
+                row.reported=true;let _=self.rows.set(i,row);
+            }
+        }
+    }
+}
+
+@test
+fn quote_album_parts() can(Alloc,Ffi,Block,Panic) {
+    let d=try JsonDoc.parse("{\"messages\":[{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"text\":\"  Flight   crew\\nready\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/a2\"},{\"text\":\"[ ](https://example.org/a)   мама  🚀\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/a\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/a2\"},{\"kind\":\"voice\",\"media\":{\"duration\":3660.6}},{\"raw\":{\"attachments\":[{\"description\":\"  First\\n line\"}]}},{\"richMessage\":{\"blocks\":[{\"text\":{\"children\":[{\"text\":\"A\"},{\"kind\":\"math\",\"source\":\" + B\"}]}}]}},{\"kind\":\"sticker\",\"fileName\":\"x.TGS\",\"attachment\":\"/api/accounts/tg/telegram-media/a\",\"linkPreview\":{\"poster\":\"https://example.org/p.png\"}},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"video\",\"attachment\":\"/api/accounts/tg/telegram-media/a\"},{\"chatId\":\"tg:6\",\"groupedId\":\"g\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/a2\"}]}") else |e| panic("quote");
+    defer (move d).dispose();
+    var replies=Replies.new();defer (move replies).dispose();
+    try replies.reset(d) else |e| panic("rows");
+    let rows=replies.rows.as_slice();
+    var i=0usize;
+    for expected in ["Flight crew ready","Flight crew ready","мама 🚀","2 photos","2 photos","Voice message · 1:01:01","First line","A + B","Sticker","Album (2)","Album (2)"] {
+        let m=rows[i].node;
+        let first=replies.album_first(d,m);
+        var label=StrBuf.new();defer (move label).dispose();
+        summarize(d,m,Some(first),inout label);
+        assert(label.eq_slice(expected));
+        if i==1usize {
+            assert(first==rows[0usize].node && slice_eq(quote_thumb(d,first),"/api/accounts/tg/telegram-media/a"));
+            label.clear();card_preview(d,m,inout label);assert(label.eq_slice("Photo"));
+        }
+        if i==8usize {assert(slice_eq(quote_thumb(d,m),"https://example.org/p.png"));}
+        if i==10usize {assert(slice_eq(quote_thumb(d,first),"/api/accounts/tg/telegram-media/a2"));}
+        i+=1usize;
+    }
+}
+
+@test fn composer_reply_isolation() can(Alloc,Ffi,Block,Panic) {
+    var m=Mutation.new(); defer (move m).dispose();
+    var r=Replies.new(); defer (move r).dispose();
+    assert(r.select_composer(inout m,"a","")==Ok(())); r.chosen.append("1");
+    assert(r.select_composer(inout m,"a","thread")==Ok(())); assert(r.chosen.is_empty()); r.chosen.append("2");
+    assert(r.select_composer(inout m,"b","thread")==Ok(())); assert(r.chosen.is_empty());
+    assert(r.select_composer(inout m,"a","")==Ok(())); assert(r.chosen.eq_slice("1"));
+    r.chosen.clear();
+    assert(r.select_composer(inout m,"a","thread")==Ok(())); assert(r.chosen.eq_slice("2"));
+    assert(r.select_composer(inout m,"a","")==Ok(())); assert(r.chosen.is_empty());
+    let ws=try JsonDoc.parse("[]") else |e| panic("workspace"); defer (move ws).dispose();
+    r.retain_composers(ws,ws.root());
+    assert(r.select_composer(inout m,"a","thread")==Ok(())); assert(r.chosen.is_empty());
+}
+
+@test fn composer_edit_isolation() can(Alloc,Ffi,Block,Panic) {
+    var m=Mutation.new(); defer (move m).dispose();
+    var r=Replies.new(); defer (move r).dispose();
+    assert(r.select_composer(inout m,"a","")==Ok(()));
+    m.editing=true; m.message.append("4"); m.text.append("edited");
+    assert(r.select_composer(inout m,"a","thread")==Ok(())); assert(!m.editing);
+    m.editing=true; m.message.append("5"); m.text.append("other");
+    assert(r.select_composer(inout m,"a","")==Ok(()));
+    assert(m.editing && m.message.eq_slice("4") && m.text.eq_slice("edited"));
+    m.clear();
+    assert(r.select_composer(inout m,"a","thread")==Ok(()));
+    assert(m.editing && m.message.eq_slice("5") && m.text.eq_slice("other"));
+    assert(r.select_composer(inout m,"a","")==Ok(())); assert(!m.editing);
+}

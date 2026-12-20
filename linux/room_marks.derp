@@ -1,0 +1,238 @@
+import rocket_emoji.{ RocketEmoji };
+import markdown.{ copied_code };
+import api.{ Failure, room_collection, segment };
+import audio.{ Audio };
+import avatars.{ Avatars };
+import forward.{ Actions };
+import icons.{ Icons, Icon };
+import links.{ bot_command, follow, quote_id, telegram_target };
+import load.{ Pending, launch };
+import messages.{ timeline };
+import outbox.{ Delivery };
+import reactions.{ Reactions, dictionary };
+import replies.{ Replies };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ FontWeight };
+import rune.text.{ TextEngine };
+import settings.{ Preferences, Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+
+fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("collection target"); }
+fn path(room: Slice[u8], saved: bool, inout out: StrBuf) can(Alloc) {
+    out.append("chats/"); segment(inout out, room); out.append(if saved { "/starred" } else { "/pinned" });
+}
+fn empty(doc: JsonDoc) -> bool {
+    let messages = doc.obj_get(doc.root(), "messages") ?? return true;
+    return doc.array_first_child(messages) == None;
+}
+pub linear struct Marks {
+    pub open: bool = false, pub saved: bool = false, pub data: JsonDoc, pub replies: Replies, pub reactions: Reactions, delivery: Delivery, actions: Actions,
+    pub close: Target, pub scroll: Target, retry: Target, room: StrBuf, job: Option[Pending[JsonDoc]], failed: Option[Failure] = None,
+    dictionary_loaded: bool = false, reset_reactions: bool = false, pressed: u64 = 0u64
+}
+impl Marks {
+    pub fn new() -> Marks can(Panic) {
+        return Marks { data: JsonDoc.new(), replies: Replies.new(), reactions: Reactions.new(JsonDoc.new()), delivery: Delivery.new(), actions: Actions.new(),
+            close: target(0usize), scroll: target(1usize), retry: target(2usize), room: StrBuf.new(), job: None, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Marks { open: _, saved: _, data, replies, reactions, delivery, actions, close: _, scroll: _, retry: _, room, job, failed: _, dictionary_loaded: _, reset_reactions: _, pressed: _ } = move self;
+        if let Some(task) = move job { (move task).dispose(); }
+        (move data).dispose(); (move replies).dispose(); (move reactions).dispose(); (move delivery).dispose(); (move actions).dispose(); (move room).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); }
+        self.open = false; self.replies.stop(); self.replies.chosen.clear(); self.replies.menu = false; self.replies.hover = None;
+        self.reactions.picker = None; self.reactions.hover = None; self.reactions.failed = false; self.pressed = 0u64; self.failed = None;
+    }
+    fn load(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var endpoint = StrBuf.new(); defer (move endpoint).dispose();
+        path(self.room.as_slice(), self.saved, inout endpoint); if endpoint.failed() { return Err(UiError.Native); }
+        let task = try launch::[JsonDoc](f, endpoint.as_slice(), "", room_collection);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        self.failed = None; return Ok(());
+    }
+    pub fn show(inout self, f: Frame, room: Slice[u8], saved: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide();
+        self.room.clear(); try self.room.push_slice(room) else |e| return Err(UiError.Native);
+        if !self.dictionary_loaded {
+            if let Some(book) = dictionary() { let old = replace::[JsonDoc](inout self.reactions.book, move book); (move old).dispose(); self.dictionary_loaded = true; }
+        }
+        self.saved = saved; self.open = true;
+        try self.set_data(JsonDoc.new());
+        self.replies.offset = Some(0.0f32);
+        return self.load(f);
+    }
+    fn set_data(inout self, own data: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+        self.reactions.picker = None; self.reactions.hover = None; self.reset_reactions = true; self.pressed = 0u64;
+        try self.replies.reset(self.data); try self.delivery.reset(self.data);
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let action = self.actions.poll(); let reacted = self.reactions.poll();
+        if !self.open { return Ok(false); }
+        var changed = self.replies.tick(f);
+        if self.replies.scrolled(f, self.scroll) { changed = true; }
+        if self.reactions.loaded() { changed = true; }
+        if let Some(answer) = action {
+            if let Err(failure) = answer { self.failed = Some(failure); } else { try self.load(f); }
+            changed = true;
+        } else if reacted {
+            if !self.reactions.failed { try self.load(f); }
+            changed = true;
+        }
+        let answer = match self.job { Some(task) => task.take(), None => None } ?? return Ok(changed);
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) {
+            self.failed = task.failure(); (move task).dispose();
+        }
+        if let Some(data) = move answer { try self.set_data(move data); self.failed = None; }
+        else if self.failed == None { self.failed = Some(Failure.Transport); }
+        return Ok(true);
+    }
+    fn close_popup(inout self) -> bool {
+        if self.reactions.picker != None { self.reactions.picker = None; return true; }
+        if self.replies.menu { self.replies.menu = false; return true; }
+        return false;
+    }
+    fn navigate(inout self, f: Frame, id: Slice[u8], inout locate: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id.is_empty() { return Ok(false); }
+        if let Some(row) = self.replies.find(self.data, id) { if self.replies.jump(f, self.scroll, row) { return Ok(true); } }
+        locate.clear(); try locate.push_slice(id) else |e| return Err(UiError.Native);
+        self.hide(); return Ok(true);
+    }
+}
+impl Marks {
+    pub fn event(inout self, f: Frame, catalog: RocketEmoji, e: Event, ws: JsonDoc, chat: u32, inout locate: StrBuf, inout href:StrBuf, inout command:StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        let room = ws.obj_get_str_slice(chat, "id");
+        if !self.room.eq_slice(room) { self.hide(); return Ok(true); }
+        match e {
+            Event.Hover(id, x, y) => {
+                if self.reactions.picker != None { return Ok(false); }
+                let changed = try self.reactions.point(f, self.data, room, id);
+                return Ok(self.replies.point(f, self.scroll, id, x, y) || changed);
+            },
+            Event.Wheel(_, _) => { self.reactions.hover = None; if self.replies.offset != None { self.replies.stop(); return Ok(true); } },
+            Event.PointerLeave => { self.reactions.hover = None; self.replies.pointer = None; if self.replies.hover != None && !self.replies.menu { self.replies.hover = None; return Ok(true); } },
+            Event.PointerDown(_, button, x, y) => {
+                self.pressed = 0u64;
+                if let Some(b) = f.bounds(self.scroll) { if button == 0u32 && x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height { self.pressed = f.pointer_span(); return Ok(self.pressed != 0u64); } }
+            },
+            Event.PointerCancel => { self.pressed = 0u64; },
+            Event.PointerUp(_, button, _, _) => {
+                let tag = self.pressed; self.pressed = 0u64;
+                if tag != 0u64 && button == 0u32 && tag == f.pointer_span() {
+                    var dest = StrBuf.new(); defer (move dest).dispose();
+                    command.append(bot_command(self.data,tag));
+                    ensure(!command.failed(),UiError.Native);
+                    if !command.is_empty() {return Ok(true);}
+                    telegram_target(self.data,tag,inout href);if !href.is_empty(){return Ok(true);}
+                    quote_id(self.data, tag, inout dest);
+                    if try self.navigate(f, dest.as_slice(), inout locate) { return Ok(true); }
+                    if let Some(code)=copied_code(self.data,tag) {try f.copy(code);} else {follow(self.data,tag);} return Ok(true);
+                }
+            },
+            Event.Input(input) => { if input.id == self.reactions.input.id() { self.reactions.custom.clear(); try self.reactions.custom.push_slice(input.value) else |err| return Err(UiError.Native); return Ok(true); } },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { if !self.close_popup() { self.hide(); } f.consume_key(); return Ok(true); }
+                if (code == 65293u32 || code == 65421u32) && self.reactions.picker != None { f.consume_key(); return self.reactions.press(f, catalog, self.data, room, None, self.reactions.submit.id()); }
+            },
+            Event.Dismiss(_) => { return Ok(self.close_popup()); },
+            Event.Press(id) => {
+                if id == self.close.id() { self.hide(); return Ok(true); }
+                if id == self.retry.id() { try self.load(f); return Ok(true); }
+                if id == self.reactions.dismiss.id() { self.reactions.failed = false; return Ok(true); }
+                if self.replies.spoilers.toggle(id) { return Ok(true); }
+                let menu = if self.replies.menu { self.replies.hover } else { None };
+                if let Some(node) = menu {
+                    if id == self.replies.pin.id() || id == self.replies.star.id() {
+                        try self.actions.start(f, self.data, node, room, false, id == self.replies.pin.id(), None);
+                        self.replies.menu = false; self.replies.hover = None; return Ok(true);
+                    }
+                }
+                if try self.reactions.press(f, catalog, self.data, room, menu, id) { self.replies.menu = false; self.replies.hover = None; return Ok(true); }
+                if try self.replies.press(f, self.data, id, ws, Some(chat), false) { return Ok(true); }
+                let parent = self.replies.parent(self.data, id);
+                if !parent.is_empty() { let dest = try StrBuf.from_slice(parent) else |err| return Err(UiError.Native); defer (move dest).dispose(); return self.navigate(f, dest.as_slice(), inout locate); }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+impl Marks {
+    fn warning(self, inout text: StrBuf) can(Alloc) {
+        if let Some(failure) = self.failed {
+            if let Failure.Status(code) = failure { text.append("Request failed ("); text.write_u64(code as u64); text.append(")"); }
+            else if failure == Failure.InvalidData { text.append("The workspace server returned an unexpected response."); }
+            else { text.append("Failed to fetch"); }
+            return;
+        }
+        for field in ["error", "message"] {
+            let value = self.data.obj_get_str_slice(self.data.root(), field);
+            if !value.is_empty() { text.append(value); return; }
+        }
+    }
+    fn error_box(self, f: Frame, p: Theme, w: f32, text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, pad_x: 4.0f32, pad_y: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w - 8.0f32, dir: 1u8, align: 1u8, gap: 10.0f32, pad_x: 10.0f32, pad_y: 8.0f32, radius: 10.0f32, border_width: 1.0f32, border_rgba: p.line, bg_rgba: p.panel, ..default });
+        try f.label_styled(text, UiStyle { width: w - 94.0f32, fg_rgba: p.muted, font_size: 12.5f32, line_height: 18.75f32, ..default });
+        try f.button_styled(self.retry, "Retry", UiStyle { width: 54.0f32, height: 33.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if p.light { 0x0069b51fu32 } else { 0x68b9ff29u32 }, fg_rgba: p.accent, font_size: 12.0f32, font_weight: Some(FontWeight.Medium), ..default });
+        try f.end(); return f.end();
+    }
+    pub fn panel(inout self, f: Frame, prefs: Preferences, icons: Icons, w: f32, h: f32, inout photos: Avatars, inout engine: TextEngine, ws: JsonDoc, chat: u32, small: bool, audio: Audio) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(()); }
+        let p = prefs.theme(); let inner = w - 24.0f32;
+        if self.reset_reactions { try self.reactions.reset(self.data, ws, chat); self.reset_reactions = false; }
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), dir: 1u8, pad_x: 8.0f32, align: 1u8, ..default });
+        try f.label_styled(if self.saved { "Saved messages" } else { "Pinned messages" }, UiStyle { font_size: 15.0f32, line_height: 22.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { scroll_fade: p.history_edges(), width: w, height: h - 48.0f32, pad_x: 12.0f32, pad_y: 10.0f32, overlay_scrollbar: true, bg_rgba: p.canvas, ..default });
+        let blank = empty(self.data);
+        if !blank {
+            let readonly = if let Some(perms) = ws.obj_get(chat, "permissions") { ws.obj_get_bool(perms, "canSendMessages") == Some(false) } else { false };
+            try timeline(inout engine, self.reactions, self.replies, readonly, self.delivery, inout photos, icons, prefs, ws, chat, self.data, f, inner, small, true, true, audio,None);
+        }
+        if let Some(task) = self.job {
+            if blank {
+                try f.begin_styled(UiStyle { width: inner, pad_x: 4.0f32, pad_y: 8.0f32, ..default });
+                try f.label_styled("Loading messages…", UiStyle { fg_rgba: p.muted, font_size: 12.5f32, line_height: 18.75f32, ..default }); try f.end();
+            }
+        } else {
+            var warning = StrBuf.new(); defer (move warning).dispose(); self.warning(inout warning);
+            if !warning.is_empty() { try self.error_box(f, p, inner, warning.as_slice()); }
+            else if blank { try f.begin_styled(UiStyle { width: inner, pad_y: 5.0f32, ..default }); try f.label_styled("No messages", UiStyle { fg_rgba: p.muted, font_size: 13.0f32, line_height: 20.15f32, ..default }); try f.end(); }
+        }
+        try f.scroll_end(); try self.replies.scroll_frame(f, self.scroll); try f.end();
+        let size = self.replies.viewport;
+        if !self.replies.menu && self.reactions.picker == None { try self.reactions.tooltip(f, self.scroll, p, self.data, ws, chat, inout photos); }
+        if self.reactions.picker != None { try self.reactions.dialog(f, inout photos, icons, p, size.x, size.y); }
+        if self.reactions.failed { try self.reactions.notice(f, icons, p, size.x, size.y, inout engine); }
+        try self.replies.notice(f, icons, p); return Ok(());
+    }
+}
+
+@test
+fn mark_collections() can(Alloc, Ffi, Block, Panic) {
+    var endpoint = StrBuf.new(); defer (move endpoint).dispose();
+    path("rc:room/name", false, inout endpoint); assert(endpoint.eq_slice("chats/rc%3Aroom%2Fname/pinned"));
+    endpoint.clear(); path("rc:4", true, inout endpoint); assert(endpoint.eq_slice("chats/rc%3A4/starred"));
+    var marks = Marks.new(); defer (move marks).dispose();
+    marks.open = true;
+    assert(marks.set_data(JsonDoc.new()) == Ok(())); assert(empty(marks.data));
+    let data = try JsonDoc.parse("{\"messages\":[{\"id\":\"m\",\"text\":\"hello\",\"starred\":true}]}") else |e| panic("marks");
+    assert(marks.set_data(move data) == Ok(()));
+    assert(!empty(marks.data) && marks.replies.find(marks.data, "m") != None);
+    let response = try JsonDoc.parse("{\"error\":\"Unavailable\"}") else |e| panic("failure");
+    assert(marks.set_data(move response) == Ok(()));
+    assert(empty(marks.data) && marks.replies.find(marks.data, "m") == None);
+    endpoint.clear(); marks.warning(inout endpoint); assert(endpoint.eq_slice("Unavailable"));
+    marks.failed = Some(Failure.Status(503u16)); endpoint.clear(); marks.warning(inout endpoint);
+    assert(endpoint.eq_slice("Request failed (503)"));
+    marks.hide(); assert(!marks.open && marks.failed == None);
+}

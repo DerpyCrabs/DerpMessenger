@@ -1,0 +1,408 @@
+import rocket_dm.{Names};
+import rune.motion.{Easing, sample};
+import api.{ segment, request_json };
+import load.{ Pending, launch };
+import avatars.{ Avatars };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import reactions.{ dictionary, display };
+import std.core.storage.{ replace };
+import std.core.registration.{ Target };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic, wall_clock };
+import std.alloc.str.{ StrBuf, append_scalar };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_find_byte, slice_starts_with, trim_unicode, Utf8 };
+import unicode.{ next_scalar, to_uppercase };
+import rune.{ Frame, UiError, UiStyle, TextSpan };
+import rune.scene.{ Point, Rect, FontWeight, ColorRgba, ShadowSpec, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+
+linear struct Profile { account: StrBuf, user: StrBuf, until: Option[Instant], data: JsonDoc, status: StrBuf }
+impl Profile {
+    pub fn dispose(own self) can(Alloc) {
+        let Profile { account, user, until: _, data, status } = move self;
+        (move account).dispose(); (move user).dispose(); (move data).dispose(); (move status).dispose();
+    }
+    fn matches(self, account: Slice[u8], user: Slice[u8]) -> bool {
+        return self.account.eq_slice(account) && slice_eq_ascii_ci(self.user.as_slice(), user);
+    }
+}
+fn state(raw: Slice[u8]) -> usize {
+    if slice_eq_ascii_ci(raw, "online") { return 1usize; }
+    if slice_eq_ascii_ci(raw, "away") { return 2usize; }
+    if slice_eq_ascii_ci(raw, "busy") { return 3usize; }
+    return 0usize;
+}
+fn status_name(index: usize) -> Slice[u8] {
+    return ["Offline", "Online", "Away", "Busy"][index];
+}
+fn describe(inout out: StrBuf, src: Slice[u8]) can(Alloc, Ffi, Block) {
+    if slice_find_byte(src, 58u8) == None { out.append(src); return; }
+    let book = dictionary() ?? { out.append(src); return; };
+    defer (move book).dispose();
+    var i = 0usize;
+    while i < src.len() {
+        let start = i + (slice_find_byte(src[i..], 58u8) ?? break);
+        let end = start + 1usize + (slice_find_byte(src[start + 1usize..], 58u8) ?? break);
+        out.append(src[i..start]);
+        let token = src[start..end + 1usize];
+        var value = StrBuf.new(); defer (move value).dispose(); display(book, token, inout value);
+        if value.eq_slice(token) { out.append(":"); i = start + 1usize; }
+        else { out.append(value.as_slice()); i = end + 1usize; }
+    }
+    out.append(src[i..]);
+}
+fn time_label(inout out: StrBuf, ms: i64, offset: f64) can(Alloc) {
+    if !(offset >= -24.0f64 && offset <= 24.0f64) { return; }
+    let minutes = (((ms + (offset * 3600000.0f64) as i64) % 86400000i64 + 86400000i64) % 86400000i64) / 60000i64;
+    let h = minutes / 60i64; let m = minutes % 60i64;
+    out.append("Local time: "); if h < 10i64 { out.append("0"); } out.write_i64(h); out.append(":");
+    if m < 10i64 { out.append("0"); } out.write_i64(m); out.append(if offset < 0.0f64 { " (UTC-" } else { " (UTC+" });
+    let magnitude = if offset < 0.0f64 { -offset } else { offset };
+    let tenths = (magnitude * 10.0f64 + 0.5f64) as u64;
+    out.write_u64(tenths / 10u64);
+    if tenths % 10u64 != 0u64 { out.append("."); out.write_u64(tenths % 10u64); }
+    out.append(")");
+}
+struct Anchor { x: f32, y: f32, w: f32, h: f32, thread: bool }
+impl Anchor {
+    fn width(self) -> f32 {
+        if self.w <= 640.0f32 { return if self.w * 0.72f32 < 240.0f32 { self.w * 0.72f32 } else { 240.0f32 }; }
+        return if self.thread { 256.0f32 } else { 288.0f32 };
+    }
+    fn place(self, height: f32, outgoing: bool) -> Rect {
+        let width = self.width();
+        let mut_x = if outgoing { self.x - width } else { self.x };
+        let x = if mut_x < 0.0f32 { 0.0f32 } else if mut_x + width > self.w { self.w - width } else { mut_x };
+        let top = self.y - 8.0f32 - height;
+        var y = if top >= 0.0f32 { top } else { self.y + 28.0f32 };
+        if y + height > self.h { y = self.h - height; }
+        if y < 0.0f32 { y = 0.0f32; }
+        return Rect { x, y, width, height };
+    }
+}
+struct Fade {
+    start: Option[Instant] = None, from: f32 = 0.0f32, value: f32 = 0.0f32
+}
+impl Fade {
+    fn at(inout self, now: Instant, opening: bool) {
+        let start = self.start ?? return;
+        let age = now.since(start) ?? return;
+        let target = if opening { 1.0f32 } else { 0.0f32 };
+        let duration = if opening { 0.14 * (1.0 - self.from as f64) } else { 0.12 * self.from as f64 };
+        if age.as_secs_f64() >= duration {
+            self.value = target; self.start = None;
+            return;
+        }
+        let eased = sample(Easing.CubicBezier(0.25,0.1,0.25,1.0),age.as_secs_f64()/duration).value as f32;
+        self.value = self.from + (target-self.from)*eased;
+    }
+    fn begin(inout self, now: Instant, opening: bool) {
+        self.at(now,!opening);
+        self.from = self.value;
+        self.start = Some(now);
+        self.at(now,opening);
+    }
+}
+pub linear struct Card {
+    pub account: StrBuf, pub user: StrBuf, pub name: StrBuf, pub open: bool = false, pub message: Target, pub outgoing: bool = false,
+    fade: Fade, anchor: Anchor, panel: Target, height: f32 = 128.0f32, job: Option[Pending[JsonDoc]], cache: LinearVec[Profile],
+    status: StrBuf, status_end: usize = 0usize, presence: usize = 0usize, loaded: bool = false, avatar: StrBuf, offset: Option[f64] = None
+}
+impl Card {
+    pub fn new() -> Card can(Panic) {
+        return Card { fade: Fade {..default}, account: StrBuf.new(), user: StrBuf.new(), name: StrBuf.new(), message: Target.fresh(0usize) ?? panic("message"),
+            panel: Target.fresh(1usize) ?? panic("card"), anchor: Anchor { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, thread: false },
+            job: None, cache: LinearVec::[Profile].new(), avatar: StrBuf.new(), status: StrBuf.new(), ..default };
+    }
+    fn cancel(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move t).dispose(); }
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        self.cancel(); self.dismiss(); self.outgoing = false; self.account.clear(); self.user.clear(); self.name.clear();
+        self.status.clear(); self.avatar.clear(); self.loaded = false; self.offset = None; self.cache.clear();
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Card { account, user, name, open: _, message: _, outgoing: _, fade: _, anchor: _, panel: _, height: _, job, cache, status, status_end: _, presence: _, loaded: _, avatar, offset: _ } = move self;
+        (move account).dispose(); (move user).dispose(); (move name).dispose(); (move avatar).dispose(); (move cache).dispose(); (move status).dispose();
+        if let Some(t) = move job { (move t).dispose(); }
+    }
+    pub fn dismiss(inout self) {
+        self.open = false;
+        self.fade = Fade {..default};
+    }
+    pub fn visible(self) -> bool { return self.open || self.fade.start != None; }
+    pub fn transition(inout self, f: Frame, opening: bool) can(Ffi) {
+        self.open = opening;
+        if !f.motion_reduced() {
+            if let Ok(now) = monotonic() {
+                self.fade.begin(now,opening);
+                if self.fade.start != None { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
+                return;
+            }
+        }
+        self.fade = Fade {value: if opening {1.0f32} else {0.0f32},..default};
+    }
+    pub fn inside(self, x: f32, y: f32) -> bool {
+        if !self.open { return false; }
+        let r = self.anchor.place(self.height, self.outgoing);
+        if x < r.x - 2.0f32 || x > r.x + r.width + 2.0f32 { return false; }
+        let top = if r.y > self.anchor.y { self.anchor.y } else { r.y };
+        let bottom = if r.y + r.height < self.anchor.y + 20.0f32 { self.anchor.y + 20.0f32 } else { r.y + r.height };
+        return y >= top && y <= bottom;
+    }
+}
+fn measure(inout engine: TextEngine, text: Slice[u8], width: f32, size: f32, weight: FontWeight) -> f32 can(Alloc, Ffi) {
+    let h = 16.875f32;
+    if width <= 1.0f32 || text.is_empty() { return h; }
+    let result = try engine.measure_size(TextRequest { text, spans: [], scale: 2.0f32, wrap: true, width: TextWidth.Definite(width), style: TextStyle { size, line_height: h, tracking: 0.0f32, weight, ..default } }) else |e| return h;
+    return result.height;
+}
+impl Card {
+    fn reflow(inout self) can(Alloc, Ffi) {
+        let width = self.anchor.width() - 95.125f32;
+        var extra = 0.0f32;
+        if let Ok(value) = TextEngine.new() {
+            var engine = move value; defer (move engine).dispose();
+            let title = measure(inout engine, self.name.as_slice(), width - 15.0f32, 13.5f32, FontWeight.SemiBold);
+            let detail = measure(inout engine, self.status.as_slice(), width, 12.5f32, FontWeight.Regular);
+            extra = title + detail - 33.75f32;
+        }
+        // Borders, padding, title/handle/status rows, optional time and action area.
+        self.height = 25.125f32 + 58.275f32 + extra + (if self.offset != None { 20.525f32 } else { 0.0f32 }) + 10.0f32 + 8.5625f32 + 26.2f32;
+    }
+    fn lookup(self, account: Slice[u8], user: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.cache.len() {
+            if self.cache.with::[bool](i, |entry: Profile| entry.matches(account, user)) == Some(true) { return Some(i); }
+        }
+        return None;
+    }
+    fn use_profile(inout self, entry: Profile) can(Alloc, Ffi) {
+        let n = entry.data.root();
+        self.loaded = true;
+        let username = entry.data.obj_get_str_slice(n, "username");
+        self.user.clear(); self.user.append(username);
+        let preferred = trim_unicode(entry.data.obj_get_str_slice(n, "name"));
+        if !preferred.is_empty() && (self.name.is_empty() || slice_starts_with(self.name.as_slice(), "@")) {
+            self.name.clear(); self.name.append(preferred);
+        }
+        self.presence = state(entry.data.obj_get_str_slice(n, "status"));
+        self.status.clear(); self.status.append(status_name(self.presence));
+        if !entry.status.is_empty() { self.status.append(" — "); }
+        self.status_end = self.status.len(); self.status.append(entry.status.as_slice());
+        let pic = entry.data.obj_get_str_slice(n, "avatar");
+        if slice_starts_with(pic, "/api/accounts/") { self.avatar.clear(); self.avatar.append(pic); }
+        self.offset = entry.data.obj_get_f64(n, "utcOffset");
+        self.reflow();
+    }
+    // Keep only the presentation of the outgoing profile. Requests and
+    // the profile cache stay on the interactive card.
+    fn transfer(inout self, inout old: Card, f: Frame) can(Alloc,Ffi) {
+        old.anchor = self.anchor; old.height = self.height; old.outgoing = self.outgoing;
+        old.status_end = self.status_end; old.presence = self.presence;
+        old.loaded = self.loaded; old.offset = self.offset;
+        old.fade = self.fade; old.open = self.open;
+        if old.open { old.transition(f,false); }
+        (replace(inout old.account,replace(inout self.account,StrBuf.new()))).dispose();
+        (replace(inout old.user,replace(inout self.user,StrBuf.new()))).dispose();
+        (replace(inout old.name,replace(inout self.name,StrBuf.new()))).dispose();
+        (replace(inout old.status,replace(inout self.status,StrBuf.new()))).dispose();
+        (replace(inout old.avatar,replace(inout self.avatar,StrBuf.new()))).dispose();
+    }
+    pub fn show(inout self, inout old: Card, outgoing: bool, f: Frame, account: Slice[u8], user: Slice[u8], name: Slice[u8], x: f32, y: f32, w: f32, h: f32, thread: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if account.is_empty() || user.is_empty() { self.dismiss(); return Ok(()); }
+        let same = self.account.eq_slice(account) && slice_eq_ascii_ci(self.user.as_slice(), user);
+        if same && self.open && self.anchor.w == w && self.anchor.h == h && self.anchor.thread == thread && self.anchor.x == x && self.anchor.y == y { return Ok(()); }
+        if !same { self.cancel(); }
+        if !same || self.anchor.x != x || self.anchor.y != y {
+            let reverse = old.visible() && old.anchor.x==x && old.anchor.y==y && old.account.eq_slice(account) && slice_eq_ascii_ci(old.user.as_slice(),user);
+            let previous = old.fade;
+            if self.visible() { self.transfer(inout old,f); }
+            else if reverse { old.dismiss(); }
+            self.dismiss();
+            if reverse { self.fade = previous; }
+        }
+        self.outgoing = outgoing;
+        if !self.open { self.transition(f,true); }
+        self.anchor = Anchor { x, y, w, h, thread };
+        self.account.clear(); self.account.append(account); self.user.clear(); self.user.append(user);
+        self.name.clear(); if name.is_empty() { self.name.append("@"); self.name.append(user); } else { self.name.append(name); }
+        self.loaded = false; self.presence = 0usize; self.status.clear(); self.status.append("Loading status…"); self.status_end = self.status.len(); self.offset = None;
+        var path = StrBuf.new(); defer (move path).dispose();
+        path.append("accounts/"); segment(inout path, account);
+        self.avatar.clear(); self.avatar.append("/api/"); self.avatar.append(path.as_slice()); self.avatar.append("/rocket-avatar?u="); segment(inout self.avatar, user);
+        path.append("/rocket-user?u="); segment(inout path, user);
+        ensure(!path.failed() && !self.name.failed() && !self.account.failed() && !self.user.failed() && !self.avatar.failed(), UiError.Native);
+        if let Some(i) = self.lookup(account, user) {
+            if let Some(entry) = self.cache.remove(i) {
+                self.use_profile(entry);
+                let current = if let Some(limit) = entry.until { if let Ok(now) = monotonic() { now.before(limit) } else { false } } else { false };
+                try self.cache.push_or_dispose(move entry) else |e| return Err(UiError.Native);
+                if current { return Ok(()); }
+            }
+        }
+        if !self.loaded { self.reflow(); }
+        if let Some(task) = self.job { return Ok(()); }
+        let job = try launch::[JsonDoc](f, path.as_slice(), "", request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move job)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn remember(inout self, own data: JsonDoc) -> bool can(Alloc, Ffi, Block) {
+        if !slice_eq_ascii_ci(data.obj_get_str_slice(data.root(), "username"), self.user.as_slice()) { (move data).dispose(); return false; }
+        let account = try StrBuf.from_slice(self.account.as_slice()) else |e| { (move data).dispose(); return false; };
+        let user = try StrBuf.from_slice(self.user.as_slice()) else |e| { (move account).dispose(); (move data).dispose(); return false; };
+        var status = StrBuf.new(); describe(inout status, data.obj_get_str_slice(data.root(), "statusText"));
+        let until = if let Ok(now) = monotonic() { now.after(Duration.from_ns(60000000000u64)) } else { None };
+        let profile = Profile { account: move account, user: move user, until, data: move data, status: move status };
+        if let Some(i) = self.lookup(self.account.as_slice(), self.user.as_slice()) {
+            if let Some(prev) = self.cache.remove(i) { (move prev).dispose(); }
+        }
+        if self.cache.len() >= 400usize { if let Some(old) = self.cache.remove(0usize) { (move old).dispose(); } }
+        self.use_profile(profile);
+        let _ = self.cache.push_or_dispose(move profile);
+        return self.open;
+    }
+    pub fn remember_name(self, inout names: Names) -> Result[(),UiError] can(Alloc) {
+        if self.loaded && self.open && !slice_starts_with(self.name.as_slice(),"@") {
+            try names.remember(self.user.as_slice(),self.name.as_slice());
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        var changed = false;
+        if self.fade.start != None {
+            let previous = self.fade.value;
+            if let Ok(now) = monotonic() {
+                self.fade.at(now,self.open);
+                if self.fade.start != None { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
+            } else { self.fade = Fade {value: if self.open {1.0f32} else {0.0f32},..default}; }
+            changed = previous != self.fade.value || self.fade.start == None;
+        }
+        let result = match self.job { Some(task) => task.take(), None => None } ?? return changed;
+        self.cancel();
+        if let Some(data) = move result { return self.remember(move data) || changed; }
+        return changed;
+    }
+}
+fn profile_picture(f: Frame, p: Theme, inout photos: Avatars, url: Slice[u8], name: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if let Some(img) = try photos.picture(f, url, true) {
+        defer (move img).dispose();
+        return f.image_handle(img, 0u8, UiStyle { width: 58.0f32, height: 58.0f32, radius: 12.0f32, image_cover: true, ..default });
+    }
+    let text = Utf8.checked(name) ?? return Err(UiError.Invalid);
+    var letters = StrBuf.new(); defer (move letters).dispose();
+    var next = 0usize; var word = true; var tone = 0usize;
+    loop {
+        let at = next;
+        let cp = next_scalar(text, inout next) ?? break;
+        if at == 0usize { tone = ((if cp > 65535u32 { 55296u32 + (cp - 65536u32) / 1024u32 } else { cp }) % 4u32) as usize; }
+        if trim_unicode(name[at..next]).is_empty() || cp == 65279u32 { word = true; continue; }
+        if word { let last = !letters.is_empty(); append_scalar(inout letters, cp); if last { break; } word = false; }
+    }
+    let upper = try to_uppercase(Utf8.checked(letters.as_slice()) ?? return Err(UiError.Invalid)) else |e| return Err(UiError.Native); defer (move upper).dispose();
+    let bg = if p.light { [0xefe2cdffu32, 0xd8ecf9ffu32, 0xd7eee2ffu32, 0xe6def5ffu32] } else { [0x494032ffu32, 0x283b49ffu32, 0x32423bffu32, 0x3f3949ffu32] };
+    let fg = if p.light { [0x6e4f1dffu32, 0x125888ffu32, 0x1b613dffu32, 0x543787ffu32] } else { [0xe2c9a3ffu32, 0xa6cfe7ffu32, 0xc4dbcbffu32, 0xcfc1e6ffu32] };
+    try f.begin_styled(UiStyle { width: 58.0f32, height: 58.0f32, radius: 12.0f32, bg_rgba: bg[tone], align: 1u8, justify: 1u8, clip: true, ..default });
+    try f.label_styled(upper.as_slice(), UiStyle { font_size: 18.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: fg[tone], ..default });
+    return f.end();
+}
+impl Card {
+    pub fn draw(self, f: Frame, p: Theme, inout photos: Avatars, icons: Icons) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.visible() { return Ok(()); }
+        var r = self.anchor.place(self.height, self.outgoing);
+        r.y += 4.0f32*(1.0f32-self.fade.value);
+        let width = r.width - 25.125f32;
+        let info = width - 70.0f32;
+        if info <= 15.0f32 { return Ok(()); }
+        let colors = [(p.muted & 0xffffff00u32) | 166u32, 0x22c55effu32, 0xf59e0bffu32, 0xef4444ffu32];
+        try f.layer_begin(self.panel, UiStyle { absolute: Some(Point { x: r.x, y: r.y }), width: r.width, height: r.height, bg_rgba: p.panel,
+                pad_x: 12.5625f32, pad_y: 12.5625f32, border_rgba: p.line, border_width: 0.5625f32, clip: true, radius: 14.0f32,
+                shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 12.0f32 }, blur: 32.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000061u32) }), ..default },self.fade.value,!self.open);
+        try f.begin_styled(UiStyle { width, height: r.height - 59.8875f32, dir: 1u8, gap: 12.0f32, ..default });
+        try profile_picture(f, p, inout photos, self.avatar.as_slice(), self.name.as_slice());
+        try f.begin_styled(UiStyle { width: info, ..default });
+        try f.begin_styled(UiStyle { width: info, dir: 1u8, gap: 6.0f32, ..default });
+        try f.begin_styled(UiStyle { width: 9.0f32, pad_y: 4.0f32, height: 16.875f32, ..default });
+        try f.begin_styled(UiStyle { width: 9.0f32, height: 9.0f32, bg_rgba: colors[self.presence], radius: 4.5f32, ..default }); try f.end(); try f.end();
+        try f.label_styled(self.name.as_slice(), UiStyle { width: info - 15.0f32, max_width: Some(info - 15.0f32), font_size: 13.5f32, line_height: 16.875f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default }); try f.end();
+        var label = StrBuf.new(); defer (move label).dispose();
+        label.append("@"); label.append(self.user.as_slice());
+        let meta = UiStyle { max_width: Some(info), font_size: 11.5f32, line_height: 15.525f32, ellipsis: true, fg_rgba: p.muted, ..default };
+        try f.begin_styled(UiStyle { height: 3.0f32, ..default }); try f.end();
+        try f.label_styled(label.as_slice(), meta);
+        try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+        let style = UiStyle { width: info, max_width: Some(info), font_size: 12.5f32, line_height: 16.875f32, italic: !self.loaded, fg_rgba: p.muted, ..default };
+        if self.status_end < self.status.len() {
+            let spans = [TextSpan { start: self.status_end, end: self.status.len(), color: p.ink, ..default }];
+            try f.label_spans(self.status.as_slice(), spans[..], style);
+        } else { try f.label_styled(self.status.as_slice(), style); }
+        if let Some(offset) = self.offset {
+            if let Ok(now) = wall_clock() {
+                label.clear(); time_label(inout label, now.unix_ms() ?? 0i64, offset);
+                try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+                try f.label_styled(label.as_slice(), meta);
+            }
+        }
+        try f.end(); try f.end();
+        try f.begin_styled(UiStyle { width, height: 0.5625f32, bg_rgba: p.line, ..default }); try f.end();
+        try f.begin_styled(UiStyle { height: 8.0f32, ..default }); try f.end();
+        let rgb = p.accent & 0xffffff00u32;
+        try f.hover_button_begin(self.message, "Message", UiStyle { height: 26.2f32, pad_x: 10.0f32, dir: 1u8, align: 1u8, gap: 6.0f32, radius: 8.0f32, bg_rgba: rgb | 36u32, ..default }, rgb | 61u32, rgb | 61u32);
+        try icons.draw(f, Icon.MessageAccent, 14.0f32);
+        try f.label_styled("Message", UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, line_height: 16.2f32, ..default });
+        try f.end(); return f.end();
+    }
+}
+@test fn rocket_local_clock() can(Alloc, Panic) {
+    var line = StrBuf.new(); defer (move line).dispose();
+    time_label(inout line, 0i64, -3.5f64);
+    assert(line.eq_slice("Local time: 20:30 (UTC-3.5)"));
+    line.clear(); time_label(inout line, 84600000i64, 5.75f64);
+    assert(line.eq_slice("Local time: 05:15 (UTC+5.8)"));
+    line.clear(); time_label(inout line, 0i64, 0.0f64);
+    assert(line.eq_slice("Local time: 00:00 (UTC+0)"));
+}
+@test fn rocket_card_bounds_and_bridge() can(Alloc, Ffi, Block, Panic) {
+    var card = Card.new(); defer (move card).dispose();
+    card.anchor = Anchor { x: 515.0f32, y: 300.0f32, w: 1280.0f32, h: 800.0f32, thread: false }; card.open = true; card.height = 148.0f32;
+    assert(card.anchor.place(card.height, false) == Rect { x: 515.0f32, y: 144.0f32, width: 288.0f32, height: 148.0f32 });
+    assert(card.inside(550.0f32, 295.0f32) && card.inside(518.0f32, 182.0f32) && !card.inside(500.0f32, 275.0f32));
+    card.outgoing = true; card.anchor.thread = true;
+    assert(card.anchor.place(card.height, true).x == 259.0f32);
+    card.anchor = Anchor { x: 404.0f32, y: 30.0f32, w: 428.0f32, h: 545.0f32, thread: false }; card.outgoing = false;
+    assert(card.anchor.place(card.height, false) == Rect { x: 188.0f32, y: 58.0f32, width: 240.0f32, height: 148.0f32 });
+    assert(card.inside(404.0f32, 53.0f32));
+    card.open = false; assert(!card.inside(404.0f32, 53.0f32));
+}
+@test fn rocket_user_card_profile() can(Alloc, Ffi, Block, Panic) {
+    var card = Card.new(); defer (move card).dispose();
+    card.anchor = Anchor { x: 510.0f32, y: 300.0f32, w: 1280.0f32, h: 800.0f32, thread: false }; card.open = true;
+    card.account.append("rc"); card.user.append("anna"); card.name.append("@anna");
+    let wrong = try JsonDoc.parse("{\"username\":\"sam\"}") else |err| panic("input");
+    assert(!card.remember(move wrong) && card.cache.len() == 0usize);
+    let anna = try JsonDoc.parse("{\"username\":\"Anna\",\"name\":\"Anna Lee\",\"status\":\"online\",\"statusText\":\"Ready for launch\",\"utcOffset\":3}") else |err| panic("input");
+    assert(card.remember(move anna)); assert(card.lookup("rc", "ANNA") == Some(0usize) && card.lookup("other", "anna") == None);
+    assert(card.name.eq_slice("Anna Lee") && card.user.eq_slice("Anna") && card.offset == Some(3.0f64));
+    assert(card.status.eq_slice("Online — Ready for launch") && card.height > 145.0f32 && card.height < 153.0f32);
+    card.reset(); assert(card.cache.len() == 0usize && !card.open);
+}
+
+@test fn profile_transition_timing() can(Panic) {
+    var fade = Fade {..default};
+    fade.begin(Instant.at_ns(0u64),true);
+    fade.at(Instant.at_ns(70000000u64),true);
+    assert(fade.value>0.80f32 && fade.value<0.81f32);
+    let at_turn = fade.value;
+    fade.begin(Instant.at_ns(70000000u64),false);
+    assert(fade.value==at_turn);
+    fade.at(Instant.at_ns(167000000u64),false);
+    assert(fade.value==0.0f32 && fade.start==None);
+    fade.begin(Instant.at_ns(200000000u64),true);
+    fade.at(Instant.at_ns(341000000u64),true);
+    assert(fade.value==1.0f32 && fade.start==None);
+    fade.begin(Instant.at_ns(350000000u64),false);
+    fade.at(Instant.at_ns(471000000u64),false);
+    assert(fade.value==0.0f32 && fade.start==None);
+}

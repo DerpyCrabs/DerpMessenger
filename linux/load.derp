@@ -1,0 +1,122 @@
+import api.{ Failure };
+import http_client.{ HttpPool };
+import rune.{ Wake, Frame, UiError };
+import std.alloc.arc.{ Arc };
+import std.alloc.str.{ StrBuf };
+import std.core.cause.{ Reason };
+import std.core.storage.{ replace, Unstored };
+import std.linux.effect_runtime.{ Program, Runtime, RunOptions, Children };
+import std.linux.mutex.{ Mutex };
+import std.linux.task.{ Fiber };
+import std.linux.reactor.{ Cancellation };
+import std.linux.posix.{ Rejected };
+
+linear struct Reply[linear T: Send] { doc: Option[T], failure: Option[Failure], ready: bool }
+impl[linear T: Send] Reply[T] {
+    pub fn dispose(own self) can(Alloc, T.dispose) {
+        let Reply { doc, failure: _, ready: _ } = move self;
+        if let Some(value) = move doc { (move value).dispose(); }
+    }
+}
+
+linear struct Load[linear T: Send] {
+    fetch: fn(HttpPool, Slice[u8], Slice[u8], Cancellation) -> Result[T, Failure] can(Alloc, Block, Ffi),
+    body: StrBuf, id: StrBuf, reply: Arc[Mutex[Reply[T]]], wake: Wake }
+impl[linear T: Send] Load[T] {
+    pub fn dispose(own self) can(Alloc, Ffi, T.dispose) {
+        let Load { fetch: _, body, id, reply, wake } = move self;
+        (move body).dispose();
+        (move id).dispose();
+        (move reply).dispose();
+        (move wake).dispose();
+    }
+}
+
+fn request[linear T: Send](inout job: Load[T], rt: Runtime, inout group: Children) -> Result[(), Reason[Failure, Failure]] can(Alloc, Block, Ffi) {
+    let pool = try HttpPool.new() else |e| return Err(Reason::[Failure, Failure].Fail(Failure.Transport));
+    defer (move pool).dispose();
+    let data = try (job.fetch)(pool, job.id.as_slice(), job.body.as_slice(), rt.token()) else |e| return Err(Reason::[Failure, Failure].Fail(e));
+    job.reply.apply::[T, ()](move data, |box: Mutex[Reply[T]], own doc: T| {
+            box.apply::[T, ()](move doc, |inout reply, own value| {
+                if let Some(old) = replace::[Option[T]](inout reply.doc, Some(move value)) { (move old).dispose(); }
+
+            });
+        });
+    return Ok(());
+}
+
+pub linear struct Pending[linear T: Send] { fiber: Fiber[(), Failure], reply: Arc[Mutex[Reply[T]]] }
+impl[linear T: Send] Pending[T] {
+    pub fn dispose(own self) can(Alloc, Block, Ffi, T.dispose) {
+        let Pending { fiber, reply } = move self;
+        let _ = fiber.interrupt(None);
+        (move fiber).dispose();
+        (move reply).dispose();
+    }
+
+    // A discarded read owns a detached worker and a private reply. No UI
+    // state is borrowed, so cancellation need not wait for HTTP teardown.
+    pub fn discard(own self) can(Alloc, Block, Ffi, T.dispose) {
+        let Pending { fiber, reply } = move self;
+        let _ = fiber.interrupt_fork(None);
+        (move fiber).dispose();
+        (move reply).dispose();
+    }
+
+    pub fn cancel(self) -> Result[(), UiError] can(Alloc,Ffi,Block) {
+        try self.fiber.interrupt_fork(None) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn finish(self) -> bool can(Block, Ffi) {
+        return self.fiber.join(None, Cancellation.none()) == Ok(());
+    }
+
+    pub fn failure(self) -> Option[Failure] can(Block) {
+        return self.reply.with::[Option[Failure]](|box: Mutex[Reply[T]]| box.with::[Option[Failure]](|inout r| r.failure));
+    }
+
+    pub fn take(self) -> Option[Option[T]] can(Block) {
+        return self.reply.with::[Option[Option[T]]](|box: Mutex[Reply[T]]| {
+                return box.with::[Option[Option[T]]](|inout reply| {
+                    if !reply.ready { return None; }
+                    return Some(replace::[Option[T]](inout reply.doc, None));
+                });
+            });
+    }
+}
+pub fn launch[linear T: Send](f: Frame, id: Slice[u8], payload: Slice[u8],
+    fetch: fn(HttpPool, Slice[u8], Slice[u8], Cancellation) -> Result[T, Failure] can(Alloc, Block, Ffi))
+-> Result[Pending[T], UiError] can(Alloc, Block, Ffi, T.dispose) {
+    let cell = try Mutex::[Reply[T]].new(Reply::[T] { doc: None, failure: None, ready: false }) else |e| {
+        let Rejected { item, code: _ } = move e;
+        (move item).dispose();
+        return Err(UiError.Application);
+    };
+    let reply = try Arc::[Mutex[Reply[T]]].new(move cell) else |e| {
+        let Unstored { item, reason: _ } = move e;
+        (move item).dispose();
+        return Err(UiError.Application);
+    };
+    let copy = reply.clone() ?? { (move reply).dispose(); return Err(UiError.Application); };
+    let key = try StrBuf.from_slice(id) else |e| {
+        (move reply).dispose(); (move copy).dispose(); return Err(UiError.Application);
+    };
+    let body = try StrBuf.from_slice(payload) else |e| {
+        (move key).dispose(); (move reply).dispose(); (move copy).dispose(); return Err(UiError.Application);
+    };
+    let program = Program::[Load[T], (), Failure] {
+        state: Load::[T] { fetch, body: move body, id: move key, reply: move copy, wake: f.waker() },
+        run: request::[T], defect: |e| Failure.Transport, finalize: |inout state, exit| Ok(()),
+        on_exit: |own job: Load[T], exit| {
+            let failure = if let Some(cause) = exit.cause() { cause.find_error() } else { None };
+            job.reply.with::[()](|box: Mutex[Reply[T]]| { box.with::[()](|inout r: Reply[T]| { r.failure = failure; r.ready = true; }); });
+            job.wake.signal();
+            (move job).dispose();
+        }
+    };
+    let fiber = try (move program).fork_detach(RunOptions.root(), Cancellation.none()) else |e| {
+        let Rejected { item, code: _ } = move e;
+        (move item).dispose(); (move reply).dispose(); return Err(UiError.Application);
+    };
+    return Ok(Pending::[T] { fiber: move fiber, reply: move reply });
+}

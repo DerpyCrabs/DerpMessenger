@@ -1,0 +1,563 @@
+import std.linux.fs.{ File, O_RDWR, O_DIRECTORY, create_temp_file, remove_file };
+import http_client.{ HttpPool, StreamingResponse, HttpFailure, Request, Header, HttpClientResponse };
+import std.linux.proc.{ getenv_slice };
+import std.protocol.url.{ parse_url };
+import std.core.text.{ parse_u64, slice_find_byte, slice_contains, slice_eq, slice_eq_ascii_ci, slice_starts_with };
+import std.linux.reactor.{ Cancellation, CancelToken };
+import std.codec.json_dom.{ JsonDoc, JSON_STR };
+import std.alloc.str.{ StrBuf, append_utf8_lossy };
+
+pub enum Failure { Transport, Status(u16), InvalidData, Memory }
+
+pub fn public_url(url: Slice[u8]) -> bool {
+    let parts = parse_url(url) ?? return false;
+    let scheme = parts.scheme(url);
+    if !slice_eq_ascii_ci(scheme, "http") && !slice_eq_ascii_ci(scheme, "https") { return false; }
+    for c in url { if c <= 32u8 || c == 127u8 || c == 92u8 { return false; } }
+    return !parts.host(url).is_empty() && !slice_contains(parts.authority(url), "@");
+}
+
+@test fn public_media_sources() can(Panic) {
+    assert(public_url("https://example.org/img?id=a@b"));
+    assert(public_url("http://127.0.0.1:14404/kit-image/test"));
+    for invalid in ["/api/me", "file:///missing", "https://a:b@example.org/test", "http://host bad/", "data:text/plain,no"] {
+        assert(!public_url(invalid));
+    }
+}
+
+// External media uses the same cancellable pool, without API headers or credentials.
+pub fn public_get(url: Slice[u8], timeout_ms: u64) -> Result[Request, Failure] {
+    ensure(public_url(url), Failure.InvalidData);
+    return Ok(Request { method: "GET", url, timeout_ms, max_redirects: 20u32, ..default });
+}
+
+@test fn public_media_redirect_policy() can(Panic) {
+    let req = try public_get("https://example.org/image", 15000u64) else |e| panic("media");
+    assert(req.max_redirects == 20u32 && req.extra_headers == None && req.bearer == None);
+    assert(req.header_block.is_empty() && req.body.is_empty());
+    if let Ok(_) = public_get("/api/me", 15000u64) { panic("local request"); }
+}
+
+pub fn public_media(pool: HttpPool, url: Slice[u8], stop: Cancellation, limit:usize) -> Result[HttpClientResponse, Failure] can(Alloc, Block, Ffi) {
+    var cause = HttpFailure.new();
+    let req = try public_get(url, 15000u64);
+    let res = try pool.collect(req,stop,inout cause,10000u64,limit) else |e| return Err(Failure.Transport);
+    if res.status<200u16 || res.status>=300u16 {
+        let status=res.status;
+        (move res).dispose();
+        return Err(Failure.Status(status));
+    }
+    return Ok(move res);
+}
+
+// Keep a seekable descriptor for filesrc. The inode has no name, even
+// while an effect is downloading it, and vanishes on the last close.
+pub fn playback_file() -> Result[File, Failure] can(Alloc, Block, Ffi) {
+    let tmpfile = 4194304i32 | O_DIRECTORY;
+    if let Ok(file) = File.open("/var/tmp", O_RDWR | tmpfile, 384u32) { return Ok(move file); }
+    var name = StrBuf.new(); defer (move name).dispose();
+    let file = try create_temp_file("/tmp", ".derp-play-", inout name) else |e| return Err(Failure.InvalidData);
+    errdefer { let _ = (move file).close(); }
+    try remove_file(name.as_slice()) else |e| return Err(Failure.InvalidData);
+    return Ok(move file);
+}
+
+pub linear struct PlaybackFile { pub fd: File, pub partial: bool = false }
+impl PlaybackFile {
+    pub fn dispose(own self) can(Ffi, Block) {
+        let PlaybackFile { fd, partial: _ } = move self;
+        let _ = (move fd).close();
+    }
+}
+
+struct Prefix { length: u64, partial: bool }
+fn prefix_range(value: Slice[u8], budget: u64) -> Option[Prefix] {
+    if !slice_starts_with(value, "bytes 0-") { return None; }
+    let split = slice_find_byte(value, 47u8) ?? return None;
+    let last = parse_u64(value[8usize..split]) ?? return None;
+    if last >= budget { return None; }
+    let total = value[split+1usize..];
+    if slice_eq(total, "*") { return Some(Prefix { length: last+1u64, partial: true }); }
+    let size = parse_u64(total) ?? return None;
+    if last >= size { return None; }
+    return Some(Prefix { length: last+1u64, partial: last+1u64 < size });
+}
+
+pub fn spool(inout response: StreamingResponse, stop: Cancellation, budget: u64, preview: bool) -> Result[PlaybackFile, Failure] can(Alloc, Block, Ffi) {
+    var expected: Option[u64] = None;
+    var partial = false;
+    if preview && response.status == 206u16 {
+        let range = prefix_range(response.header("Content-Range") ?? "", budget) ?? return Err(Failure.InvalidData);
+        expected = Some(range.length);
+        partial = range.partial;
+    } else { ensure(response.status == 200u16, Failure.Status(response.status)); }
+    if let Some(length) = response.header("Content-Length") {
+        let size = parse_u64(length) ?? return Err(Failure.InvalidData);
+        if let Some(n) = expected { ensure(n == size, Failure.InvalidData); }
+        ensure(preview || size <= budget, Failure.InvalidData);
+        expected = Some(size);
+    }
+    let file = try playback_file();
+    errdefer { let _ = (move file).close(); }
+    var remaining = budget;
+    loop {
+        try stop.check() else |e| return Err(Failure.Transport);
+        let n = try response.read_chunk(stop, 10000u64) else |e| return Err(Failure.Transport);
+        if n == 0usize { break; }
+        // Some servers ignore Range. Close the stream after the preview budget.
+        if (n as u64) > remaining {
+            ensure(preview && response.status == 200u16, Failure.InvalidData);
+            try file.write_all(response.chunk()[0usize..remaining as usize]) else |e| return Err(Failure.InvalidData);
+            remaining = 0u64; partial = true; break;
+        }
+        remaining -= n as u64;
+        try file.write_all(response.chunk()) else |e| return Err(Failure.InvalidData);
+        if preview && remaining == 0u64 && response.status == 200u16 {
+            partial = expected != Some(budget); break;
+        }
+    }
+    ensure(remaining < budget, Failure.InvalidData);
+    if let Some(size) = expected {
+        ensure(size == budget - remaining || (preview && size > budget && remaining == 0u64), Failure.InvalidData);
+    }
+    return Ok(PlaybackFile { fd: move file, partial });
+}
+
+pub enum MediaLoad { Animation, Preview, Play }
+pub fn playback_media(pool: HttpPool, url: Slice[u8], stop: Cancellation, load: MediaLoad, probe: bool) -> Result[Option[StreamingResponse], Failure] can(Alloc, Block, Ffi) {
+    let local = slice_starts_with(url, "/api/");
+    ensure(local || load != MediaLoad.Animation, Failure.InvalidData);
+    let origin = if local { try local_origin() } else { StrBuf.new() }; defer (move origin).dispose();
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    var uri = StrBuf.new(); defer (move uri).dispose();
+    uri.append(origin.as_slice()); uri.append(url);
+    ensure(!uri.failed(), Failure.Memory);
+    var cause = HttpFailure.new();
+    var req = if local {
+        Request { method: "GET", url: uri.as_slice(), timeout_ms: 15000u64, extra_headers: Some(headers[..]), ..default }
+    } else { try public_get(url, 15000u64) };
+    let preview = load == MediaLoad.Preview;
+    if probe { req.header_block = "Range: bytes=0-0\r\n"; }
+    else if preview { req.header_block = "Range: bytes=0-524287\r\n"; }
+    let response = try pool.stream(req, stop, inout cause) else |e| return Err(Failure.Transport);
+    if probe && response.status == 206u16 {
+        defer (move response).dispose();
+        ensure(prefix_range(response.header("Content-Range") ?? "", 1u64) != None, Failure.InvalidData);
+        return Ok(None);
+    }
+    return Ok(Some(move response));
+}
+
+@test fn preview_response() can(Alloc, Block, Ffi, Panic) {
+    let token = try CancelToken.new() else |e| panic("cancel token");
+    defer { let _ = (move token).close(); }
+    let headers = ["Content-Range: bytes 0-3/7", "Content-Range: bytes 0-3/4", "Content-Length: 7",
+        "Content-Range: bytes 1-4/7", "Content-Range: bytes 0-2/7", "Content-Range: bytes 0-3/2",
+        "Content-Range: bytes 0-3/*", "", "Content-Range: bytes 0-3/7\r\nContent-Length: 3"];
+    for i in 0usize..headers.len() {
+        let ignored = i == 2usize;
+        var response = try StreamingResponse.from_bytes(if ignored {200u16} else {206u16}, headers[i],
+            if ignored {"preview"} else {"prev"}) else |e| panic("response");
+        defer (move response).dispose();
+        match spool(inout response, token.watch(), 4u64, true) {
+            Ok(media) => {
+                defer (move media).dispose();
+                assert((i < 3usize || i == 6usize) && media.partial == (i != 1usize));
+                var buf = [0u8; 8];
+                assert(media.fd.pread(0u64, buf.as_mut_slice()) == Ok(4usize) && slice_eq(buf[0usize..4usize], "prev"));
+            },
+            Err(e) => { assert(i >= 3usize && i != 6usize && e == Failure.InvalidData); },
+        }
+    }
+}
+
+@test fn playback_spool() can(Alloc, Block, Ffi, Panic) {
+    let token = try CancelToken.new() else |e| panic("cancel token");
+    defer { let _ = (move token).close(); }
+    for i in 0usize..6usize {
+        let headers = if i == 2usize { "Content-Length: 99" } else { "" };
+        let body = if i == 3usize { "" } else { "media" };
+        var response = try StreamingResponse.from_bytes(if i == 4usize { 503u16 } else { 200u16 }, headers, body) else |e| panic("response");
+        defer (move response).dispose();
+        if i == 5usize { assert(token.cancel() == Ok(())); }
+        match spool(inout response, token.watch(), if i == 1usize { 4u64 } else { 5u64 }, false) {
+            Ok(file) => {
+                defer (move file).dispose();
+                var part = [0u8; 3];
+                assert(i == 0usize && file.fd.pread(2u64, part.as_mut_slice()) == Ok(3usize) && slice_eq(part[..], "dia"));
+            },
+            Err(e) => {
+                assert(i != 0usize);
+                assert(e == (if i == 5usize { Failure.Transport } else if i == 4usize { Failure.Status(503u16) } else { Failure.InvalidData }));
+            },
+        }
+    }
+}
+
+pub fn local_origin() -> Result[StrBuf, Failure] can(Alloc, Ffi) {
+    var port = StrBuf.new();
+    defer (move port).dispose();
+    let configured = try getenv_slice("DERP_PORT", inout port) else |e| return Err(Failure.InvalidData);
+    let number = if configured { parse_u64(port.as_slice()) ?? return Err(Failure.InvalidData) } else { 4288u64 };
+    ensure(number > 0u64 && number <= 65535u64, Failure.InvalidData);
+    var origin = StrBuf.new();
+
+    let _ = origin.push_slice("http://127.0.0.1:");
+    let _ = origin.push_u64(number);
+    if origin.failed() { (move origin).dispose(); return Err(Failure.Memory); }
+    return Ok(move origin);
+}
+
+pub fn events(pool: HttpPool, stop: Cancellation) -> Result[StreamingResponse, Failure] can(Alloc, Ffi, Block) {
+    var url = try local_origin();
+    defer (move url).dispose();
+    try url.push_slice("/api/events") else |e| return Err(Failure.Memory);
+    let headers = [Header { name: "Accept", value: "text/event-stream" }];
+    var cause = HttpFailure.new();
+    return Ok(try pool.stream(Request { method: "GET", url: url.as_slice(), extra_headers: Some(headers[..]), timeout_ms: 12000u64, ..default }, stop, inout cause) else |e| return Err(Failure.Transport));
+}
+
+pub fn workspace(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return request_json(pool, "workspace?cached=1", "", stop);
+}
+
+pub fn request(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation, limit: usize) -> Result[HttpClientResponse, Failure] can(Alloc, Ffi, Block) {
+    return send(pool, if body.len() == 0usize { "GET" } else { "POST" }, path, body, stop, limit);
+}
+
+pub fn save_preferences(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let res = try send(pool, "PATCH", "settings", body, stop, 1048576usize);
+    defer (move res).dispose();
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |err| return Err(Failure.InvalidData);
+    return Ok(move doc);
+}
+
+fn send_raw(pool: HttpPool, method: Slice[u8], path: Slice[u8], body: Slice[u8], stop: Cancellation, limit: usize) -> Result[HttpClientResponse, Failure] can(Alloc, Block, Ffi) {
+    let origin = try local_origin();
+    defer (move origin).dispose();
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    var url = StrBuf.new();
+    defer (move url).dispose();
+    let _ = url.push_slice(origin.as_slice());
+    let _ = url.push_slice("/api/");
+    let _ = url.push_slice(path);
+    ensure(!url.failed(), Failure.Memory);
+    var cause = HttpFailure.new();
+    let request = Request { method, url: url.as_slice(), body: body, media: if body.len() == 0usize { "" } else { "application/json" }, extra_headers: Some(headers[..]), timeout_ms: 15000u64, ..default };
+    let res = try pool.collect(request, stop, inout cause, 10000u64, limit) else |e| return Err(Failure.Transport);
+    return Ok(move res);
+}
+
+fn send(pool: HttpPool, method: Slice[u8], path: Slice[u8], body: Slice[u8], stop: Cancellation, limit: usize) -> Result[HttpClientResponse, Failure] can(Alloc, Block, Ffi) {
+    let res = try send_raw(pool, method, path, body, stop, limit);
+    if res.status < 200u16 || res.status >= 300u16 {
+        let status = res.status;
+        (move res).dispose();
+        return Err(Failure.Status(status));
+    }
+    return Ok(move res);
+}
+
+pub fn request_json(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let res = try request(pool, path, body, stop, 33554432usize);
+    defer (move res).dispose();
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |e| return Err(Failure.InvalidData);
+    return Ok(move doc);
+}
+
+// Keep HTTP errors in the history result so the timeline can render Retry with the server's reason.
+pub fn history_get(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let res = try send_raw(pool, "GET", path, "", stop, 33554432usize);
+    defer (move res).dispose();
+    return page_response(res.status, res.header("Content-Type") ?? "", res.body.as_slice());
+}
+
+pub fn history_open(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("chats/"); segment(inout path, id); path.append("/open");
+    ensure(!path.failed(), Failure.Memory);
+    return history_get(pool, path.as_slice(), "", stop);
+}
+
+pub fn history_around(pool: HttpPool, id: Slice[u8], message: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    message_path(inout path, id, message, "around?count=50");
+    ensure(!path.failed(), Failure.Memory);
+    return history_get(pool, path.as_slice(), "", stop);
+}
+
+// Media and history pages keep the server's explanation for inline retry.
+pub fn telegram_media_page(pool: HttpPool, chat: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("chats/"); segment(inout path, chat); path.append("/telegram");
+    ensure(!path.failed(), Failure.Memory);
+    return telegram_asset_page(pool,path.as_slice(),body,stop);
+}
+
+pub fn telegram_asset_page(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let res = try send_raw(pool, "POST", path, body, stop, 33554432usize);
+    defer (move res).dispose();
+    return page_response(res.status, res.header("Content-Type") ?? "", res.body.as_slice());
+}
+
+fn page_response(status: u16, media: Slice[u8], text: Slice[u8]) -> Result[JsonDoc, Failure] can(Alloc) {
+    let json = slice_contains(media, "json");
+    if status >= 200u16 && status < 300u16 {
+        ensure(json, Failure.InvalidData);
+        return Ok(try JsonDoc.parse(text) else |err| return Err(Failure.InvalidData));
+    }
+    if json && !text.is_empty() {
+        let d = try JsonDoc.parse(text) else |err| return page_error(status, None);
+        defer (move d).dispose();
+        let root = d.root();
+        if let Some(reason) = d.obj_get_str(root, "error") { return page_error(status, Some(reason)); }
+        if let Some(reason) = d.obj_get_str(root, "message") { return page_error(status, Some(reason)); }
+        if d.kind(root) == JSON_STR { return page_error(status, short_reason(d.str_slice(root))); }
+        return page_error(status, None);
+    }
+    if text.len() >= 1200usize { return page_error(status, None); }
+    var decoded = StrBuf.new(); defer (move decoded).dispose();
+    append_utf8_lossy(text, inout decoded); ensure(!decoded.failed(), Failure.Memory);
+    return page_error(status, short_reason(decoded.as_slice()));
+}
+
+// JavaScript string.length counts UTF-16 code units, including two for non-BMP scalars.
+fn short_reason(text: Slice[u8]) -> Option[Slice[u8]] {
+    var units = 0usize;
+    for c in text {
+        if c < 128u8 || c >= 192u8 { units += if c >= 240u8 { 2usize } else { 1usize }; }
+        if units >= 400usize { return None; }
+    }
+    return Some(text);
+}
+
+fn page_error(status: u16, reason: Option[Slice[u8]]) -> Result[JsonDoc, Failure] can(Alloc) {
+    var fallback = StrBuf.new(); defer (move fallback).dispose();
+    if reason == None {
+        fallback.append("Request failed ("); fallback.write_u64(status as u64); fallback.append(")");
+        ensure(!fallback.failed(), Failure.Memory);
+    }
+    var result = JsonDoc.new(); errdefer (move result).dispose();
+    let root = try result.add_object() else |e| return Err(Failure.Memory);
+    let code = try result.add_u64(status as u64) else |e| return Err(Failure.Memory);
+    let msg = try result.add_str(reason ?? fallback.as_slice()) else |e| return Err(Failure.Memory);
+    ensure(result.set_root(root), Failure.InvalidData);
+    ensure(try result.obj_set(root, "historyFailure", code) else |e| return Err(Failure.Memory), Failure.InvalidData);
+    ensure(try result.obj_set(root, "reason", msg) else |e| return Err(Failure.Memory), Failure.InvalidData);
+    return Ok(move result);
+}
+
+pub linear struct WriteResult { pub status: u16, pub error: StrBuf, pub response: JsonDoc }
+impl WriteResult {
+    pub fn dispose(own self) can(Alloc) {
+        let WriteResult { status: _, error, response } = move self;
+        (move response).dispose();
+        (move error).dispose();
+    }
+}
+pub fn save_draft(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    return chat_write(pool,id,body,stop,"PUT","/drafts");
+}
+pub fn send_message(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    return chat_write(pool,id,body,stop,"POST","/outbox");
+}
+fn chat_write(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation, method: Slice[u8], suffix: Slice[u8]) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("chats/"); segment(inout path,id); path.append(suffix);
+    ensure(!path.failed(), Failure.Memory);
+    let res = try send_raw(pool, method, path.as_slice(), body, stop, 33554432usize);
+    defer (move res).dispose();
+    return write_response(res);
+}
+fn write_response(res: HttpClientResponse) -> Result[WriteResult, Failure] can(Alloc) {
+    let doc = try page_response(res.status, res.header("Content-Type") ?? "", res.body.as_slice());
+    errdefer (move doc).dispose();
+    var error = StrBuf.new(); errdefer (move error).dispose();
+    if res.status < 200u16 || res.status >= 300u16 {
+        error.append(doc.obj_get_str_slice(doc.root(),"reason"));
+        if error.is_empty() { error.append("Request failed"); }
+        ensure(!error.failed(),Failure.Memory);
+    }
+    return Ok(WriteResult { status: res.status, error: move error, response: move doc });
+}
+
+pub fn send_typing(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return chat_endpoint(pool, id, body, stop, "/typing", "POST");
+}
+
+fn chat_endpoint(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation, suffix: Slice[u8], method: Slice[u8]) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    let _ = path.push_slice("chats/");
+    segment(inout path, id);
+    let _ = path.push_slice(suffix);
+    ensure(!path.failed(), Failure.Memory);
+    let res = try send(pool, method, path.as_slice(), body, stop, 33554432usize);
+    defer (move res).dispose();
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |err| return Err(Failure.InvalidData);
+    return Ok(move doc);
+}
+
+pub fn segment(inout path: StrBuf, id: Slice[u8]) can(Alloc) {
+    let hex = "0123456789ABCDEF";
+    for i in 0usize..id.len() {
+        let c = id[i];
+        if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 {
+            let _ = path.push_byte(c);
+        } else {
+            let _ = path.push_byte(37u8);
+            let _ = path.push_byte(hex[(c as usize) / 16usize]);
+            let _ = path.push_byte(hex[(c as usize) % 16usize]);
+        }
+    }
+}
+
+pub fn read_queued(pool: HttpPool, id: Slice[u8], payload: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return chat_endpoint(pool, id, "", stop, "/outbox", "GET");
+}
+pub fn retry_queued(pool: HttpPool, id: Slice[u8], request: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return change_queued(pool, id, request, stop, "POST");
+}
+pub fn cancel_queued(pool: HttpPool, id: Slice[u8], request: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return change_queued(pool, id, request, stop, "DELETE");
+}
+fn change_queued(pool: HttpPool, id: Slice[u8], request: Slice[u8], stop: Cancellation, method: Slice[u8]) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    ensure(request.len() > 0usize, Failure.InvalidData);
+    var suffix = StrBuf.new();
+    defer (move suffix).dispose();
+    let _ = suffix.push_slice("/outbox/");
+    segment(inout suffix, request);
+    ensure(!suffix.failed(), Failure.Memory);
+    return chat_endpoint(pool, id, "", stop, suffix.as_slice(), method);
+}
+
+pub fn around(pool: HttpPool, id: Slice[u8], message: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    var suffix = StrBuf.new();
+    defer (move suffix).dispose();
+    let _ = suffix.push_slice("/messages/");
+    segment(inout suffix, message);
+    let _ = suffix.push_slice("/around?count=50");
+    ensure(!suffix.failed(), Failure.Memory);
+    return chat_endpoint(pool, id, "", stop, suffix.as_slice(), "GET");
+}
+
+pub fn message_path(inout path: StrBuf, chat: Slice[u8], message: Slice[u8], operation: Slice[u8]) can(Alloc) {
+    let _ = path.push_slice("chats/");
+    segment(inout path, chat);
+    let _ = path.push_slice("/messages/");
+    segment(inout path, message);
+    if operation.len() > 0usize { path.append("/"); path.append(operation); }
+}
+pub fn flag_message(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let res = try send(pool, "PUT", path, body, stop, 1048576usize);
+    defer (move res).dispose();
+    return Ok(JsonDoc.new());
+}
+pub fn telegram(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return chat_endpoint(pool, id, body, stop, "/telegram", "POST");
+}
+pub fn delete_message(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    return message_write(pool, path, "", stop, "DELETE");
+}
+pub fn edit_message(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    return message_write(pool, path, body, stop, "PATCH");
+}
+fn message_write(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation, method: Slice[u8]) -> Result[WriteResult, Failure] can(Alloc, Ffi, Block) {
+    let res = try send_raw(pool, method, path, body, stop, 33554432usize);
+    defer (move res).dispose();
+    if res.status >= 200u16 && res.status < 300u16 {
+        return Ok(WriteResult {status:res.status,error:StrBuf.new(),response:JsonDoc.new()});
+    }
+    return write_response(res);
+}
+pub fn patch_message(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let res = try send(pool, "PATCH", path, body, stop, 33554432usize);
+    defer (move res).dispose();
+    return Ok(JsonDoc.new());
+}
+
+pub fn mark_read(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return chat_endpoint(pool, id, body, stop, "/read", "POST");
+}
+
+pub fn patch_chat(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return chat_endpoint(pool, id, body, stop, "", "PATCH");
+}
+
+pub fn mark_unread(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    return chat_endpoint(pool, id, body, stop, "/unread", "POST");
+}
+
+pub fn room_members(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("chats/"); segment(inout path, id); path.append("/members");
+    ensure(!path.failed(), Failure.Memory);
+    return room_collection(pool, path.as_slice(), body, stop);
+}
+
+// The members, pinned and saved panels show the server's error alongside Retry.
+pub fn room_collection(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let res = try send_raw(pool, "GET", path, "", stop, 33554432usize);
+    defer (move res).dispose();
+    let ok = res.status >= 200u16 && res.status < 300u16;
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |err| return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) });
+    if !ok && doc.obj_get_str_slice(doc.root(), "error").len() == 0usize && doc.obj_get_str_slice(doc.root(), "message").len() == 0usize {
+        (move doc).dispose(); return Err(Failure.Status(res.status));
+    }
+    return Ok(move doc);
+}
+
+pub fn disconnect_account(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    ensure(!id.is_empty(), Failure.InvalidData);
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("accounts/"); segment(inout path, id); ensure(!path.failed(), Failure.Memory);
+    let response = try send(pool, "DELETE", path.as_slice(), "", stop, 1048576usize);
+    (move response).dispose();
+    return Ok(JsonDoc.new());
+}
+@test
+fn history_error_payloads() can(Alloc, Panic) {
+    let media = "application/problem+json; charset=utf-8";
+    let inputs = ["{\"error\":\"Ошибка \\\"доступа\\\"\",\"message\":\"second\"}", "{\"error\":9,\"message\":\"Unavailable\"}", "\"short string\"", "{}", "broken", "", "plain"];
+    let reasons = ["Ошибка \"доступа\"", "Unavailable", "short string", "Request failed (503)", "Request failed (503)", "", "plain"];
+    for i in 0usize..inputs.len() {
+        let d = try page_response(503u16, if i == 6usize { "text/plain" } else { media }, inputs[i]) else |e| panic("history error");
+        defer (move d).dispose();
+        assert(d.obj_get_u64(d.root(), "historyFailure") == Some(503u64));
+        assert(slice_eq(d.obj_get_str(d.root(), "reason") ?? panic("reason"), reasons[i]));
+    }
+    var reason = StrBuf.new(); defer (move reason).dispose();
+    for i in 0usize..199usize { reason.append("🚀"); }
+    reason.append("Я"); assert(short_reason(reason.as_slice()) != None);
+    reason.append("Я");
+    let long = try page_response(404u16, "text/plain", reason.as_slice()) else |e| panic("fallback");
+    defer (move long).dispose();
+    assert(slice_eq(long.obj_get_str_slice(long.root(), "reason"), "Request failed (404)"));
+}
+@test
+fn history_success_payload() can(Alloc, Panic) {
+    let success = try page_response(200u16, "application/json", "{\"history\":{\"messages\":[]}}") else |e| panic("history");
+    defer (move success).dispose();
+    assert(success.obj_get(success.root(), "history") != None);
+    assert(success.obj_get(success.root(), "historyFailure") == None);
+    for media in ["application/json", "text/html"] {
+        match page_response(200u16, media, if slice_eq(media, "text/html") { "{}" } else { "invalid" }) {
+            Ok(unexpected) => { (move unexpected).dispose(); panic("malformed history response"); },
+            Err(e) => assert(e == Failure.InvalidData),
+        }
+    }
+}
+
+fn upload_status(pool: HttpPool, chat: Slice[u8], id: Slice[u8], stop: Cancellation, method: Slice[u8]) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    ensure(!chat.is_empty() && !id.is_empty(), Failure.InvalidData);
+    var suffix = StrBuf.new(); defer (move suffix).dispose();
+    suffix.append("/attachments/"); segment(inout suffix, id);
+    ensure(!suffix.failed(), Failure.Memory);
+    return chat_endpoint(pool, chat, "", stop, suffix.as_slice(), method);
+}
+pub fn cancel_upload(pool: HttpPool, chat: Slice[u8], id: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return upload_status(pool, chat, id, stop, "DELETE");
+}
+pub fn upload_receipt(pool: HttpPool, chat: Slice[u8], id: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return upload_status(pool, chat, id, stop, "GET");
+}

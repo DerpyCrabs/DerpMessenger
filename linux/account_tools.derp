@@ -1,0 +1,401 @@
+import api.{ Failure, local_origin, segment };
+import http_client.{ HttpPool, HttpFailure, Request, Header };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf, append_scalar };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter, JSON_OBJECT };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ Utf8, trim_unicode, slice_eq, parse_u64 };
+import std.linux.reactor.{ Cancellation };
+import unicode.{ next_scalar, to_uppercase };
+
+enum Page { Profile, Devices, Privacy }
+fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("account tools"); }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
+}
+fn setting(i: usize) -> Slice[u8] {
+    return ["phone-number", "added-by-phone", "last-seen", "profile-photo", "about", "birthday", "forwards", "calls", "p2p", "invites", "voice-messages", "saved-music"][i];
+}
+fn audience(d: JsonDoc) -> usize {
+    let rules = d.obj_get(d.root(), "rules") ?? return 2usize;
+    var row = d.array_first_child(rules); var result = 2usize;
+    while let Some(n) = row {
+        let kind = d.obj_get_str_slice(n, "kind");
+        if slice_eq(kind, "allow-all") { return 0usize; }
+        if slice_eq(kind, "allow-contacts") { result = 1usize; }
+        row = d.node_next_sibling(n);
+    }
+    return result;
+}
+fn day_count(s: Slice[u8]) -> Option[u64] {
+    let days = parse_u64(trim_unicode(s)) ?? return None;
+    return if days > 0u64 && days <= 366u64 { Some(days) } else { None };
+}
+fn post(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    url.append(origin.as_slice()); url.append("/api/accounts/"); segment(inout url, id); url.append("/telegram");
+    ensure(!url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let req = Request { method: "POST", url: url.as_slice(), body, media: "application/json", extra_headers: Some(headers[..]), timeout_ms: 15000u64, ..default };
+    var cause = HttpFailure.new();
+    let res = try pool.collect(req, stop, inout cause, 10000u64, 1048576usize) else |e| return Err(Failure.Transport);
+    defer (move res).dispose();
+    let ok = res.status >= 200u16 && res.status < 300u16;
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |e| return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) });
+    if !ok && doc.obj_get_str_slice(doc.root(), "error").is_empty() && doc.obj_get_str_slice(doc.root(), "message").is_empty() {
+        (move doc).dispose(); return Err(Failure.Status(res.status));
+    }
+    if doc.kind(doc.root()) != JSON_OBJECT { (move doc).dispose(); return Err(Failure.InvalidData); }
+    return Ok(move doc);
+}
+pub linear struct AccountTools {
+    pub open: bool = false, pub account: StrBuf, pub folders: bool = false,
+    page: Page = Page.Profile, privacy: usize = 0usize, who: usize = 2usize, menu: u64 = 0u64,
+    updating: bool = false, reset: bool = false, loaded: bool = false, days: StrBuf, terminate: StrBuf, error: StrBuf, data: JsonDoc, task: Option[Pending[JsonDoc]],
+    close: Target, back: Target, nav: [Target; 3], key: Target, audience: Target, ttl: Target, save: Target, scroll: Target, devices: Target, disconnect: Vec[Target]
+}
+impl AccountTools {
+    pub fn new() -> AccountTools can(Panic) {
+        return AccountTools { account: StrBuf.new(), days: StrBuf.new(), terminate: StrBuf.new(), error: StrBuf.new(), data: JsonDoc.new(), task: None,
+            close: target(0usize), back: target(1usize), nav: [target(2usize), target(3usize), target(4usize)], key: target(5usize), audience: target(6usize), ttl: target(7usize), save: target(8usize), scroll: target(9usize), devices: target(10usize), disconnect: Vec::[Target].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let AccountTools { open: _, account, folders: _, page: _, privacy: _, who: _, menu: _, updating: _, reset: _, loaded: _, days, terminate, error, data, task, close: _, back: _, nav: _, key: _, audience: _, ttl: _, save: _, scroll: _, devices: _, disconnect } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move account).dispose(); (move days).dispose(); (move terminate).dispose(); (move error).dispose(); (move data).dispose(); (move disconnect).dispose();
+    }
+    fn busy(self) -> bool { if let Some(t) = self.task { return true; } return false; }
+    fn clear(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.terminate.clear(); self.error.clear(); self.days.clear(); self.menu = 0u64; self.updating = false; self.loaded = false;
+        let old = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move old).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.clear(); self.open = false; self.folders = false; self.account.clear();
+    }
+    fn payload(self, write: bool) -> Result[StrBuf, UiError] can(Alloc) {
+        let ttl = day_count(self.days.as_slice());
+        if write { ensure(self.loaded && self.page != Page.Profile && (self.page != Page.Devices || !self.terminate.is_empty() || ttl != None), UiError.Application); }
+        var j = JsonWriter.new(); j.begin_object();
+        if self.page == Page.Profile { j.field_str("action", "profile"); }
+        else if self.page == Page.Privacy {
+            j.field_str("action", if write { "set-privacy" } else { "privacy" }); j.field_str("key", setting(self.privacy));
+            if write { j.field_str("audience", ["everyone", "contacts", "nobody"][self.who]); }
+        } else if !write { j.field_str("action", "sessions"); }
+        else if !self.terminate.is_empty() { j.field_str("action", "terminate-session"); j.field_str("sessionId", self.terminate.as_slice()); }
+        else { j.field_str("action", "session-ttl"); j.field_u64("days", ttl ?? 0u64); }
+        j.end_object(); let body = try (move j).finish() else |e| return Err(UiError.Native); return Ok(move body);
+    }
+    fn start(inout self, f: Frame, write: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let body = try self.payload(write); defer (move body).dispose(); self.error.clear(); self.updating = write;
+        let job = try launch::[JsonDoc](f, self.account.as_slice(), body.as_slice(), post);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move job)) { (move t).dispose(); }
+        return Ok(());
+    }
+    fn load(inout self, f: Frame, page: Page) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.clear(); self.page = page; self.reset = true; return self.start(f, false);
+    }
+    pub fn show(inout self, f: Frame, ws: JsonDoc, account: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide(); let id = ws.obj_get_str_slice(account, "id");
+        if id.len() == 0usize || !slice_eq(ws.obj_get_str_slice(account, "source"), "Telegram") { return Ok(()); }
+        self.open = true; try assign(inout self.account, id); return self.load(f, Page.Profile);
+    }
+    fn accept(inout self, own data: JsonDoc) can(Alloc) {
+        let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+        self.loaded = true;
+        if self.page == Page.Devices {
+            self.days.clear(); if let Some(ttl) = self.data.obj_get_u64(self.data.root(), "ttlDays") { self.days.write_u64(ttl); }
+        }
+        if self.page == Page.Privacy { self.who = audience(self.data); }
+    }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let answer = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            if let Some(err) = t.failure() {
+                if let Failure.Status(code) = err { self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")"); }
+                else if err == Failure.InvalidData { self.error.append("The workspace server returned an unexpected response."); }
+            }
+            (move t).dispose();
+        }
+        if let Some(doc) = move answer {
+            for key in ["error", "message"] {
+                let s = doc.obj_get_str_slice(doc.root(), key);
+                if s.len() > 0usize { self.error.append(s); (move doc).dispose(); return Ok(true); }
+            }
+            if self.updating {
+                (move doc).dispose(); dirty = true; try self.load(f, self.page);
+            } else { self.accept(move doc); }
+        } else if self.error.len() == 0usize { self.error.append("Failed to fetch"); }
+        return Ok(true);
+    }
+}
+impl AccountTools {
+    fn ask(inout self, row: u32) -> Result[(), UiError] can(Alloc) {
+        if self.data.obj_get_bool(row, "current") != Some(false) { return Ok(()); }
+        let id = self.data.obj_get_str_slice(row, "id");
+        if !id.is_empty() { try assign(inout self.terminate, id); self.reset = true; }
+        return Ok(());
+    }
+    fn dismiss(inout self) can(Alloc, Ffi, Block) { if self.menu != 0u64 { self.menu = 0u64; } else { self.hide(); } }
+    fn submit(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.loaded || self.busy() || self.page == Page.Profile { return Ok(()); }
+        if self.page == Page.Devices && self.terminate.is_empty() && day_count(self.days.as_slice()) == None {
+            f.focus(self.ttl); return assign(inout self.error, "Enter a whole number from 1 to 366.");
+        }
+        return self.start(f, true);
+    }
+    fn press(inout self, f: Frame, id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.close.id() { self.dismiss(); return Ok(true); }
+        if id == self.back.id() { try self.load(f, Page.Profile); return Ok(true); }
+        if self.page == Page.Profile {
+            if id == self.nav[0usize].id() { try self.load(f, Page.Devices); return Ok(true); }
+            if id == self.nav[1usize].id() { try self.load(f, Page.Privacy); return Ok(true); }
+            if id == self.nav[2usize].id() { self.clear(); self.open = false; self.folders = true; return Ok(true); }
+            return Ok(false);
+        }
+        if self.page == Page.Privacy {
+            if id == self.key.id() || id == self.audience.id() { self.menu = id; return Ok(true); }
+            if self.menu == self.key.id() {
+                for i in 0usize..12usize {
+                    if id != option_id(self.key, i) { continue; }
+                    self.menu = 0u64; f.focus(self.key);
+                    if self.privacy != i { self.privacy = i; try self.load(f, Page.Privacy); }
+                    return Ok(true);
+                }
+            }
+            if self.menu == self.audience.id() {
+                for i in 0usize..3usize {
+                    if id != option_id(self.audience, i) { continue; }
+                    self.menu = 0u64; self.who = i; f.focus(self.audience); return Ok(true);
+                }
+            }
+        }
+        if id == self.save.id() { try self.submit(f); return Ok(true); }
+        if self.page == Page.Devices && self.terminate.is_empty() && !self.busy() {
+            let sessions = self.data.obj_get(self.data.root(), "sessions") ?? return Ok(false);
+            for i in 0usize..self.disconnect.len() {
+                if self.disconnect.as_slice()[i].id() != id { continue; }
+                let row = self.data.array_get(sessions, i) ?? return Ok(false);
+                try self.ask(row); return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { self.dismiss(); return Ok(true); },
+            Event.Press(id) => return self.press(f, id),
+            Event.Input(input) => {
+                if input.id == self.ttl.id() {
+                    try assign(inout self.days, input.value); self.error.clear(); return Ok(true);
+                }
+            },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { f.consume_key(); self.dismiss(); return Ok(true); }
+                if (code == 65293u32 || code == 65421u32) && self.menu == 0u64 && f.focused_id() == Some(self.ttl.id()) {
+                    f.consume_key(); try self.submit(f); return Ok(true);
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn initials(name: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc, Ffi) {
+    var letters = StrBuf.new(); defer (move letters).dispose();
+    let text = Utf8.checked(name) ?? return Err(UiError.Application);
+    var start = true; var next = 0usize;
+    loop {
+        let at = next;
+        let cp = next_scalar(text, inout next) ?? break;
+        if trim_unicode(name[at..next]).is_empty() || cp == 65279u32 { start = true; continue; }
+        if start {
+            let last = !letters.is_empty(); append_scalar(inout letters, cp); if last { break; } start = false;
+        }
+    }
+    if letters.is_empty() { letters.append("?"); }
+    let utf = Utf8.checked(letters.as_slice()) ?? return Err(UiError.Native);
+    let value = try to_uppercase(utf) else |e| return Err(UiError.Native); return Ok(move value);
+}
+fn join(inout dst: StrBuf, value: Slice[u8]) can(Alloc) {
+    if value.is_empty() { return; }
+    if !dst.is_empty() { dst.append(" · "); }
+    dst.append(value);
+}
+fn profile(d: JsonDoc, inout name: StrBuf, inout meta: StrBuf) can(Alloc) {
+    let root = d.root();
+    name.append(d.obj_get_str_slice(root, "firstName"));
+    let last = d.obj_get_str_slice(root, "lastName");
+    if last.len() > 0usize { if name.len() > 0usize { name.append(" "); } name.append(last); }
+    if name.is_empty() { name.append("Telegram"); }
+    let user = d.obj_get_str_slice(root, "username");
+    if !user.is_empty() { meta.append("@"); meta.append(user); }
+    join(inout meta, d.obj_get_str_slice(root, "phone"));
+}
+fn label(f: Frame, p: Theme, value: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(value, UiStyle { font_size: 14.0f32, line_height: 14.0f32, fg_rgba: p.ink, ..default });
+}
+fn summary(f: Frame, p: Theme, w: f32, title: Slice[u8], detail: Slice[u8], device: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let font = if device { 13.5f32 } else { 14.5f32 };
+    try f.begin_styled(UiStyle { width: w, gap: 2.0f32, ..default });
+    try f.label_styled(title, UiStyle { width: w, font_size: font, line_height: font * 1.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+    if device || !detail.is_empty() { try f.label_styled(detail, UiStyle { width: w, font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default }); }
+    return f.end();
+}
+impl AccountTools {
+    fn profile_card(self, f: Frame, p: Theme, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var name = StrBuf.new(); defer (move name).dispose(); var meta = StrBuf.new(); defer (move meta).dispose();
+        profile(self.data, inout name, inout meta);
+        let letters = try initials(name.as_slice()); defer (move letters).dispose();
+        let inner = width - 25.12f32;
+        try f.begin_styled(UiStyle { width, pad_x: 12.56f32, pad_y: 12.56f32, radius: 12.0f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, gap: 10.0f32, ..default });
+        try f.begin_styled(UiStyle { width: inner, dir: 1u8, gap: 12.0f32, align: 1u8, ..default });
+        try f.begin_styled(UiStyle { width: 42.0f32, height: 42.0f32, radius: 21.0f32, bg_rgba: if p.light { 0xc1d7e8ffu32 } else { 0x293946ffu32 }, align: 1u8, justify: 1u8, ..default });
+        try f.label_styled(letters.as_slice(), UiStyle { font_size: 15.0f32, line_height: 22.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default });
+        try f.end(); try summary(f, p, inner - 54.0f32, name.as_slice(), meta.as_slice(), false); try f.end();
+        let bio = self.data.obj_get_str_slice(self.data.root(), "bio");
+        if !bio.is_empty() {
+            try f.begin_styled(UiStyle { width: inner, gap: 8.0f32, ..default });
+            try f.begin_styled(UiStyle { width: inner, height: 0.56f32, bg_rgba: p.line, ..default }); try f.end();
+            try f.label_styled(bio, UiStyle { width: inner, font_size: 12.5f32, line_height: 18.125f32, fg_rgba: p.muted, ..default }); try f.end();
+        }
+        return f.end();
+    }
+    fn navigation(self, f: Frame, p: Theme, icons: Icons, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let titles = ["Devices", "Privacy", "Telegram folders"];
+        let glyphs = [Icon.Account, Icon.Appearance, Icon.Folders];
+        try f.begin_styled(UiStyle { width, pad_x: 4.56f32, pad_y: 4.56f32, gap: 2.0f32, bg_rgba: p.card, radius: 12.0f32, border_width: 0.56f32, border_rgba: p.line, ..default });
+        for i in 0usize..3usize {
+            try f.hover_button_begin(self.nav[i], titles[i], UiStyle { width: width - 9.12f32, height: 40.0f32, dir: 1u8, pad_x: 12.0f32, align: 1u8, gap: 10.0f32, radius: 10.0f32, ..default }, p.hover, p.hover);
+            try icons.draw(f, glyphs[i], 16.0f32);
+            try f.label_styled(titles[i], UiStyle { flex_grow: 1.0f32, fg_rgba: p.ink, font_size: 13.5f32, line_height: 20.25f32, ..default });
+            try icons.draw(f, Icon.Right, 15.0f32); try f.end();
+        }
+        return f.end();
+    }
+    fn device(inout self, f: Frame, p: Theme, w: f32, row: u32, i: usize) -> Result[(), UiError] can(Alloc, Ffi) {
+        let current = self.data.obj_get_bool(row, "current") == Some(true);
+        var meta = StrBuf.new(); defer (move meta).dispose();
+        for field in ["appName", "platform"] { join(inout meta, self.data.obj_get_str_slice(row, field)); }
+        join(inout meta, if current { "This device" } else { self.data.obj_get_str_slice(row, "region") });
+        try f.begin_styled(UiStyle { width: w, pad_x: 12.56f32, pad_y: 10.56f32, gap: 10.0f32, dir: 1u8, align: 1u8, radius: 10.0f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, ..default });
+        let side = if current { 56.0f32 } else { 86.0f32 };
+        try summary(f, p, w - side - 35.12f32, self.data.obj_get_str_slice(row, "device"), meta.as_slice(), true);
+        if current {
+            try f.begin_styled(UiStyle { width: side, height: 22.5f32, radius: 11.25f32, bg_rgba: (p.accent & 0xffffff00u32) | 36u32, align: 1u8, justify: 1u8, ..default });
+            try f.label_styled("Current", UiStyle { fg_rgba: p.accent, font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.Medium), ..default }); try f.end();
+        } else {
+            while self.disconnect.len() <= i {
+                let key = Target.fresh(11usize + self.disconnect.len()) ?? return Err(UiError.Native);
+                try self.disconnect.push(key) else |e| return Err(UiError.Native);
+            }
+            try f.hover_button_begin(self.disconnect.as_slice()[i], "Disconnect", UiStyle { width: side, height: 30.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, border_width: 0.56f32, border_rgba: 0xef444442u32, bg_rgba: 0xef44441au32, ..default }, 0xef44442eu32, 0xef44442eu32);
+            try f.label_styled("Disconnect", UiStyle { font_size: 12.0f32, line_height: 18.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: 0xf87171ffu32, ..default }); try f.end();
+        }
+        return f.end();
+    }
+    fn sessions(inout self, f: Frame, p: Theme, width: f32, h: f32, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.terminate.is_empty() {
+            try f.begin_styled(UiStyle {width, pad_y:2.5f32, ..default});
+            try f.label_styled("Disconnect this device?", UiStyle { width, fg_rgba: p.muted, font_size: 13.0f32, line_height: 20.15f32, ..default });
+            return f.end();
+        }
+        try f.scroll_begin(self.devices, UiStyle { width, max_height: Some(h * 0.48f32), gap: 8.0f32, overlay_scrollbar: true, ..default });
+        if let Some(list) = self.data.obj_get(self.data.root(), "sessions") {
+            var next = self.data.array_first_child(list); var i = 0usize;
+            while let Some(row) = next { next = self.data.node_next_sibling(row); try self.device(f, p, width, row, i); i += 1usize; }
+        }
+        try f.scroll_end(); if self.reset { try f.scroll_to(self.devices, 0.0f32); }
+        let lifetime = "Inactive session lifetime (days)";
+        try label(f, p, lifetime); return f.named_input(self.ttl, lifetime, self.days.as_slice(), "", None, style);
+    }
+    fn preferences(self, f: Frame, p: Theme, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        let names = ["phone number", "added by phone", "last seen", "profile photo", "about", "birthday", "forwards", "calls", "p2p", "invites", "voice messages", "saved music"];
+        try label(f, p, "Setting");
+        try f.select(self.key, "Setting", Some(self.privacy), self.menu == self.key.id(), names[..], style);
+        if self.loaded {
+            let people = ["Everyone", "Contacts", "Nobody"]; let title = "Who can see or use this";
+            try label(f, p, title); try f.select(self.audience, title, Some(self.who), self.menu == self.audience.id(), people[..], style);
+        }
+        return Ok(());
+    }
+}
+fn tool(f: Frame, p: Theme, icons: Icons, key: Target, back: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let size = if back { 36.0f32 } else { 28.0f32 };
+    try f.hover_button_begin(key, if back { "Telegram account" } else { "Close" }, UiStyle { width: size, height: size, radius: 8.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.hover);
+    try icons.draw(f, if back { Icon.Left } else { Icon.Close }, 20.0f32); return f.end();
+}
+impl AccountTools {
+    fn footer(self, f: Frame, p: Theme, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 2u8, ..default });
+        let title = if self.terminate.is_empty() { "Save" } else { "Disconnect" };
+        let disabled = self.busy();
+        let style = UiStyle { height: 32.0f32, pad_x: 12.56f32, radius: 6.0f32, border_width: 0.56f32, border_rgba: 0u32, bg_rgba: if disabled { (p.field & 0xffffff00u32) | 115u32 } else { p.ink }, align: 1u8, justify: 1u8, ..default };
+        if disabled { try f.disabled_button_begin(self.save, title, style); } else { try f.hover_button_begin(self.save, title, style, p.ink, p.ink); }
+        try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if disabled { (p.ink & 0xffffff00u32) | 115u32 } else { p.canvas }, ..default });
+        try f.end(); return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(()); }
+        let small = w <= 640.0f32; let outer = min(400.0f32, w - 32.0f32); let width = outer - 37.12f32;
+        let limit = h - (if small { 57.12f32 } else { 69.12f32 });
+        if limit <= 0.0f32 || width <= 0.0f32 { return Ok(()); }
+        try f.modal_begin("", UiStyle { width: outer, pad_x: 18.56f32, pad_y: 18.56f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 24.0f32 }, blur: 60.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x0000007au32) }), ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(limit), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        let title = match self.page { Page.Profile => "Telegram account", Page.Devices => "Devices", Page.Privacy => "Privacy" };
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, gap: 16.0f32, ..default });
+        if self.page != Page.Profile { try tool(f, p, icons, self.back, true); }
+        try f.label_styled(title, UiStyle { font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), flex_grow: 1.0f32, fg_rgba: p.ink, ..default });
+        try tool(f, p, icons, self.close, false); try f.end();
+        if self.error.len() > 0usize { try f.label_styled(self.error.as_slice(), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); }
+        if self.page == Page.Profile {
+            if self.loaded { try self.profile_card(f, p, width); }
+            if !self.busy() { try self.navigation(f, p, icons, width); }
+        } else {
+            let font = if small { 16.0f32 } else { 14.0f32 }; let height = if small { 37.12f32 } else { 34.12f32 };
+            let style = UiStyle { width, height, pad_x: 12.56f32, pad_y: if self.page == Page.Devices { 8.56f32 } else { 0.0f32 }, border_width: 0.56f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, bg_rgba: p.field, radius: 8.0f32, font_size: font, line_height: height - 17.12f32, fg_rgba: p.ink, ..default };
+            if self.page == Page.Privacy { try self.preferences(f, p, style); }
+            else if self.loaded { try self.sessions(f, p, width, h, style); }
+            try self.footer(f, p, width);
+        }
+        try f.scroll_end(); if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        return f.modal_end();
+    }
+}
+@test fn telegram_account_profile() can(Alloc, Ffi, Block, Panic) {
+    let doc = try JsonDoc.parse("{\"firstName\":\"Мария\",\"lastName\":\"Ли\",\"username\":\"demo\",\"phone\":\"555\"}") else |e| panic("profile"); defer (move doc).dispose();
+    var name = StrBuf.new(); defer (move name).dispose(); var meta = StrBuf.new(); defer (move meta).dispose();
+    profile(doc, inout name, inout meta);
+    let s = try initials(name.as_slice()) else |e| panic("initials"); defer (move s).dispose();
+    assert(name.eq_slice("Мария Ли") && s.eq_slice("МЛ") && meta.eq_slice("@demo · 555"));
+    let more = try initials("  alex  lee wong") else |e| panic("initials"); defer (move more).dispose(); assert(more.eq_slice("AL"));
+}
+@test fn telegram_account_form_requests() can(Alloc, Ffi, Block, Panic) {
+    var t = AccountTools.new(); defer (move t).dispose();
+    let get = try t.payload(false) else |e| panic("get"); defer (move get).dispose(); assert(get.eq_slice("{\"action\":\"profile\"}"));
+    t.page = Page.Devices;
+    let devices = try JsonDoc.parse("{\"ttlDays\":90,\"sessions\":[{\"current\":true,\"id\":\"1\"},{\"current\":false,\"id\":\"2\"}]}") else |e| panic("devices");
+    t.accept(move devices); assert(t.days.eq_slice("90"));
+    let ttl = try t.payload(true) else |e| panic("lifetime"); defer (move ttl).dispose(); assert(ttl.eq_slice("{\"action\":\"session-ttl\",\"days\":90}"));
+    assert(day_count("0") == None && day_count("366") == Some(366u64) && day_count("367") == None && day_count("x") == None);
+    let list = t.data.obj_get(t.data.root(), "sessions") ?? panic("sessions");
+    assert(t.ask(t.data.array_get(list, 0usize) ?? panic("current")) == Ok(()) && t.terminate.is_empty());
+    assert(t.ask(t.data.array_get(list, 1usize) ?? panic("other")) == Ok(()));
+    let end = try t.payload(true) else |e| panic("end"); defer (move end).dispose(); assert(end.eq_slice("{\"action\":\"terminate-session\",\"sessionId\":\"2\"}"));
+    t.clear(); t.page = Page.Privacy; t.privacy = 10usize;
+    let read = try t.payload(false) else |e| panic("read"); defer (move read).dispose(); assert(read.eq_slice("{\"action\":\"privacy\",\"key\":\"voice-messages\"}"));
+    let rules = try JsonDoc.parse("{\"rules\":[{\"kind\":\"allow-contacts\"},{\"kind\":\"allow-all\"}]}") else |e| panic("policy");
+    t.accept(move rules); assert(t.who == 0usize);
+    t.who = 2usize;
+    let change = try t.payload(true) else |e| panic("save"); defer (move change).dispose(); assert(change.eq_slice("{\"action\":\"set-privacy\",\"key\":\"voice-messages\",\"audience\":\"nobody\"}"));
+    t.hide(); assert(t.privacy == 10usize && !t.loaded);
+}

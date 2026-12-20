@@ -1,0 +1,273 @@
+import telegram_folders.{ TelegramFolders };
+import api.{ Failure, request_json, disconnect_account };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import login.{ Login };
+import account_tools.{ AccountTools };
+import mutations.{ Confirmation, Policy };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.text.{ TextEngine };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("account control"); }
+pub fn onboarding(ws: JsonDoc) -> bool {
+    let list = ws.obj_get(ws.root(), "accounts") ?? return false;
+    return ws.array_len(list) == 0usize;
+}
+struct Row { action: Target, remove: Target, reconnect: Target }
+pub linear struct Accounts {
+    pub open: bool = false, pub login: Login, tools: AccountTools, pub native: TelegramFolders,
+    rows: Vec[Row], config: JsonDoc, loading: Option[Pending[JsonDoc]] = None,
+    removing: StrBuf, job: Option[Pending[JsonDoc]] = None, error: Option[u16] = None,
+    close: Target, cancel: Target, confirm: Target, scroll: Target, rocket: Target, telegram: Target
+}
+impl Accounts {
+    pub fn new() -> Accounts can(Panic) {
+        return Accounts { login: Login.new(), tools: AccountTools.new(), native: TelegramFolders.new(), config: JsonDoc.new(), rows: Vec::[Row].new(), removing: StrBuf.new(),
+            close: key(0usize), cancel: key(1usize), confirm: key(2usize), scroll: key(3usize), rocket: key(4usize), telegram: key(5usize), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Accounts { open: _, login, tools, native, config, loading, rows, removing, job, error: _, close: _, cancel: _, confirm: _, scroll: _, rocket: _, telegram: _ } = move self;
+        (move login).dispose(); (move tools).dispose(); (move native).dispose(); (move config).dispose(); (move rows).dispose(); (move removing).dispose();
+        if let Some(t) = move loading { (move t).dispose(); }
+        if let Some(t) = move job { (move t).dispose(); }
+    }
+    pub fn configure(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let task = try launch::[JsonDoc](f, "config", "", request_json);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.loading, Some(move task)) { (move t).dispose(); }
+        return Ok(());
+    }
+    fn enabled(self) -> bool { return self.config.obj_get_bool(self.config.root(), "telegramConfigured") == Some(true); }
+    fn busy(self) -> bool { return match self.job { Some(t) => true, None => false }; }
+    fn provider(inout self, f: Frame, telegram: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if telegram && !self.enabled() { return Ok(()); }
+        return self.login.show(f, self.config, telegram, self.config.obj_get_str_slice(self.config.root(), "rocketUrl"));
+    }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        var changed = try self.login.poll(f, inout dirty);
+        if try self.native.poll(f,inout dirty) { changed=true; }
+        if try self.tools.poll(f, inout dirty) { changed = true; }
+        if let Some(answer) = match self.loading { Some(t) => t.take(), None => None } {
+            if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.loading, None) { (move t).dispose(); }
+            if let Some(doc) = move answer {
+                let old = replace::[JsonDoc](inout self.config, move doc); (move old).dispose(); changed = true;
+            }
+        }
+        let answer = match self.job { Some(t) => t.take(), None => None } ?? return Ok(changed);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) {
+            if let Some(err) = t.failure() { self.error = Some(if let Failure.Status(code) = err { code } else { 0u16 }); }
+            (move t).dispose();
+        }
+        if let Some(doc) = move answer { (move doc).dispose(); self.removing.clear(); dirty = true; }
+        return Ok(true);
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if self.native.open { return self.native.event(f,e,ws); }
+        if self.tools.open {
+            let changed = try self.tools.event(f,e,ws);
+            if self.tools.folders {
+                self.tools.folders = false;
+                try self.native.show(f,ws,self.tools.account.as_slice());
+            }
+            return Ok(changed);
+        }
+        if self.busy() { return Ok(false); }
+        let back = match e { Event.Dismiss(_) => true, Event.KeyDown(k, _) => k == 65307u32, _ => false };
+        let id = if let Event.Press(n) = e { n } else { 0u64 };
+        if back { f.consume_key(); }
+        if !self.removing.is_empty() {
+            if back || id == self.cancel.id() { self.removing.clear(); self.error = None; return Ok(true); }
+            if id == self.confirm.id() {
+                let t = try launch::[JsonDoc](f, self.removing.as_slice(), "", disconnect_account);
+                if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move t)) { (move old).dispose(); }
+                self.error = None; return Ok(true);
+            }
+            return Ok(false);
+        }
+        if back || id == self.close.id() { self.login.hide(); self.open = false; return Ok(true); }
+        if self.login.open { return self.login.event(f, e, ws); }
+        if id == self.telegram.id() || id == self.rocket.id() { try self.provider(f, id == self.telegram.id()); return Ok(true); }
+        if id == 0u64 { return Ok(false); }
+        let list = ws.obj_get(ws.root(), "accounts") ?? return Ok(false);
+        for i in 0usize..self.rows.len() {
+            let row = self.rows.as_slice()[i];
+            if row.action.id() != id && row.remove.id() != id { continue; }
+            let n = ws.array_get(list, i) ?? return Ok(false);
+            if row.remove.id() == id { try self.removing.push_slice(ws.obj_get_str_slice(n, "id")) else |e| return Err(UiError.Native); }
+            else if slice_eq(ws.obj_get_str_slice(n, "error"), "Sign in again") { try self.provider(f, slice_eq(ws.obj_get_str_slice(n, "source"), "Telegram")); }
+            else { try self.tools.show(f, ws, n); }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    fn providers(self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 8.0f32, ..default });
+        for tg in [false, true] {
+            let enabled = !tg || self.enabled();
+            let id = if tg { self.telegram } else { self.rocket };
+            let label = if tg { "Telegram" } else { "Rocket.Chat" };
+            let style = UiStyle { width: (w - 8.0f32) / 2.0f32, height: 40.0f32, dir: 1u8, gap: 8.0f32, justify: 1u8, align: 1u8, radius: 10.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.field, ..default };
+            if enabled { try f.hover_button_begin(id, label, style, p.hover, p.active); } else { try f.disabled_button_begin(id, label, style); }
+            try icons.draw(f, if tg { Icon.TelegramInk } else { Icon.RocketInk }, 18.0f32);
+            try f.label_styled(label, UiStyle { font_size: 13.0f32, line_height: 19.5f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.ink, ..default }); try f.end();
+        }
+        return f.end();
+    }
+    fn list(inout self, f: Frame, p: Theme, icons: Icons, w: f32, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
+        let list = ws.obj_get(ws.root(), "accounts") ?? return Ok(());
+        try f.begin_styled(UiStyle { width: w, pad_x: 4.56f32, pad_y: 4.56f32, gap: 2.0f32, bg_rgba: p.card, radius: 12.0f32, border_width: 0.56f32, border_rgba: p.line, ..default });
+        var next = ws.array_first_child(list); var i = 0usize;
+        while let Some(node) = next {
+            next = ws.node_next_sibling(node);
+            if i > 0usize { try f.begin_styled(UiStyle{width:w-9.12f32,height:0.56f32,bg_rgba:p.line,..default}); try f.end(); }
+            let row = try self.row(i);
+            let source = ws.obj_get_str_slice(node, "source"); let tg = slice_eq(source, "Telegram");
+            let url = ws.obj_get_str_slice(node, "url"); let err = ws.obj_get_str_slice(node, "error");
+            let reconnect = slice_eq(err, "Sign in again");
+            let compact = w < 320.0f32;
+            let pad = if compact { 4.0f32 } else { 12.0f32 };
+            let gap = if compact { 4.0f32 } else { 10.0f32 };
+            let remove_w = if compact { 74.0f32 } else { 90.64f32 };
+            let extra = if reconnect { 61.31f32 + gap } else if tg { 32.0f32 + gap } else { 0.0f32 };
+            let info = w - 9.12f32 - 2.0f32 * pad - 34.0f32 - 2.0f32 * gap - remove_w - extra;
+            try f.begin_styled(UiStyle { width: w - 9.12f32, dir: 1u8, gap, align: 1u8, pad_y: 10.0f32, pad_x: pad, ..default });
+            try f.begin_styled(UiStyle { width: 34.0f32, height: 34.0f32, bg_rgba: p.canvas, radius: 10.0f32, justify: 1u8, align: 1u8, border_rgba: p.line, border_width: 0.56f32, ..default });
+            try icons.draw(f, if tg { Icon.TelegramMuted } else { Icon.RocketMuted }, 17.0f32); try f.end();
+            let width = if info > 0.0f32 { info } else { 1.0f32 };
+            try f.begin_styled(UiStyle { width, gap: 4.0f32, ..default });
+            try f.label_styled(ws.obj_get_str_slice(node, "name"), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, ellipsis: true, ..default });
+            let small = UiStyle { width, font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ellipsis: true, ..default };
+            try f.label_styled(if url.is_empty() { source } else { url }, small);
+            if !err.is_empty() { try f.label_styled(err, small); }
+            try f.end();
+            if reconnect { try sign_in(f,p,row.action); }
+            else if tg { try icons.tool(f, Icon.Settings, "Telegram account settings", row.action, 32.0f32, 0u32); }
+            try account_button(f, p, row.remove, "Disconnect", remove_w); try f.end(); i += 1usize;
+        }
+        try f.end();
+        try f.begin_styled(UiStyle { width: w, gap: 6.0f32, ..default });
+        try f.begin_styled(UiStyle { height: 18.5f32, pad_x: 8.0f32, ..default });
+        try f.label_styled("ADD ACCOUNT", UiStyle { font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, ..default }); try f.end();
+        try self.providers(f, p, icons, w); return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.native.open { return self.native.panel(f,p,icons,w,h,ws); }
+        if self.tools.open { return self.tools.panel(f, p, icons, w, h, ws); }
+        if !self.removing.is_empty() {
+            let dialog = Confirmation { cancel: self.cancel, local: self.cancel, everyone: self.confirm, rules: Policy { everyone: true, ..default }, disconnect: true, error: self.error, busy: self.busy() };
+            return dialog.dialog(f, icons, p, w, inout engine);
+        }
+        let standalone = onboarding(ws);
+        let width = if standalone { if w < 368.0f32 { w - 48.0f32 } else { 320.0f32 } } else if w < 442.0f32 { w - 69.12f32 } else { 372.88f32 };
+        let limit = h - (if standalone { 48.0f32 } else if w <= 640.0f32 { 57.12f32 } else { 69.12f32 });
+        if standalone {
+            try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.card, align: 1u8, justify: 1u8, ..default });
+        } else {
+            try f.modal_begin("", UiStyle { width: width + 37.12f32, pad_x: 18.56f32, pad_y: 18.56f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 16.0f32 }, blur: 48.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }), ..default });
+        }
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(limit), gap: if standalone { 8.0f32 } else { 16.0f32 }, overlay_scrollbar: true, ..default });
+        if !standalone {
+            let title = if !self.login.open { "Accounts" } else if self.login.telegram { "Telegram" } else { "Rocket.Chat" };
+            try f.begin_styled(UiStyle { width, height: 28.0f32, dir: 1u8, align: 1u8, ..default });
+            try f.label_styled(title, UiStyle { font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+            try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close accounts", self.close, 28.0f32, 0u32); try f.end();
+        }
+        if self.login.open { try self.login.form(f, p, icons, width, standalone, ws); }
+        else if standalone {
+            try f.label_styled("Sign in", UiStyle { font_size: 20.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+            try self.providers(f, p, icons, width);
+        } else { try self.list(f, p, icons, width, ws); }
+        try f.scroll_end();
+        if standalone { return f.end(); }
+        return f.modal_end();
+    }
+}
+fn account_button(f: Frame, p: Theme, id: Target, name: Slice[u8], w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(id, name, UiStyle { width: w, height: 32.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, bg_rgba: p.field, border_rgba: p.line, border_width: 0.56f32, ..default }, if slice_eq(name, "Disconnect") { 0xef44441fu32 } else { p.hover }, p.active);
+    try f.label_styled(name, UiStyle { font_size: 12.5f32, line_height: 18.75f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.ink, ..default }); return f.end();
+}
+@test fn account_onboarding_state() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"accounts\":[]}") else |e| panic("accounts"); defer (move ws).dispose();
+    assert(onboarding(ws));
+    let one = try JsonDoc.parse("{\"accounts\":[{\"id\":\"a\"}],\"chats\":[]}") else |e| panic("accounts"); defer (move one).dispose();
+    assert(!onboarding(one));
+}
+
+pub fn mixed_sources(ws:JsonDoc)->bool{
+    var tg=false;var rc=false;
+    for key in ["accounts","chats"]{
+        if let Some(list)=ws.obj_get(ws.root(),key){
+            var next=ws.array_first_child(list);
+            while let Some(node)=next{
+                let name=ws.obj_get_str_slice(node,"source");
+                tg=tg||slice_eq(name,"Telegram");rc=rc||slice_eq(name,"Rocket.Chat");
+                if tg&&rc{return true;}
+                next=ws.node_next_sibling(node);
+            }
+        }
+    }
+    return false;
+}
+fn sign_in(f:Frame,p:Theme,key:Target)->Result[(),UiError] can(Alloc,Ffi){
+    try f.hover_button_begin(key,"Sign in",UiStyle{width:61.31f32,height:28.0f32,justify:1u8,align:1u8,radius:8.0f32,bg_rgba:p.accent,..default},p.accent,p.active);
+    try f.label_styled("Sign in",UiStyle{font_size:12.0f32,line_height:18.0f32,font_weight:Some(FontWeight.SemiBold),fg_rgba:0xffffffffu32,..default});
+    return f.end();
+}
+impl Accounts{
+    fn row(inout self,i:usize)->Result[Row,UiError] can(Alloc){
+        while self.rows.len()<=i{
+            let slot=self.rows.len()*3usize+6usize;
+            let action=Target.fresh(slot)??return Err(UiError.Native);
+            let remove=Target.fresh(slot+1usize)??return Err(UiError.Native);
+            let reconnect=Target.fresh(slot+2usize)??return Err(UiError.Native);
+            try self.rows.push(Row{action,remove,reconnect}) else |e| return Err(UiError.Native);
+        }
+        return Ok(self.rows.as_slice()[i]);
+    }
+    pub fn reconnect(inout self,f:Frame,ws:JsonDoc,id:u64)->Result[bool,UiError] can(Alloc,Ffi,Block){
+        for i in 0usize..self.rows.len(){
+            if self.rows.as_slice()[i].reconnect.id()!=id{continue;}
+            let list=ws.obj_get(ws.root(),"accounts")??return Ok(false);
+            let n=ws.array_get(list,i)??return Ok(false);
+            if !slice_eq(ws.obj_get_str_slice(n,"error"),"Sign in again"){return Ok(false);}
+            self.open=true;
+            try self.provider(f,slice_eq(ws.obj_get_str_slice(n,"source"),"Telegram"));
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    pub fn banners(inout self,f:Frame,p:Theme,icons:Icons,ws:JsonDoc,source:Slice[u8],account:Slice[u8],width:f32,draw:bool)->Result[f32,UiError] can(Alloc,Ffi){
+        let list=ws.obj_get(ws.root(),"accounts")??return Ok(0.0f32);
+        var next=ws.array_first_child(list);var count=0usize;var index=0usize;
+        while let Some(n)=next{
+            let i=index;index+=1usize;next=ws.node_next_sibling(n);
+            let kind=ws.obj_get_str_slice(n,"source");let error=ws.obj_get_str_slice(n,"error");
+            if !account.is_empty() && !slice_eq(account,ws.obj_get_str_slice(n,"id")) {continue;}
+            if error.is_empty() || (!source.is_empty()&&!slice_eq(kind,source)){continue;}
+            count+=1usize;if !draw{continue;}
+            let name=ws.obj_get_str_slice(n,"name");
+            try f.begin_styled(UiStyle{width,height:68.12f32,pad_x:8.0f32,pad_y:6.0f32,..default});
+            try f.begin_styled(UiStyle{width:width-16.0f32,height:56.12f32,pad_x:11.56f32,gap:10.0f32,dir:1u8,align:1u8,radius:10.0f32,border_rgba:0xef444459u32,border_width:0.56f32,bg_rgba:if p.light {0xffededffu32} else {0x433237ffu32},..default});
+            try icons.draw(f,if slice_eq(kind,"Telegram"){Icon.TelegramDanger}else{Icon.RocketDanger},16.0f32);
+            try f.begin_styled(UiStyle{flex_grow:1.0f32,gap:1.0f32,align:3u8,..default});
+            try f.label_styled(if name.is_empty(){kind}else{name},UiStyle{font_size:12.5f32,line_height:18.75f32,font_weight:Some(FontWeight.SemiBold),fg_rgba:p.ink,ellipsis:true,..default});
+            try f.label_styled(error,UiStyle{font_size:11.5f32,line_height:17.25f32,fg_rgba:p.muted,ellipsis:true,..default});try f.end();
+            if slice_eq(error,"Sign in again"){let row=try self.row(i);try sign_in(f,p,row.reconnect);}
+            try f.end();try f.end();
+        }
+        return Ok((count as f32)*68.12f32);
+    }
+}
+@test fn provider_layout() can(Alloc,Panic){
+    let ws=try JsonDoc.parse("{\"accounts\":[{\"source\":\"Rocket.Chat\"}],\"chats\":[{\"source\":\"Rocket.Chat\"}]}") else |e|panic("single");defer(move ws).dispose();
+    assert(!mixed_sources(ws));
+    let mixed=try JsonDoc.parse("{\"accounts\":[{\"source\":\"Telegram\"}],\"chats\":[{\"source\":\"Rocket.Chat\"}]}") else |e|panic("mixed");defer(move mixed).dispose();
+    assert(mixed_sources(mixed));
+}

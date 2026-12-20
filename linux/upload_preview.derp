@@ -1,0 +1,260 @@
+import attachments_io.{ Item, basename, media, mime };
+import files.{ subtitle };
+import gallery.{ Box, columns, fit_dimensions };
+import icons.{ Icons, Icon };
+import image.{ ImageView };
+import outbox.{ failure_row };
+import rune.{ Frame, ImageHandle, UiError, UiStyle };
+import rune.scene.{ CornerRadii, Edges, FontWeight, Point };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.math.{ sin_f64, cos_f64 };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_starts_with };
+
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+
+// Telegram reports an album fraction, including the index of the active part.
+fn percent(fraction: Option[f64], n: usize, i: usize) -> Option[u64] {
+    let pos = (fraction ?? return None) * (n as f64) - (i as f64);
+    if !(pos >= 0.0f64) { return None; }
+    return Some(if pos >= 1.0f64 { 100u64 } else { (pos * 100.0f64) as u64 });
+}
+
+linear struct Part { name: StrBuf, details: StrBuf, image: Option[ImageHandle] }
+impl Part {
+    pub fn dispose(own self) can(Alloc) {
+        let Part { name, details, image } = move self;
+        (move name).dispose(); (move details).dispose();
+        if let Some(img) = move image { (move img).dispose(); }
+    }
+    fn ratio(self) -> f32 {
+        if let Some(img) = self.image {
+            return max(0.67f32, min(2.0f32, (img.view().width as f32) / (img.view().height as f32)));
+        }
+        return 1.0f32;
+    }
+    fn bounds(self, limit: f32) -> Box {
+        if let Some(img) = self.image {
+            let fit = fit_dimensions(img.view().width as f32, img.view().height as f32, 400.0f32, 380.0f32, 212.0f32);
+            let w = min(fit.w, limit);
+            return Box { w, h: w * fit.h / fit.w };
+        }
+        return Box { w: min(limit, 226.8f32), h: 160.0f32 };
+    }
+}
+
+// Keep the staged preview alive by reference. In particular, never retain a
+// second copy of the encoded photo or open a local file from the draw path.
+pub linear struct UploadPreview {
+    parts: LinearVec[Part], documents: bool = false, caption: bool = false
+}
+impl UploadPreview {
+    pub fn new() -> UploadPreview {
+        return UploadPreview { parts: LinearVec::[Part].new(), ..default };
+    }
+    pub fn count(self) -> usize { return self.parts.len(); }
+    pub fn video(self, i: usize) -> bool {
+        return self.parts.with::[bool](i, |part: Part| slice_starts_with(mime(part.name.as_slice()), "video/")) ?? false;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let UploadPreview { parts, documents: _, caption: _ } = move self;
+        (move parts).dispose();
+    }
+    pub fn collect(items: LinearVec[Item], first: usize, end: usize, as_files: bool, caption: bool) -> Result[UploadPreview, UiError] can(Alloc) {
+        var preview = UploadPreview.new(); errdefer (move preview).dispose();
+        preview.documents = as_files && end > first + 1usize;
+        preview.caption = caption;
+        for i in first..end {
+            let result = items.with::[Result[(), UiError]](i, |item: Item| preview.add(item)) ?? return Err(UiError.Invalid);
+            try result;
+        }
+        return Ok(move preview);
+    }
+    fn add(inout self, item: Item) -> Result[(), UiError] can(Alloc) {
+        let title = basename(item.path.as_slice());
+        if !media(title) { self.documents = true; }
+        let name = try StrBuf.from_slice(title) else |err| return Err(UiError.Native); errdefer (move name).dispose();
+        var details = StrBuf.new(); errdefer (move details).dispose();
+        subtitle(inout details, title, item.meta.size as u64);
+        if details.failed() { return Err(UiError.Native); }
+        let image = if let Some(img) = item.image { img.clone() } else { None };
+        try self.parts.push_or_dispose(Part { name: move name, details: move details, image: move image }) else |err| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn draw(self, f: Frame, p: Theme, icons: Icons, w: f32, text: Slice[u8], fraction: Option[f64], finalizing: bool, failed: bool, retry: Target, cancel: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+        let n = self.parts.len();
+        let visual = n > 0usize && !self.documents;
+        let pad = if visual { 4.6f32 } else { 8.6f32 };
+        let limit = max(1.0f32, w - 10.0f32 - 2.0f32 * pad);
+        var width = min(limit, if visual { 390.8f32 } else if n > 1usize { 422.8f32 } else { 430.8f32 });
+        var box = Box { w: width, h: 0.0f32 };
+        if visual && n == 1usize {
+            box = self.parts.with::[Box](0usize, |part: Part| part.bounds(min(limit, 398.8f32))) ?? return Err(UiError.Invalid);
+            width = min(limit, max(226.8f32, box.w));
+        }
+        let color = if failed { if p.light { 0xffededffu32 } else { 0x372e32ffu32 } } else { p.sent };
+        let bubble = CornerRadii { top_left: 16.0f32, top_right: 16.0f32, bottom_left: 16.0f32, bottom_right: 5.0f32 };
+        try f.begin_styled(UiStyle { width: w, align: 2u8, padding: Some(Edges { top: 12.0f32, bottom: 0.0f32, left: 0.0f32, right: 0.0f32 }), ..default });
+        try f.begin_styled(UiStyle { bg_rgba: color, border_width: 1.0f32, border_rgba: if failed { 0xf28b8b4du32 } else if p.light { 0x9ebad2ffu32 } else { 0x68b9ff29u32 }, align: if !visual && n <= 1usize { 2u8 } else { 0u8 }, radii: Some(bubble), pad_x: pad, pad_y: pad, gap: 5.0f32, max_width: Some(width + pad * 2.0f32), ..default });
+        if n == 0usize || self.caption && n == 1usize && !visual {
+            try caption_line(f, p, text, width);
+        }
+        if visual {
+            try self.photos(f, p, icons, width, box, fraction, failed, finalizing, cancel);
+        } else if n > 0usize {
+            // Keep the caption gap outside the contiguous file list.
+            if n > 1usize { try f.begin_styled(UiStyle { width, ..default }); }
+            for i in 0usize..n {
+                if i > 0usize {
+                    try f.begin_styled(UiStyle { width, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end();
+                }
+                let row = self.parts.with::[Result[(), UiError]](i, |part: Part| file_row(f, p, icons, part, width, n > 1usize, percent(fraction, n, i), failed)) ?? return Err(UiError.Invalid);
+                try row;
+            }
+            if n > 1usize { try f.end(); }
+        }
+        if self.caption && (visual || n > 1usize) {
+            try caption_line(f, p, text, width);
+        }
+        if failed { try failure_row(f, p, retry, cancel, "Delivery failed", width); }
+        else if !visual || self.caption {
+            try f.begin_styled(UiStyle { width: if visual || n > 1usize { width } else { 0.0f32 }, align: 2u8, ..default });
+            try status(f, icons, finalizing, cancel);
+            try f.end();
+        }
+        try f.end(); return f.end();
+    }
+}
+
+fn caption_line(f: Frame, p: Theme, text: Slice[u8], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(text, UiStyle { max_width: Some(width), font_size: 14.0f32, line_height: 20.72f32, fg_rgba: p.ink, ..default });
+}
+fn status(f: Frame, icons: Icons, finalizing: bool, cancel: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+    if finalizing { return icons.draw(f, Icon.Loader, 10.0f32); }
+    try f.begin_styled(UiStyle { width: 11.0f32, height: 10.0f32, align: 1u8, justify: 1u8, ..default });
+    try f.begin_styled(UiStyle { absolute: Some(Point { x: -3.5f32, y: -4.0f32 }), width: 18.0f32, height: 18.0f32, ..default });
+    try icons.draw(f, Icon.Loader, 18.0f32); try f.end();
+    try f.hover_button_begin(cancel, "Cancel upload", UiStyle { absolute: Some(Point { x: -7.5f32, y: -8.0f32 }), width: 26.0f32, height: 26.0f32, align: 1u8, justify: 1u8, radius: 13.0f32, ..default }, 0x80808033u32, 0x80808055u32);
+    try icons.draw(f, Icon.Close, 10.5f32);
+    try f.end(); return f.end();
+}
+fn file_row(f: Frame, p: Theme, icons: Icons, part: Part, width: f32, group: bool, pct: Option[u64], failed: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let name = part.name.as_slice();
+    let space = max(1.0f32, width - (if group { 96.0f32 } else { 95.2f32 }));
+    if group {
+        try f.begin_styled(UiStyle { width, height: 52.0f32, dir: 1u8, pad_x: 6.0f32, gap: 10.0f32, align: 1u8, ..default });
+    } else {
+        try f.begin_styled(UiStyle { max_width: Some(width), height: 53.125f32, dir: 1u8, pad_x: 9.55f32, gap: 10.0f32, align: 1u8, radius: 12.0f32, bg_rgba: (p.canvas & 0xffffff00u32) | 107u32, border_rgba: if p.light { 0x0000000bu32 } else { 0xffffff0bu32 }, border_width: 0.6f32, ..default });
+    }
+    try f.begin_styled(UiStyle { width: 36.0f32, height: 36.0f32, align: 1u8, justify: 1u8, radius: 10.0f32, bg_rgba: (p.accent & 0xffffff00u32) | 41u32, ..default });
+    try icons.draw(f, if group && media(name) { Icon.Media } else { Icon.File }, 18.0f32); try f.end();
+    try f.begin_styled(UiStyle { max_width: Some(space), gap: 1.0f32, ..default });
+    try f.label_styled(name, UiStyle { max_width: Some(space), ellipsis: true, font_size: 13.5f32, font_weight: Some(FontWeight.Medium), line_height: 17.55f32, fg_rgba: p.ink, ..default });
+    try f.label_styled(part.details.as_slice(), UiStyle { max_width: Some(space), ellipsis: true, font_size: 11.5f32, line_height: 14.375f32, fg_rgba: p.muted, ..default }); try f.end();
+    if group && !failed { try upload_ring(f, icons, width - 36.0f32, 10.0f32, 32.0f32, pct); }
+    if !group { try f.begin_styled(UiStyle { width: 16.0f32, height: 16.0f32, ..default }); try f.end(); }
+    return f.end();
+}
+impl UploadPreview {
+    fn photos(self, f: Frame, p: Theme, icons: Icons, width: f32, box: Box, fraction: Option[f64], failed: bool, finalizing: bool, cancel: Target) -> Result[(), UiError] can(Alloc, Ffi) {
+        let n = self.parts.len();
+        let alone = !self.caption && !failed;
+        try f.begin_styled(UiStyle { width, gap: 2.0f32, align: 1u8, ..default });
+        var start = 0usize; var height = 0.0f32;
+        while start < n {
+            let count = columns(n, n - start);
+            var ratios = [1.0f32; 3]; var sum = 0.0f32;
+            for k in 0usize..count {
+                let ratio = self.parts.with::[f32](start + k, |item: Part| item.ratio()) ?? 1.0f32;
+                ratios[k] = ratio; sum += ratio;
+            }
+            let h = if n == 1usize { box.h } else if n == 3usize { width * (if start == 0usize { 0.5625f32 } else { 0.28125f32 }) } else { width / sum };
+            let space = width - 2.0f32 * ((count - 1usize) as f32);
+            height += h + (if start == 0usize { 0.0f32 } else { 2.0f32 });
+            try f.begin_styled(UiStyle { width, height: h, dir: 1u8, gap: 2.0f32, justify: 1u8, ..default });
+            for k in 0usize..count {
+                let i = start + k;
+                let w = if n == 1usize { box.w } else { max(1.0f32, space * ratios[k] / sum) };
+                let corners = CornerRadii {
+                    top_left: if i == 0usize { 12.0f32 } else { 0.0f32 },
+                    top_right: if start == 0usize && k + 1usize == count { 12.0f32 } else { 0.0f32 },
+                    bottom_left: if k == 0usize && start + count == n { if alone { 12.0f32 } else { 8.0f32 } } else { 0.0f32 },
+                    bottom_right: if i + 1usize == n { if alone { 4.0f32 } else { 8.0f32 } } else { 0.0f32 }
+                };
+                let tile = self.parts.with::[Result[(), UiError]](i, |part: Part| {
+                    let radii = Some(corners);
+                    let radius = 0.0f32;
+                    try f.begin_styled(UiStyle { width: w, height: h, radius, radii, bg_rgba: p.field, align: 1u8, justify: 1u8, clip: true, ..default });
+                    if let Some(img) = part.image {
+                        try f.image_handle(img, 0u8, UiStyle { width: w, height: h, radius, radii, image_cover: true, ..default });
+                    } else { try icons.draw(f, Icon.Media, 22.0f32); }
+                    if !failed && n > 1usize { try upload_ring(f, icons, w * 0.5f32 - 21.0f32, h * 0.5f32 - 21.0f32, 42.0f32, percent(fraction, n, i)); }
+                    else if n == 1usize && slice_starts_with(mime(part.name.as_slice()), "video/") {
+                        try f.begin_styled(UiStyle { absolute: Some(Point { x: w * 0.5f32 - 16.0f32, y: h * 0.5f32 - 16.0f32 }), width: 32.0f32, height: 32.0f32, align: 1u8, justify: 1u8, radius: 16.0f32, bg_rgba: 0x18181ba6u32, ..default });
+                        try icons.draw(f, Icon.Play, 16.0f32); try f.end();
+                    }
+                    return f.end();
+                }) ?? return Err(UiError.Invalid);
+                try tile;
+            }
+            try f.end(); start += count;
+        }
+        if alone {
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: width - 28.0f32, y: height - 23.0f32 }), width: 21.0f32, height: 16.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: 0x0c0e129eu32, ..default });
+            try status(f, icons, finalizing, cancel); try f.end();
+        }
+        return f.end();
+    }
+}
+
+// Rasterize the active portion of the white conic gradient at 2x scale.
+fn upload_ring(f: Frame, icons: Icons, x: f32, y: f32, side: f32, pct: Option[u64]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let value = pct ?? 0u64;
+    let radius = side * 0.5f32;
+    try f.begin_styled(UiStyle { absolute: Some(Point { x, y }), width: side, height: side, radius, align: 1u8, justify: 1u8, bg_rgba: if value == 100u64 { 0xffffffffu32 } else { 0xffffff45u32 }, ..default });
+    if value > 0u64 && value < 100u64 {
+        let angle = (value as f64) * 0.06283185307179586f64;
+        let s = sin_f64(angle); let c = cos_f64(angle);
+        let edge = (side * 2.0f32) as usize;
+        let r = side as f64;
+        var pixels = [0u8; 28224];
+        for row in 0usize..edge {
+            let dy = (row as f64) + 0.5f64 - r;
+            for col in 0usize..edge {
+                let dx = (col as f64) + 0.5f64 - r;
+                if dx * dx + dy * dy > r * r { continue; }
+                let before = dx * c + dy * s <= 0.0f64;
+                let active = if value <= 50u64 { dx >= 0.0f64 && before } else { dx >= 0.0f64 || before };
+                if active {
+                    let i = (row * edge + col) * 4usize;
+                    for k in 0usize..4usize { pixels[i + k] = 255u8; }
+                }
+            }
+        }
+        try f.image(ImageView { width: edge as u32, height: edge as u32, stride: edge * 4usize, pixels: pixels[..edge * edge * 4usize] }, UiStyle { absolute: Some(Point { x: 0.0f32, y: 0.0f32 }), width: side, height: side, radius, ..default });
+    }
+
+    try f.begin_styled(UiStyle { width: side - 5.0f32, height: side - 5.0f32, radius, align: 1u8, justify: 1u8, bg_rgba: 0x10141cd9u32, ..default });
+    if pct == None || value == 100u64 {
+        try icons.draw(f, if pct == None { Icon.More } else { Icon.WhiteCheck }, 16.0f32);
+    } else {
+        var label = StrBuf.new(); defer (move label).dispose();
+        label.write_u64(value); label.append("%");
+        try f.label_styled(label.as_slice(), UiStyle { font_size: 11.0f32, line_height: 14.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: 0xffffffffu32, ..default });
+    }
+    try f.end(); return f.end();
+}
+@test
+fn upload_preview_album_progress() can(Panic) {
+    assert(percent(None, 3usize, 0usize) == None);
+    assert(percent(Some(-1.0f64), 3usize, 0usize) == None);
+    assert(percent(Some(0.0f64), 3usize, 0usize) == Some(0u64));
+    let fraction = Some(1.25f64 / 3.0f64);
+    assert(percent(fraction, 3usize, 0usize) == Some(100u64));
+    assert(percent(fraction, 3usize, 1usize) == Some(25u64));
+    assert(percent(fraction, 3usize, 2usize) == None);
+    assert(percent(Some(1.0f64), 3usize, 2usize) == Some(100u64));
+}

@@ -1,0 +1,108 @@
+import advanced_alerts.{ AlertEditor };
+import icons.{ Icons };
+import settings.{ Theme };
+import rune.{ Frame, Event, UiStyle, UiError };
+import rune.scene.{ Edges };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JSON_OBJECT, JSON_NULL };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+import std.linux.time.{ wall_clock };
+
+fn part(inout out: StrBuf, text: Slice[u8]) can(Alloc) {
+    if !out.is_empty() { out.append(" · "); }
+    out.append(text);
+}
+fn now() -> i64 can(Ffi) { let t = try wall_clock() else |e| return 0i64; return t.unix_ms() ?? 0i64; }
+fn describe(d: JsonDoc, inout out: StrBuf) can(Alloc, Ffi) {
+    out.clear(); let root = d.root();
+    if (d.obj_get_i64(root, "muteUntil") ?? 0i64) > now() { part(inout out, "Snoozed"); }
+    else if let Some(muted) = d.obj_get_bool(root, "muted") { part(inout out, if muted { "Muted" } else { "Unmuted" }); }
+    let mode = d.obj_get_str_slice(root, "mode");
+    if mode.len() > 0usize { part(inout out, if slice_eq(mode, "all") { "All" } else if slice_eq(mode, "mentions") { "Mentions" } else { "Off" }); }
+    if let Some(ex) = d.obj_get(root, "exceptions") {
+        let keys = ["directMentions", "threadRepliesParticipating", "repliesToMe", "broadcastMentions"];
+        let labels = ["@me", "threads", "replies", "@all"];
+        var first = true;
+        for i in 0usize..4usize {
+            if d.obj_get_bool(ex, keys[i]) != Some(true) { continue; }
+            if first { part(inout out, "+"); first = false; } else { out.append("/"); }
+            out.append(labels[i]);
+        }
+    }
+    if let Some(s) = d.obj_get(root, "schedule") {
+        if d.obj_get_bool(s, "enabled") == Some(true) { part(inout out, if slice_eq(d.obj_get_str_slice(s, "kind"), "active_hours") { "Work hours" } else { "Quiet hours" }); }
+    }
+    let ai = d.obj_get_str_slice(root, "aiTriage");
+    if ai.len() > 0usize && !slice_eq(ai, "off") { part(inout out, "AI:"); out.append(ai); }
+    if out.is_empty() { out.append("Inherit"); }
+}
+
+pub linear struct FolderAlerts { editor: AlertEditor }
+impl FolderAlerts {
+    pub fn new() -> FolderAlerts can(Panic) { return FolderAlerts { editor: AlertEditor.new(true) }; }
+    pub fn dispose(own self) can(Alloc) { let FolderAlerts { editor } = move self; (move editor).dispose(); }
+    pub fn load(inout self, ws: JsonDoc, folder: Option[u32]) -> Result[(), UiError] can(Alloc) {
+        var src = StrBuf.new(); defer (move src).dispose();
+        if let Some(node) = folder {
+            if let Some(policy) = ws.obj_get(node, "notifications") {
+                if ws.kind(policy) == JSON_OBJECT { try ws.serialize(policy, inout src) else |e| return Err(UiError.Native); }
+            }
+        }
+        let d = try JsonDoc.parse(if src.is_empty() { "{}" } else { src.as_slice() }) else |e| return Err(UiError.Native);
+        let old = replace::[JsonDoc](inout self.editor.model, move d); (move old).dispose();
+        self.editor.times.reset(); self.editor.clear_edit(); return Ok(());
+    }
+    pub fn summary(self, inout out: StrBuf) can(Alloc, Ffi) { describe(self.editor.model, inout out); }
+    pub fn write(self, inout out: StrBuf) can(Alloc) {
+        let root = self.editor.model.root();
+        var next = self.editor.model.obj_first_child(root);
+        while let Some(node) = next {
+            if self.editor.model.kind(node) != JSON_NULL {
+                let _ = self.editor.model.serialize(root, inout out);
+                return;
+            }
+            next = self.editor.model.node_next_sibling(node);
+        }
+        out.append("null");
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi) {
+        return self.editor.local_event(f,e);
+    }
+    pub fn clock(self,f:Frame,p:Theme,icons:Icons,w:f32,h:f32)->Result[(),UiError] can(Alloc,Ffi) {
+        return self.editor.times.picker.draw(f,p,icons,w,h);
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, viewport: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, padding: Some(Edges { top: 2.0f32, bottom: 8.0f32, left: 0.0f32, right: 0.0f32 }), gap: 12.0f32, ..default });
+        self.editor.sync_times(viewport <= 640.0f32);
+        try self.editor.delivery(f, p, icons, w, viewport <= 640.0f32);
+        try self.editor.rules(f, p, icons, w, viewport <= 640.0f32);
+        return f.end();
+    }
+}
+@test
+fn folder_policy_draft() can(Alloc, Ffi, Panic) {
+    let ws = try JsonDoc.parse("{\"notifications\":{\"mode\":\"mentions\",\"muted\":false,\"exceptions\":{\"directMentions\":true,\"repliesToMe\":true},\"urgency\":\"normal\",\"aiTriage\":\"on\"}}") else |e| panic("folder");
+    defer (move ws).dispose(); var a = FolderAlerts.new(); defer (move a).dispose(); var out = StrBuf.new(); defer (move out).dispose();
+    assert(a.load(ws, Some(ws.root())) == Ok(())); a.summary(inout out);
+    assert(out.eq_slice("Unmuted · Mentions · +@me/replies · AI:on"));
+    for k in [6usize, 16usize, 24usize, 37usize] { assert(a.editor.local_change(k, "") == Ok(())); }
+    assert(a.editor.local_change(38usize, " alpha, ,beta, ") == Ok(()));
+    assert(a.editor.local_change(40usize, "10:30") == Ok(()));
+    assert(a.editor.local_change(40usize, "25:61") == Ok(()));
+    assert(a.editor.local_change(39usize, "old") == Ok(()));
+    assert(a.editor.local_change(39usize, "urgent") == Ok(()));
+    a.summary(inout out); assert(out.eq_slice("Snoozed · Mentions · +@me/threads/replies · Work hours · AI:override"));
+    out.clear(); a.write(inout out);
+    let d = try JsonDoc.parse(out.as_slice()) else |e| panic("save"); defer (move d).dispose();
+    assert(d.obj_get_bool(d.root(), "muted") == Some(true) && d.obj_get(d.root(), "schedule") != None && d.obj_get(d.root(), "notifications") == None);
+    assert(slice_eq(d.obj_get_str_slice(d.root(), "urgency"), "normal") && slice_eq(d.obj_get_str_slice(d.root(), "aiPrompt"), "urgent"));
+    let ex = d.obj_get(d.root(), "exceptions") ?? panic("exceptions"); assert(d.obj_get(ex, "keywords") != None);
+    let plan = d.obj_get(d.root(), "schedule") ?? panic("schedule");
+    let list = d.obj_get(plan, "windows") ?? panic("windows");
+    let win = d.array_first_child(list) ?? panic("window");
+    assert(slice_eq(d.obj_get_str_slice(win, "start"), "10:30"));
+    assert(a.load(ws, None) == Ok(())); a.summary(inout out); assert(out.eq_slice("Inherit"));
+    for k in [8usize, 4usize, 2usize, 0usize, 9usize, 34usize] { assert(a.editor.local_change(k, "") == Ok(())); }
+    out.clear(); out.append("policy="); a.write(inout out); assert(out.eq_slice("policy=null"));
+}

@@ -1,0 +1,164 @@
+import std.core.math.{ sin_f64, cos_f64 };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.linux.fs.{ readlink_path, read_to_strbuf };
+import std.core.text.{ slice_rfind_byte };
+import svg.{ with_rendered_bgra };
+import rune.{ Frame, ImageHandle, UiStyle, UiError };
+import std.core.registration.{ Target };
+
+pub enum Icon { Search, Back, Left, Attach, Emoji, Mic, Send, Lock, Settings, Threads, Media, Info, Unread, Telegram, Rocket, Right, Down, Check, Read, Close, Appearance, Layers, Sound, Account, Plus, Folders, Reply, More, ReplyAccent, Copy, Latest, Forward, Bookmark, Pin, WhiteCheck, Pencil, EditAccent, Trash, Removed, History, SearchAccent, FiltersAccent, ThreadsAccent, Calendar, ThreadReply, RightAccent, ArrowLeft, Link, File, Download, Play, Pause, SoundOn, Muted, Fullscreen, Sticker, EmojiAccent, PlayDark, PauseDark, RetryDark, PlayAccent, PauseAccent, RetryAccent, StickerAccent, MediaAccent, Crop, CropAccent, CropWhite, Rotate, Flip, Undo, Redo, TrashMuted, FileMuted, SendMuted, Archive, BackActive, UnreadAccent, Reaction, Heart, InfoActive, BellActive, People, Library, ArchiveDanger, CopyAccent, DoubleCheck, Video, VideoAccent, FileText, FileTextAccent, PlayMuted, LinkAccent, MicAccent, JumpMuted, DownloadMuted, ZoomMuted, BellOff, ThreadsInk, FoldersInk, TelegramMuted, RocketMuted, FolderCheck, Shield, TelegramInk, RocketInk, ArrowUp, Folder, TelegramDanger, RocketDanger, UserPlus, ShieldMuted, Loader, Hash, TopicSettings, Keyboard, VideoButton, VideoInk, LinkInk, MessageAccent, Copied, WhiteZoomIn, WhiteZoomOut, WhiteClose, WhiteDownload, WhiteRight, WhiteLeft, WhiteJump, Clock, RoomPin, Widget, MediaPlay, MediaPause }
+pub linear struct Icons { pub light: bool, assets: LinearVec[ImageHandle], spinner: LinearVec[ImageHandle] }
+
+fn load(dir: Slice[u8], name: Slice[u8], index: usize) -> Option[ImageHandle] can(Alloc, Block, Ffi) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    let _ = path.push_slice(dir);
+    let _ = path.push_slice(if index == 127usize || index == 128usize || index == 125usize || index == 41usize || (index >= 50usize && index <= 52usize) { "/../" } else { "/../../client/ui/icons/" });
+    let _ = path.push_slice(name);
+    let _ = path.push_slice(".svg");
+    let source = try read_to_strbuf(path.as_slice()) else |err| return None;
+    defer (move source).dispose();
+    var pixels = Vec::[u8].new();
+    let ok = with_rendered_bgra(source.as_slice(), 48, 48, 0.0, 0.0, 48.0, 48.0, |buf, stride| {
+            for i in 0usize..2304usize {
+                let a = buf[i * 4usize + 3usize];
+                let rgba = [255u8, 255u8, 255u8, a];
+                if let Err(_) = pixels.extend_from_slice(rgba[..]) { return false; }
+            }
+            return true;
+        });
+    if !ok { (move pixels).dispose(); return None; }
+    return ImageHandle.new(48u32, 48u32, 192usize, move pixels);
+}
+fn rotated(source: ImageHandle, angle: f64) -> Option[ImageHandle] can(Alloc) {
+    let img = source.view();
+    let c = cos_f64(angle);
+    let s = sin_f64(angle);
+    var bytes = match Vec::[u8].filled(9216usize, 0u8) { Ok(buf) => move buf, Err(_) => return None };
+    for y in 0usize..48usize {
+        for x in 0usize..48usize {
+            let dx = (x as f64) - 23.5f64;
+            let dy = (y as f64) - 23.5f64;
+            let u = 24.0f64 + dx * c + dy * s;
+            let v = 24.0f64 - dx * s + dy * c;
+            if u >= 0.0f64 && v >= 0.0f64 && u < 48.0f64 && v < 48.0f64 {
+                let src = ((v as usize) * 48usize + (u as usize)) * 4usize;
+                let dest = (y * 48usize + x) * 4usize;
+                for k in 0usize..4usize { let _ = bytes.set(dest + k, img.pixels[src + k]); }
+            }
+        }
+    }
+    return ImageHandle.new(48u32, 48u32, 192usize, move bytes);
+}
+// Rotate the same 48px SVG raster around the centre of its view box.
+// Each frame is shared by all pending messages, including across redraws.
+fn spin(source: ImageHandle, inout frames: LinearVec[ImageHandle]) -> bool can(Alloc) {
+    for step in 0usize..54usize {
+        let angle = (step as f64) * 6.283185307179586f64 / 54.0f64;
+        let frame = rotated(source, angle) ?? return false;
+        if let Err(e) = frames.push_or_dispose(move frame) { return false; }
+    }
+    return true;
+}
+fn muted(light: bool) -> u32 {
+    return if light { 0x606069ffu32 } else { 0xb4b4bdffu32 };
+}
+fn ink(icon: Icon, light: bool) -> u32 {
+    if icon == Icon.Copied {
+        return 0x4ade80ffu32;
+    }
+    if icon == Icon.FolderCheck || icon == Icon.VideoButton {
+        return if light { 0xffffffffu32 } else { 0x101720ffu32 };
+    }
+    if icon == Icon.Reaction {
+        return 0xf46684ffu32;
+    }
+    if icon == Icon.Trash || icon == Icon.ArchiveDanger || icon == Icon.Shield ||
+        icon == Icon.TelegramDanger || icon == Icon.RocketDanger {
+        return if light { 0xb91c1cffu32 } else { 0xf87171ffu32 };
+    }
+    if icon == Icon.Removed || icon == Icon.Archive {
+        return 0x8b8b95ffu32;
+    }
+    if icon == Icon.MediaPlay || icon == Icon.MediaPause || icon == Icon.WhiteCheck || icon == Icon.Play || icon == Icon.Pause ||
+        icon == Icon.SoundOn || icon == Icon.Muted || icon == Icon.Fullscreen ||
+        icon == Icon.CropWhite || icon == Icon.WhiteZoomIn || icon == Icon.WhiteZoomOut ||
+        icon == Icon.WhiteClose || icon == Icon.WhiteDownload || icon == Icon.WhiteRight ||
+        icon == Icon.WhiteLeft || icon == Icon.WhiteJump || icon == Icon.Clock {
+        return 0xffffffffu32;
+    }
+    if icon == Icon.Latest || icon == Icon.Heart || icon == Icon.ThreadsInk ||
+        icon == Icon.FoldersInk || icon == Icon.TelegramInk || icon == Icon.RocketInk ||
+        icon == Icon.Hash || icon == Icon.VideoInk || icon == Icon.LinkInk {
+        return if light { 0x1e1e22ffu32 } else { 0xf1f1f4ffu32 };
+    }
+    if icon == Icon.Telegram || icon == Icon.Read || icon == Icon.ReplyAccent ||
+        icon == Icon.EditAccent || icon == Icon.SearchAccent || icon == Icon.FiltersAccent ||
+        icon == Icon.ThreadsAccent || icon == Icon.ThreadReply || icon == Icon.RightAccent || icon == Icon.Widget ||
+        icon == Icon.File || icon == Icon.EmojiAccent || icon == Icon.PlayAccent ||
+        icon == Icon.PauseAccent || icon == Icon.RetryAccent || icon == Icon.StickerAccent ||
+        icon == Icon.MediaAccent || icon == Icon.CropAccent || icon == Icon.BackActive ||
+        icon == Icon.UnreadAccent || icon == Icon.InfoActive || icon == Icon.BellActive ||
+        icon == Icon.CopyAccent || icon == Icon.VideoAccent || icon == Icon.FileTextAccent ||
+        icon == Icon.LinkAccent || icon == Icon.MicAccent || icon == Icon.MessageAccent {
+        return if light { 0x0069b5ffu32 } else { 0x68b9ffffu32 };
+    }
+    if icon == Icon.Rocket {
+        return if light { 0xb04440ffu32 } else { 0xf29892ffu32 };
+    }
+    if icon == Icon.Send || icon == Icon.PlayDark || icon == Icon.PauseDark ||
+        icon == Icon.RetryDark {
+        return if light { 0xffffffffu32 } else { 0x1c1c1fffu32 };
+    }
+    return muted(light);
+}
+impl Icons {
+    pub fn new() -> Option[Icons] can(Alloc, Block, Ffi) {
+        var path = StrBuf.new();
+        defer (move path).dispose();
+        try readlink_path("/proc/self/exe", inout path) else |err| return None;
+        let slash = slice_rfind_byte(path.as_slice(), 47u8) ?? return None;
+        let names = ["search", "panel-left-open", "paperclip", "smile", "mic", "send", "lock-keyhole", "settings-2", "messages-square", "images", "info", "message-circle", "telegram", "rocketchat", "chevron-right", "check", "check-check", "x", "sliders-horizontal", "layers", "bell-off", "user-round", "plus", "folders", "reply", "ellipsis", "reply", "copy", "arrow-up", "forward", "bookmark", "pin", "check", "pencil", "pencil", "trash-2", "trash-2", "history", "search", "sliders-horizontal", "messages-square", "calendar", "corner-down-right", "chevron-right", "arrow-left", "link", "file-text", "download", "play", "pause", "sound", "muted", "fullscreen", "sticker", "smile", "play", "pause", "rotate-cw", "play", "pause", "rotate-cw", "sticker", "images", "crop", "crop", "crop", "rotate-cw", "flip-horizontal-2", "undo-2", "redo-2", "trash-2", "file-text", "send", "folder-open", "chevron-right", "message-circle", "heart-filled", "heart", "info", "bell-off", "users", "library", "library", "copy", "check-check", "video", "video", "file-text", "file-text", "play", "link", "mic", "corner-down-right", "download", "zoom-in", "bell-off", "messages-square", "folders", "telegram", "rocketchat", "check", "shield", "telegram", "rocketchat", "arrow-up", "folder", "telegram", "rocketchat", "user-plus", "shield", "loader-circle", "hash", "settings-2","keyboard", "video", "video", "link", "message-circle", "check", "zoom-in", "zoom-out", "x", "download", "chevron-right", "corner-down-right", "clock", "layout-grid", "media-play", "media-pause"];
+        var assets = LinearVec::[ImageHandle].new();
+        for i in 0usize..names.len() {
+            let handle = load(path.as_slice()[..slash], names[i], i) ?? { (move assets).dispose(); return None; };
+            if let Err(_) = assets.push_or_dispose(move handle) { (move assets).dispose(); return None; }
+        }
+        let pin = rotated(assets.at[31usize], -0.6108652381980153f64) ?? { (move assets).dispose(); return None; };
+        if let Err(_) = assets.push_or_dispose(move pin) { (move assets).dispose(); return None; }
+        var spinner = LinearVec::[ImageHandle].new();
+        if !spin(assets.at[110usize], inout spinner) {
+            (move spinner).dispose(); (move assets).dispose(); return None;
+        }
+        return Some(Icons { light: false, assets: move assets, spinner: move spinner });
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Icons { assets, light: _, spinner } = move self;
+        (move spinner).dispose();
+        (move assets).dispose();
+    }
+    pub fn draw(self, f: Frame, icon: Icon, size: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.draw_tinted(f,icon,size,ink(icon,self.light));
+    }
+    pub fn draw_tinted(self, f: Frame, icon: Icon, size: f32, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let style = UiStyle { width: size, height: size, image_tint: Some(color), ..default };
+        if icon == Icon.Loader { return f.image_sequence(self.spinner, 900u32, style); }
+        let index = match icon { Icon.Search => 0usize, Icon.Back => 1usize, Icon.Attach => 2usize, Icon.Emoji => 3usize, Icon.Mic => 4usize, Icon.Send => 5usize,
+            Icon.Lock => 6usize, Icon.Settings => 7usize, Icon.Threads => 8usize, Icon.Media => 9usize, Icon.Info => 10usize, Icon.Unread => 11usize, Icon.Telegram => 12usize, Icon.Rocket => 13usize, Icon.Right => 14usize, Icon.Left => 14usize, Icon.Down => 14usize, Icon.Check => 15usize, Icon.Read => 16usize, Icon.Close => 17usize, Icon.Appearance => 18usize, Icon.Layers => 19usize, Icon.Sound => 20usize, Icon.Account => 21usize, Icon.Plus => 22usize, Icon.Folders => 23usize, Icon.Reply => 24usize, Icon.More => 25usize, Icon.ReplyAccent => 26usize, Icon.Copy => 27usize, Icon.Latest => 28usize, Icon.Forward => 29usize, Icon.Bookmark => 30usize, Icon.Pin => 31usize, Icon.WhiteCheck => 32usize, Icon.Pencil => 33usize, Icon.EditAccent => 34usize, Icon.Trash => 35usize, Icon.Removed => 36usize, Icon.History => 37usize, Icon.SearchAccent => 38usize, Icon.FiltersAccent => 39usize, Icon.ThreadsAccent => 40usize, Icon.Calendar => 41usize, Icon.ThreadReply => 42usize, Icon.RightAccent => 43usize, Icon.ArrowLeft => 44usize, Icon.Link => 45usize, Icon.File => 46usize, Icon.Download => 47usize, Icon.Play => 48usize, Icon.Pause => 49usize, Icon.SoundOn => 50usize, Icon.Muted => 51usize, Icon.Fullscreen => 52usize, Icon.Sticker => 53usize, Icon.EmojiAccent => 54usize, Icon.PlayDark => 55usize, Icon.PauseDark => 56usize, Icon.RetryDark => 57usize, Icon.PlayAccent => 58usize, Icon.PauseAccent => 59usize, Icon.RetryAccent => 60usize, Icon.StickerAccent => 61usize, Icon.MediaAccent => 62usize, Icon.Crop => 63usize, Icon.CropAccent => 64usize, Icon.CropWhite => 65usize, Icon.Rotate => 66usize, Icon.Flip => 67usize, Icon.Undo => 68usize, Icon.Redo => 69usize, Icon.TrashMuted => 70usize, Icon.FileMuted => 71usize, Icon.SendMuted => 72usize, Icon.Archive => 73usize, Icon.BackActive => 74usize, Icon.UnreadAccent => 75usize, Icon.Reaction => 76usize, Icon.Heart => 77usize, Icon.InfoActive => 78usize, Icon.BellActive => 79usize, Icon.People => 80usize, Icon.Library => 81usize, Icon.ArchiveDanger => 82usize, Icon.CopyAccent => 83usize, Icon.DoubleCheck => 84usize, Icon.Video => 85usize, Icon.VideoAccent => 86usize, Icon.FileText => 87usize, Icon.FileTextAccent => 88usize, Icon.PlayMuted => 89usize, Icon.LinkAccent => 90usize, Icon.MicAccent => 91usize, Icon.JumpMuted => 92usize, Icon.DownloadMuted => 93usize, Icon.ZoomMuted => 94usize, Icon.BellOff => 95usize, Icon.ThreadsInk => 96usize, Icon.FoldersInk => 97usize, Icon.TelegramMuted => 98usize, Icon.RocketMuted => 99usize, Icon.FolderCheck => 100usize, Icon.Shield => 101usize, Icon.TelegramInk => 102usize, Icon.RocketInk => 103usize, Icon.ArrowUp => 104usize, Icon.Folder => 105usize, Icon.TelegramDanger => 106usize, Icon.RocketDanger => 107usize, Icon.UserPlus => 108usize, Icon.ShieldMuted => 109usize, Icon.Loader => 110usize, Icon.Hash => 111usize, Icon.TopicSettings => 112usize, Icon.Keyboard => 113usize, Icon.VideoButton => 114usize, Icon.VideoInk => 115usize, Icon.LinkInk => 116usize, Icon.MessageAccent => 117usize, Icon.Copied => 118usize, Icon.WhiteZoomIn => 119usize, Icon.WhiteZoomOut => 120usize, Icon.WhiteClose => 121usize, Icon.WhiteDownload => 122usize, Icon.WhiteRight => 123usize, Icon.WhiteLeft => 123usize, Icon.WhiteJump => 124usize, Icon.Clock => 125usize, Icon.Widget => 126usize, Icon.RoomPin => 129usize, Icon.MediaPlay => 127usize, Icon.MediaPause => 128usize };
+        return self.assets.with::[Result[(), UiError]](index, |handle| {
+                return f.image_handle(handle, if icon == Icon.Down { 1u8 } else if icon == Icon.Left || icon == Icon.WhiteLeft || icon == Icon.BackActive || icon == Icon.Latest { 2u8 } else { 0u8 }, style);
+            }) ?? Err(UiError.Application);
+    }
+    pub fn tool(self, f: Frame, icon: Icon, name: Slice[u8], target: Target, size: f32, bg: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let hover = if icon == Icon.Send || icon == Icon.InfoActive || icon == Icon.SearchAccent || icon == Icon.FiltersAccent { bg } else if self.light { 0xe7e7ebffu32 } else { 0x3a3a41ffu32 };
+        let highlight = if ink(icon, self.light) == muted(self.light) {
+            Some(if self.light { 0x202024ffu32 } else { 0xf1f1f4ffu32 })
+        } else { None };
+        try f.hover_button_begin(target, name, UiStyle { width: size, height: size, radius: 10.0, bg_rgba: bg,
+            hover_ms: 145u32, animate_hover_text: true, hover_bezier: Some([0.25f32,0.1f32,0.25f32,1.0f32]),
+            hover_fg_rgba: highlight, align: 1u8, justify: 1u8, ..default }, hover, hover);
+        try self.draw(f, icon, if size > 36.0 || icon == Icon.Left || icon == Icon.Right { 18.0 } else { 16.0 });
+        return f.end();
+    }
+}

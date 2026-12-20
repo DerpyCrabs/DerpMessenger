@@ -1,0 +1,305 @@
+import std.codec.url.{percent_decode,PercentMode};
+import telegram_link.{invite,parse as parse_link, valid as valid_link};
+import api.{ Failure, request_json, segment };
+import load.{ launch, Pending };
+import rune.{ Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JsonWriter, json_quote };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_trim, slice_starts_with };
+
+fn forward(d: JsonDoc, m: u32) -> Option[u32] {
+    if let Some(node) = d.obj_get(m, "forwardedFrom") { return Some(node); }
+    let story = d.obj_get(m, "story") ?? return None;
+    return d.obj_get(story, "forwardedFrom");
+}
+
+fn peer(d: JsonDoc, m: u32, source: u32) -> Slice[u8] {
+    for value in [d.obj_get_str_slice(source, "savedPeerId"), d.obj_get_str_slice(source, "peerId"), d.obj_get_str_slice(m, "savedPeerId")] {
+        if !value.is_empty() && !slice_eq(value, "u:2666000") { return value; }
+    }
+    return "";
+}
+
+fn username(d: JsonDoc, source: u32) -> Slice[u8] {
+    let name = slice_trim(d.obj_get_str_slice(source, "username"));
+    var start = 0usize;
+    while start < name.len() && name[start] == 64u8 { start += 1usize; }
+    return name[start..];
+}
+
+pub fn navigable(d: JsonDoc, m: u32) -> bool {
+    let source = forward(d, m) ?? return false;
+    return !peer(d, m, source).is_empty() || !username(d, source).is_empty();
+}
+
+fn lookup(ws: JsonDoc, account: Slice[u8], id: Slice[u8], name: Slice[u8]) -> Option[u32] {
+    let chats = ws.obj_get(ws.root(), "chats") ?? return None;
+    var at = ws.array_first_child(chats);
+    while let Some(node) = at {
+        at = ws.node_next_sibling(node);
+        if !slice_eq(ws.obj_get_str_slice(node, "accountId"), account) { continue; }
+        if !id.is_empty() && slice_eq(ws.obj_get_str_slice(node, "id"), id) { return Some(node); }
+        if !name.is_empty() && slice_eq_ascii_ci(ws.obj_get_str_slice(node, "username"), name) { return Some(node); }
+    }
+    return None;
+}
+
+// Attach only the target chat. Replacing the whole workspace here would invalidate
+// the sidebar's existing room nodes and discard concurrent workspace updates.
+fn attach(inout ws: JsonDoc, data: Slice[u8]) -> Result[u32, UiError] can(Alloc) {
+    let chats = ws.obj_get(ws.root(), "chats") ?? return Err(UiError.Invalid);
+    let node = try ws.parse_node(data) else |err| return Err(UiError.Native);
+    ensure(ws.array_push(chats, node), UiError.Invalid);
+    return Ok(node);
+}
+
+enum Stage { Idle, Local, Refresh, Resolve, Invite }
+pub linear struct Source {
+    pub topic:StrBuf, pub comment:StrBuf, pub direct:bool, pub chat: Option[u32], pub message: StrBuf, pub notice: StrBuf, pub url: StrBuf, pub appended: bool,
+    stage: Stage, task: Option[Pending[JsonDoc]], account: StrBuf, target: StrBuf, user: StrBuf, title: StrBuf,
+}
+
+impl Source {
+    pub fn new() -> Source {
+        return Source { topic:StrBuf.new(),comment:StrBuf.new(),direct:false,chat: None, message: StrBuf.new(), notice: StrBuf.new(), url: StrBuf.new(), appended: false,
+            stage: Stage.Idle, task: None, account: StrBuf.new(), target: StrBuf.new(), user: StrBuf.new(), title: StrBuf.new() };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Source {topic,comment,direct:_,chat: _, message, notice, url, appended: _, stage: _, task, account, target, user, title } = move self;
+        if let Some(job) = move task { (move job).dispose(); }
+        (move topic).dispose(); (move comment).dispose(); (move account).dispose(); (move target).dispose(); (move user).dispose(); (move title).dispose();
+        (move message).dispose(); (move notice).dispose(); (move url).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Block, Ffi) {
+        if let Some(job) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move job).dispose(); }
+        self.chat = None; self.appended = false; self.stage = Stage.Idle;
+        self.account.clear(); self.target.clear(); self.user.clear(); self.title.clear();
+        self.direct=false;self.topic.clear();self.comment.clear();self.message.clear(); self.notice.clear(); self.url.clear();
+    }
+    fn capture(inout self, account: Slice[u8], d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc) {
+        let source = forward(d, m) ?? return Ok(());
+        let target = peer(d, m, source);
+        self.account.append(account);
+        if !target.is_empty() { self.target.append(account); self.target.append(":"); self.target.append(target); }
+        self.user.append(username(d, source));
+        self.title.append(d.obj_get_str_slice(source, "name"));
+        if let Some(id) = d.obj_get_u64(source, "messageId") { self.message.write_u64(id); }
+        else { self.message.append(d.obj_get_str_slice(source, "messageId")); }
+        ensure(!self.account.failed() && !self.target.failed() && !self.user.failed() && !self.title.failed() && !self.message.failed(), UiError.Native);
+        return Ok(());
+    }
+    fn request(inout self, f: Frame, stage: Stage) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var path = StrBuf.new(); defer (move path).dispose();
+        var body = StrBuf.new(); defer (move body).dispose();
+        if stage == Stage.Refresh {
+            path.append("workspace?accountId="); segment(inout path, self.account.as_slice());
+        } else {
+            path.append("accounts/"); segment(inout path, self.account.as_slice()); path.append("/telegram");
+            if stage==Stage.Invite {
+                let raw=invite(self.url.as_slice()) ?? return Err(UiError.Invalid);
+                var hash=StrBuf.new();defer (move hash).dispose();
+                try percent_decode(raw,PercentMode.Strict,inout hash) else |e| return Err(UiError.Native);
+                body.append("{\"action\":\"check-invite\",\"hash\":");
+                try json_quote(hash.as_slice(),inout body) else |e| return Err(UiError.Native);
+            } else {
+                body.append("{\"action\":\"resolve-username\",\"username\":");
+                try json_quote(self.user.as_slice(), inout body) else |err| return Err(UiError.Native);
+            }
+            body.append("}");
+        }
+        ensure(!path.failed() && !body.failed(), UiError.Native);
+        let job = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move job)) { (move old).dispose(); }
+        self.stage = stage;
+        return Ok(());
+    }
+    pub fn link(inout self,f:Frame,ws:JsonDoc,current:u32,url:Slice[u8])->Result[bool,UiError] can(Alloc,Ffi,Block) {
+        if !valid_link(url) {return Ok(false);}
+        var account=if slice_eq(ws.obj_get_str_slice(current,"source"),"Telegram") {ws.obj_get_str_slice(current,"accountId")}else{""};
+        if account.is_empty() {
+            let accounts=ws.obj_get(ws.root(),"accounts") ?? return Ok(false);
+            var next=ws.array_first_child(accounts);
+            while let Some(a)=next {
+                if slice_eq(ws.obj_get_str_slice(a,"source"),"Telegram"){account=ws.obj_get_str_slice(a,"id");break;}
+                next=ws.node_next_sibling(a);
+            }
+        }
+        if account.is_empty() {return Ok(false);}
+        self.reset();
+        self.account.append(account);self.direct=true;
+        if invite(url)!=None {
+            self.url.append(slice_trim(url));ensure(!self.url.failed() && !self.account.failed(),UiError.Native);
+            try self.request(f,Stage.Invite);
+            return Ok(true);
+        }
+        var id=StrBuf.new();defer (move id).dispose();
+        ensure(parse_link(url,inout id,inout self.user,inout self.message,inout self.topic,inout self.comment),UiError.Native);
+        self.stage=Stage.Local;
+        if !id.is_empty() {
+            self.target.append(account);self.target.append(":");self.target.append(id.as_slice());
+            ensure(!self.target.failed(),UiError.Native);
+            if lookup(ws,account,self.target.as_slice(),"")==None {try self.request(f,Stage.Refresh);}
+        }
+        ensure(!self.account.failed(),UiError.Native);
+        return Ok(true);
+    }
+    pub fn start(inout self, f: Frame, workspace: JsonDoc, chat: u32, d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.reset();
+        if !slice_eq(workspace.obj_get_str_slice(chat, "source"), "Telegram") || !navigable(d, m) { return Ok(()); }
+        try self.capture(workspace.obj_get_str_slice(chat, "accountId"), d, m);
+        self.stage = Stage.Local;
+        if !self.target.is_empty() && lookup(workspace, self.account.as_slice(), self.target.as_slice(), "") == None {
+            try self.request(f, Stage.Refresh);
+        }
+        return Ok(());
+    }
+    fn refreshed(inout self, inout ws: JsonDoc, data: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        if self.chat != None { return Ok(()); }
+        var match_node = lookup(data, self.account.as_slice(), self.target.as_slice(), "");
+        if match_node == None && !self.user.is_empty() {
+            if lookup(ws, self.account.as_slice(), "", self.user.as_slice()) != None { return Ok(()); }
+            match_node = lookup(data, self.account.as_slice(), "", self.user.as_slice());
+        }
+        let node = match_node ?? return Ok(());
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        try data.serialize(node, inout buf) else |e| return Err(UiError.Native);
+        self.chat = Some(try attach(inout ws, buf.as_slice())); self.appended = true;
+        return Ok(());
+    }
+    fn resolved(inout self, inout ws: JsonDoc, data: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        if self.chat != None { return Ok(()); }
+        let result = data.obj_get(data.root(), "result") ?? return Ok(());
+        let resolved_peer = data.obj_get(result, "peer") ?? return Ok(());
+        let id = data.obj_get_str_slice(resolved_peer, "id");
+        if id.is_empty() { return Ok(()); }
+        var key = StrBuf.new(); defer (move key).dispose();
+        key.append(self.account.as_slice()); key.append(":"); key.append(id);
+        ensure(!key.failed(), UiError.Native);
+        self.chat = lookup(ws, self.account.as_slice(), key.as_slice(), "");
+        if self.chat != None { return Ok(()); }
+        let kind = data.obj_get_str_slice(resolved_peer, "kind");
+        let label = if slice_eq(kind, "channel") { "Channel" } else if slice_eq(kind, "group") || slice_eq(kind, "supergroup") { "Group" } else { "Direct message" };
+        let name = data.obj_get_str_slice(result, "title");
+        let user = data.obj_get_str_slice(result, "username");
+        if self.title.is_empty() { self.title.append("@"); self.title.append(self.user.as_slice()); }
+        ensure(!self.title.failed(), UiError.Native);
+        var j = JsonWriter.new(); j.begin_object();
+        j.field_str("id", key.as_slice()); j.field_str("accountId", self.account.as_slice()); j.field_str("source", "Telegram");
+        j.field_str("type", label); j.field_str("summary", ""); j.field_u64("unread", 0u64);
+        j.field_bool("muted", false); j.field_bool("archived", false);
+        j.field_str("name", if name.is_empty() { self.title.as_slice() } else { name });
+        j.field_str("username", if user.is_empty() { self.user.as_slice() } else { user });
+        j.end_object();
+        let buf = try (move j).finish() else |e| return Err(UiError.Native);
+        defer (move buf).dispose();
+        self.chat = Some(try attach(inout ws, buf.as_slice())); self.appended = true;
+        return Ok(());
+    }
+    fn missing(inout self) -> Result[(), UiError] can(Alloc) {
+        self.notice.append(if self.direct {"Private Telegram chat is not in your chat list — join it first or open externally."}else{"Original chat is not in your chat list — join it first or open externally."});
+        if !self.user.is_empty() {
+            self.url.append("https://t.me/"); segment(inout self.url, self.user.as_slice());
+        } else if !self.target.is_empty() && !self.message.is_empty() {
+            let id = self.target.as_slice()[self.account.len() + 1usize..];
+            if slice_starts_with(id, "c:") { self.url.append("https://t.me/c/"); segment(inout self.url, id[2usize..]); }
+        }
+        if !self.url.is_empty() && !self.message.is_empty() { self.url.append("/"); segment(inout self.url, self.message.as_slice()); }
+        ensure(!self.notice.failed() && !self.url.failed(), UiError.Native);
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout workspace: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let stage = self.stage;
+        if stage == Stage.Idle { return Ok(false); }
+        if stage == Stage.Local {
+            self.chat = lookup(workspace, self.account.as_slice(), self.target.as_slice(), "");
+        } else {
+            let reply = match self.task { Some(job) => job.take(), None => None } ?? return Ok(false);
+            self.chat = lookup(workspace, self.account.as_slice(), self.target.as_slice(), "");
+            let failure = match self.task { Some(job) => job.failure(), None => None };
+            if let Some(job) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move job).dispose(); }
+            self.stage = Stage.Idle;
+            if let Some(data) = move reply {
+                defer (move data).dispose();
+                if stage==Stage.Invite {
+                    self.title.append(data.obj_get_str_slice(data.root(),"title"));
+                    let person=data.obj_get(data.root(),"peer") ?? data.root();
+                    let id=data.obj_get_str_slice(person,"id");
+                    if !id.is_empty() {
+                        self.target.append(self.account.as_slice());self.target.append(":");self.target.append(id);
+                        ensure(!self.target.failed(),UiError.Native);
+                        self.chat=lookup(workspace,self.account.as_slice(),self.target.as_slice(),"");
+                        if self.chat==None {try self.request(f,Stage.Refresh);return Ok(false);}
+                    }
+                } else if stage == Stage.Refresh { try self.refreshed(inout workspace, data); }
+                else { try self.resolved(inout workspace, data); }
+            } else if (stage == Stage.Resolve || stage==Stage.Invite) && self.chat == None {
+                self.url.clear();
+                if let Some(Failure.Status(code)) = failure {
+                    self.notice.append("Request failed ("); self.notice.write_u64(code as u64); self.notice.append(")");
+                } else { self.notice.append(if failure == Some(Failure.InvalidData) { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+                ensure(!self.notice.failed(), UiError.Native);
+                return Ok(true);
+            }
+        }
+        self.stage = Stage.Idle;
+        if self.chat == None && !self.user.is_empty() {
+            self.chat = lookup(workspace, self.account.as_slice(), "", self.user.as_slice());
+            if self.chat == None && stage != Stage.Resolve { try self.request(f, Stage.Resolve); return Ok(false); }
+        }
+        if self.chat==None && !self.url.is_empty() {
+            if self.title.is_empty() {self.notice.append("Telegram invite link");}
+            else {self.notice.append("Telegram invite: “");self.notice.append(self.title.as_slice());self.notice.append("”");}
+            ensure(!self.notice.failed(),UiError.Native);
+        } else if self.chat == None { try self.missing(); }
+        return Ok(true);
+    }
+}
+
+@test
+fn forward_source_target() can(Alloc, Block, Ffi, Panic) {
+    var s = Source.new(); defer (move s).dispose();
+    let m = try JsonDoc.parse("{\"story\":{\"forwardedFrom\":{\"savedPeerId\":\"u:2666000\",\"peerId\":\"c:101\",\"messageId\":123}},\"savedPeerId\":\"c:102\"}") else |e| panic("story");
+    defer (move m).dispose();
+    assert(navigable(m, m.root()));
+    try s.capture("tg", m, m.root()) else |err| panic("capture");
+    assert(s.target.eq_slice("tg:c:101") && s.message.eq_slice("123"));
+    try s.missing() else |e| panic("notice");
+    assert(s.url.eq_slice("https://t.me/c/101/123"));
+    s.reset();
+    let hidden = try JsonDoc.parse("{\"forwardedFrom\":{\"peerId\":\"u:2666000\"}}") else |e| panic("hidden");
+    defer (move hidden).dispose();
+    assert(!navigable(hidden, hidden.root()));
+    let name = try JsonDoc.parse("{\"forwardedFrom\":{\"savedPeerId\":\"u:7\",\"peerId\":\"u:9\",\"username\":\" @@Flight_Team \",\"messageId\":\"456\"}}") else |e| panic("name");
+    defer (move name).dispose();
+    try s.capture("tg", name, name.root()) else |err| panic("source");
+    assert(s.target.eq_slice("tg:u:7"));
+    try s.missing() else |e| panic("notice");
+    assert(s.url.eq_slice("https://t.me/Flight_Team/456"));
+}
+
+@test
+fn forward_source_append() can(Alloc, Block, Ffi, Panic) {
+    var s = Source.new(); defer (move s).dispose();
+    var ws = try JsonDoc.parse("{\"chats\":[{\"accountId\":\"rc\",\"id\":\"rc:1\",\"username\":\"flight\"}]}") else |e| panic("workspace");
+    defer (move ws).dispose();
+    let chats = ws.obj_get(ws.root(), "chats") ?? panic("chats");
+    let prior = ws.array_first_child(chats) ?? panic("first");
+    assert(lookup(ws, "tg", "", "flight") == None);
+    let response = try JsonDoc.parse("{\"result\":{\"peer\":{\"kind\":\"supergroup\",\"id\":\"c:1\"},\"username\":\"Flight\"}}") else |e| panic("source");
+    defer (move response).dispose();
+    s.account.append("tg"); s.user.append("flight");
+    try s.resolved(inout ws, response) else |e| panic("resolved");
+    let n = s.chat ?? panic("target");
+    assert(s.appended && ws.array_len(chats) == 2usize && ws.array_first_child(chats) == Some(prior));
+    assert(lookup(ws, "tg", "", "flight") == Some(n));
+    assert(slice_eq(ws.obj_get_str_slice(n, "type"), "Group") && slice_eq(ws.obj_get_str_slice(n, "name"), "@flight"));
+    s.chat = None; s.appended = false;
+    try s.resolved(inout ws, response) else |e| panic("resolved");
+    assert(s.chat == Some(n) && !s.appended && ws.array_len(chats) == 2usize);
+    s.reset(); s.account.append("tg"); s.target.append("tg:2");
+    let page = try JsonDoc.parse("{\"chats\":[{\"accountId\":\"tg\",\"id\":\"tg:2\",\"name\":\"Notes\"}]}") else |e| panic("source");
+    defer (move page).dispose();
+    try s.refreshed(inout ws, page) else |e| panic("refresh");
+    assert(s.appended && s.chat == lookup(ws, "tg", "tg:2", "") && ws.array_len(chats) == 3usize);
+}

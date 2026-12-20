@@ -1,0 +1,682 @@
+import files.{ attachment_url };
+import gallery.{fit_dimensions};
+import audio.{ Audio };
+import icons.{ Icons };
+import avatars.{ Avatars };
+import conference_join.{ host };
+import rich_inline.{ RichInline };
+import rune.{ Frame, UiError, UiStyle };
+import std.alloc.vec.{ Vec };
+import rune.scene.{ Point, TextSpan, FontWeight, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+import settings.{ Theme, Preferences };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JSON_STR };
+import std.core.text.{ slice_contains, slice_eq, slice_starts_with, trim_unicode };
+
+fn local(value: Slice[u8]) -> bool {
+    if slice_contains(value, "..") || slice_contains(value, "\\") { return false; }
+    return attachment_url(value);
+}
+pub fn media_kind(d:JsonDoc,node:u32)->Slice[u8] {
+    if d.kind(node)==JSON_STR {
+        let key=d.node_key_slice(node);
+        if slice_eq(key,"image_url") {return "photo";}
+        if slice_eq(key,"video_url") {return "video";}
+        if slice_eq(key,"audio_url") {return "audio";}
+        return "file";
+    }
+    return d.obj_get_str_slice(node,"mediaKind");
+}
+pub fn url(d: JsonDoc, node: u32) -> Slice[u8] {
+    let source = if d.kind(node)==JSON_STR {d.str_slice(node)} else if let Some(a) = d.obj_get(node, "attachment") { d.obj_get_str_slice(a, "url") } else { "" };
+    let value = trim_unicode(if source.is_empty() { d.obj_get_str_slice(node, "url") } else { source });
+    if local(value) || !host(value).is_empty() { return value; }
+    return "";
+}
+pub fn name(d: JsonDoc, node: u32) -> Slice[u8] {
+    if d.kind(node)==JSON_STR {return media_kind(d,node);}
+    if let Some(a) = d.obj_get(node, "attachment") {
+        let label = d.obj_get_str_slice(a, "name");
+        if !label.is_empty() { return label; }
+    }
+    return d.obj_get_str_slice(node, "mediaKind");
+}
+
+pub fn attachment_size(limit:f32,x:f32,y:f32)->(f32,f32) {
+    if x<=0.0f32 || y<=0.0f32 {
+        let w=if limit<280.0f32 {limit}else{280.0f32};
+        return (w,w*0.75f32);
+    }
+    let b=fit_dimensions(x,y,360.0f32,320.0f32,140.0f32);
+    let w=if b.w<limit {b.w}else{limit};
+    let natural=w*y/x;
+    return (w,if natural<=320.0f32 {natural}else{320.0f32});
+}
+fn photo_size(w: f32, x: f32, y: f32) -> (f32, f32) {
+    let maxw = if w > 400.0f32 { 400.0f32 } else { w };
+    if x <= 0.0f32 || y <= 0.0f32 { return (maxw, 21.0f32); }
+    var scale = if x > maxw { maxw / x } else { 1.0f32 };
+    if y * scale > 380.0f32 { scale = 380.0f32 / y; }
+    return (x * scale, y * scale);
+}
+pub fn video_width(pixels: u32, rows: u32, limit: u32) -> f32 {
+    if pixels == 0u32 || rows == 0u32 { return 300.0f32; }
+    if rows > limit { return (limit as f32) * (pixels as f32) / (rows as f32); }
+    return pixels as f32;
+}
+fn video_height(width: f32, pixels: u32, rows: u32, card: bool) -> f32 {
+    if pixels == 0u32 || rows == 0u32 { return 150.0f32; }
+    let h = width * (rows as f32) / (pixels as f32);
+    let limit = if card { 320.0f32 } else { 360.0f32 };
+    return if h > limit { limit } else { h };
+}
+@test fn document_video_layout() can(Panic) {
+    assert(video_width(480u32, 270u32, 360u32) == 480.0f32);
+    assert(video_width(270u32, 480u32, 360u32) == 202.5f32);
+    assert(video_width(270u32, 480u32, 320u32) == 180.0f32);
+    assert(video_width(480u32, 270u32, 320u32) == 480.0f32);
+    assert(video_height(300.0f32, 0u32, 0u32, false) == 150.0f32);
+    assert(video_height(470.0f32, 480u32, 270u32, false) == 264.375f32);
+    assert(video_height(315.0f32, 480u32, 270u32, false) == 177.1875f32);
+    assert(video_height(404.0f32, 480u32, 270u32, false) == 227.25f32);
+    assert(video_height(300.0f32, 270u32, 480u32, false) == 360.0f32);
+    assert(video_height(300.0f32, 270u32, 480u32, true) == 320.0f32);
+}
+pub fn media(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline, inout photos: Avatars, icons: Icons, audio: Audio, visible: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let src = url(d, node);
+    let label = name(d, node);
+    let kind = media_kind(d,node);
+    let video = if slice_eq(kind, "video") { links.player(node) } else { None };
+    let sound = if slice_eq(kind, "audio") { links.sound(node) } else { None };
+    let target = if src.is_empty() || video != None || sound != None { None } else { links.media(node) };
+    try f.begin_styled(UiStyle { width: w, gap: 6.0f32, ..default });
+    if let Some(t) = target {
+        var style = UiStyle { max_width: Some(w), ..default };
+        if d.kind(node) != JSON_STR {
+            style.width = w;
+            if slice_eq(kind, "photo") {
+                if let Some(px) = photos.picture_width(src) {
+                    if (px as f32) < w { style.width = px as f32; }
+                }
+            }
+        }
+        try f.button_begin(t, label, style);
+    }
+    if let Some(player) = video {
+        let card = d.kind(node) == JSON_STR;
+        let x = w;
+        // Preserve the decoded aspect ratio underneath fullscreen. Dropping
+        // the cached frame here would shrink the timeline to the poster height.
+        let frame = if card && !player.started && visible {
+            try photos.video_preview(f, src, player.mode())
+        } else { try player.picture(inout photos, f, src, visible) };
+        // A video with preload="none" has a 300 x 150 intrinsic size until metadata arrives.
+        var y = 150.0f32;
+        if let Some(img) = frame {
+            let view = img.view();
+            y = video_height(x, view.width, view.height, card);
+        }
+        let radius = if card { 8.0f32 } else { 10.0f32 };
+        try f.begin_styled(UiStyle { width: x, height: y, align: 1u8, justify: 1u8, bg_rgba: 0x000000ffu32, clip: true, radius, ..default }) else |e| { if let Some(img) = move frame { (move img).dispose(); } return Err(e); };
+        if let Some(img) = move frame {
+            defer (move img).dispose();
+            if !player.full { try f.image_handle(img, 0u8, UiStyle { width: x, height: y, radius, image_contain: true, ..default }); }
+        }
+        if !player.full { try player.draw_video(f, icons, photos, d, node, src, x, y, radius); }
+        try f.end();
+    } else if let Some(buttons) = sound {
+        try audio.rich_player(f, icons, p, w, src, buttons);
+    } else if slice_eq(kind, "photo") && !src.is_empty() {
+        let photo = try photos.linked_picture(f, src, visible);
+        if let Some(img) = move photo {
+            defer (move img).dispose();
+            let view = img.view();
+            let (x,y)=if d.kind(node)==JSON_STR {attachment_size(w,view.width as f32,view.height as f32)}
+                else {photo_size(w,view.width as f32,view.height as f32)};
+            try f.image_handle(img, 0u8, UiStyle { copyable_image: true, width: x, height: y, radius: if d.kind(node)==JSON_STR {8.0f32}else{10.0f32}, image_cover: true, bg_rgba: p.field, ..default });
+        } else {
+            let card=d.kind(node)==JSON_STR;
+            let a=if card {links.dimensions(d,node) ?? node} else {d.obj_get(node,"attachment") ?? node};
+            let iw=(d.obj_get_u64(a,"width") ?? 0u64) as f32;
+            let ih=(d.obj_get_u64(a,"height") ?? 0u64) as f32;
+            let (x,y)=if card {attachment_size(w,iw,ih)} else {photo_size(w,iw,ih)};
+            try f.label_styled(label, UiStyle { width: x, height: y, radius: 10.0f32, bg_rgba: p.field, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.muted, ellipsis: true, ..default });
+        }
+    } else if src.is_empty() {
+        try f.label_styled(label, UiStyle { max_width: Some(w), pad_x: 8.0f32, pad_y: 2.0f32, radius: 6.0f32, font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, bg_rgba: (p.ink & 0xffffff00u32) | 20u32, ..default });
+    } else {
+        let color = if p.light { 0x0069b5ffu32 } else { 0xb7deffffu32 };
+        let marks = [TextSpan { start: 0usize, end: label.len(), color, underline: true, ..default }];
+        try f.label_spans(label, marks[..], UiStyle { max_width: Some(w), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: color, ..default });
+    }
+    if target != None { try f.end(); }
+    if let Some(c) = d.obj_get(node, "caption") {
+        try links.draw_caption(f, p, d, c, w, inout engine);
+    }
+    return f.end();
+}
+
+// Retain the ending row of each span so later rows leave the same columns free.
+struct Grid { until: [usize; 128], cursor: usize }
+impl Grid {
+    fn new() -> Grid { return Grid { until: [0usize; 128], cursor: 0usize }; }
+    fn place(inout self, d: JsonDoc, node: u32, row: usize) -> (usize, usize) {
+        while self.cursor < 128usize && self.until[self.cursor] > row { self.cursor += 1usize; }
+        let first = self.cursor;
+        let x = d.obj_get_u64(node, "colSpan") ?? 1u64;
+        let y = d.obj_get_u64(node, "rowSpan") ?? 1u64;
+        let cols = if x == 0u64 { 1usize } else if x > 128u64 { 128usize } else { x as usize };
+        let rows = if y == 0u64 { 1usize } else if y > 65534u64 { 65534usize } else { y as usize };
+        while self.cursor < 128usize && self.cursor - first < cols && self.until[self.cursor] <= row {
+            self.until[self.cursor] = row + rows;
+            self.cursor += 1usize;
+        }
+        return (first, self.cursor - first);
+    }
+}
+fn columns(d: JsonDoc, rows: u32) -> usize {
+    var grid = Grid.new(); var count = 0usize; var row = 0usize;
+    var next = d.array_first_child(rows);
+    while let Some(r) = next {
+        grid.cursor = 0usize;
+        var cell = d.array_first_child(r);
+        while let Some(c) = cell {
+            let _ = grid.place(d, c, row); cell = d.node_next_sibling(c);
+        }
+        if count < grid.cursor { count = grid.cursor; }
+        row += 1usize; next = d.node_next_sibling(r);
+    }
+    return count;
+}
+fn space(f: Frame, x: f32, y: f32, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: x, height: y, bg_rgba: color, ..default }); return f.end();
+}
+struct TableWidths { preferred:[f32;128], minimum:[f32;128], count:usize }
+impl TableWidths {
+    fn width(self) -> f32 {
+        if self.count == 0usize { return self.preferred[0usize]; }
+        var w = 2.0f32;
+        for i in 0usize..self.count { w += self.preferred[i] + 2.0f32; }
+        return w;
+    }
+    // Distribute space between min-content and max-content like an auto table.
+    // The browser leaves short columns at their intrinsic width when possible.
+    fn fit(self, available:f32) -> [f32;128] {
+        var widths = self.preferred;
+        var floor = 2.0f32;
+        for i in 0usize..self.count { floor += self.minimum[i] + 2.0f32; }
+        let ideal = self.width();
+        let ratio = if available >= ideal || ideal <= floor {1.0f32} else {max(0.0f32, (available-floor)/(ideal-floor))};
+        for i in 0usize..self.count { widths[i] = self.minimum[i] + (self.preferred[i]-self.minimum[i])*ratio; }
+        return widths;
+    }
+}
+fn grow(inout widths:[f32;128], first:usize, span:usize, required:f32) {
+    var sum = 0.0f32;
+    for i in first..(first+span) { sum += widths[i]; }
+    let need = required - 2.0f32*(span-1usize) as f32;
+    if need <= sum {return;}
+    for i in first..(first+span) { widths[i] *= need/sum; }
+}
+fn table_sizes(inout engine:TextEngine, d:JsonDoc, rows:u32, count:usize, p:Theme, minimum:bool, links:RichInline) -> Result[TableWidths,UiError] can(Alloc,Ffi) {
+    var sizes = TableWidths {preferred:[2.0f32;128],minimum:[2.0f32;128],count};
+    // Resolve individual columns before applying constraints from merged cells.
+    for merged in [false,true] {
+        var grid = Grid.new(); var index = 0usize;
+        var rr = d.array_first_child(rows);
+        while let Some(r) = rr {
+            grid.cursor = 0usize;
+            var cell = d.array_first_child(r);
+            while let Some(c) = cell {
+                cell = d.node_next_sibling(c);
+                let (start, span) = grid.place(d,c,index);
+                if span == 0usize {break;}
+                if (span>1usize) != merged {continue;}
+                let text = d.obj_get(c,"text") ?? continue;
+                let wt = if d.obj_get_bool(c,"header")==Some(true) {FontWeight.Bold} else {FontWeight.Regular};
+                let full = try line(inout engine,links,p,d,Some(text),14.0f32,wt,false);
+                let preferred = 2.5f32 + full;
+                grow(inout sizes.preferred,start,span,preferred);
+                if minimum {
+                    let smallest = try links.cell_size(p,d,text,TextWidth.MinContent,wt,inout engine);
+                    grow(inout sizes.minimum,start,span,2.5f32 + (if smallest.width<full {smallest.width} else {full}));
+                }
+            }
+            index += 1usize; rr = d.node_next_sibling(r);
+        }
+    }
+    for i in 0usize..count {sizes.preferred[i] = max(sizes.minimum[i],sizes.preferred[i]);}
+    return Ok(sizes);
+}
+struct Cell { text:u32, header:bool, x:f32, w:f32, row:usize, end:usize, height:f32 }
+// Auto-layout tables use the caption's min-content contribution (CAPMIN).
+// Extra width from an unbreakable caption belongs to all columns.
+fn table_metrics(inout engine:TextEngine, d:JsonDoc, node:u32, rows:u32, p:Theme, minimum:bool, links:RichInline) -> Result[TableWidths,UiError] can(Alloc,Ffi) {
+    var sizes = try table_sizes(inout engine,d,rows,columns(d,rows),p,minimum,links);
+    if let Some(title) = d.obj_get(node,"title") {
+        let extent = try links.cell_size(p,d,title,TextWidth.MinContent,FontWeight.Regular,inout engine);
+        if sizes.count == 0usize { sizes.preferred[0usize] = extent.width; }
+        else if extent.width > sizes.width() {
+            grow(inout sizes.preferred,0usize,sizes.count,extent.width-4.0f32);
+            sizes.minimum = sizes.preferred;
+        }
+    }
+    return Ok(sizes);
+}
+fn table(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline) -> Result[(), UiError] can(Alloc, Ffi) {
+    let rows = d.obj_get(node,"rows") ?? return Ok(());
+    let sizing = try table_metrics(inout engine,d,node,rows,p,true,links);
+    let count = sizing.count;
+    let natural = sizing.width();
+    let width = if natural<w {natural} else {w};
+    if let Some(title) = d.obj_get(node,"title") {
+        let cap = if count==0usize {w} else {width};
+        try f.begin_styled(UiStyle { width:cap, align:1u8, ..default });
+        try links.draw(f,p,d,title,cap,14.0f32,FontWeight.Regular,inout engine);
+        try f.end();
+    }
+    if count==0usize {return Ok(());}
+    let sizes = sizing.fit(width);
+    var x = [2.0f32;129];
+    for i in 0usize..count { x[i+1usize] = x[i] + sizes[i] + 2.0f32; }
+    let n = d.array_len(rows);
+    var offsets = try Vec::[f32].filled(n+1usize,2.0f32) else |e| return Err(UiError.Native);
+    defer (move offsets).dispose();
+    var cells = Vec::[Cell].new(); defer (move cells).dispose();
+    var grid = Grid.new(); var row = 0usize;
+    var next = d.array_first_child(rows);
+    while let Some(r) = next {
+        grid.cursor = 0usize;
+        let y = offsets.as_slice()[row];
+        var bottom = max(offsets.as_slice()[row+1usize],y+2.0f32);
+        var cell = d.array_first_child(r);
+        while let Some(c) = cell {
+            cell = d.node_next_sibling(c);
+            let (start, span) = grid.place(d,c,row);
+            if span==0usize {break;}
+            let end = if grid.until[start]<n {grid.until[start]} else {n};
+            let text = d.obj_get(c,"text") ?? continue;
+            let header = d.obj_get_bool(c,"header")==Some(true);
+            let wt = if header {FontWeight.Bold} else {FontWeight.Regular};
+            let inner = max(1.0f32,x[start+span]-x[start]-4.0f32);
+            let extent = try links.cell_size(p,d,text,TextWidth.Definite(inner),wt,inout engine);
+            let limit = y + extent.height + 4.0f32;
+            if end==row+1usize {bottom = max(bottom,limit);}
+            else if limit>offsets.as_slice()[end] {let _ = offsets.set(end,limit);}
+            try cells.push(Cell{text,header,x:x[start]+1.0f32,w:inner,row,end,height:extent.height}) else |e| return Err(UiError.Native);
+        }
+        row += 1usize; let _ = offsets.set(row,bottom);
+        next = d.node_next_sibling(r);
+    }
+    try f.begin_styled(UiStyle{width,height:offsets.as_slice()[n],clip:true,..default});
+    for c in cells.as_slice() {
+        let y = offsets.as_slice()[c.row];
+        let h = offsets.as_slice()[c.end]-y-2.0f32;
+        try f.begin_styled(UiStyle{absolute:Some(Point{x:c.x,y:y+(h-c.height)*0.5f32}),width:c.w,align:if c.header {1u8} else {0u8},..default});
+        try links.draw(f,p,d,c.text,c.w,14.0f32,if c.header {FontWeight.Bold} else {FontWeight.Regular},inout engine);
+        try f.end();
+    }
+    return f.end();
+}
+
+fn list_items(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline, inout photos: Avatars, icons: Icons, audio: Audio, visible: bool, depth: usize, rtl: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let list = d.obj_get(node, "items") ?? return Ok(());
+    let ordered = d.obj_get_bool(node, "ordered") == Some(true);
+    var index = 0u64;
+    var next = d.array_first_child(list);
+    while let Some(item) = next {
+        index += 1u64;
+        var label = StrBuf.new(); defer (move label).dispose();
+        if ordered { let _ = label.push_u64(index); label.append(". "); }
+        else { label.append(if depth == 0usize { "•  " } else if depth == 1usize { "◦  " } else { "▪  " }); }
+        let gutter = if w > 40.0f32 { 40.0f32 } else { w - 1.0f32 };
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, ..default });
+        for side in [false, true] {
+            if side == rtl {
+                try f.begin_styled(UiStyle { width: gutter, dir: 1u8, justify: if rtl { 0u8 } else { 2u8 }, clip: true, ..default });
+                try f.label_styled(label.as_slice(), UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+                try f.end();
+            } else {
+                let body = w - gutter;
+                try f.begin_styled(UiStyle { width: body, ..default });
+                try links.list_item(f, p, d, item, body, inout engine);
+                try blocks(f, p, d, item, body, inout engine, links, inout photos, icons, audio, visible, depth + 1usize, rtl, false);
+                try f.end();
+            }
+        }
+        try f.end();
+        next = d.node_next_sibling(item);
+    }
+    return Ok(());
+}
+fn marker(open: bool) -> Slice[u8] { return if open { "▼ " } else { "► " }; }
+fn summary(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline, rtl: bool) -> Result[bool, UiError] can(Alloc, Ffi) {
+    let open = (d.obj_get_bool(node, "open") == Some(true)) != links.flipped(node);
+    let style = UiStyle { width: w, dir: 1u8, ..default };
+    if let Some(t) = links.disclosure(node) { try f.toggle_begin(t, "Details", open, style); } else { try f.begin_styled(style); }
+    let label = marker(open);
+    let advance = try measure(inout engine, label, 14.0f32, FontWeight.Regular);
+    let gutter = if w > advance { advance } else { w - 1.0f32 };
+    for side in [false, true] {
+        if side == rtl {
+            try f.label_styled(label, UiStyle { width: gutter, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        } else if let Some(title) = d.obj_get(node, "title") {
+            try links.draw(f, p, d, title, w - gutter, 14.0f32, FontWeight.Regular, inout engine);
+        }
+    }
+    try f.end();
+    return Ok(open);
+}
+fn font(level: u64) -> f32 {
+    if level == 1u64 { return 16.0f32; }
+    if level == 2u64 { return 15.0f32; }
+    if level == 3u64 || level == 4u64 { return 14.0f32; }
+    return if level == 5u64 { 11.62f32 } else { 9.38f32 };
+}
+fn margin(kind: Slice[u8], level: u64, depth: usize) -> f32 {
+    if slice_eq(kind, "heading") {
+        if level == 4u64 { return 18.62f32; }
+        if level == 5u64 { return 19.407f32; }
+        if level == 6u64 { return 21.855f32; }
+    }
+    if slice_eq(kind, "divider") { return 8.0f32; }
+    if slice_eq(kind, "list") && depth == 0usize { return 14.0f32; }
+    if slice_eq(kind, "media") || slice_eq(kind, "quote") || slice_eq(kind, "pre") { return 6.0f32; }
+    return 0.0f32;
+}
+
+fn blocks(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline, inout photos: Avatars, icons: Icons, audio: Audio, visible: bool, depth: usize, rtl: bool, quoted: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if depth > 32usize || w < 1.0f32 { return Ok(()); }
+    let list = d.obj_get(node, "blocks") ?? return Ok(());
+    var next = d.array_first_child(list);
+    var bottom = 0.0f32;
+    var paragraph = false;
+    while let Some(b) = next {
+        next = d.node_next_sibling(b);
+        let kind = d.obj_get_str_slice(b, "kind");
+        if slice_eq(kind, "anchor") { continue; }
+        let level = d.obj_get_u64(b, "level") ?? 6u64;
+        let text = slice_eq(kind, "text");
+        let top = if paragraph && text { 4.0f32 } else { margin(kind, level, depth) };
+        let gap = if top > bottom { top } else { bottom };
+        if gap > 0.0f32 { try space(f, 1.0f32, gap, 0u32); }
+        bottom = margin(kind, level, depth); paragraph = text;
+        if text || slice_eq(kind, "heading") || slice_eq(kind, "author") {
+            let author = slice_eq(kind, "author");
+            let field = if author { "author" } else { "text" };
+            if let Some(n) = d.obj_get(b, field) {
+                let size = if author { 12.0f32 } else if text { 14.0f32 } else { font(level) };
+                let weight = if author || text { FontWeight.Regular } else if level == 1u64 || level == 2u64 { FontWeight.SemiBold } else { FontWeight.Bold };
+                if quoted && text { try f.begin_styled(UiStyle { width: w, clip: true, max_height: Some(41.44f32), ..default }); }
+                if author { try links.author(f, p, d, n, w, inout engine); }
+                else { try links.draw(f, p, d, n, w, size, weight, inout engine); }
+                if quoted && text { try f.end(); }
+            }
+        } else if slice_eq(kind, "pre") {
+            let x = if w > 26.0f32 { 10.5625f32 } else { 0.0f32 };
+            try f.begin_styled(UiStyle { width: w, pad_x: x, pad_y: 8.5625f32, bg_rgba: (p.canvas & 0xffffff00u32) | 140u32, border_rgba: p.line, border_width: 0.5625f32, radius: 8.0f32, clip: true, ..default });
+            if let Some(n) = d.obj_get(b, "text") { try links.pre(f, p, d, n, w - x * 2.0f32, 12.5f32, FontWeight.Regular, inout engine); }
+            try f.end();
+        } else if slice_eq(kind, "divider") {
+            try space(f, w, 0.5625f32, p.line);
+        } else if slice_eq(kind, "buttons") {
+            if let Some(arr) = d.obj_get(b, "buttons") {
+                try f.begin_styled(UiStyle { width: w, dir: 1u8, flex_wrap: true, align: 1u8, ..default });
+                var button = d.array_first_child(arr);
+                while let Some(n) = button { try links.button(f, p, d, n, w,inout engine); button = d.node_next_sibling(n); }
+                try f.end();
+            }
+        } else if slice_eq(kind, "list") {
+            try list_items(f, p, d, b, w, inout engine, links, inout photos, icons, audio, visible, depth, rtl);
+        } else if slice_eq(kind, "quote") {
+            let pad = if w > 20.0f32 { 8.0f32 } else { 0.0f32 };
+            let inner = w - pad * 2.0f32;
+            try f.begin_styled(UiStyle { width: w, pad_x: pad, pad_y: 4.0f32, bg_rgba: p.field, ..default });
+            try blocks(f, p, d, b, inner, inout engine, links, inout photos, icons, audio, visible, depth + 1usize, rtl, true);
+            if let Some(n) = d.obj_get(b, "caption") { try links.draw(f, p, d, n, inner, 14.0f32, FontWeight.Regular, inout engine); }
+            try f.end();
+        } else if slice_eq(kind, "details") {
+            if try summary(f, p, d, b, w, inout engine, links, rtl) {
+                try blocks(f, p, d, b, w, inout engine, links, inout photos, icons, audio, visible, depth + 1usize, rtl, quoted);
+            }
+        } else if slice_eq(kind, "table") {
+            try table(f, p, d, b, w, inout engine, links);
+        } else if slice_eq(kind, "math") {
+            try links.draw(f, p, d, b, w, 14.0f32, FontWeight.Regular, inout engine);
+        } else if slice_eq(kind, "media") {
+            try media(f, p, d, b, w, inout engine, links, inout photos, icons, audio, visible);
+        } else if slice_eq(kind, "group") {
+            try blocks(f, p, d, b, w, inout engine, links, inout photos, icons, audio, visible, depth + 1usize, rtl, quoted);
+            if let Some(c) = d.obj_get(b, "caption") {
+                if let Some(n) = d.obj_get(c, "text") { try links.draw(f, p, d, n, w, 14.0f32, FontWeight.Regular, inout engine); }
+            }
+        }
+    }
+    if bottom > 0.0f32 { try space(f, 1.0f32, bottom, 0u32); }
+    return Ok(());
+}
+pub fn draw(f: Frame, p: Theme, d: JsonDoc, node: u32, w: f32, inout engine: TextEngine, links: RichInline, inout photos: Avatars, icons: Icons, audio: Audio, visible: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if w <= 0.0f32 { return Ok(()); }
+    let rtl = d.obj_get_bool(node, "rtl") == Some(true);
+    try f.begin_styled(UiStyle { width: w, clip: true, align: if rtl { 2u8 } else { 0u8 }, ..default });
+    try blocks(f, p, d, node, w, inout engine, links, inout photos, icons, audio, visible, 0usize, rtl, false);
+    return f.end();
+}
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn measure(inout engine: TextEngine, value: Slice[u8], size: f32, weight: FontWeight) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if value.is_empty() { return Ok(0.0f32); }
+    let extent = try engine.measure_size(TextRequest { spans: [], text: value, scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size, weight, line_height: size * 1.48f32, tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+    return Ok(extent.width);
+}
+fn line(inout engine: TextEngine, links: RichInline, p: Theme, d: JsonDoc, node: Option[u32], size: f32, weight: FontWeight, pre: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    let n = node ?? return Ok(0.0f32);
+    let extent = try links.inline_size(p, d, n, TextWidth.MaxContent, size, weight, pre, inout engine);
+    return Ok(extent.width);
+}
+fn natural(inout engine: TextEngine, links: RichInline, p: Theme, photos: Avatars, d: JsonDoc, node: u32, limit: f32, depth: usize) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if depth > 32usize { return Ok(0.0f32); }
+    var next = d.array_first_child(d.obj_get(node, "blocks") ?? return Ok(0.0f32));
+    var best = 0.0f32;
+    while let Some(b) = next {
+        next = d.node_next_sibling(b);
+        let kind = d.obj_get_str_slice(b, "kind");
+        let heading = slice_eq(kind, "heading"); let pre = slice_eq(kind, "pre");
+        let sz = if heading { font(d.obj_get_u64(b, "level") ?? 6u64) } else if pre { 12.5f32 } else { 14.0f32 };
+        let regular = FontWeight.Regular;
+        var x = try line(inout engine, links, p, d, d.obj_get(b, "text"), sz, if heading && (d.obj_get_u64(b, "level") ?? 6u64) <= 2u64 { FontWeight.SemiBold } else if heading { FontWeight.Bold } else { regular }, pre);
+        if pre { x += 21.125f32; }
+        if let Some(a) = d.obj_get(b, "author") { x = try line(inout engine, links, p, d, Some(a), 12.0f32, regular, false); }
+        let details = slice_eq(kind, "details");
+        let open = details && ((d.obj_get_bool(b, "open") == Some(true)) != links.flipped(b));
+        if details {
+            x = try line(inout engine, links, p, d, d.obj_get(b, "title"), 14.0f32, regular, false);
+            x += try measure(inout engine, marker(open), 14.0f32, regular);
+        }
+        if slice_eq(kind, "math") { x = try line(inout engine, links, p, d, Some(b), 14.0f32, regular, false); }
+        if let Some(list) = d.obj_get(b, "buttons") {
+            var btn = d.array_first_child(list);
+            while let Some(n) = btn {
+                x += try links.button_width(p, d, n, inout engine);
+                btn = d.node_next_sibling(n);
+            }
+        }
+        if let Some(list) = d.obj_get(b, "items") {
+            var item = d.array_first_child(list);
+            while let Some(n) = item {
+                let body = try links.list_width(p, d, n, inout engine);
+                let child = try natural(inout engine, links, p, photos, d, n, limit, depth + 1usize);
+                x = max(x, max(body, child) + 40.0f32); item = d.node_next_sibling(n);
+            }
+        }
+        if let Some(rows) = d.obj_get(b, "rows") {
+            let sizing = try table_metrics(inout engine, d, b, rows, p, false, links);
+            x = sizing.width();
+        }
+        if slice_eq(kind, "media") {
+            let k = d.obj_get_str_slice(b, "mediaKind");
+            if url(d, b).is_empty() { x = 16.0f32 + (try measure(inout engine, name(d, b), 12.0f32, regular)); }
+            else if slice_eq(k, "photo") {
+                let a = d.obj_get(b, "attachment") ?? b;
+                // The link participates in intrinsic sizing before the image's
+                // percentage max-width resolves against the resulting bubble.
+                let pixels = photos.picture_width(url(d, b));
+                x = if let Some(px) = pixels { px as f32 } else { (d.obj_get_u64(a, "width") ?? 400u64) as f32 };
+            } else if slice_eq(k, "video") {
+                x = 300.0f32;
+                if let Some(player) = links.player(b) {
+                    if player.started {
+                        if let Some(size) = photos.clips.frame_size(url(d, b), player.mode()) { x = video_width(size.width, size.height, 360u32); }
+                    }
+                }
+            } else if slice_eq(k, "audio") { x = 300.0f32; }
+            else { x = try measure(inout engine, name(d, b), 14.0f32, regular); }
+        }
+        if let Some(c) = d.obj_get(b, "caption") {
+            if slice_eq(kind, "quote") { x = max(x, try line(inout engine, links, p, d, Some(c), 14.0f32, regular, false)); }
+            else if slice_eq(kind, "group") {
+                x = max(x, try line(inout engine, links, p, d, d.obj_get(c, "text"), 14.0f32, regular, false));
+            } else if slice_eq(kind, "media") {
+                x = max(x, try links.caption_width(p, d, c, inout engine));
+            }
+        }
+        if d.obj_get(b, "blocks") != None && (!details || open) {
+            x = max(x, try natural(inout engine, links, p, photos, d, b, limit, depth + 1usize));
+        }
+        if slice_eq(kind, "quote") { x += 16.0f32; }
+        best = max(best, x);
+        if best >= limit { return Ok(limit); }
+    }
+    return Ok(best);
+}
+pub fn width(inout engine: TextEngine, links: RichInline, p: Theme, photos: Avatars, d: JsonDoc, node: u32, limit: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if limit <= 0.0f32 { return Ok(0.0f32); }
+    let measured = max(1.0f32, try natural(inout engine, links, p, photos, d, node, limit, 0usize));
+    return Ok(if measured > limit { limit } else { measured });
+}
+
+@test
+fn rich_document_table_spans() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[[{\"rowSpan\":2,\"colSpan\":2},{}],[{},{}],[{\"colSpan\":3}]]") else |e| panic("rows");
+    defer (move d).dispose();
+    assert(columns(d, d.root()) == 4usize);
+    var grid = Grid.new();
+    let first = d.array_first_child(d.root()) ?? panic("row");
+    let cell = d.array_first_child(first) ?? panic("cell");
+    let (a, b) = grid.place(d, cell, 0usize);
+    assert(a == 0usize && b == 2usize);
+    grid.cursor = 0usize;
+    let (c, e) = grid.place(d, cell, 1usize);
+    assert(c == 2usize && e == 2usize);
+}
+@test
+fn rich_document_media() can(Alloc, Block, Ffi, Panic) {
+    let d = try JsonDoc.parse("{\"blocks\":[{\"kind\":\"group\",\"blocks\":[{\"kind\":\"media\",\"mediaKind\":\"photo\",\"attachment\":{\"url\":\"/api/chats/14/messages/17/attachment?fileId=rich-0\",\"width\":640,\"height\":216,\"name\":\"Launch\"}}]},{\"kind\":\"media\",\"mediaKind\":\"file\",\"url\":\"javascript:bad\"}]}") else |e| panic("media");
+    defer (move d).dispose();
+    let list = d.obj_get(d.root(), "blocks") ?? panic("list");
+    let group = d.array_first_child(list) ?? panic("group");
+    let photo = d.array_first_child(d.obj_get(group, "blocks") ?? panic("media list")) ?? panic("photo");
+    let file = d.node_next_sibling(group) ?? panic("file");
+    assert(local(url(d, photo)) && slice_eq(name(d, photo), "Launch"));
+    assert(url(d, file).is_empty() && slice_eq(name(d, file), "file"));
+    let (x, y) = photo_size(510.0f32, 640.0f32, 216.0f32);
+    assert(x == 400.0f32 && y == 135.0f32);
+    var engine = try TextEngine.new() else |e| panic("engine");
+    defer (move engine).dispose();
+    let links = RichInline.new(); defer (move links).dispose();
+    let photos = Avatars.new(); defer (move photos).dispose();
+    assert(width(inout engine, links, Preferences.from(d,d.root()).theme(), photos, d, d.root(), 510.0f32) == Ok(510.0f32));
+    assert(width(inout engine, links, Preferences.from(d,d.root()).theme(), photos, d, d.root(), 193.0f32) == Ok(193.0f32));
+}
+@test
+fn rich_document_countdown() can(Alloc, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let d = try JsonDoc.parse("[[{\"text\":{\"kind\":\"text\",\"text\":\"Countdown\"}},{\"text\":{\"kind\":\"text\",\"text\":\"14:20\"}}],[{\"text\":{\"kind\":\"text\",\"text\":\"Times are provisional\"},\"colSpan\":2}]]") else |e| panic("schedule");
+    defer (move d).dispose();
+    let links = RichInline.new(); defer (move links).dispose();
+    let sizing = try table_sizes(inout engine, d, d.root(), 2usize, Preferences.from(d,d.root()).theme(), false, links) else |e| panic("table");
+    let text = try measure(inout engine, "Countdown", 14.0f32, FontWeight.Regular) else |e| panic("width");
+    assert(sizing.preferred[0usize] >= text + 2.0f32);
+    assert(sizing.fit(240.0f32)==sizing.preferred);
+}
+@test
+fn rich_document_players() can(Alloc, Block, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let d = try JsonDoc.parse("{\"blocks\":[{\"kind\":\"media\",\"mediaKind\":\"video\",\"attachment\":{\"url\":\"/api/accounts/tg/telegram-media/launch.webm?fileId=rich-0\"}},{\"kind\":\"media\",\"mediaKind\":\"audio\",\"attachment\":{\"url\":\"/api/accounts/tg/telegram-media/launch.ogg?fileId=rich-1\"}}]}") else |e| panic("players");
+    defer (move d).dispose();
+    var links = RichInline.new(); defer (move links).dispose();
+    try links.add(d, d.root()) else |e| panic("targets");
+    let list = d.obj_get(d.root(), "blocks") ?? panic("blocks");
+    let video = d.array_first_child(list) ?? panic("video");
+    let sound = d.node_next_sibling(video) ?? panic("audio");
+    assert(links.player(video) != None && links.sound(video) == None);
+    assert(links.sound(sound) != None && links.player(sound) == None);
+    let photos = Avatars.new(); defer (move photos).dispose();
+    assert(width(inout engine, links, Preferences.from(d,d.root()).theme(), photos, d, d.root(), 400.0f32) == Ok(300.0f32));
+    assert(width(inout engine, links, Preferences.from(d,d.root()).theme(), photos, d, d.root(), 202.0f32) == Ok(202.0f32));
+}
+
+@test fn table_fits_flexible_columns() can(Panic) {
+    var widths = TableWidths{preferred:[2.0f32;128],minimum:[2.0f32;128],count:3usize};
+    widths.preferred[0usize]=38.0f32; widths.minimum[0usize]=38.0f32;
+    widths.preferred[1usize]=41.0f32; widths.minimum[1usize]=41.0f32;
+    widths.preferred[2usize]=320.0f32; widths.minimum[2usize]=72.0f32;
+    let narrow=widths.fit(315.0f32);
+    assert(narrow[0usize]==38.0f32 && narrow[1usize]==41.0f32 && narrow[2usize]==228.0f32);
+    assert(widths.fit(100.0f32)==widths.minimum);
+    grow(inout widths.preferred,1usize,2usize,400.0f32);
+    assert(widths.preferred[0usize]==38.0f32 && widths.width()>443.99f32 && widths.width()<444.01f32);
+}
+
+@test
+fn document_code_uses_rendered_font() can(Alloc, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts");
+    defer (move engine).dispose();
+    let links = RichInline.new(); defer (move links).dispose();
+    for pre in [true, false] {
+        var first = 0.0f32;
+        for value in ["iiiiiiiiiiiiiiiiiiiiiiiiiiiiii", "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW"] {
+            var json = StrBuf.new(); defer (move json).dispose();
+            if !pre { json.append("{\"kind\":\"code\",\"child\":"); }
+            json.append("\""); json.append(value);
+            json.append(if pre { "\\n  launch();\"" } else { "\"}" });
+            let d = try JsonDoc.parse(json.as_slice()) else |e| panic("code");
+            defer (move d).dispose();
+            let p = Preferences.from(d,d.root()).theme();
+            let size = if pre { 12.5f32 } else { 14.0f32 };
+            let x = try line(inout engine, links, p, d, Some(d.root()), size, FontWeight.Regular, pre) else |e| panic("measure");
+            assert(x > 210.0f32 && x < 245.0f32);
+            if first > 0.0f32 { assert(first == x); }
+            first = x;
+        }
+    }
+}
+
+@test
+fn rich_document_intrinsic_blocks() can(Alloc, Ffi, Block, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    let photos = Avatars.new(); defer (move photos).dispose();
+    let docs = [
+        "{\"blocks\":[{\"kind\":\"list\",\"items\":[{\"checkbox\":true,\"checked\":true,\"text\":{\"kind\":\"text\",\"text\":\"Done\"}}]}]}",
+        "{\"blocks\":[{\"kind\":\"list\",\"items\":[{\"checkbox\":true,\"text\":\"X\",\"blocks\":[{\"kind\":\"quote\",\"blocks\":[{\"kind\":\"text\",\"text\":\"Nested paragraph\"}]}]}]}]}",
+        "{\"blocks\":[{\"kind\":\"details\",\"title\":\"Read\",\"blocks\":[{\"kind\":\"text\",\"text\":\"Nested paragraph\"}]}]}",
+        "{\"blocks\":[{\"kind\":\"buttons\",\"buttons\":[{\"kind\":\"url\",\"text\":\"A\",\"row\":0,\"url\":\"https://example.com/\"},{\"kind\":\"copy\",\"text\":\"A\",\"row\":0,\"column\":1}]}]}",
+        "{\"blocks\":[{\"kind\":\"table\",\"title\":\"Long title with short words\",\"rows\":[[{\"text\":\"X\"}]]}]}"
+    ];
+    for i in 0usize..docs.len() {
+        let d = try JsonDoc.parse(docs[i]) else |e| panic("json"); defer (move d).dispose();
+        var links = RichInline.new(); defer (move links).dispose();
+        try links.add(d,d.root()) else |e| panic("links");
+        let p = Preferences.from(d,d.root()).theme();
+        let actual = try width(inout engine,links,p,photos,d,d.root(),640.0f32) else |e| panic("width");
+        if i == 4usize { assert(actual < 100.0f32 && actual > 10.0f32); continue; }
+        let labels = ["☑ Done","Nested paragraph","Read","A"];
+        let offsets = [40.0f32,56.0f32,0.0f32,24.0f32];
+        var expected = try measure(inout engine,labels[i],14.0f32,FontWeight.Regular) else |e| panic("text");
+        if i == 2usize { expected += try measure(inout engine,"► ",14.0f32,FontWeight.Regular) else |e| panic("marker"); }
+        if i == 3usize { expected *= 2.0f32; }
+        expected += offsets[i];
+        assert(actual >= expected-0.01f32 && actual <= expected+0.01f32);
+        assert(width(inout engine,links,p,photos,d,d.root(),16.0f32) == Ok(16.0f32));
+    }
+}

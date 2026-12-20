@@ -1,0 +1,310 @@
+import api.{ Failure, telegram, telegram_media_page, history_get, segment };
+import load.{ Pending, launch };
+import rune.{ Frame, UiError };
+import std.alloc.map.{ StrSet };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import std.codec.url.{ form_encode };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, slice_eq };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+
+fn name(i: usize) -> Slice[u8] {
+    return ["photos", "videos", "files", "audio", "links", "voice", "gifs"][i];
+}
+fn route(chat: Slice[u8], kind: usize, needle: Slice[u8], cursor: Slice[u8], inout path: StrBuf) -> Result[(), UiError] can(Alloc) {
+    path.append("chats/"); segment(inout path, chat); path.append("/search?kind="); path.append(name(kind)); path.append("&count=50");
+    if !needle.is_empty() { path.append("&q="); try form_encode(needle, inout path) else |e| return Err(UiError.Native); }
+    if !cursor.is_empty() { path.append("&cursor="); try form_encode(cursor, inout path) else |e| return Err(UiError.Native); }
+    ensure(!path.failed(), UiError.Native); return Ok(());
+}
+fn browse_body(kind: usize, offset: Slice[u8], inout out: StrBuf) can(Alloc) {
+    out.append("{\"action\":\"shared-media\",\"kind\":\""); out.append(name(kind)); out.append("\",\"count\":24");
+    if !offset.is_empty() { out.append(",\"offset\":"); out.append(offset); }
+    out.append("}");
+}
+fn size(doc: JsonDoc) -> usize {
+    let rows = doc.obj_get(doc.root(), "messages") ?? return 0usize;
+    return doc.array_len(rows);
+}
+fn append(doc: JsonDoc, inout ids: StrSet, inout json: StrBuf) -> Result[(), UiError] can(Alloc) {
+    let rows = doc.obj_get(doc.root(), "messages") ?? return Ok(());
+    var next = doc.array_first_child(rows);
+    while let Some(row) = next {
+        next = doc.node_next_sibling(row);
+        let fresh = try ids.insert(doc.obj_get_str_slice(row, "id")) else |e| return Err(UiError.Native);
+        if !fresh { continue; }
+        if ids.len() > 1usize { json.append(","); }
+        try doc.serialize(row, inout json) else |e| return Err(UiError.Native);
+    }
+    return Ok(());
+}
+fn merged(before: JsonDoc, page: JsonDoc) -> Result[JsonDoc, UiError] can(Alloc) {
+    var ids = StrSet.new(); defer (move ids).dispose();
+    var json = StrBuf.new(); defer (move json).dispose();
+    json.append("{\"messages\":["); try append(before, inout ids, inout json); try append(page, inout ids, inout json); json.append("]}");
+    return Ok(try JsonDoc.parse(json.as_slice()) else |e| return Err(UiError.Native));
+}
+// Telegram's opaque offset object can contain a peerId and rate as well as a messageId.
+fn continuation(page: JsonDoc, browse: bool, prior: Slice[u8], inout out: StrBuf) -> Result[(), UiError] can(Alloc) {
+    let root = page.root();
+    if browse {
+        let offset = page.obj_get(root, "nextOffset") ?? return Ok(());
+        if page.obj_get(offset, "messageId") == None || !(page.obj_get_bool(root, "hasMore") ?? (size(page) > 0usize)) { return Ok(()); }
+        try page.serialize(offset, inout out) else |e| return Err(UiError.Native);
+    } else {
+        let cursor = page.obj_get_str_slice(root, "cursor");
+        if !slice_eq(cursor, prior) { try out.push_slice(cursor) else |e| return Err(UiError.Native); }
+    }
+    return Ok(());
+}
+linear struct Page { chat: StrBuf, kind: usize, at: Instant, data: JsonDoc, cursor: StrBuf }
+impl Page {
+    pub fn dispose(own self) can(Alloc) {
+        let Page { chat, kind: _, at: _, data, cursor } = move self;
+        (move chat).dispose(); (move data).dispose(); (move cursor).dispose();
+    }
+}
+linear struct Badges { chat: StrBuf, values: [u64; 7], known: [bool; 7] }
+impl Badges {
+    pub fn dispose(own self) can(Alloc) { let Badges { chat, values: _, known: _ } = move self; (move chat).dispose(); }
+}
+pub linear struct SharedData {
+    pub data: JsonDoc, pub kind: usize = 0usize, pub query: StrBuf, pub error: StrBuf, pub more: bool = false, pub adding: bool = false,
+    pub telegram: bool = false, pub counts: [u64; 7] = [0u64; 7], pub counted: [bool; 7] = [false; 7], pub revision: u64 = 0u64,
+    chat: StrBuf, cursor: StrBuf, job: Option[Pending[JsonDoc]], totals: Option[Pending[JsonDoc]], due: Option[Instant] = None,
+    pages: LinearVec[Page], badges: LinearVec[Badges], loaded: Option[Instant] = None,
+    batch: JsonDoc, token: StrBuf, steps: usize = 0usize
+}
+impl SharedData {
+    pub fn new() -> SharedData {
+        return SharedData { data: JsonDoc.new(), batch: JsonDoc.new(), query: StrBuf.new(), error: StrBuf.new(), chat: StrBuf.new(), cursor: StrBuf.new(), token: StrBuf.new(), job: None, totals: None, pages: LinearVec::[Page].new(), badges: LinearVec::[Badges].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let SharedData { data, kind: _, query, error, more: _, adding: _, telegram: _, counts: _, counted: _, revision: _, chat, cursor, job, totals, due: _, pages, badges, loaded: _, batch, token, steps: _ } = move self;
+        if let Some(task) = move job { (move task).dispose(); } if let Some(task) = move totals { (move task).dispose(); }
+        (move pages).dispose(); (move badges).dispose(); (move data).dispose(); (move batch).dispose();
+        (move query).dispose(); (move error).dispose(); (move chat).dispose(); (move cursor).dispose(); (move token).dispose();
+    }
+    pub fn loading(self) -> bool { if let Some(task) = self.job { return true; } return false; }
+    fn cancel(inout self) can(Alloc, Ffi, Block) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); }
+        self.adding = false; self.due = None; self.steps = 0usize; self.token.clear();
+        let old = replace::[JsonDoc](inout self.batch, JsonDoc.new()); (move old).dispose();
+    }
+}
+impl SharedData {
+    fn page_index(self) -> Option[usize] {
+        let id = self.chat.as_slice(); let k = self.kind;
+        for i in 0usize..self.pages.len() {
+            if self.pages.with::[bool](i, |p: Page| p.kind == k && p.chat.eq_slice(id)) ?? false { return Some(i); }
+        }
+        return None;
+    }
+    fn clear_rows(inout self, cache: bool) can(Alloc) {
+        let rows = replace::[JsonDoc](inout self.data, JsonDoc.new());
+        let cursor = replace::[StrBuf](inout self.cursor, StrBuf.new());
+        let saved = self.loaded;
+        self.loaded = None; self.more = false; self.error.clear(); self.revision += 1u64;
+        if cache {
+            if let Some(at) = saved {
+                if let Ok(id) = StrBuf.from_slice(self.chat.as_slice()) {
+                    let _ = self.pages.push_or_dispose(Page { chat: move id, kind: self.kind, at: at, data: move rows, cursor: move cursor });
+                    if self.pages.len() > 40usize { if let Some(old) = self.pages.remove(0usize) { (move old).dispose(); } }
+                    return;
+                }
+            }
+        }
+        (move rows).dispose(); (move cursor).dispose();
+    }
+    fn restore(inout self, now: Instant, fresh: bool) -> bool can(Alloc) {
+        let idx = self.page_index() ?? return false;
+        let page = self.pages.remove(idx) ?? return false;
+        if fresh {
+            if let Some(elapsed) = now.since(page.at) {
+                if elapsed.as_ms() >= 60000u64 { (move page).dispose(); return false; }
+            }
+        }
+        let Page { chat, kind: _, at, data, cursor } = move page; (move chat).dispose();
+        self.loaded = Some(at); self.more = cursor.len() > 0usize;
+        let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+        let prior = replace::[StrBuf](inout self.cursor, move cursor); (move prior).dispose();
+        return true;
+    }
+    fn read_counts(inout self, doc: JsonDoc) can(Alloc) {
+        var found = false;
+        for i in 0usize..7usize {
+            if let Some(n) = doc.obj_get_u64(doc.root(), name(i)) { self.counted[i] = true; self.counts[i] = n; found = true; }
+        }
+        if !found { return; }
+        if let Ok(id) = StrBuf.from_slice(self.chat.as_slice()) {
+            let _ = self.badges.push_or_dispose(Badges { chat: move id, values: self.counts, known: self.counted });
+            if self.badges.len() > 100usize { if let Some(old) = self.badges.remove(0usize) { (move old).dispose(); } }
+        }
+    }
+    fn ensure_counts(inout self, f: Frame, force: bool) can(Alloc, Ffi, Block) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.totals, None) { (move task).dispose(); }
+        self.counted = [false; 7]; self.counts = [0u64; 7];
+        if !self.telegram { return; }
+        let id = self.chat.as_slice();
+        for i in 0usize..self.badges.len() {
+            if self.badges.with::[bool](i, |b: Badges| b.chat.eq_slice(id)) ?? false {
+                if force {
+                    if let Some(old) = self.badges.remove(i) { (move old).dispose(); }
+                    break;
+                }
+                self.counts = self.badges.with::[[u64; 7]](i, |b: Badges| b.values) ?? [0u64; 7];
+                self.counted = self.badges.with::[[bool; 7]](i, |b: Badges| b.known) ?? [false; 7];
+                return;
+            }
+        }
+        if let Ok(task) = launch::[JsonDoc](f, id, "{\"action\":\"shared-media-counts\"}", telegram) {
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.totals, Some(move task)) { (move old).dispose(); }
+        }
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.cancel();
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.totals, None) { (move task).dispose(); }
+        self.clear_rows(true); self.chat.clear(); self.query.clear(); self.kind = 0usize;
+    }
+    fn fetch(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var s = StrBuf.new(); defer (move s).dispose();
+        let q = trim_unicode(self.query.as_slice());
+        let browse = self.telegram && q.len() == 0usize;
+        if browse {
+            browse_body(self.kind, self.token.as_slice(), inout s);
+        } else { try route(self.chat.as_slice(), self.kind, q, self.token.as_slice(), inout s); }
+        ensure(!s.failed(), UiError.Native);
+        let task = if browse { try launch::[JsonDoc](f, self.chat.as_slice(), s.as_slice(), telegram_media_page) } else { try launch::[JsonDoc](f, s.as_slice(), "", history_get) };
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn start(inout self, f: Frame, fresh: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if trim_unicode(self.query.as_slice()).len() == 0usize {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if self.restore(now, fresh) { return Ok(()); }
+        }
+        return self.fetch(f);
+    }
+    pub fn show(inout self, f: Frame, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide(); try self.chat.push_slice(chat) else |e| return Err(UiError.Native);
+        self.ensure_counts(f, false); return self.start(f, true);
+    }
+    pub fn refresh(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.chat.len() == 0usize { return Ok(()); }
+        self.cancel(); self.clear_rows(false);
+        if let Some(i) = self.page_index() { if let Some(old) = self.pages.remove(i) { (move old).dispose(); } }
+        self.ensure_counts(f, true); return self.fetch(f);
+    }
+    pub fn select(inout self, f: Frame, kind: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.chat.len() == 0usize || kind >= 7usize || (!self.telegram && kind == 6usize) || (self.kind == kind && self.error.len() == 0usize) { return Ok(()); }
+        self.cancel(); self.clear_rows(true); self.kind = kind; return self.start(f, true);
+    }
+    pub fn search(inout self, f: Frame, q: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.chat.len() == 0usize { return Ok(()); }
+        self.cancel(); self.query.clear(); try self.query.push_slice(q) else |e| return Err(UiError.Native);
+        if trim_unicode(q).len() == 0usize { self.clear_rows(true); return self.start(f, false); }
+        let now = try monotonic() else |e| return Err(UiError.Native);
+        self.due = now.after(Duration.from_ns(280000000u64)); f.arm(now, self.due); return Ok(());
+    }
+    pub fn load_more(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.loading() || self.due != None || !self.more { return Ok(()); }
+        self.cancel(); self.adding = true; self.error.clear(); try self.token.push_slice(self.cursor.as_slice()) else |e| return Err(UiError.Native);
+        return self.fetch(f);
+    }
+}
+impl SharedData {
+    // Keep partially collected Rocket.Chat pages private until the complete batch succeeds.
+    fn consume(inout self, page: JsonDoc, now: Instant) -> Result[bool, UiError] can(Alloc) {
+        if page.obj_get(page.root(), "messages") == None {
+            for key in ["reason", "error", "message"] {
+                let s = page.obj_get_str_slice(page.root(), key);
+                if s.len() > 0usize { self.error.append(s); return Ok(false); }
+            }
+            self.error.append("The workspace server returned an unexpected response."); return Ok(false);
+        }
+        let browse = trim_unicode(self.query.as_slice()).len() == 0usize;
+        var next = StrBuf.new();
+        try continuation(page, self.telegram && browse, self.token.as_slice(), inout next) else |e| { (move next).dispose(); return Err(e); }
+        let prior = replace::[StrBuf](inout self.token, move next); (move prior).dispose();
+        let data = if self.steps == 0usize { try merged(self.data, page) } else { try merged(self.batch, page) };
+        self.steps += 1usize;
+        if !self.telegram && browse && self.steps < 3usize && self.token.len() > 0usize && size(data) < size(self.data) + 18usize {
+            let old = replace::[JsonDoc](inout self.batch, move data); (move old).dispose();
+            return Ok(true);
+        }
+        let old = replace::[JsonDoc](inout self.data, move data); (move old).dispose();
+        let token = replace::[StrBuf](inout self.token, StrBuf.new());
+        let previous = replace::[StrBuf](inout self.cursor, move token); (move previous).dispose();
+        self.more = self.cursor.len() != 0usize; self.revision += 1u64;
+        if browse { self.loaded = Some(now); }
+        return Ok(false);
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        var changed = false;
+        if let Some(reply) = match self.totals { Some(task) => task.take(), None => None } {
+            if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.totals, None) { (move task).dispose(); }
+            if let Some(doc) = move reply { self.read_counts(doc); (move doc).dispose(); changed = true; }
+        }
+        if let Some(d) = self.due {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if now.before(d) { f.arm(now, self.due); return Ok(changed); }
+            self.due = None; self.clear_rows(true); try self.fetch(f); return Ok(true);
+        }
+        let answer = match self.job { Some(task) => task.take(), None => None } ?? return Ok(changed);
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) {
+            if let Some(failure) = task.failure() {
+                if let Failure.Status(code) = failure { self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")"); }
+                else if failure == Failure.InvalidData { self.error.append("The workspace server returned an unexpected response."); }
+            }
+            (move task).dispose();
+        }
+        if let Some(doc) = move answer {
+            defer (move doc).dispose();
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if try self.consume(doc, now) { try self.fetch(f); return Ok(changed); }
+        } else if self.error.len() == 0usize { self.error.append("Failed to fetch"); }
+        self.cancel(); return Ok(true);
+    }
+}
+@test fn shared_media_pagination() can(Alloc, Ffi, Block, Panic) {
+    var s = SharedData.new(); defer (move s).dispose(); s.telegram = true; s.chat.append("tg:5");
+    let now = Instant.at_ns(0u64);
+    let doc = try JsonDoc.parse("{\"photos\":4,\"audio\":0,\"messages\":[{\"id\":\"1\"}],\"nextOffset\":{\"messageId\":123,\"peerId\":\"abc\",\"rate\":2}}") else |e| panic("page"); defer (move doc).dispose();
+    s.read_counts(doc); assert(s.counted[0usize] && s.counts[0usize] == 4u64 && s.counted[3usize] && !s.counted[1usize]);
+    let again = try s.consume(doc, now) else |e| panic("consume");
+    assert(!again && s.more && size(s.data) == 1usize);
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    browse_body(0usize, s.cursor.as_slice(), inout buf);
+    assert(buf.eq_slice("{\"action\":\"shared-media\",\"kind\":\"photos\",\"count\":24,\"offset\":{\"messageId\":123,\"peerId\":\"abc\",\"rate\":2}}"));
+    s.cancel(); s.clear_rows(true); assert(s.restore(now, true) && s.more && size(s.data) == 1usize);
+    let failure = try JsonDoc.parse("{\"historyFailure\":503,\"reason\":\"Older files unavailable\"}") else |e| panic("failure"); defer (move failure).dispose();
+    let _ = try s.consume(failure, now) else |e| panic("error");
+    assert(s.error.eq_slice("Older files unavailable") && s.more && size(s.data) == 1usize);
+    assert(s.cursor.eq_slice("{\"messageId\":123,\"peerId\":\"abc\",\"rate\":2}"));
+    s.error.clear();
+    let last = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"}],\"hasMore\":false,\"nextOffset\":{\"messageId\":1}}") else |e| panic("page"); defer (move last).dispose();
+    let _ = try s.consume(last, now) else |e| panic("consume");
+    assert(!s.more && size(s.data) == 2usize);
+    s.clear_rows(true); assert(!s.restore(Instant.at_ns(60000000000u64), true));
+}
+@test fn shared_media_search_and_sparse_pages() can(Alloc, Ffi, Block, Panic) {
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    try route("rc:3", 4usize, "a &b", "a+", inout buf) else |e| panic("route");
+    assert(buf.eq_slice("chats/rc%3A3/search?kind=links&count=50&q=a+%26b&cursor=a%2B"));
+    var s = SharedData.new(); defer (move s).dispose();
+    let now = Instant.at_ns(0u64);
+    let first = try JsonDoc.parse("{\"messages\":[],\"cursor\":\"a\"}") else |e| panic("page"); defer (move first).dispose();
+    let second = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"}],\"cursor\":\"b\"}") else |e| panic("page"); defer (move second).dispose();
+    let third = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"}],\"cursor\":\"c\"}") else |e| panic("page"); defer (move third).dispose();
+    assert(try s.consume(first, now) else |e| panic("first"));
+    assert(try s.consume(second, now) else |e| panic("second"));
+    assert(size(s.data) == 0usize);
+    let more = try s.consume(third, now) else |e| panic("third");
+    assert(!more && s.more && size(s.data) == 2usize && s.cursor.eq_slice("c"));
+    s.cancel(); s.token.append("c");
+    let repeat = try s.consume(third, now) else |e| panic("repeat");
+    assert(!repeat && !s.more && size(s.data) == 2usize);
+}

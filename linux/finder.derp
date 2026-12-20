@@ -1,0 +1,487 @@
+import search_clear.{ clear_button };
+import std.core.storage.{ replace };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic, local_time };
+import rune.text.{ TextEngine };
+import rune.scene.{ TextRequest, TextStyle, TextWidth };
+import calendar.{ Calendar, date_value };
+import std.core.registration.{ Target };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_eq, slice_trim, slice_rfind_byte, slice_find, parse_u64, Utf8 };
+import unicode.{ to_lowercase };
+import rune.{ Event, Frame, UiStyle, UiError, option_id, TextSpan };
+import rune.scene.{ FontWeight, ByteRange, Edges };
+import api.{ request_json, segment };
+import load.{ Pending, launch };
+import settings.{ Theme, Preferences };
+import icons.{ Icons, Icon };
+import avatars.{ Avatars };
+import messages.{ placeholder };
+import std.core.datetime.{ month_name };
+import forward.{ Room };
+
+fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("search target"); }
+pub struct Hit { pub chat: ByteRange, pub parent: ByteRange, pub id: ByteRange, author: ByteRange, photo: ByteRange, text: ByteRange, stamp: i64, pub button: Target }
+struct Keys { close: Target, clear: Target, filters: Target, scope: Target, more: Target, list: Target, account: Target, kind: Target, sender: Target, from: Target, to: Target }
+pub linear struct Finder {
+    pub calendar: Calendar, pub open: bool, pub toggle: Target, pub input: Target, keys: Keys, pub menu: u64,
+    global: bool, filters: bool, more: bool, error: bool, due: Option[Instant], job: Option[Pending[JsonDoc]],
+    term: StrBuf, from: StrBuf, to: StrBuf, account: StrBuf, sender: StrBuf, kind: usize,
+    pub bytes: StrBuf, cursor: StrBuf, warning: StrBuf, pub hits: Vec[Hit]
+}
+fn kind_value(i: usize) -> Slice[u8] { return ["", "photos", "videos", "files", "audio", "links", "voice", "gifs"][i]; }
+fn param(inout path: StrBuf, key: Slice[u8], value: Slice[u8]) can(Alloc) {
+    if value.len() > 0usize { path.append("&"); path.append(key); path.append("="); segment(inout path, value); }
+}
+fn assign(inout dst: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(value) else |e| return Err(UiError.Application); return Ok(());
+}
+impl Finder {
+    pub fn new() -> Finder can(Panic) {
+        return Finder { calendar: Calendar.new(), open: false, toggle: target(0usize), input: target(1usize), menu: 0u64,
+            keys: Keys { close: target(2usize), clear: target(3usize), filters: target(4usize), scope: target(5usize), more: target(6usize), list: target(7usize), account: target(8usize), kind: target(9usize), sender: target(10usize), from: target(11usize), to: target(12usize) },
+            global: false, filters: false, more: false, error: false, due: None, job: None, term: StrBuf.new(), from: StrBuf.new(), to: StrBuf.new(), account: StrBuf.new(), sender: StrBuf.new(), kind: 0usize, bytes: StrBuf.new(), cursor: StrBuf.new(), warning: StrBuf.new(), hits: Vec::[Hit].new() };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Finder { calendar, open: _, toggle: _, input: _, menu: _, keys: _, global: _, filters: _, more: _, error: _, due: _, job, term, from, to, account, sender, kind: _, bytes, cursor, warning, hits } = move self;
+        (move calendar).dispose();
+        if let Some(task) = move job { (move task).dispose(); }
+        (move term).dispose(); (move from).dispose(); (move to).dispose(); (move account).dispose(); (move sender).dispose(); (move bytes).dispose(); (move cursor).dispose(); (move warning).dispose(); (move hits).dispose();
+    }
+    fn cancel(inout self) can(Alloc, Ffi, Block) {
+        self.due = None;
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move old).dispose(); }
+    }
+    pub fn close(inout self) can(Alloc, Ffi, Block) {
+        self.cancel(); self.calendar.reset(); self.open = false; self.global = false; self.filters = false; self.menu = 0u64; self.kind = 0usize; self.error = false;
+        self.term.clear(); self.from.clear(); self.to.clear(); self.sender.clear(); self.account.clear(); self.bytes.clear(); self.cursor.clear(); self.warning.clear(); self.hits.clear();
+    }
+    pub fn value(self, r: ByteRange) -> Slice[u8] { return self.bytes.as_slice()[r.start..r.end]; }
+    fn keep(inout self, value: Slice[u8]) -> ByteRange can(Alloc) {
+        let start = self.bytes.len(); self.bytes.append(value); return ByteRange { start, end: self.bytes.len() };
+    }
+    fn path(self, chat: Slice[u8], more: bool, inout out: StrBuf) -> bool can(Alloc, Ffi) {
+        if !self.global { out.append("chats/"); segment(inout out, chat); out.append("/"); }
+        out.append("search?q=");
+        segment(inout out, slice_trim(self.term.as_slice())); out.append("&count=50");
+        let before = out.len();
+        param(inout out, "kind", kind_value(self.kind)); param(inout out, "fromPeerId", self.sender.as_slice());
+        if let Some(v) = date_value(self.from.as_slice(), false) { out.append("&minDate="); let _ = out.push_i64(v); }
+        if let Some(v) = date_value(self.to.as_slice(), true) { out.append("&maxDate="); let _ = out.push_i64(v); }
+        if before == out.len() && slice_trim(self.term.as_slice()).len() == 0usize { return false; }
+        if self.global { param(inout out, "accountId", self.account.as_slice()); }
+        if more { param(inout out, "cursor", self.cursor.as_slice()); }
+        return true;
+    }
+    pub fn submit(inout self, f: Frame, chat: Slice[u8], more: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.cancel(); self.error = false;
+        var path = StrBuf.new(); defer (move path).dispose();
+        if !self.path(chat, more, inout path) { self.bytes.clear(); self.cursor.clear(); self.warning.clear(); self.hits.clear(); return Ok(()); }
+        ensure(!path.failed(), UiError.Application);
+        self.more = more;
+        let task = try launch::[JsonDoc](f, path.as_slice(), "", request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn change(inout self, f: Frame, chat: Slice[u8], id: u64, value: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.input.id() {
+            self.cancel(); try assign(inout self.term, value);
+            if slice_trim(value).len() > 0usize {
+                let now = try monotonic() else |e| return Err(UiError.Native);
+                self.due = now.after(Duration.from_ns(220000000u64)); f.arm(now, self.due); return Ok(true);
+            }
+        } else { return Ok(false); }
+        try self.submit(f, chat, false); return Ok(true);
+    }
+    fn merge(inout self, own data: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.more { self.bytes.clear(); self.cursor.clear(); self.warning.clear(); self.hits.clear(); }
+        defer (move data).dispose();
+        try assign(inout self.cursor, data.obj_get_str_slice(data.root(), "cursor"));
+        self.warning.clear();
+        if let Some(errors) = data.obj_get(data.root(), "errors") {
+            for i in 0usize..data.array_len(errors) {
+                let row = data.array_get(errors, i) ?? continue;
+                if !self.warning.is_empty() { self.warning.append(" · "); }
+                self.warning.append(data.obj_get_str_slice(row, "accountId")); self.warning.append(": "); self.warning.append(data.obj_get_str_slice(row, "error"));
+            }
+        }
+        let list = data.obj_get(data.root(), "messages") ?? { self.error = true; return Ok(()); };
+        var node = data.array_first_child(list);
+        while let Some(m) = node {
+            node = data.node_next_sibling(m);
+            let id = data.obj_get_str_slice(m, "id"); if id.len() == 0usize { continue; }
+            let chat = data.obj_get_str_slice(m, "chatId");
+            var dup: Option[usize] = None;
+            for i in 0usize..self.hits.len() {
+                let hit = self.hits.as_slice()[i];
+                if slice_eq(self.value(hit.id), id) && slice_eq(self.value(hit.chat), chat) { dup = Some(i); break; }
+            }
+            let key = if let Some(i) = dup { self.hits.as_slice()[i].button } else { Target.fresh(self.hits.len()) ?? return Err(UiError.Application) };
+            let raw = data.obj_get_str_slice(m, "text");
+            let item = Hit { parent: self.keep(data.obj_get_str_slice(m, "parent")), id: self.keep(id), chat: self.keep(chat), author: self.keep(data.obj_get_str_slice(m, "author")), photo: self.keep(data.obj_get_str_slice(m, "avatar")), stamp: data.obj_get_i64(m, "timestamp") ?? 0i64, text: self.keep(if raw.len() > 0usize { raw } else { data.obj_get_str_slice(m, "attachment") }), button: key };
+            ensure(!self.bytes.failed(), UiError.Application);
+            if let Some(i) = dup { let _ = self.hits.set(i, item); } else { try self.hits.push(item) else |e| return Err(UiError.Application); }
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, chat: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if let Some(d) = self.due {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if now.before(d) { f.arm(now, self.due); return Ok(false); }
+            try self.submit(f, chat, false); return Ok(true);
+        }
+        let answer = match self.job { Some(task) => task.take(), None => None } ?? return Ok(false);
+        self.cancel();
+        if let Some(data) = move answer { try self.merge(move data); } else { self.error = true; }
+        return Ok(true);
+    }
+}
+fn choices(doc: JsonDoc, account: bool, inout nodes: Vec[u32]) -> Result[(), UiError] can(Alloc) {
+    let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+    let list = doc.obj_get(history, if account { "accounts" } else { "messages" }) ?? return Ok(());
+    let field = if account { "id" } else { "senderId" };
+    var next = doc.array_first_child(list);
+    while let Some(n) = next {
+        next = doc.node_next_sibling(n);
+        let id = doc.obj_get_str_slice(n, field);
+        if id.len() == 0usize { continue; }
+        var exists = false;
+        for old in nodes.as_slice() { if slice_eq(id, doc.obj_get_str_slice(old, field)) { exists = true; break; } }
+        if !exists { try nodes.push(n) else |e| return Err(UiError.Application); }
+    }
+    return Ok(());
+}
+fn append_label(inout bytes: StrBuf, inout labels: Vec[ByteRange], name: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    let start = bytes.len(); try bytes.push_slice(name) else |e| return Err(UiError.Application);
+    try labels.push(ByteRange { start, end: bytes.len() }) else |e| return Err(UiError.Application); return Ok(());
+}
+fn pick(doc: JsonDoc, account: bool, key: Target, id: u64, inout value: StrBuf) -> Result[bool, UiError] can(Alloc) {
+    var nodes = Vec::[u32].new(); defer (move nodes).dispose();
+    try choices(doc, account, inout nodes);
+    for i in 0usize..(nodes.len() + 1usize) {
+        if option_id(key, i) == id {
+            try assign(inout value, if i == 0usize { "" } else { doc.obj_get_str_slice(nodes.as_slice()[i - 1usize], if account { "id" } else { "senderId" }) }); return Ok(true);
+        }
+    }
+    return Ok(false);
+}
+fn selector(f: Frame, doc: JsonDoc, account: bool, key: Target, value: Slice[u8], open: bool, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+    var nodes = Vec::[u32].new(); defer (move nodes).dispose();
+    var labels = Vec::[ByteRange].new(); defer (move labels).dispose();
+    var bytes = StrBuf.new(); defer (move bytes).dispose();
+    try choices(doc, account, inout nodes);
+    try append_label(inout bytes, inout labels, if account { "All accounts" } else { "Anyone" });
+    var selected = 0usize;
+    for n in nodes.as_slice() {
+        if slice_eq(value, doc.obj_get_str_slice(n, if account { "id" } else { "senderId" })) { selected = labels.len(); }
+        try append_label(inout bytes, inout labels, doc.obj_get_str_slice(n, if account { "name" } else { "author" }));
+    }
+    return f.select_ranges(key, if account { "Account" } else { "Sender" }, Some(selected), open, bytes.as_slice(), labels.as_slice(), style, None);
+}
+impl Finder {
+    pub fn date_input(inout self, f: Frame, chat: Slice[u8], e: Event, small: bool) -> Result[bool,UiError] can(Alloc,Ffi,Block) {
+        if !self.filters {return Ok(false);}
+        let (i,changed) = (try self.calendar.event(f,e,[self.keys.from,self.keys.to],small)) ?? return Ok(false);
+        if changed {
+            var value = StrBuf.new(); defer (move value).dispose();
+            try self.calendar.write(i,inout value);
+            if i == 0usize {
+                if self.from.eq_slice(value.as_slice()) {return Ok(true);}
+                try assign(inout self.from,value.as_slice());
+            } else {
+                if self.to.eq_slice(value.as_slice()) {return Ok(true);}
+                try assign(inout self.to,value.as_slice());
+            }
+            try self.submit(f,chat,false);
+        }
+        return Ok(true);
+    }
+    pub fn calendar_event(inout self, f: Frame, chat: Slice[u8], e: Event) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let index = self.calendar.picker.field ?? return Ok(false);
+        let changed = try self.calendar.picker.event(f,e);
+        let upper = index == 1usize;
+        if self.calendar.picker.accepted {
+            let value = self.calendar.picker.value.as_slice();
+            if value.len() > 0usize && date_value(value,upper) == None {
+                self.calendar.picker.accepted = false;
+                return Ok(true);
+            }
+            if upper { try self.calendar.accept(index,inout self.to); } else { try self.calendar.accept(index,inout self.from); }
+            self.calendar.picker.reset();
+            try self.submit(f,chat,false);
+        }
+        if self.calendar.picker.field == None { f.focus(if upper {self.keys.to} else {self.keys.from}); }
+        return Ok(changed);
+    }
+    pub fn clearing(self, id: u64) -> bool { return id == self.keys.clear.id(); }
+    pub fn press(inout self, f: Frame, ws: JsonDoc, chat: u32, doc: JsonDoc, id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let k = self.keys;
+        if id == k.close.id() { self.close(); return Ok(true); }
+        if id == k.filters.id() { self.filters = !self.filters; return Ok(true); }
+        let key = ws.obj_get_str_slice(chat, "id");
+        if id == k.clear.id() { self.term.clear(); }
+        else if id == k.scope.id() { self.global = !self.global; self.sender.clear(); }
+        else if id == k.more.id() { if let None = self.job { try self.submit(f, key, true); } return Ok(true); }
+        else if id == k.kind.id() || id == k.sender.id() || id == k.account.id() { self.menu = id; return Ok(true); }
+        else if self.menu == k.kind.id() {
+            for i in 0usize..8usize { if option_id(k.kind, i) == id { self.kind = i; } }
+        } else if self.menu == k.sender.id() { let _ = try pick(doc, false, k.sender, id, inout self.sender); }
+        else if self.menu == k.account.id() { let _ = try pick(ws, true, k.account, id, inout self.account); }
+        else { return Ok(false); }
+        self.menu = 0u64; try self.submit(f, key, false); return Ok(true);
+    }
+    fn filter_view(self, f: Frame, icons: Icons, p: Theme, ws: JsonDoc, doc: JsonDoc, tg: bool, w: f32, viewport: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.keys;
+        let paired = viewport > 480u32;
+        let width = if paired { (w - 25.2f32) / 2.0f32 } else { w - 17.2f32 };
+        var second = false;
+        try f.begin_styled(UiStyle { width: w, pad_x: 8.6f32, pad_y: 8.6f32, gap: 8.0f32, bg_rgba: (p.field & 0xffffff00u32) | 179u32, border_rgba: p.line, border_width: 0.6f32, radius: 10.0f32, ..default });
+        for key in [k.account, k.kind, k.from, k.to, k.sender] {
+            if key.id() == k.account.id() && !self.global || key.id() == k.sender.id() && (!tg || self.global) { continue; }
+            if paired && !second { try f.begin_styled(UiStyle { width: w - 17.2f32, dir: 1u8, gap: 8.0f32, ..default }); }
+            let name = if key.id() == k.account.id() { "Account" } else if key.id() == k.kind.id() { "Type" } else if key.id() == k.from.id() { "From date" } else if key.id() == k.to.id() { "To date" } else { "Sender" };
+            try f.begin_styled(UiStyle { width, gap: 4.0f32, ..default });
+            try f.label_styled(name, UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, font_weight: Some(FontWeight.Medium), ..default });
+            let style = UiStyle { width, height: 30.0f32, pad_x: 8.0f32, pad_y: 3.0f32, radius: 7.0f32, bg_rgba: p.card, fg_rgba: p.ink, font_size: if viewport <= 640u32 { 16.0f32 } else { 12.5f32 }, border_rgba: p.line, border_width: 0.6f32, ..default };
+            if key.id() == k.kind.id() {
+                let kinds = ["All types", "Photos", "Videos", "Files", "Audio", "Links", "Voice", "Gifs"];
+                try f.select(key, name, Some(self.kind), self.menu == key.id(), kinds[..], style);
+            } else if key.id() == k.sender.id() { try selector(f, doc, false, key, self.sender.as_slice(), self.menu == key.id(), style); }
+            else if key.id() == k.account.id() { try selector(f, ws, true, key, self.account.as_slice(), self.menu == key.id(), style); }
+            else { try self.calendar.field(f, icons, p, key, key.id() == k.to.id(), style); }
+            try f.end();
+            if paired { if second { try f.end(); } second = !second; }
+        }
+        if second { try f.end(); }
+        return f.end();
+    }
+}
+// String offsets in the web preview count UTF-16 code units.
+fn units(bytes: Slice[u8]) -> usize {
+    var n = 0usize;
+    for b in bytes { if (b & 192u8) != 128u8 { n += if b >= 240u8 { 2usize } else { 1usize }; } }
+    return n;
+}
+fn snippet(raw: Slice[u8], query: Slice[u8], p: Theme, inout text: StrBuf, inout marks: Vec[TextSpan]) -> Result[(), UiError] can(Alloc, Ffi) {
+    var line = StrBuf.new(); defer (move line).dispose();
+    var space = false;
+    for b in raw {
+        if b <= 32u8 { space = !line.is_empty(); continue; }
+        if space { line.append(" "); space = false; }
+        let _ = line.push_byte(b);
+    }
+    let lower = try to_lowercase(Utf8.checked(line.as_slice()) ?? return Err(UiError.Application)) else |e| return Err(UiError.Application);
+    defer (move lower).dispose();
+    let q = try to_lowercase(Utf8.checked(slice_trim(query)) ?? return Err(UiError.Application)) else |e| return Err(UiError.Application);
+    defer (move q).dispose();
+    let bytes = line.as_slice();
+    if q.is_empty() || lower.len() != bytes.len() { return assign(inout text, bytes); }
+    var needles = Vec::[ByteRange].new(); defer (move needles).dispose();
+    if slice_find(lower.as_slice(), q.as_slice()) != None {
+        try needles.push(ByteRange { start: 0usize, end: q.len() }) else |e| return Err(UiError.Native);
+    } else {
+        var begin = 0usize;
+        for i in 0usize..(q.len() + 1usize) {
+            if i < q.len() && q.as_slice()[i] > 32u8 { continue; }
+            if units(q.as_slice()[begin..i]) >= 2usize && slice_find(lower.as_slice(), q.as_slice()[begin..i]) != None {
+                try needles.push(ByteRange { start: begin, end: i }) else |e| return Err(UiError.Native);
+            }
+            begin = i + 1usize;
+        }
+    }
+    if needles.is_empty() { return assign(inout text, bytes); }
+    var at = 0usize;
+    while at < bytes.len() {
+        var first = bytes.len(); var length = 0usize;
+        for range in needles.as_slice() {
+            let needle = q.as_slice()[range.start..range.end];
+            if let Some(index) = slice_find(lower.as_slice()[at..], needle) {
+                if at + index < first || at + index == first && needle.len() > length { first = at + index; length = needle.len(); }
+            }
+        }
+        if length == 0usize { break; }
+        if at == 0usize && units(bytes[..first]) > 36usize {
+            at = first; var n = 0usize;
+            while at > 0usize && n < 24usize {
+                at -= 1usize; let b = bytes[at];
+                if (b & 192u8) != 128u8 { n += if b >= 240u8 { 2usize } else { 1usize }; }
+            }
+            for k in at..first {
+                if bytes[k] == 32u8 { if k > at && units(bytes[k..first]) > 4usize { at = k + 1usize; } break; }
+            }
+            text.append("…");
+        }
+        text.append(bytes[at..first]); let pos = text.len(); at = first + length;
+        text.append(bytes[first..at]);
+        try marks.push(TextSpan { start: pos, end: text.len(), color: p.ink, background: (p.accent & 0xffffff00u32) | 66u32, ..default }) else |e| return Err(UiError.Native);
+    }
+    text.append(bytes[at..]); ensure(!text.failed(), UiError.Native);
+    return Ok(());
+}
+impl Finder {
+    fn result(self, f: Frame, inout engine: TextEngine, p: Theme, w: f32, ws: JsonDoc, rooms: Slice[Room], hit: Hit, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var name = self.value(hit.author); var url = self.value(hit.photo);
+        for r in rooms {
+            if !slice_eq(ws.obj_get_str_slice(r.node, "id"), self.value(hit.chat)) { continue; }
+            if self.global { name = ws.obj_get_str_slice(r.node, "name"); }
+            let photo = ws.obj_get_str_slice(r.node, "avatar");
+            if photo.len() > 0usize && (self.global || url.len() == 0usize && slice_eq(ws.obj_get_str_slice(r.node, "type"), "Direct message")) { url = photo; }
+            break;
+        }
+        let width = w - 64.0f32;
+        try f.hover_button_begin(hit.button, name, UiStyle { width: w, dir: 1u8, gap: 10.0f32, pad_x: 10.0f32, pad_y: 8.0f32, radius: 10.0f32, ..default }, p.field, p.hover);
+        if !try photos.draw(f, url, 34.0f32) { try placeholder(f, name, 34.0f32, true, p.light, true); }
+        try f.begin_styled(UiStyle { width, gap: 3.0f32, ..default });
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 3u8, ..default });
+        try f.label_styled(name, UiStyle { max_width: Some(width - 83.0f32), ellipsis: true, font_size: 13.5f32, line_height: 16.875f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        if let Ok(t) = local_time(hit.stamp / 1000i64) {
+            var date = StrBuf.new(); defer (move date).dispose();
+            date.append(month_name(t.month)); date.append(" "); date.write_u64(t.day as u64); date.append(", "); let _ = date.push_i64(t.year as i64);
+            try f.label_styled(date.as_slice(), UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, tabular_nums: true, ..default });
+        }
+        try f.end();
+        var marks = Vec::[TextSpan].new(); defer (move marks).dispose();
+        var text = StrBuf.new(); defer (move text).dispose();
+        try snippet(self.value(hit.text), self.term.as_slice(), p, inout text, inout marks);
+        try clamp_preview(inout engine, width, inout text, inout marks);
+        try f.begin_styled(UiStyle { width, max_height: Some(34.5f32), clip: true, ..default });
+        try f.label_spans(text.as_slice(), marks.as_slice(), UiStyle { width, font_size: 12.5f32, line_height: 17.25f32, fg_rgba: p.muted, ..default });
+        try f.end(); try f.end(); return f.end();
+    }
+    pub fn draw(self, f: Frame, inout engine: TextEngine, p: Theme, viewport: u32, w: f32, h: f32, ws: JsonDoc, chat: u32, doc: JsonDoc, rooms: Slice[Room], icons: Icons, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let k = self.keys;
+        let tg = slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram");
+        let filtered = self.kind != 0usize || !self.sender.is_empty() || self.global && !self.account.is_empty() || !self.from.is_empty() || !self.to.is_empty();
+        let name = if self.global { "All chats" } else { ws.obj_get_str_slice(chat, "name") };
+        let busy = if let Some(job) = self.job { true } else { false };
+        let area = if self.filters { if viewport > 480u32 { 134.2f32 } else if self.global || tg { 242.0f32 } else { 183.5f32 } } else { 0.0f32 };
+        let short = h < area + 134.0f32;
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        if short { try f.scroll_begin(k.list, UiStyle { width: w, height: h, overlay_scrollbar: true, ..default }); }
+        try f.begin_styled(UiStyle { width: w, padding: Some(Edges { left: 10.0f32, right: 10.0f32, top: 10.0f32, bottom: 8.0f32 }), gap: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w - 20.0f32, dir: 1u8, align: 1u8, gap: 6.0f32, ..default });
+        try icons.tool(f, Icon.Left, "Back to chats", k.close, 32.0f32, 0u32);
+        let focus = f.focused_id() == Some(self.input.id()) || f.focused_id() == Some(self.toggle.id()) || f.focused_id() == Some(k.clear.id());
+        let clear = !self.term.is_empty();
+        let field = w - 96.0f32;
+        try f.begin_styled(UiStyle { width: field, height: 34.0f32, dir: 1u8, align: 1u8, pad_x: 10.0f32, gap: 7.0f32, radius: 10.0f32, bg_rgba: if focus { p.card } else { p.field }, border_rgba: if focus { p.accent } else { 0u32 }, border_width: 0.6f32, ..default });
+        try icons.draw(f, Icon.Search, 15.0f32);
+        try f.input_styled(self.input, self.term.as_slice(), if self.global { "Search all chats" } else { "Search this chat" }, UiStyle { width: field - 32.0f32 - (if clear { 32.0f32 } else { 10.0f32 }), height: 32.0f32, pad_y: 6.0f32, fg_rgba: p.ink, font_size: if viewport <= 640u32 { 16.0f32 } else { 13.5f32 }, focus_width: 0.0f32, placeholder_rgba: Some(0x93939fffu32), ..default });
+        if clear { try clear_button(f, icons, p, k.clear, "Clear search", field - 10.0f32 - 27.0f32, 6.0f32); }
+        try f.end();
+        try icons.tool(f, if filtered || self.filters { Icon.FiltersAccent } else { Icon.Appearance }, "Search filters", k.filters, 32.0f32, if filtered || self.filters { (p.accent & 0xffffff00u32) | 36u32 } else { 0u32 });
+        try f.end();
+        try f.begin_styled(UiStyle { width: w - 20.0f32, pad_x: 2.0f32, dir: 1u8, align: 1u8, justify: 3u8, ..default });
+        try f.hover_button_begin(k.scope, name, UiStyle { height: 24.0f32, dir: 1u8, pad_x: 9.6f32, gap: 6.0f32, align: 1u8, radius: 12.0f32, border_rgba: if self.global { (p.accent & 0xffffff00u32) | 92u32 } else { p.line }, border_width: 0.6f32, bg_rgba: if self.global { p.active } else { p.field }, ..default }, p.hover, p.active);
+        try icons.draw(f, if self.global { Icon.ThreadsAccent } else { Icon.Unread }, 12.0f32);
+        try f.label_styled(name, UiStyle { max_width: Some(w - 152.0f32), ellipsis: true, font_size: 11.5f32, font_weight: Some(FontWeight.Medium), fg_rgba: if self.global { p.accent } else { p.ink }, ..default }); try f.end();
+        var label = StrBuf.new(); defer (move label).dispose();
+        if self.hits.len() > 0usize { label.write_u64(self.hits.len() as u64); if busy { label.append(" loaded…"); } else if !self.cursor.is_empty() { label.append("+ results"); } else { label.append(if self.hits.len() == 1usize { " result" } else { " results" }); } }
+        else if busy { label.append("Searching…"); } else if filtered || slice_trim(self.term.as_slice()).len() > 0usize { label.append("No results"); }
+        try f.label_styled(label.as_slice(), UiStyle { font_size: 11.5f32, fg_rgba: p.muted, ..default }); try f.end();
+        if self.filters { try self.filter_view(f, icons, p, ws, doc, tg, w - 20.0f32, viewport); }
+        try f.end();
+        try f.begin_styled(UiStyle { width: w, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end();
+        if !short { try f.scroll_begin(k.list, UiStyle { width: w, height: h - 84.6f32 - area, overlay_scrollbar: true, ..default }); }
+        try f.begin_styled(UiStyle { width: w, pad_x: 6.0f32, pad_y: 6.0f32, gap: 2.0f32, ..default });
+        if self.error || !self.warning.is_empty() { try f.label_styled(if self.error { "Request failed" } else { self.warning.as_slice() }, UiStyle { width: w - 12.0f32, font_size: 12.5f32, fg_rgba: p.muted, ..default }); }
+        if self.hits.len() == 0usize && (busy || !self.term.is_empty()) { try f.begin_styled(UiStyle { width: w - 12.0f32, pad_y: 24.0f32, align: 1u8, ..default }); try f.label_styled(if busy { "Searching…" } else { "No matching messages" }, UiStyle { font_size: 13.0f32, fg_rgba: p.muted, ..default }); try f.end(); }
+        for hit in self.hits.as_slice() { try self.result(f, inout engine, p, w - 12.0f32, ws, rooms, hit, inout photos); }
+        if !self.cursor.is_empty() {
+            try f.begin_styled(UiStyle { pad_x: 4.0f32, pad_y: 6.0f32, ..default });
+            try f.hover_button_begin(k.more, "More results", UiStyle { width: w - 20.0f32, height: 34.0f32, radius: 10.0f32, bg_rgba: p.active, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+            try f.label_styled(if busy { "Loading…" } else { "More results" }, UiStyle { font_size: 12.5f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.accent, ..default });
+            try f.end(); try f.end();
+        }
+        try f.end(); try f.scroll_end(); return f.end();
+    }
+}
+@test
+fn search_request_filters() can(Alloc, Ffi, Block, Panic) {
+    var s = Finder.new(); defer (move s).dispose();
+    var path = StrBuf.new(); defer (move path).dispose();
+    assert(!s.path("tg:1", false, inout path));
+    path.clear(); s.term.append("  я &? "); s.kind = 5usize; s.account.append("B");
+    assert(s.path("tg:1", false, inout path));
+    assert(path.eq_slice("chats/tg%3A1/search?q=%D1%8F%20%26%3F&count=50&kind=links"));
+    path.clear(); s.global = true; s.cursor.append("k+/=");
+    assert(s.path("tg:1", true, inout path));
+    assert(path.eq_slice("search?q=%D1%8F%20%26%3F&count=50&kind=links&accountId=B&cursor=k%2B%2F%3D"));
+    assert(date_value("02/29/2025", false) == None);
+    let stamp = date_value("2024-02-29", false) ?? panic("leap day");
+    let dt = try local_time(stamp) else |e| panic("date");
+    assert(dt.day == 29u8 && dt.hour == 0u8);
+    let last = date_value("02/29/2024", true) ?? panic("end");
+    let end = try local_time(last) else |e| panic("time");
+    assert(end.hour == 23u8 && end.minute == 59u8 && end.second == 59u8);
+}
+@test
+fn search_pages_merge_by_chat_and_id() can(Alloc, Ffi, Block, Panic) {
+    var s = Finder.new(); defer (move s).dispose();
+    let first = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\",\"chatId\":\"a\",\"text\":\"old\"}],\"cursor\":\"next\"}") else |e| panic("first");
+    assert(s.merge(move first) == Ok(())); assert(s.cursor.eq_slice("next"));
+    let key = s.hits.as_slice()[0].button.id();
+    let next = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\",\"chatId\":\"b\"},{\"id\":\"1\",\"chatId\":\"a\",\"text\":\"updated\"}]}") else |e| panic("next");
+    s.more = true; assert(s.merge(move next) == Ok(()));
+    assert(s.hits.len() == 2usize && s.cursor.is_empty());
+    assert(s.hits.as_slice()[0].button.id() == key && slice_eq(s.value(s.hits.as_slice()[0].text), "updated"));
+    s.close(); assert(s.hits.is_empty() && s.bytes.is_empty());
+}
+
+fn clamp_preview(inout engine: TextEngine, width: f32, inout text: StrBuf, inout marks: Vec[TextSpan]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = TextStyle { size: 12.5f32, line_height: 17.25f32, tracking: 0.0f32, weight: FontWeight.Regular, ..default };
+    let bounds = TextWidth.Definite(width);
+    let shape = try engine.measure(TextRequest { spans: [], text: text.as_slice(), style, width: bounds, wrap: true, scale: 2.0f32 }) else |e| return Err(UiError.Native);
+    let run = engine.lookup(shape.run_id) ?? return Err(UiError.Native);
+    if run.lines.len() <= 2usize { return Ok(()); }
+    let second = run.lines[1usize];
+    var end = second.end_byte;
+    // Keep complete shaped clusters, including combining marks and emoji.
+    var n = run.clusters.len();
+    while n > 0usize {
+        n -= 1usize;
+        let c = run.clusters[n];
+        if c.line > 1usize { continue; }
+        if c.line < 1usize { break; }
+        let space = if second.rtl { c.trailing_x - second.left } else { width - c.trailing_x };
+        if space >= 12.5f32 && text.as_slice()[c.start_byte] != 32u8 { break; }
+        end = c.start_byte;
+    }
+    if end < second.end_byte && text.as_slice()[end] != 32u8 {
+        if let Some(space) = slice_rfind_byte(text.as_slice()[second.start_byte..end], 32u8) {
+            if space > 0usize { end = second.start_byte + space; }
+        }
+    }
+    text.truncate(end); text.append("…");
+    for i in 0usize..marks.len() {
+        var mark = marks.as_slice()[i];
+        if mark.start >= end { marks.truncate(i); break; }
+        if mark.end > end { mark.end = end; let _ = marks.set(i, mark); marks.truncate(i + 1usize); break; }
+    }
+    return Ok(());
+}
+@test
+fn preview_clamp_preserves_utf8() can(Alloc, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    var text = StrBuf.new(); defer (move text).dispose();
+    var marks = Vec::[TextSpan].new(); defer (move marks).dispose();
+    text.append("Пример длинного сообщения на русском языке со ссылкой и эмодзи 😀");
+    assert(marks.push(TextSpan { start: 0usize, end: text.len(), color: 0xffffffffu32, ..default }) == Ok(()));
+    assert(clamp_preview(inout engine, 95.0f32, inout text, inout marks) == Ok(()));
+    assert(Utf8.checked(text.as_slice()) != None && marks.as_slice()[0].end + 3usize == text.len());
+    assert(slice_eq(text.as_slice()[marks.as_slice()[0].end..], "…"));
+}
+
+@test
+fn search_preview_words() can(Alloc, Ffi, Panic) {
+    var text = StrBuf.new(); defer (move text).dispose();
+    var marks = Vec::[TextSpan].new(); defer (move marks).dispose();
+    let doc = try JsonDoc.parse("{}") else |e| panic("theme"); defer (move doc).dispose(); let p = Preferences.from(doc, doc.root());
+    assert(snippet("Встретимся завтра около парка", "пар парка завтра", p.theme(), inout text, inout marks) == Ok(()));
+    assert(text.eq_slice("Встретимся завтра около парка") && marks.len() == 2usize);
+    let last = marks.as_slice()[1usize];
+    assert(slice_eq(text.as_slice()[last.start..last.end], "парка"));
+    assert(units("Ёж 😀") == 5usize);
+}

@@ -1,0 +1,615 @@
+import shared_data.{ SharedData };
+import shared_bar.{ SharedBar, interpolate, category, append_count };
+import shared_rows.{ file_title, shared_row, primary_url, media_meta, duration, file_size };
+import audio.{ Audio };
+import avatars.{ Avatars };
+import files.{thumbnail_url, Downloads, attachment };
+import gallery.{ Gallery };
+import links.{ open_link };
+import icons.{ Icons, Icon };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.motion.{ Easing, sample };
+import tgs.{ desktop_motion };
+import rune.scene.{ CornerRadii, GradientSpec, Edges, Point, FontWeight, ShadowSpec, ColorRgba };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_trim };
+import std.linux.time.{ local_time, monotonic };
+import std.core.time.{Instant, Duration};
+
+struct Progress { zoom:f32 = 0.0f32, caption:f32 = 0.0f32, actions:f32 = 0.0f32, play:f32 = 0.0f32 }
+struct TileMotion {
+    start:Option[Instant] = None, inside:bool = false,
+    from:Progress, value:Progress
+}
+impl TileMotion {
+    fn update(inout self, now:Instant, inside:bool, reduced:bool) -> bool {
+        if self.inside != inside {
+            self.start = Some(now);
+            self.from = self.value;
+            self.inside = inside;
+        }
+        let start = self.start ?? return false;
+        let age = now.since(start) ?? Duration.from_ns(0u64);
+        let ms = if reduced {220.0} else {age.as_ns() as f64 / 1000000.0};
+        let goal = if inside {1.0f32} else {0.0f32};
+        self.value = Progress {
+            zoom:interpolate(self.from.zoom,goal,ms,220.0),
+            caption:interpolate(self.from.caption,goal,ms,150.0),
+            actions:interpolate(self.from.actions,goal,ms,140.0),
+            play:interpolate(self.from.play,goal,ms,160.0)
+        };
+        if self.value.zoom == goal && self.value.caption == goal && self.value.actions == goal && self.value.play == goal {
+            self.start = None;
+        }
+        return self.start != None;
+    }
+}
+struct ButtonMotion {
+    start: Option[Instant] = None, inside: bool = false,
+    from: f32 = 0.0f32, value: f32 = 0.0f32
+}
+impl ButtonMotion {
+    fn update(inout self, now: Instant, inside: bool, reduced: bool) -> bool {
+        if self.inside != inside {
+            self.start = Some(now);
+            self.inside = inside;
+            self.from = self.value;
+        }
+        let start = self.start ?? return false;
+        let age = now.since(start) ?? Duration.from_ns(0u64);
+        let goal = if inside { 1.0f32 } else { 0.0f32 };
+        self.value = if reduced { goal } else { interpolate(self.from, goal, age.as_secs_f64()*1000.0, 140.0) };
+        if self.value == goal { self.start = None; }
+        return self.start != None;
+    }
+}
+struct Item { primary: ButtonMotion, save: ButtonMotion, motion:TileMotion, actions:Target, msg: u32, month: i64, open: Target, secondary: Target, jump: Target, download: Target }
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("shared media"); }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn month(doc: JsonDoc, m: u32) -> i64 can(Ffi) {
+    let date = try local_time((doc.obj_get_i64(m, "timestamp") ?? 0i64) / 1000i64) else |e| return 0i64;
+    return (date.year as i64) * 12i64 + (date.month as i64) - 1i64;
+}
+fn columns(w: f32, gap: f32, minimum: f32) -> usize {
+    return max(1.0f32, (w + gap) / (minimum + gap)) as usize;
+}
+pub linear struct Shared {
+    pub toggle: Target, pub open: bool = false, pub bar: SharedBar, pub data: SharedData,
+    shimmer: Option[Instant] = None, offset: f32 = 0.0f32, scroll: Target, more: Target, again: Target, clear: Target, empty_clear: Target, reset: bool = true,
+    tip:u64 = 0u64, show_tip: bool = false, tip_due: Option[Instant] = None,
+    copied: StrBuf, copied_until: Option[Instant] = None,
+    control: u64 = 0u64, animating:bool = false, items: Vec[Item], hovered: Option[u32] = None, revision: u64 = 0u64
+}
+impl Shared {
+    pub fn new() -> Shared can(Panic) {
+        return Shared { copied:StrBuf.new(), toggle: key(0usize), bar: SharedBar.new(), data: SharedData.new(), scroll: key(1usize), more: key(2usize), again: key(3usize), clear: key(4usize), empty_clear: key(5usize), items: Vec::[Item].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Shared { tip:_, show_tip:_, tip_due:_, copied,copied_until:_, toggle: _, open: _, bar: _, data, shimmer: _, offset: _, scroll: _, more: _, again: _, clear: _, empty_clear: _, reset: _, items, control:_, animating:_, hovered: _, revision: _ } = move self;
+        (move data).dispose(); (move items).dispose();(move copied).dispose();
+    }
+    pub fn show(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.shimmer = None; self.bar.reset_focus(); self.open = true; self.reset = true; self.hovered = None; self.control = 0u64;
+        self.data.telegram = slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram");
+        return self.data.show(f, ws.obj_get_str_slice(chat, "id"));
+    }
+    pub fn hide(inout self, inout audio: Audio) can(Alloc, Ffi, Block) {
+        if self.open { self.clear_tip();self.copied.clear();self.copied_until=None;audio.shared_stop(); self.data.hide(); self.items.clear(); self.open = false; }
+    }
+    fn clear_tip(inout self) {
+        self.tip=0u64; self.show_tip=false; self.tip_due=None;
+    }
+    fn hint(self,id:u64)->Option[(Target,Slice[u8])] {
+        for i in 0usize..7usize {
+            if id == self.bar.tabs[i].id() { return Some((self.bar.tabs[i], category(i))); }
+        }
+        if id==self.bar.close.id() {return Some((self.bar.close,"Close shared media"));}
+        if id==self.bar.clear.id() {return Some((self.bar.clear,"Clear search"));}
+        for item in self.items.as_slice() {
+            if self.data.kind == 2usize && id == item.open.id() {
+                return Some((item.open, file_title(self.data.data, item.msg, false)));
+            }
+            if self.data.kind == 2usize && id == item.secondary.id() { return Some((item.secondary, "Preview")); }
+            if self.data.kind == 4usize && id == item.open.id() {
+                return Some((item.open, primary_url(self.data.data, item.msg)));
+            }
+            if id==item.jump.id() {return Some((item.jump,"Show in chat"));}
+            if id==item.download.id() {
+                let name=if self.data.kind!=4usize {"Download"}
+                    else if self.copied.eq_slice(primary_url(self.data.data,item.msg)) {"Copied"} else {"Copy link"};
+                return Some((item.download,name));
+            }
+        }
+        return None;
+    }
+    fn draw_tip(self,f:Frame,p:Theme,w:f32,h:f32,x:f32,y:f32)->Result[(),UiError] can(Alloc,Ffi) {
+        if !self.show_tip {return Ok(());}
+        let (target,text)=self.hint(self.tip) ?? return Ok(());
+        var title = StrBuf.new(); defer (move title).dispose();
+        if self.data.kind == 2usize {
+            for item in self.items.as_slice() { if item.open.id() == self.tip { title.append("Preview "); break; } }
+        }
+        title.append(text);
+        for i in 0usize..7usize {
+            if self.tip == self.bar.tabs[i].id() && self.data.counted[i] {
+                append_count(inout title, self.data.counts[i]);
+            }
+        }
+        let r=f.bounds(target) ?? return Ok(());
+        let reserve = min(w - 8.0f32, max(148.0f32, 18.0f32 + (title.len() as f32) * 8.0f32));
+        let left=min(w-reserve-4.0f32,max(4.0f32,r.x-x+r.width/2.0f32));
+        let top=if r.y-y+r.height+34.0f32<h {r.y-y+r.height+4.0f32} else {r.y-y-30.0f32};
+        return f.tooltip(title.as_slice(),UiStyle{max_width:Some(w-left-4.0f32),absolute:Some(Point{x:left,y:top}),fg_rgba:p.ink,bg_rgba:p.panel,border_rgba:p.line,border_width:1.0f32,..default});
+    }
+    pub fn poll(inout self, f:Frame, inout gallery: Gallery)->Result[bool, UiError] can(Alloc,Ffi,Block) {
+        let revision = self.data.revision;
+        var changed=try self.data.poll(f);
+        if self.animating { changed = true; }
+        if gallery.open {
+            if self.data.revision != revision { try gallery.extend_shared(self.data.data); }
+        } else if let Some(pos) = f.scroll_position(self.scroll) {
+            if pos.offset != self.offset && pos.limit - pos.offset <= 420.0f32 &&
+                self.data.more && !self.data.loading() {
+                try self.data.load_more(f);
+                changed = true;
+            }
+            self.offset = pos.offset;
+        }
+        if let Some(start) = self.shimmer {
+            if self.data.loading() && !self.data.adding && !gallery.open { changed = true; }
+            else { self.shimmer = None; }
+        }
+        if try self.bar.poll_focus(f) { changed=true; }
+        if let Some(end)=self.tip_due {
+            let now=try monotonic() else |e| return Err(UiError.Native);
+            if now.before(end) {f.arm(now,Some(end));}
+            else {self.tip_due=None; self.show_tip=true;changed=true;}
+        }
+        if let Some(end)=self.copied_until {
+            let now=try monotonic() else |e| return Err(UiError.Native);
+            if now.before(end) {f.arm(now,Some(end));}
+            else {self.copied.clear();self.copied_until=None;return Ok(true);}
+        }
+        return Ok(changed);
+    }
+    pub fn event(inout self, f: Frame, e: Event, inout audio: Audio, inout downloads: Downloads, inout gallery: Gallery, inout locate: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let visible=self.show_tip;
+        match e {
+            Event.Hover(id,_,_)=>{
+                if id!=self.tip {
+                    self.clear_tip();
+                    self.tip=id;
+                    if let Some(hint)=self.hint(id) {
+                        let now=try monotonic() else |e| return Err(UiError.Native);
+                        self.tip_due=now.after(Duration.from_ns(500000000u64));
+                        f.arm(now,self.tip_due);
+                    }
+                }
+            },
+            Event.Poll=>{},
+            Event.Resize(_,_)=>{self.clear_tip();return Ok(false);},
+            _=>{self.clear_tip();}
+        }
+        if audio.shared_event(f, e) { return Ok(true); }
+        match e {
+            Event.Dismiss(_) => { self.hide(inout audio); return Ok(true); },
+            Event.KeyDown(code, mods) => {
+                if code == 65307u32 { f.consume_key(); self.hide(inout audio); return Ok(true); }
+                let slash = code == 47u32 && f.focused_id() != Some(self.bar.input.id());
+                let find = (code == 102u32 || code == 70u32) && (mods & 10u32) != 0u32;
+                if slash || find {
+                    f.consume_key();
+                    f.focus(self.bar.input);
+                    try f.select_all(self.bar.input);
+                    return Ok(true);
+                }
+            },
+            Event.Input(input) => {
+                if input.id == self.bar.input.id() { audio.shared_stop(); try self.data.search(f, input.value); return Ok(true); }
+            },
+            Event.PointerLeave => {
+                let changed = self.hovered != None || self.control != 0u64;
+                self.hovered = None; self.control = 0u64;
+                return Ok(changed || visible);
+            },
+            Event.Hover(id, _, _) => {
+                let grid = self.data.kind < 2usize || self.data.kind == 6usize;
+                let sound = self.data.kind == 3usize || self.data.kind == 5usize;
+                var hit: Option[u32] = None;
+                var control = 0u64;
+                if grid || sound {
+                    for item in self.items.as_slice() {
+                        if grid && (id == item.jump.id() || id == item.download.id()) {
+                            hit = Some(item.msg); control = id; break;
+                        }
+                        if id == item.open.id() {
+                            if grid { hit = Some(item.msg); } else { control = id; }
+                            break;
+                        }
+                    }
+                }
+                if self.hovered != hit || self.control != control {
+                    self.hovered = hit; self.control = control; return Ok(true);
+                }
+            },
+            Event.Press(id) => {
+                if id == self.bar.close.id() { self.hide(inout audio); return Ok(true); }
+                if id == self.more.id() { try self.data.load_more(f); return Ok(true); }
+                if id == self.again.id() { try self.data.refresh(f); return Ok(true); }
+                if id == self.bar.clear.id() || id == self.clear.id() || id == self.empty_clear.id() {
+                    audio.shared_stop(); try self.data.search(f, ""); return Ok(true);
+                }
+                for i in 0usize..7usize {
+                    if id == self.bar.tabs[i].id() {
+                        if self.data.kind == i && self.data.error.is_empty() { return Ok(false); }
+                        audio.shared_stop(); self.hovered = None; self.control = 0u64;
+                        try self.data.select(f, i); f.reveal(self.bar.tabs[i]); return Ok(true);
+                    }
+                }
+                for item in self.items.as_slice() {
+                    let m = item.msg;
+                    if id == item.jump.id() {
+                        locate.clear(); locate.append(self.data.data.obj_get_str_slice(m, "id"));
+                        self.hide(inout audio); let wake = f.waker(); wake.signal(); (move wake).dispose(); return Ok(true);
+                    }
+                    if id == item.download.id() {
+                        if self.data.kind == 4usize {
+                            let url=primary_url(self.data.data,m);
+                            try f.copy(url);
+                            self.copied.clear();self.copied.append(url);
+                            let now=try monotonic() else |e| return Err(UiError.Native);
+                            self.copied_until=now.after(Duration.from_ns(1800000000u64));
+                            f.arm(now,self.copied_until);
+                        }
+                        else { try downloads.start(f, self.data.data, m); }
+                        return Ok(true);
+                    }
+                    if id == item.open.id() || id == item.secondary.id() {
+                        if self.data.kind == 4usize { open_link(primary_url(self.data.data, m)); }
+                        else if self.data.kind == 3usize || self.data.kind == 5usize { audio.shared_toggle(f, self.data.data, m); }
+                        else { try gallery.browse(self.data.data, m); self.hovered = None; self.control = 0u64; }
+                        return Ok(true);
+                    }
+                }
+            },
+            _ => {}
+        }
+        return Ok(visible && !self.show_tip);
+    }
+    fn sync(inout self) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.revision == self.data.revision && !self.reset { return Ok(()); }
+        self.revision = self.data.revision;
+        self.items.clear();
+        self.hovered = None; self.control = 0u64;
+        let list = self.data.data.obj_get(self.data.data.root(), "messages") ?? return Ok(());
+        var next = self.data.data.array_first_child(list);
+        while let Some(msg) = next {
+            let i = self.items.len();
+            try self.items.push(Item { primary: ButtonMotion {..default}, save: ButtonMotion {..default}, motion:TileMotion{from:Progress{..default},value:Progress{..default},..default}, actions:Target.fresh(i) ?? return Err(UiError.Native), msg, month: month(self.data.data, msg), open: Target.fresh(i) ?? return Err(UiError.Native), secondary: Target.fresh(i) ?? return Err(UiError.Native), jump: Target.fresh(i) ?? return Err(UiError.Native), download: Target.fresh(i) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native);
+            next = self.data.data.node_next_sibling(msg);
+        }
+        return Ok(());
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, ws: JsonDoc, chat: u32, viewport: f32, height: f32, inout photos: Avatars, audio: Audio, covered:bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try self.sync();
+        let small = viewport <= 820.0f32;
+        let margin = if viewport <= 640.0f32 { 12.0f32 } else { 32.0f32 };
+        let w = max(1.0f32, min(1220.0f32, viewport - margin) - 1.1f32);
+        let h = max(1.0f32, min(880.0f32, height - margin) - 1.1f32);
+        let pad = if small { 12.0f32 } else { 16.0f32 };
+        let inner = max(1.0f32, w - 2.0f32 * pad);
+        let panel=UiStyle { width: w + 1.1f32, height: h + 1.1f32, pad_x: 0.55f32, pad_y: 0.55f32, clip: true, bg_rgba: p.card, border_rgba: p.line, border_width: 0.55f32, radius: if viewport <= 640.0f32 { 14.0f32 } else { 16.0f32 }, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 28.0f32 }, blur: 72.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000099u32) }), ..default };
+        try f.modal_backdrop(0x0000009eu32,6.0f32);
+        try f.modal_begin("",panel);
+        if covered {
+            try f.blur_begin(UiStyle {width:w,height:h,clip:true,radius:panel.radius-0.55f32,bg_rgba:p.card,..default},12.0f32);
+        }
+        var counts = self.data.counts;
+        for i in 0usize..7usize { if !self.data.counted[i] { counts[i] = 18446744073709551615u64; } }
+        let kind = self.data.kind;
+        let header = try self.bar.draw(f, p, icons, ws, chat, w, viewport, kind, counts[..], self.data.query.as_slice(), inout photos);
+        let body = max(1.0f32, h - header);
+        let top = if small { 12.0f32 } else { 14.0f32 };
+        let bottom = if small { 20.0f32 } else { 24.0f32 };
+        let padding = Edges { left: pad, right: pad, top, bottom };
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: body, padding: Some(padding), gap: 18.0f32, overlay_scrollbar: true, ..default });
+        if self.reset { self.offset = 0.0f32; try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        let query = slice_trim(self.data.query.as_slice());
+        let names = ["photos", "videos", "files", "audio", "links", "voice", "gifs"];
+        if query.len() > 0usize {
+            var b = StrBuf.new(); defer (move b).dispose();
+            b.append(if self.data.loading() { "Searching " } else { "Showing " }); b.append(names[kind]);
+            b.append(if self.data.loading() { " for “" } else { " matching “" }); b.append(query); b.append(if self.data.loading() { "”…" } else { "”" });
+            try banner(f, p, inner, b.as_slice(), self.clear, false);
+        }
+        if !self.data.error.is_empty() { try banner(f, p, inner, self.data.error.as_slice(), self.again, true); }
+        if self.items.len() == 0usize && self.data.loading() && !self.data.adding {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if self.shimmer == None && desktop_motion() { self.shimmer = Some(now); }
+            var phase = 0.0f32;
+            if let Some(start) = self.shimmer {
+                let elapsed = now.since(start) ?? Duration.from_ns(0u64);
+                phase = shimmer_peak(elapsed.as_ms());
+                f.arm(now, now.after(Duration.from_ns(16000000u64)));
+            }
+            try skeleton(f, p, inner, small, kind, phase);
+        } else if self.items.len() == 0usize && self.data.error.is_empty() {
+            let text_width = max(1.0f32, min(380.0f32, inner) - 48.0f32);
+            try f.begin_styled(UiStyle { width: inner, auto_start: true, auto_end: true, pad_y: 56.0f32, align: 1u8, gap: 10.0f32, ..default });
+            let empty = ["No photos shared in this chat yet", "No videos shared in this chat yet", "No files shared in this chat yet", "No audio files shared in this chat yet", "No links shared in this chat yet", "No voice messages in this chat yet", "No GIFs shared in this chat yet"];
+            let symbols = [Icon.Media, Icon.Video, Icon.FileText, Icon.PlayMuted, Icon.Link, Icon.Mic, Icon.Sticker];
+            try f.begin_styled(UiStyle { width: 52.0f32, height: 52.0f32, radius: 16.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.55f32, align: 1u8, justify: 1u8, ..default });
+            try icons.draw(f, symbols[kind], 24.0f32); try f.end();
+            var label = StrBuf.new(); defer (move label).dispose();
+            if query.len() == 0usize { label.append(empty[kind]); }
+            else { label.append("No "); label.append(names[kind]); label.append(" match “"); label.append(query); label.append("”"); }
+            try f.label_styled(label.as_slice(), UiStyle { width: text_width, center_text: true, font_size: 14.5f32, line_height: 21.75f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+            if query.len() == 0usize {
+                try f.label_styled("Items shared in this chat will appear here automatically.", UiStyle { width: text_width, center_text: true, font_size: 13.0f32, line_height: 20.15f32, fg_rgba: p.muted, ..default });
+            } else { try action(f, p, self.empty_clear, "Clear search"); }
+            try f.end();
+        }
+        self.animating = false;
+        let grid = kind < 2usize || kind == 6usize;
+        if grid || kind == 3usize || kind == 5usize {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            let reduced = covered || f.motion_reduced();
+            for i in 0usize..self.items.len() {
+                var item = self.items.as_slice()[i];
+                let inside = self.hovered == Some(item.msg) && !covered;
+                let primary = !covered && self.control == (if grid {item.jump.id()} else {item.open.id()});
+                let save = !covered && grid && self.control == item.download.id();
+                if !inside && !primary && !save && !item.motion.inside && item.motion.start == None &&
+                    !item.primary.inside && item.primary.start == None && !item.save.inside && item.save.start == None { continue; }
+                if item.motion.update(now,inside,reduced) { self.animating = true; }
+                if item.primary.update(now,primary,reduced) { self.animating = true; }
+                if item.save.update(now,save,reduced) { self.animating = true; }
+                let _ = self.items.set(i,item);
+            }
+            if self.animating { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
+        }
+        var start = 0usize;
+        while start < self.items.len() {
+            let stamp = self.items.as_slice()[start].month;
+            var end = start + 1usize;
+            while end < self.items.len() && self.items.as_slice()[end].month == stamp { end += 1usize; }
+            try group(f, p, icons, self.data.data, self.items.as_slice()[start..end], kind, inner, small, self.hovered,self.copied.as_slice(), inout photos, audio, self.data.telegram);
+            start = end;
+        }
+        if self.data.more {
+            let footer = Edges { left: 0.0f32, right: 0.0f32, top: 8.0f32, bottom: 4.0f32 };
+            try f.begin_styled(UiStyle { width: inner, padding: Some(footer), align: 1u8, ..default });
+            if self.data.adding {
+                try f.disabled_button_begin(self.more, "Loading more…", action_style(p));
+                try f.label_styled("Loading more…", UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.Medium),
+                    fg_rgba: (p.ink & 0xffffff00u32) | 153u32, ..default });
+                try f.end();
+            } else { try action(f, p, self.more, "Load more"); }
+            try f.end();
+        }
+        try f.scroll_end(); if covered {try f.end();return f.modal_end();}
+        try self.draw_tip(f,p,w,h,(viewport-w)*0.5f32,(height-h)*0.5f32);
+        return f.modal_end();
+    }
+}
+fn accent_text(p: Theme) -> u32 {
+    return if p.light { 0x005596ffu32 } else { 0xb7deffffu32 };
+}
+fn action_style(p: Theme) -> UiStyle {
+    return UiStyle { height: 36.6f32, pad_x: 18.55f32, align: 1u8, justify: 1u8, radius: 18.3f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.55f32, fg_rgba: p.ink, font_size: 13.0f32, font_weight: Some(FontWeight.Medium), ..default };
+}
+fn action(f: Frame, p: Theme, id: Target, label: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    var style = action_style(p);
+    style.hover_ms = 140u32;
+    style.hover_border_rgba = Some(p.accent);
+    style.hover_fg_rgba = Some(accent_text(p));
+    let hover = if p.light { 0x0069b51fu32 } else { 0x68b9ff29u32 };
+    try f.hover_button_begin(id, label, style, hover, hover);
+    try f.label_styled(label, UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.ink, ..default });
+    return f.end();
+}
+fn banner(f: Frame, p: Theme, w: f32, text: Slice[u8], id: Target, error: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let fill = if !error { p.panel } else if p.light { 0xb423231fu32 } else { 0xf28b8b2eu32 };
+    let edge = if !error { if p.light { 0xd6d6dcadu32 } else { 0xffffff13u32 } } else { 0xed93934du32 };
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, align: 1u8, pad_x: 14.5625f32, pad_y: 10.5625f32, gap: 12.0f32, radius: 10.0f32, bg_rgba: fill, border_width: 0.5625f32, border_rgba: edge, ..default });
+    let reserved = if error { 92.75f32 } else { 134.90625f32 };
+    try f.label_styled(text, UiStyle { flex_grow: 1.0f32, max_width: Some(max(1.0f32, w - reserved)), font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.ink, ..default });
+    try f.button_styled(id, if error { "Retry" } else { "Clear search" }, UiStyle { hover_border_rgba: Some(p.accent), hover_fg_rgba: Some(accent_text(p)), height: 27.125f32, pad_x: 10.5625f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: p.card, border_rgba: p.line, border_width: 0.5625f32, fg_rgba: p.ink, font_size: 12.0f32, font_weight: Some(FontWeight.Medium), ..default });
+    return f.end();
+}
+
+fn shimmer_peak(ms: u64) -> f32 {
+    // The web gradient repeats every two widths and moves four widths per cycle.
+    let t = ((ms % 1300u64) as f64) / 1300.0;
+    let x = 4.0f32 * (sample(Easing.CubicBezier(0.42, 0.0, 0.58, 1.0), t).value as f32);
+    return if x < 2.5f32 { x - 1.0f32 } else { x - 3.0f32 };
+}
+fn horizontal(x: f32, end: f32, a: u32, b: u32) -> GradientSpec {
+    return GradientSpec { start: Point { x, y: 0.0f32 }, end: Point { x: end, y: 0.0f32 },
+        start_color: ColorRgba.from_srgb(a), end_color: ColorRgba.from_srgb(b) };
+}
+fn skeleton(f: Frame, p: Theme, w: f32, small: bool, kind: usize, phase: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let grid = kind < 2usize || kind == 6usize;
+    let gap = if small && grid { 6.0f32 } else { 8.0f32 };
+    let cols = if grid { columns(w, gap, tile_minimum(kind, small)) } else { 1usize };
+    let count = if grid { 12usize } else { 6usize };
+    let width = (w + gap) / (cols as f32) - gap;
+    let height = if !grid { 74.0f32 } else if kind == 1usize { width * 0.625f32 } else { width };
+    let radius = if grid { 11.0f32 } else { 12.0f32 };
+    let peak = phase * width;
+    let sheen = if p.light { 0xefeff0ffu32 } else { 0x333337ffu32 };
+    let rise = horizontal(peak - width * 0.5f32, peak, p.panel, sheen);
+    let fall = horizontal(peak, peak + width * 0.5f32, p.panel & 0xffffff00u32, p.panel);
+    try f.begin_styled(UiStyle { width: w, gap, ..default });
+    for i in 0usize..count {
+        if i % cols == 0usize { try f.begin_styled(UiStyle { width: w, gap, dir: 1u8, ..default }); }
+        try f.begin_styled(UiStyle { width, height, radius, gradient: Some(rise), ..default });
+        try f.begin_styled(UiStyle { width, height, radius, gradient: Some(fall), ..default });
+        try f.end(); try f.end();
+        if (i + 1usize) % cols == 0usize || i + 1usize == count { try f.end(); }
+    }
+    return f.end();
+}
+fn tile_minimum(kind: usize, small: bool) -> f32 {
+    if kind == 1usize { return if small { 150.0f32 } else { 210.0f32 }; }
+    return if small { 112.0f32 } else { 156.0f32 };
+}
+fn group(f: Frame, p: Theme, icons: Icons, doc: JsonDoc, items: Slice[Item], kind: usize, w: f32, small: bool, hovered: Option[u32], copied:Slice[u8], inout photos: Avatars, audio: Audio, telegram: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let stamp = items[0usize].month;
+    var label = StrBuf.new(); defer (move label).dispose();
+    if stamp > 0i64 { label.append(months[(stamp % 12i64) as usize]); label.append(" "); label.write_u64((stamp / 12i64) as u64); }
+    try f.begin_styled(UiStyle { width: w, gap: 10.0f32, ..default });
+    try f.begin_styled(UiStyle { width: w, height: 32.0f32, ..default }); try f.end();
+    let grid = kind < 2usize || kind == 6usize;
+    let cards = kind == 2usize || kind == 4usize;
+    let gap = if grid && small { 6.0f32 } else if cards { 10.0f32 } else { 8.0f32 };
+    let size = tile_minimum(kind, small);
+    let count = if grid { columns(w, gap, size) } else if cards && !small { columns(w, gap, 340.0f32) } else { 1usize };
+    let cell = (w + gap) / (count as f32) - gap;
+    try f.begin_styled(UiStyle { width: w, gap, ..default });
+    var i = 0usize;
+    for item in items {
+        if i % count == 0usize { try f.begin_styled(UiStyle { width: w, dir: 1u8, gap, align: if cards { 3u8 } else { 0u8 }, ..default }); }
+        if grid { try tile(f, p, icons, doc, item, kind, cell, small, hovered == Some(item.msg), inout photos, telegram); }
+        else { try shared_row(f, p, icons, doc, item.msg, kind, cell, item.open, item.secondary, item.jump, item.download, audio,inout photos,telegram,copied,item.primary.value); }
+        i += 1usize;
+        if i % count == 0usize || i == items.len() { try f.end(); }
+    }
+    try f.end();
+    try f.begin_styled(UiStyle { absolute: Some(Point{x:-2.0f32,y:0.0f32}), sticky_top: Some(if small {-2.0f32} else {0.0f32}),
+        bg_rgba:(p.card & 0xffffff00u32) | 0xf0u32, width: w + 4.0f32, pad_x: 2.0f32, height: 32.0f32, dir: 1u8, align: 1u8, ..default });
+    try f.label_styled(label.as_slice(), UiStyle { font_size: 13.0f32, line_height: 19.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+    try f.spacer(1.0f32); label.clear(); label.write_u64(items.len() as u64);
+    try f.label_styled(label.as_slice(), UiStyle { font_size: 11.5f32, line_height: 17.25f32, fg_rgba: p.muted, ..default });
+    try f.begin_styled(UiStyle { absolute: Some(Point { x: 0.0f32, y: 31.5f32 }), width: w, height: 0.55f32, bg_rgba: p.line, ..default }); try f.end(); try f.end();
+    return f.end();
+}
+@test
+fn shared_media_grid() can(Panic) {
+    assert(columns(1187.0f32, 8.0f32, 156.0f32) == 7usize);
+    assert(columns(1187.0f32, 8.0f32, 210.0f32) == 5usize);
+    assert(columns(391.0f32, 6.0f32, 112.0f32) == 3usize);
+    assert(columns(109.0f32, 6.0f32, 112.0f32) == 1usize);
+}
+fn tile(f: Frame, p: Theme, icons: Icons, doc: JsonDoc, item: Item, kind: usize, w: f32, small: bool, hover: bool, inout photos: Avatars, telegram: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let h = if kind == 1usize { w * 0.625f32 } else { w };
+    let progress = item.motion.value;
+    let src = attachment(doc, item.msg);
+    var url = StrBuf.new(); defer (move url).dispose(); thumbnail_url(inout url,doc,item.msg,telegram);
+    let picture = if !url.is_empty() {try photos.picture(f,url.as_slice(),true)}
+        else if !src.is_empty() && !telegram && (kind==1usize || kind==6usize) {try photos.clip(f,src,true)} else {None};
+    defer { if let Some(img) = move picture { (move img).dispose(); } }
+    try f.begin_styled(UiStyle { width: w, height: h, radius: 11.0f32, clip: true, bg_rgba: p.panel,
+        border_width:0.5625f32, border_rgba:if p.light { (p.line & 0xffffff00u32) | 173u32 } else {0xffffff13u32}, ..default });
+    try f.button_begin(item.open, if kind == 1usize { "Open video" } else { "Open photo" }, UiStyle { width: w, height: h, align: 1u8, justify: 1u8, radius: 11.0f32, ..default });
+    if let Some(img) = picture { try f.image_handle(img, 0u8, UiStyle { copyable_image: kind==0usize, absolute:Some(Point{x:0.5625f32,y:0.5625f32}), width: w-1.125f32, height: h-1.125f32, image_cover: true, image_zoom: 1.0f32 + 0.035f32 * progress.zoom, radius: 10.4375f32, ..default }); }
+    else { try icons.draw(f, if kind == 1usize { Icon.Video } else { Icon.Media }, 32.0f32); }
+    if kind == 1usize {
+        let scale = 1.0f32 + 0.08f32 * progress.play;
+        let r = 22.0f32 * scale;
+        let alpha = (143.0f32 + 41.0f32 * progress.play) as u32;
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: w * 0.5f32 - r, y: h * 0.5f32 - r }), width: r*2.0f32, height: r*2.0f32, radius: r, backdrop_blur:4.0f32, bg_rgba: alpha, border_rgba: 0xffffff38u32, border_width: 0.55f32, align: 1u8, justify: 1u8, ..default });
+        try icons.draw(f, Icon.Play, 18.0f32 * scale); try f.end();
+    }
+    if kind == 6usize { try pill(f, "GIF", 8.55f32, 8.55f32, 1.0f32); }
+    let opacity = if hover {1.0f32-progress.actions} else {1.0f32};
+    if opacity > 0.0f32 {
+        if let Some(media) = doc.obj_get(item.msg, "media") {
+            var value = StrBuf.new(); defer (move value).dispose();
+            if let Some(sec) = doc.obj_get_f64(media, "duration") {
+                if sec > 0.0 { duration(inout value, sec); try pill(f, value.as_slice(), 8.55f32, h - 27.4f32, opacity); }
+            }
+            if kind == 1usize && w > 126.0f32 {
+                value.clear(); file_size(inout value, doc.obj_get_u64(media, "size") ?? 0u64);
+                if !value.is_empty() { try pill(f, value.as_slice(), w - 22.55f32 - (value.len() as f32) * 6.7f32, h - 27.4f32, opacity); }
+            }
+        }
+    }
+    let focus = f.focused_id();
+    let focused = focus == Some(item.open.id()) || focus == Some(item.jump.id()) || focus == Some(item.download.id());
+    let reveal = if focused {1.0f32} else {progress.caption};
+    if reveal > 0.0f32 {
+        try f.layer_begin(item.secondary, UiStyle {absolute:Some(Point{x:0.0f32,y:3.0f32*(1.0f32-reveal)}),width:w,height:h,clip:true,..default},reveal,true);
+        let caption = slice_trim(doc.obj_get_str_slice(item.msg, "text"));
+        let width = max(1.0f32, w - 21.12f32);
+        let height = if caption.is_empty() {45.75f32} else {78.95f32};
+        let split = height * 0.38f32;
+        let corners = CornerRadii { top_left:0.0f32, top_right:0.0f32, bottom_left:10.44f32, bottom_right:10.44f32 };
+        let top = GradientSpec { start:Point{x:0.0f32,y:0.0f32}, end:Point{x:0.0f32,y:split}, start_color:ColorRgba.from_srgb(0u32), end_color:ColorRgba.from_srgb(0x00000059u32) };
+        let bottom = GradientSpec { start:Point{x:0.0f32,y:0.0f32}, end:Point{x:0.0f32,y:height-split}, start_color:top.end_color, end_color:ColorRgba.from_srgb(0x000000d1u32) };
+        try f.begin_styled(UiStyle { absolute:Some(Point{x:0.56f32,y:h-height-0.56f32}), width:w-1.12f32, height:split, gradient:Some(top), ..default });
+        try f.end();
+        try f.begin_styled(UiStyle { absolute:Some(Point{x:0.56f32,y:h-height+split-0.56f32}), width:w-1.12f32, height:height-split, radii:Some(corners), gradient:Some(bottom), ..default });
+        try f.end();
+        try f.begin_styled(UiStyle { absolute:Some(Point{x:10.56f32,y:h-height-0.56f32}), width, height:height-8.0f32, justify:2u8, gap:2.0f32, ..default });
+        if !caption.is_empty() {
+            try f.label_styled(caption, UiStyle { width, font_size:12.0f32, line_height:15.6f32, line_clamp:2u8, max_height:Some(31.2f32), clip:true, fg_rgba:0xffffffffu32, ..default });
+        }
+        var meta = StrBuf.new(); defer (move meta).dispose(); media_meta(inout meta, doc, item.msg, false);
+        try f.label_styled(meta.as_slice(), UiStyle { width, ellipsis:true, font_size:10.5f32, line_height:15.75f32, fg_rgba:0xffffffccu32, ..default });
+        try f.end();
+        try f.end();
+    }
+    try f.end();
+    let actions = if small || focused {1.0f32} else {progress.actions};
+    if actions > 0.0f32 {
+        try f.layer_begin(item.actions,UiStyle { absolute: Some(Point { x: w - 70.56f32, y: 7.56f32 - 2.0f32*(1.0f32-actions) }), width:63.0f32,height:30.0f32,clip:true,dir: 1u8, gap: 5.0f32, ..default },actions,false);
+        for jump in [true,false] {
+            let scale = 1.0f32 + 0.05f32 * (if jump {item.primary.value} else {item.save.value});
+            let radius = 14.0f32 * scale;
+            let center = if jump {15.0f32} else {48.0f32};
+            try f.hover_button_begin(if jump {item.jump} else {item.download}, if jump {"Show in chat"} else {"Download"},
+                UiStyle { absolute:Some(Point{x:center-radius,y:15.0f32-radius}), width:radius*2.0f32, height:radius*2.0f32, radius, bg_rgba:0x000000a3u32, backdrop_blur:6.0f32, hover_ms:140u32,
+                    border_width:0.56f32, border_rgba:0xffffff2eu32, align:1u8, justify:1u8, ..default }, p.accent, p.accent);
+            try icons.draw(f, if jump {Icon.WhiteJump} else {Icon.WhiteDownload}, radius);
+            try f.end();
+        }
+        try f.end();
+    }
+    return f.end();
+}
+
+fn pill(f: Frame, text: Slice[u8], x: f32, y: f32, opacity:f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { absolute: Some(Point { x, y }), pad_x: 7.0f32, pad_y: 2.0f32, bg_rgba: (163.0f32*opacity) as u32, backdrop_blur:4.0f32*opacity, radius: 9.4f32, ..default });
+    try f.label_styled(text, UiStyle { fg_rgba:0xffffff00u32 | ((255.0f32*opacity) as u32), font_size: 11.0f32, line_height: 14.85f32, tabular_nums: true, font_weight: Some(FontWeight.SemiBold), ..default });
+    return f.end();
+}
+
+@test fn tile_hover_timing_and_reversal() can(Panic) {
+    var m=TileMotion{from:Progress{..default},value:Progress{..default},..default};
+    assert(m.update(Instant.at_ns(0u64),true,false));
+    assert(m.update(Instant.at_ns(70000000u64),true,false));
+    let before=m.value;
+    // Computed CSS transitions at 70 ms on the shared media grid.
+    let scale = 1.0f32 + 0.035f32 * before.zoom;
+    assert(scale>1.02955f32 && scale<1.02961f32);
+    assert(before.actions>0.9459f32 && before.actions<0.9463f32);
+    assert(before.caption>0.9341f32 && before.caption<0.9345f32);
+    assert(before.actions>before.caption && before.caption>before.play && before.play>before.zoom);
+    assert(m.update(Instant.at_ns(70000000u64),false,false));
+    assert(m.value==before);
+    assert(!m.update(Instant.at_ns(290000000u64),false,false));
+    assert(m.value.zoom==0.0f32 && m.value.caption==0.0f32);
+    assert(!m.update(Instant.at_ns(300000000u64),true,true));
+    assert(m.value.zoom==1.0f32 && m.value.actions==1.0f32);
+}
+
+@test fn action_hover_stays_centered_on_reversal() can(Panic) {
+    var button = ButtonMotion {..default};
+    assert(button.update(Instant.at_ns(0u64),true,false));
+    assert(button.update(Instant.at_ns(70000000u64),true,false));
+    let value = button.value;
+    assert(value > 0.9459f32 && value < 0.9463f32);
+    assert(button.update(Instant.at_ns(70000000u64),false,false));
+    assert(button.value == value);
+    assert(!button.update(Instant.at_ns(210000000u64),false,false));
+    assert(button.value == 0.0f32);
+    assert(!button.update(Instant.at_ns(210000000u64),true,true));
+    assert(button.value == 1.0f32);
+}

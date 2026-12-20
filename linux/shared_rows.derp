@@ -1,0 +1,306 @@
+import avatars.{Avatars};
+import audio.{ Audio };
+import files.{ attachment, image_message, thumbnail_url };
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, Edges, Point };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.math.{ sin_f64, round_f64 };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_find_byte, slice_rfind_byte, slice_starts_with, trim_unicode };
+import std.linux.time.{ local_time };
+
+fn host(url: Slice[u8]) -> Slice[u8] {
+    let start = if url.len() > 8usize && slice_eq_ascii_ci(url[..8usize], "https://") { 8usize } else if url.len() > 7usize && slice_eq_ascii_ci(url[..7usize], "http://") { 7usize } else { return ""; };
+    var end = start;
+    while end < url.len() {
+        let c = url[end];
+        if c == 47u8 || c == 35u8 || c == 63u8 { break; }
+        if c <= 32u8 || c == 127u8 || c == 64u8 || c == 92u8 { return ""; }
+        end += 1usize;
+    }
+    let domain = url[start..end];
+    let cut = if slice_starts_with(domain, "[") { (slice_find_byte(domain, 93u8) ?? return "") + 1usize } else { slice_find_byte(domain, 58u8) ?? domain.len() };
+    if cut > 4usize && slice_eq_ascii_ci(domain[..4usize], "www.") { return domain[4usize..cut]; }
+    return domain[..cut];
+}
+
+pub fn primary_url(doc: JsonDoc, msg: u32) -> Slice[u8] {
+    if let Some(preview) = doc.obj_get(msg, "linkPreview") {
+        let link = trim_unicode(doc.obj_get_str_slice(preview, "url"));
+        if host(link).len() > 0usize { return link; }
+    }
+    let text = doc.obj_get_str_slice(msg, "text");
+    for i in 0usize..text.len() {
+        if text[i] != 104u8 && text[i] != 72u8 { continue; }
+        let rest = text[i..];
+        if !(rest.len() > 7usize && slice_eq_ascii_ci(rest[..7usize], "http://") || rest.len() > 8usize && slice_eq_ascii_ci(rest[..8usize], "https://")) { continue; }
+        var end = 0usize;
+        while end < rest.len() {
+            let c = rest[end]; if c <= 32u8 || c == 60u8 || c == 62u8 || c == 40u8 || c == 41u8 { break; }
+            end += 1usize;
+        }
+        while end > 0usize && slice_find_byte(",.;:!?", rest[end - 1usize]) != None { end -= 1usize; }
+        let url = rest[..end];
+        if host(url).len() > 0usize { return url; }
+        return "";
+    }
+    return "";
+}
+fn two(inout b: StrBuf, n: u64) can(Alloc) { if n < 10u64 { b.append("0"); } b.write_u64(n); }
+fn sep(inout b: StrBuf) can(Alloc) { if !b.is_empty() { b.append(" · "); } }
+fn item(inout b: StrBuf, s: Slice[u8]) can(Alloc) { if s.len() > 0usize { sep(inout b); b.append(s); } }
+fn date(inout b: StrBuf, ms: i64, year: bool) can(Alloc, Ffi) {
+    let t = try local_time(ms / 1000i64) else |e| return;
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    item(inout b, months[(t.month as usize) - 1usize]); b.append(" "); b.write_u64(t.day as u64); b.append(", ");
+    if year { b.write_u64(t.year as u64); b.append(", "); }
+    let hr = (t.hour as u64) % 12u64;
+    two(inout b, if hr == 0u64 { 12u64 } else { hr }); b.append(":"); two(inout b, t.minute as u64); b.append(if t.hour < 12u8 { " AM" } else { " PM" });
+}
+pub fn duration(inout b: StrBuf, sec: f64) can(Alloc) {
+    if sec < 0.0 { return; }
+    let n = round_f64(sec) as u64;
+    if n >= 3600u64 { b.write_u64(n / 3600u64); b.append(":"); two(inout b, (n / 60u64) % 60u64); } else { b.write_u64(n / 60u64); }
+    b.append(":"); two(inout b, n % 60u64);
+}
+pub fn file_size(inout b: StrBuf, n: u64) can(Alloc) {
+    if n == 0u64 { return; }
+    sep(inout b);
+    if n < 1024u64 { b.write_u64(n); b.append(" B"); return; }
+    let unit = if n < 1048576u64 { 1024u64 } else if n < 1073741824u64 { 1048576u64 } else { 1073741824u64 };
+    let factor = if unit == 1073741824u64 { 100u64 } else if n < unit * 10u64 { 10u64 } else { 1u64 };
+    let value = (n / unit) * factor + ((n % unit) * factor + unit / 2u64) / unit;
+    b.write_u64(value / factor);
+    if factor > 1u64 { b.append("."); if factor == 100u64 { two(inout b, value % factor); } else { b.write_u64(value % factor); } }
+    b.append(if unit == 1024u64 { " KB" } else if unit == 1048576u64 { " MB" } else { " GB" });
+}
+fn upper(c: u8) -> u8 { return if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }; }
+fn suffix(inout b: StrBuf, s: Slice[u8]) can(Alloc) {
+    for c in s {
+        let k = upper(c);
+        if k >= 65u8 && k <= 90u8 || k >= 48u8 && k <= 57u8 { let _ = b.push_byte(k); }
+        if b.len() > 5usize { b.clear(); return; }
+    }
+}
+fn extension(inout b: StrBuf, name: Slice[u8], mime: Slice[u8]) can(Alloc) {
+    let s = trim_unicode(name);
+    if let Some(dot) = slice_rfind_byte(s, 46u8) { if dot > 0usize { suffix(inout b, s[dot + 1usize..]); } }
+    if b.is_empty() { if let Some(slash) = slice_find_byte(mime, 47u8) {
+            let sub = mime[slash + 1usize..]; suffix(inout b, sub[..(slice_find_byte(sub, 43u8) ?? sub.len())]);
+    } }
+    if b.is_empty() { b.append("FILE"); }
+}
+fn tone(ext: Slice[u8], p: Theme) -> (u32, u32) {
+    if slice_eq(ext, "PDF") { return (0xef444400u32, 0xf87171ffu32); }
+    for x in ["ZIP", "RAR", "7Z", "TAR", "GZ", "BZ2", "XZ"] { if slice_eq(x, ext) { return (0xf59e0b00u32, 0xfbbf24ffu32); } }
+    for x in ["DOC", "DOCX", "RTF", "ODT", "TXT", "MD"] { if slice_eq(x, ext) { return (0x3b82f600u32, 0x60a5faffu32); } }
+    for x in ["XLS", "XLSX", "CSV", "ODS", "TSV"] { if slice_eq(x, ext) { return (0x22c55e00u32, 0x4ade80ffu32); } }
+    for x in ["PPT", "PPTX", "KEY"] { if slice_eq(x, ext) { return (0xf9731600u32, 0xfb923cffu32); } }
+    for x in ["MP4", "MOV", "MKV", "WEBM", "AVI"] { if slice_eq(x, ext) { return (0xa855f700u32, 0xc084fcffu32); } }
+    for x in ["MP3", "OGG", "WAV", "FLAC", "M4A", "OPUS", "AAC"] { if slice_eq(x, ext) { return (0x06b6d400u32, 0x22d3eeffu32); } }
+    for x in ["JS", "TS", "TSX", "JSX", "JSON", "PY", "SH", "GO", "RS", "SQL", "HTML", "CSS", "YAML", "YML"] { if slice_eq(x, ext) { return (0x6366f100u32, 0x818cf8ffu32); } }
+    for x in ["PNG", "JPG", "JPEG", "WEBP", "GIF", "SVG", "HEIC", "AVIF"] { if slice_eq(x, ext) { return (0xec489900u32, 0xf472b6ffu32); } }
+    return (0u32, p.ink);
+}
+pub fn previewable(doc: JsonDoc, msg: u32) -> bool {
+    if attachment(doc, msg).len() == 0usize { return false; }
+    let name = doc.obj_get_str_slice(msg, "kind");
+    for k in ["photo", "image", "video", "animation", "round-video", "round"] { if slice_eq(k, name) { return true; } }
+    let media = doc.obj_get(msg, "media") ?? return false;
+    let mime = doc.obj_get_str_slice(media, "mimeType");
+    return slice_starts_with(mime, "image/") || slice_starts_with(mime, "video/");
+}
+
+fn label(f: Frame, s: Slice[u8], w: f32, size: f32, line: f32, fg: u32, bold: bool, wrap: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(s, UiStyle { width: w, font_size: size, line_height: line, fg_rgba: fg, font_weight: if bold { Some(FontWeight.SemiBold) } else { None }, ellipsis: !wrap, clip: wrap, line_clamp: if wrap { 2u8 } else { 0u8 }, max_height: if wrap { Some(2.0f32 * line) } else { None }, ..default });
+}
+fn caption(f: Frame, p: Theme, s: Slice[u8], w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if s.len() == 0usize { return Ok(()); }
+    try f.begin_styled(UiStyle { width: w, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 2.0f32, bottom: 0.0f32 }), ..default });
+    try label(f, s, w, 12.5f32, 17.25f32, if p.light { 0x2c2c30ffu32 } else { 0xe6e6eaffu32 }, false, true);
+    return f.end();
+}
+fn wave_value(doc: JsonDoc, wave: u32, len: usize, i: usize) -> f32 {
+    if len == 0usize { return 22.0f32 + (round_f64((sin_f64((i as f64) * 0.7) + 1.0) * 28.0) as f32); }
+    let pos = doc.array_get(wave, (i * len) / 34usize) ?? return 12.0f32;
+    let n = doc.as_f64(pos) ?? 0.0;
+    return if n >= 31.0 { 100.0f32 } else if n <= 3.72 { 12.0f32 } else { round_f64(n * 100.0 / 31.0) as f32 };
+}
+fn waveform(f: Frame, p: Theme, doc: JsonDoc, media: u32, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let wave = doc.obj_get(media, "waveform") ?? 0xffffffffu32;
+    let len = doc.array_len(wave);
+    let width = if w > 340.0f32 { 340.0f32 } else { w };
+    let bar = if width > 150.5f32 { (width - 82.5f32) / 34.0f32 } else { 2.0f32 };
+    try f.begin_styled(UiStyle { width: width, height: 30.0f32, dir: 1u8, gap: 2.5f32, align: 2u8, padding: Some(Edges { top: 4.0f32, bottom: 2.0f32, left: 0.0f32, right: 0.0f32 }), ..default });
+    for i in 0usize..34usize {
+        try f.begin_styled(UiStyle { width: bar, height: wave_value(doc, wave, len, i) * 0.24f32, radius: 2.0f32, bg_rgba: if p.light { 0x246699c7u32 } else { 0x85b7e6c7u32 }, ..default }); try f.end();
+    }
+    return f.end();
+}
+fn link_copy(f: Frame, p: Theme, target: Target, doc: JsonDoc, msg: u32, url: Slice[u8], raw: Slice[u8], w: f32, accent: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let preview = doc.obj_get(msg, "linkPreview") ?? 0xffffffffu32;
+    let domain = host(url);
+    let site = trim_unicode(doc.obj_get_str_slice(preview, "siteName"));
+    let title = trim_unicode(doc.obj_get_str_slice(preview, "title"));
+    let desc = trim_unicode(doc.obj_get_str_slice(preview, "description"));
+    let show_host = site.len() > 0usize && domain.len() > 0usize && !slice_eq_ascii_ci(site, domain);
+    let headline = if title.len() > 0usize { title } else if url.len() > 0usize { url } else if raw.len() > 0usize { raw } else { "Link" };
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 6.0f32, align: 1u8, ..default });
+    try f.label_styled(if site.len() > 0usize { site } else if domain.len() > 0usize { domain } else { "Link" }, UiStyle { max_width: Some(if show_host { w * 0.52f32 } else { w }), font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: accent, ellipsis: true, ..default });
+    if show_host { try f.label_styled(domain, UiStyle { max_width: Some(w * 0.48f32 - 6.0f32), font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, ellipsis: true, ..default }); }
+    try f.end();
+    if url.len() > 0usize { try f.button_begin(target, url, UiStyle { width: w, ..default }); }
+    try label(f, headline, w, 13.5f32, 17.82f32, p.ink, true, true);
+    if url.len() > 0usize { try f.end(); }
+    return caption(f, p, if desc.len() > 0usize { desc } else if !slice_eq(raw, url) && !slice_eq(raw, headline) { raw } else { "" }, w);
+}
+pub fn file_title(doc: JsonDoc, msg: u32, sound: bool) -> Slice[u8] {
+    let file = doc.obj_get_str_slice(msg, "fileName");
+    let media = doc.obj_get(msg, "media") ?? 0xffffffffu32;
+    let name = doc.obj_get_str_slice(media, "name");
+    return if file.len() > 0usize { file } else if name.len() > 0usize { name } else if sound { "Audio" } else { "Attachment" };
+}
+pub fn shared_row(f: Frame, p: Theme, icons: Icons, doc: JsonDoc, msg: u32, kind: usize, w: f32, target: Target, secondary: Target, jump: Target, download: Target, audio: Audio,inout photos:Avatars,telegram:bool,copied:Slice[u8],play_hover:f32) -> Result[(), UiError] can(Alloc, Ffi,Block) {
+    let link = kind == 4usize;
+    let sound = kind == 3usize || kind == 5usize;
+    let voice = kind == 5usize || slice_eq(doc.obj_get_str_slice(msg, "kind"), "voice");
+    let active = sound && audio.shared_active(doc, msg);
+    let media = doc.obj_get(msg, "media") ?? 0xffffffffu32;
+    let author = doc.obj_get_str_slice(msg, "author");
+    let title = if voice { if author.len() > 0usize { author } else { "Voice message" } }
+        else { file_title(doc, msg, sound) };
+    let text = trim_unicode(doc.obj_get_str_slice(msg, "text"));
+    let url = if link { primary_url(doc, msg) } else { attachment(doc, msg) };
+    let has = url.len() > 0usize;
+    let preview = kind == 2usize && previewable(doc, msg);
+    let size = if link { 56.0f32 } else if sound { 42.0f32 } else { 48.0f32 };
+    let border_width = 0.5625f32;
+    let pad = 14.0f32 + border_width;
+    let space = w - 2.0f32 * pad - 24.0f32 - size - 32.0f32 - (if has { 36.0f32 } else { 0.0f32 }) - (if preview { 36.0f32 } else { 0.0f32 });
+    let inner = if space > 12.0f32 { space } else { 12.0f32 };
+    let accent = if p.light { 0x005596ffu32 } else { 0xb7deffffu32 };
+    let soft = if p.light { 0x0069b51fu32 } else { 0x68b9ff29u32 };
+    let border = if active { (p.accent & 0xffffff00u32) | 115u32 } else if p.light { 0xd6d6dcbdu32 } else { 0xffffff13u32 };
+    let bg = if active { if p.light { 0xe8f2f8ffu32 } else { 0x2c363fffu32 } } else { p.panel };
+    try f.hover_group_begin(UiStyle { hover_ms: 140u32, hover_border_rgba: if active { None } else { Some(p.line) }, width: w, dir: 1u8, pad_x: pad, pad_y: 12.0f32 + border_width, gap: 12.0f32, align: if link { 0u8 } else { 1u8 }, bg_rgba: bg, border_rgba: border, border_width, radius: 12.0f32, ..default }, if active { bg } else if p.light { 0xf6f6f7ffu32 } else { 0x2e2e32ffu32 });
+    var thumb=StrBuf.new();defer (move thumb).dispose();
+    if link {
+        let data=doc.obj_get(msg,"linkPreview") ?? 0xffffffffu32;
+        let poster=doc.obj_get_str_slice(data,"poster");
+        thumb.append(poster);
+    } else if !sound && image_message(doc,msg) {thumbnail_url(inout thumb,doc,msg,telegram);}
+    let picture=if thumb.is_empty() {None} else {try photos.linked_picture(f,thumb.as_slice(),true)};
+    defer {if let Some(img)=move picture {(move img).dispose();}}
+    let poster_link = link && has && (if let Some(img) = picture { true } else { false });
+    if preview || sound || poster_link {
+        var hint = StrBuf.new(); defer (move hint).dispose();
+        if poster_link { hint.append(url); }
+        else if active { hint.append("Close player"); }
+        else { hint.append(if sound { "Play " } else { "Preview " }); hint.append(title); }
+        try f.button_begin(if poster_link { secondary } else { target }, hint.as_slice(),
+            UiStyle { width: size, height: size, radius: if sound { 21.0f32 } else { 11.0f32 }, ..default });
+    }
+    if let Some(img)=picture {
+        try f.begin_styled(UiStyle{width:size,height:size,radius:11.0f32,border_rgba:border,border_width:0.55f32,align:1u8,justify:1u8,..default});
+        try f.image_handle(img,0u8,UiStyle{width:size-1.1f32,height:size-1.1f32,radius:10.45f32,image_cover:true,..default});
+        try f.end();
+    } else if sound {
+        let scale = 1.0f32 + 0.05f32 * play_hover;
+        let offset = size * (1.0f32-scale) / 2.0f32;
+        let opacity = if p.light { 31.0f32 + 15.0f32*play_hover } else { 41.0f32 + 20.0f32*play_hover };
+        let fill = (soft & 0xffffff00u32) | (opacity as u32);
+        try f.begin_styled(UiStyle { absolute:Some(Point{x:offset,y:offset}), width:size*scale, height:size*scale, radius:21.0f32*scale, bg_rgba: if active { p.accent } else { fill }, align:1u8, justify:1u8, ..default });
+        try icons.draw(f, if active { Icon.PauseDark } else { Icon.PlayAccent }, 17.0f32*scale); try f.end();
+    } else if link {
+        let domain = host(url);
+        try f.begin_styled(UiStyle { width: size, height: size, radius: 11.0f32, bg_rgba: soft, border_rgba: (p.accent & 0xffffff00u32) | 56u32, border_width: 1.0f32, align: 1u8, justify: 1u8, ..default });
+        if domain.len() > 0usize && domain[0usize] < 128u8 {
+            let initial = [upper(domain[0usize])]; try f.label_styled(initial[..], UiStyle { font_size: 20.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: accent, ..default });
+        } else { try icons.draw(f, Icon.LinkAccent, 16.0f32); }
+        try f.end();
+    } else {
+        var ext = StrBuf.new(); defer (move ext).dispose();
+        extension(inout ext, title, doc.obj_get_str_slice(media, "mimeType"));
+        let c = tone(ext.as_slice(), p);
+        try f.begin_styled(UiStyle { width: size, height: size, radius: 11.0f32, align: 1u8, justify: 1u8, border_width: 1.0f32, border_rgba: if c.0 == 0u32 { 0u32 } else { c.0 | 66u32 }, bg_rgba: if c.0 == 0u32 { (p.ink & 0xffffff00u32) | 20u32 } else { c.0 | 41u32 }, ..default });
+        try f.label_styled(ext.as_slice(), UiStyle { font_size: 11.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: c.1, ..default }); try f.end();
+    }
+    if preview || sound || poster_link { try f.end(); }
+    var meta = StrBuf.new(); defer (move meta).dispose();
+    try f.begin_styled(UiStyle { width: inner, gap: 3.0f32, ..default });
+    if link {
+        try link_copy(f, p, target, doc, msg, url, text, inner, accent); item(inout meta, author);
+    } else if sound {
+        var dur = StrBuf.new(); defer (move dur).dispose();
+        if let Some(sec) = doc.obj_get_f64(media, "duration") { duration(inout dur, sec); }
+        let dw = if dur.is_empty() { 0.0f32 } else { 10.0f32 + (dur.len() as f32) * 7.0f32 };
+        try f.begin_styled(UiStyle { width: inner, dir: 1u8, align: 1u8, gap: 10.0f32, ..default });
+        try label(f, title, if inner > dw { inner - dw } else { 1.0f32 }, 13.5f32, 20.25f32, p.ink, true, false);
+        if !dur.is_empty() { try f.label_styled(dur.as_slice(), UiStyle { font_size: 11.5f32, font_weight: Some(FontWeight.SemiBold), tabular_nums: true, fg_rgba: accent, ..default }); }
+        try f.end();
+        if active && has {
+            try f.begin_styled(UiStyle { height: 42.0f32, width: inner, padding: Some(Edges { top: 4.0f32, bottom: 2.0f32, left: 0.0f32, right: 0.0f32 }), ..default });
+            try audio.shared_player(f, icons, if inner > 440.0f32 { 440.0f32 } else { inner }); try f.end();
+        } else if !active { try waveform(f, p, doc, media, inner); }
+        if !voice { item(inout meta, author); }
+        item(inout meta, dur.as_slice()); file_size(inout meta, doc.obj_get_u64(media, "size") ?? 0u64);
+    } else {
+        try label(f, title, inner, 13.5f32, 17.55f32, p.ink, true, false);
+        file_size(inout meta, doc.obj_get_u64(media, "size") ?? 0u64); item(inout meta, author);
+    }
+    if let Some(ms) = doc.obj_get_i64(msg, "timestamp") { date(inout meta, ms, false); }
+    if !meta.is_empty() { try label(f, meta.as_slice(), inner, 11.5f32, 17.25f32, p.muted, false, false); }
+    if !link { try caption(f, p, text, inner); }
+    try f.end();
+    try f.begin_styled(UiStyle { dir: 1u8, gap: 4.0f32, align: 1u8, ..default });
+    if preview { try icons.tool(f, Icon.ZoomMuted, "Preview", secondary, 32.0f32, 0u32); }
+    if has && link && slice_eq(url,copied) {try icons.tool(f,Icon.Copied,"Copied",download,32.0f32,0u32);}
+    else if has { try icons.tool(f, if link { Icon.Copy } else { Icon.DownloadMuted }, if link { "Copy link" } else { "Download" }, download, 32.0f32, 0u32); }
+    try icons.tool(f, Icon.JumpMuted, "Show in chat", jump, 32.0f32, 0u32);
+    try f.end(); return f.end();
+}
+
+@test
+fn shared_rows_urls() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("[{\"linkPreview\":{\"url\":\"https://www.example.org:8080/a\"},\"text\":\"https://other.invalid\"},{\"text\":\"Read (https://example.org/a?b=c).\"},{\"text\":\"http://a@b.test/not-a-link\"},{\"linkPreview\":{\"url\":\"javascript:test()\"},\"text\":\"HTTPS://example.org/article!\"}]") else |e| panic("urls");
+    defer (move doc).dispose();
+    let results = ["https://www.example.org:8080/a", "https://example.org/a?b=c", "", "HTTPS://example.org/article"];
+    for i in 0usize..results.len() {
+        let n = doc.array_get(doc.root(), i) ?? panic("row"); assert(slice_eq(primary_url(doc, n), results[i]));
+    }
+    assert(slice_eq(host(results[0usize]), "example.org"));
+    assert(host("").len() == 0usize);
+}
+@test
+fn shared_rows_formats() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose();
+    extension(inout out, "notes.final.doCx", ""); assert(out.eq_slice("DOCX")); out.clear();
+    extension(inout out, ".hidden", "image/svg+xml"); assert(out.eq_slice("SVG")); out.clear();
+    extension(inout out, "data.longname", "application/octet-stream"); assert(out.eq_slice("FILE")); out.clear();
+    duration(inout out, 3600.6); assert(out.eq_slice("1:00:01")); out.clear();
+    file_size(inout out, 0u64); file_size(inout out, 11u64); file_size(inout out, 1536u64); file_size(inout out, 12058624u64); file_size(inout out, 1342177280u64);
+    assert(out.eq_slice("11 B · 1.5 KB · 12 MB · 1.25 GB"));
+}
+@test
+fn shared_rows_waveform() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("[0,31]") else |e| panic("wave"); defer (move doc).dispose();
+    assert(wave_value(doc, doc.root(), 2usize, 16usize) == 12.0f32);
+    assert(wave_value(doc, doc.root(), 2usize, 17usize) == 100.0f32);
+    assert(wave_value(doc, doc.root(), 0usize, 0usize) == 50.0f32);
+    assert(doc.array_len(0xffffffffu32) == 0usize);
+}
+
+pub fn media_meta(inout out: StrBuf, doc: JsonDoc, m: u32, full: bool) can(Alloc,Ffi) {
+    item(inout out, doc.obj_get_str_slice(m,"author"));
+    if let Some(ms) = doc.obj_get_i64(m,"timestamp") { date(inout out,ms,full); }
+    if !full { return; }
+    if let Some(media) = doc.obj_get(m,"media") {
+        let w = doc.obj_get_u64(media,"width") ?? 0u64; let h = doc.obj_get_u64(media,"height") ?? 0u64;
+        if w > 0u64 && h > 0u64 { sep(inout out); out.write_u64(w); out.append("×"); out.write_u64(h); }
+        file_size(inout out,doc.obj_get_u64(media,"size") ?? 0u64);
+        if let Some(sec) = doc.obj_get_f64(media,"duration") { if sec > 0.0 { sep(inout out); duration(inout out,sec); } }
+    }
+}

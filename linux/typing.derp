@@ -1,0 +1,115 @@
+import api.{ send_typing };
+import load.{ Pending, launch };
+import rune.{ Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+
+fn typing_body(active: bool, thread: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc) {
+    var json = JsonWriter.new();
+    json.begin_object();
+    json.field_bool("active", active);
+    if !thread.is_empty() { json.field_str("threadId", thread); }
+    json.end_object();
+    let body = try (move json).finish() else |e| return Err(UiError.Native);
+    return Ok(move body);
+}
+
+// Only input can renew active status. The idle timer is reset on every
+// keystroke, even when the five-second refresh interval hasn't elapsed.
+struct Timing {
+    idle: Option[Instant] = None,
+    refresh: Option[Instant] = None
+}
+impl Timing {
+    fn touch(inout self, now: Instant) -> bool {
+        self.idle = now.after(Duration.from_ns(3000000000u64));
+        if let Some(deadline) = self.refresh { if now.before(deadline) { return false; } }
+        self.refresh = now.after(Duration.from_ns(5000000000u64));
+        return true;
+    }
+    fn expired(self, now: Instant) -> bool {
+        let deadline = self.idle ?? return false;
+        return !now.before(deadline);
+    }
+}
+
+pub linear struct Typing {
+    chat: StrBuf, thread: StrBuf, timer: Timing, jobs: LinearVec[Pending[JsonDoc]]
+}
+impl Typing {
+    pub fn new() -> Typing {
+        return Typing { chat: StrBuf.new(), thread: StrBuf.new(), timer: Timing { ..default }, jobs: LinearVec::[Pending[JsonDoc]].new() };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Typing { chat, thread, timer: _, jobs } = move self;
+        (move jobs).dispose(); (move thread).dispose(); (move chat).dispose();
+    }
+    fn send(inout self, f: Frame, active: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let body = try typing_body(active, self.thread.as_slice()); defer (move body).dispose();
+        let task = try launch::[JsonDoc](f, self.chat.as_slice(), body.as_slice(), send_typing);
+        try self.jobs.push_or_dispose(move task) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn stop(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.chat.is_empty() { return Ok(()); }
+        let result = self.send(f, false);
+        self.chat.clear(); self.thread.clear(); self.timer = Timing { ..default };
+        return result;
+    }
+    pub fn input(inout self, f: Frame, chat: Slice[u8], thread: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if chat.is_empty() { return self.stop(f); }
+        let now = try monotonic() else |e| return Ok(());
+        if !self.chat.eq_slice(chat) || !self.thread.eq_slice(thread) || self.timer.expired(now) {
+            try self.stop(f);
+            self.chat.append(chat); self.thread.append(thread);
+            if self.chat.failed() || self.thread.failed() { return Err(UiError.Native); }
+        }
+        let active = self.timer.touch(now);
+        f.arm(now, self.timer.idle);
+        if active { try self.send(f, true); }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        // Typing notifications are best effort. A failed request does not
+        // invalidate the draft or interrupt another in-flight notification.
+        var i = self.jobs.len();
+        while i > 0usize {
+            i -= 1usize;
+            let response = self.jobs.with::[Option[Option[JsonDoc]]](i, |task: Pending[JsonDoc]| task.take()) ?? None;
+            if let Some(done) = move response {
+                if let Some(doc) = move done { (move doc).dispose(); }
+                if let Some(job) = self.jobs.swap_remove(i) { (move job).dispose(); }
+            }
+        }
+        if self.timer.idle == None { return Ok(()); }
+        let now = try monotonic() else |e| return Ok(());
+        if self.timer.expired(now) { return self.stop(f); }
+        f.arm(now, self.timer.idle);
+        return Ok(());
+    }
+}
+
+@test
+fn typing_refresh_and_idle() can(Panic) {
+    var timer = Timing { ..default };
+    assert(!timer.expired(Instant.at_ns(0u64)));
+    assert(timer.touch(Instant.at_ns(0u64)));
+    assert(!timer.touch(Instant.at_ns(2500000000u64)));
+    assert(!timer.expired(Instant.at_ns(3000000000u64)));
+    assert(!timer.touch(Instant.at_ns(4999999999u64)));
+    assert(timer.touch(Instant.at_ns(5000000000u64)));
+    assert(!timer.expired(Instant.at_ns(7999999999u64)));
+    assert(timer.expired(Instant.at_ns(8000000000u64)));
+}
+@test
+fn typing_activity_bodies() can(Alloc, Panic) {
+    let chat = try typing_body(true, "") else |e| panic("chat");
+    defer (move chat).dispose();
+    assert(chat.eq_slice("{\"active\":true}"));
+    let thread = try typing_body(false, "thread\"42") else |e| panic("thread");
+    defer (move thread).dispose();
+    assert(thread.eq_slice("{\"active\":false,\"threadId\":\"thread\\\"42\"}"));
+}

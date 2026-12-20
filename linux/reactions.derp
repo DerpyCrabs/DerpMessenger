@@ -1,0 +1,546 @@
+import std.core.math.{ ceil_f64 };
+import rune.scene.{ Edges };
+import rocket_emoji.{ RocketEmoji };
+import std.core.storage.{ replace };
+import std.core.text.{ parse_u64 };
+import std.linux.time.{ monotonic };
+import std.core.time.{ Instant };
+import avatars.{ Avatars };
+import messages.{ avatar };
+import api.{ telegram, segment };
+import rune.text.{ TextEngine };
+import rune.scene.{ Rect, TextRequest, TextStyle, TextWidth };
+import std.linux.fs.{ readlink_path, read_to_strbuf };
+import std.core.text.{ slice_rfind_byte, slice_ends_with };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_trim };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, Point, ShadowSpec, ColorRgba };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import api.{ Failure, request_json, message_path };
+
+pub fn dictionary() -> Option[JsonDoc] can(Alloc, Ffi, Block) {
+    var path = StrBuf.new();
+    defer (move path).dispose();
+    try readlink_path("/proc/self/exe", inout path) else |err| return None;
+    let slash = slice_rfind_byte(path.as_slice(), 47u8) ?? return None;
+    while path.len() > slash { let _ = path.pop(); }
+    try path.push_slice("/emoji.json") else |err| return None;
+    let bytes = try read_to_strbuf(path.as_slice()) else |err| return None;
+    defer (move bytes).dispose();
+    return Some(try JsonDoc.parse(bytes.as_slice()) else |err| return None);
+}
+fn emoji(i: usize) -> Slice[u8] {
+    let symbols = ["👍", "❤️", "😂", "🎉", "🔥", "👀", "😊", "👋", "✨", "🚀", "🙏", "🤔", "✅", "💯", "🥳", "💡"];
+    return symbols[i];
+}
+fn lookup(book: JsonDoc, key: Slice[u8], reverse: bool) -> Option[Slice[u8]] {
+    let table = book.obj_get(book.root(), if reverse { "reverse" } else { "display" }) ?? return None;
+    return book.obj_get_str(table, key);
+}
+pub fn display(book: JsonDoc, key: Slice[u8], inout out: StrBuf) can(Alloc) {
+    let n = key.len();
+    if n < 3usize || key[0usize] != 58u8 || key[n - 1usize] != 58u8 { out.append(key); return; }
+    var lower = StrBuf.new();
+    defer (move lower).dispose();
+    let _ = lower.push_ascii_lower(key[..n - 1usize]);
+    var tone = 0usize;
+    for i in 1usize..6usize {
+        var suffix = StrBuf.new();
+        defer (move suffix).dispose();
+        suffix.append("tone"); suffix.write_u64(i as u64);
+        let short = slice_ends_with(lower.as_slice(), suffix.as_slice());
+        suffix.clear(); suffix.append("::skin-tone-"); suffix.write_u64((i + 1usize) as u64);
+        if short || slice_ends_with(lower.as_slice(), suffix.as_slice()) {
+            tone = i;
+            let len = if short { 5usize } else { suffix.len() };
+            for j in 0usize..len { let _ = lower.pop(); }
+            if short && slice_ends_with(lower.as_slice(), "_") { let _ = lower.pop(); }
+            break;
+        }
+    }
+    lower.append(":");
+    var normalized = StrBuf.new();
+    defer (move normalized).dispose();
+    let _ = normalized.push_replaced(lower.as_slice(), "-", "_");
+    let symbol = lookup(book, lower.as_slice(), false) ?? lookup(book, normalized.as_slice(), false) ?? { out.append(key); return; };
+    out.append(symbol);
+    let modifiers = ["", "🏻", "🏼", "🏽", "🏾", "🏿"];
+    out.append(modifiers[tone]);
+}
+fn includes(doc: JsonDoc, list: Option[u32], value: Slice[u8]) -> bool {
+    var next = doc.array_first_child(list ?? return false);
+    while let Some(n) = next {
+        if doc.str_eq(n, value) { return true; }
+        next = doc.node_next_sibling(n);
+    }
+    return false;
+}
+fn reacted(doc: JsonDoc, m: u32, key: Slice[u8], user: Slice[u8]) -> bool {
+    if includes(doc, doc.obj_get(m, "myEmoji"), key) { return true; }
+    if user.len() == 0usize { return false; }
+    let raw = doc.obj_get(m, "raw") ?? return false;
+    let items = doc.obj_get(raw, "reactions") ?? return false;
+    let entry = doc.obj_get(items, key) ?? return false;
+    return includes(doc, doc.obj_get(entry, "usernames"), user);
+}
+fn account(workspace: JsonDoc, chat: u32) -> Slice[u8] {
+    let id = workspace.obj_get_str_slice(chat, "accountId");
+    let list = workspace.obj_get(workspace.root(), "accounts") ?? return "";
+    var next = workspace.array_first_child(list);
+    while let Some(n) = next {
+        if slice_eq(id, workspace.obj_get_str_slice(n, "id")) { return workspace.obj_get_str_slice(n, "name"); }
+        next = workspace.node_next_sibling(n);
+    }
+    return "";
+}
+struct Pill { node: u32, start: usize, end: usize, count: u64, mine: bool, target: Target }
+linear struct Change { path: StrBuf, key: StrBuf, task: Pending[JsonDoc] }
+impl Change {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Change { path, key, task } = move self;
+        (move path).dispose(); (move key).dispose(); (move task).dispose();
+    }
+}
+pub linear struct Reactions {
+    pub hover: Option[usize], cached: Option[usize], started: Instant, fetch: Option[Pending[JsonDoc]], people: Option[JsonDoc],
+    pub book: JsonDoc, pills: Vec[Pill], keys: StrBuf, jobs: LinearVec[Change], buttons: [Target; 16], plus: Target, close: Target,
+    pub picker: Option[u32], pub input: Target, pub submit: Target, pub custom: StrBuf, pub failed: bool, pub status: u16, pub dismiss: Target, rocket: bool, scroll: Target
+}
+fn fresh(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("reaction target"); }
+impl Reactions {
+    pub fn new(own book: JsonDoc) -> Reactions can(Panic) {
+        var buttons = [fresh(0usize); 16];
+        for i in 0usize..16usize { buttons[i] = fresh(i); }
+        return Reactions { hover: None, cached: None, started: Instant.at_ns(0u64), fetch: None, people: None, book: move book, pills: Vec::[Pill].new(), keys: StrBuf.new(), jobs: LinearVec::[Change].new(), buttons, plus: fresh(16usize), close: fresh(17usize), submit: fresh(18usize), input: fresh(19usize), scroll: fresh(20usize), picker: None, custom: StrBuf.new(), failed: false, status: 0u16, dismiss: fresh(21usize), rocket: false };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Reactions { hover: _, cached: _, started: _, fetch, people, book, pills, keys, jobs, buttons: _, plus: _, close: _, submit: _, input: _, scroll: _, picker: _, custom, failed: _, status: _, dismiss: _, rocket: _ } = move self;
+        if let Some(job) = move fetch { (move job).dispose(); }
+        if let Some(data) = move people { (move data).dispose(); }
+        (move book).dispose(); (move pills).dispose(); (move keys).dispose(); (move jobs).dispose(); (move custom).dispose();
+    }
+    fn add(inout self, node: u32, key: Slice[u8], count: u64, mine: bool) -> Result[usize, UiError] can(Alloc) {
+        let i = self.pills.len();
+        let start = self.keys.len();
+        try self.keys.push_slice(key) else |err| return Err(UiError.Application);
+        let target = Target.fresh(i) ?? return Err(UiError.Application);
+        try self.pills.push(Pill { node, start, end: self.keys.len(), count, mine, target }) else |err| return Err(UiError.Application);
+        return Ok(i);
+    }
+    pub fn reset(inout self, doc: JsonDoc, workspace: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc) {
+        self.hover = None; self.cached = None;
+        self.keys.clear(); self.pills.clear(); if self.picker == None { self.custom.clear(); }
+        self.rocket = slice_eq(workspace.obj_get_str_slice(chat, "source"), "Rocket.Chat");
+        let user = if self.rocket { account(workspace, chat) } else { "" };
+        let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+        let list = doc.obj_get(history, "messages") ?? return Ok(());
+        var next = doc.array_first_child(list);
+        while let Some(m) = next {
+            next = doc.node_next_sibling(m);
+            if let Some(counts) = doc.obj_get(m, "emojiCounts") {
+                var item = doc.obj_first_child(counts);
+                while let Some(n) = item {
+                    item = doc.node_next_sibling(n);
+                    let key = doc.node_key_slice(n);
+                    let _ = try self.add(m, key, doc.as_u64(n) ?? 0u64, reacted(doc, m, key, user));
+                }
+            }
+        }
+        return Ok(());
+    }
+    fn key(self, p: Pill) -> Slice[u8] { return self.keys.as_slice()[p.start..p.end]; }
+    fn find(self, m: u32, key: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.pills.len() {
+            let p = self.pills.as_slice()[i];
+            if p.node == m && slice_eq(self.key(p), key) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn has(self, m: u32) -> bool {
+        for p in self.pills.as_slice() { if p.node == m && p.count > 0u64 { return true; } }
+        return false;
+    }
+    pub fn press(inout self, f: Frame, catalog: RocketEmoji, doc: JsonDoc, chat: Slice[u8], menu: Option[u32], id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.close.id() { self.picker = None; return Ok(true); }
+        if id == self.plus.id() { self.picker = menu; self.custom.clear(); return Ok(true); }
+        var node = if self.picker != None { self.picker } else { menu };
+        var index: Option[usize] = None;
+        for i in 0usize..self.pills.len() {
+            let p = self.pills.as_slice()[i];
+            if p.target.id() == id { index = Some(i); node = Some(p.node); break; }
+        }
+        let m = node ?? return Ok(false);
+        if index == None {
+            var symbol: Slice[u8] = "";
+            if id == self.submit.id() {
+                symbol = slice_trim(self.custom.as_slice());
+                if symbol.len() == 0usize { return Ok(true); }
+            } else {
+                for i in 0usize..16usize { if self.buttons[i].id() == id { symbol = emoji(i); break; } }
+            }
+            if self.rocket && self.picker != None && symbol.is_empty() { symbol = catalog.pressed(id); }
+            if symbol.len() == 0usize { return Ok(false); }
+            let code = if self.rocket { lookup(self.book, symbol, true) ?? symbol } else { symbol };
+            let saved = try StrBuf.from_slice(code) else |err| return Err(UiError.Application);
+            defer (move saved).dispose();
+            index = self.find(m, saved.as_slice());
+            if index == None { index = Some(try self.add(m, saved.as_slice(), 0u64, false)); }
+        }
+        let i = index ?? return Ok(false);
+        var p = self.pills.as_slice()[i];
+        var path = StrBuf.new();
+        message_path(inout path, chat, doc.obj_get_str_slice(m, "id"), "reactions");
+        if path.failed() { (move path).dispose(); return Err(UiError.Application); }
+        let key = try StrBuf.from_slice(self.key(p)) else |e| { (move path).dispose(); return Err(UiError.Application); };
+        for j in 0usize..self.jobs.len() {
+            if self.jobs.with::[bool](j, |c: Change| c.path.eq_slice(path.as_slice()) && c.key.eq_slice(key.as_slice())) == Some(true) {
+                (move path).dispose(); (move key).dispose(); return Ok(true);
+            }
+        }
+        var body = StrBuf.new();
+        defer (move body).dispose();
+        let _ = body.push_slice("{\"emoji\":");
+        if let Err(_) = json_quote(key.as_slice(), inout body) { (move path).dispose(); (move key).dispose(); return Err(UiError.Application); }
+        let _ = body.push_slice(if p.mine { ",\"react\":false}" } else { ",\"react\":true}" });
+        if body.failed() { (move path).dispose(); (move key).dispose(); return Err(UiError.Application); }
+        let task = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json) else |err| { (move path).dispose(); (move key).dispose(); return Err(err); };
+        try self.jobs.push_or_dispose(Change { path: move path, key: move key, task: move task }) else |err| return Err(UiError.Application);
+        if p.mine { if p.count > 0u64 { p.count -= 1u64; } } else { p.count += 1u64; }
+        p.mine = !p.mine;
+        let _ = self.pills.set(i, p);
+        self.failed = false; self.picker = None;
+        return Ok(true);
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
+        var changed = false;
+        var i = self.jobs.len();
+        while i > 0usize {
+            i -= 1usize;
+            let result = self.jobs.with::[u8](i, |c: Change| {
+                    let response = c.task.take() ?? return 0u8;
+                    if let Some(doc) = move response { (move doc).dispose(); return 1u8; }
+                    return 2u8;
+                }) ?? 0u8;
+            if result == 0u8 { continue; }
+            if let Some(c) = self.jobs.remove(i) {
+                if result == 2u8 {
+                    self.status = if let Some(Failure.Status(code)) = c.task.failure() { code } else { 0u16 };
+                }
+                (move c).dispose();
+            }
+            if result == 2u8 { self.failed = true; }
+            changed = true;
+        }
+        return changed;
+    }
+}
+
+impl Reactions {
+    fn label(self, pill: Pill, inout text: StrBuf) can(Alloc) {
+        text.clear();
+        display(self.book, self.key(pill), inout text);
+        text.append(" "); text.write_u64(pill.count);
+    }
+    fn custom_url(self, catalog: RocketEmoji, pill: Pill, inout url: StrBuf) -> bool can(Alloc) {
+        let code = self.key(pill);
+        return self.rocket && code.len() > 2usize && code[0usize] == 58u8 && code[code.len()-1usize] == 58u8 && catalog.url(code[1usize..code.len()-1usize], inout url);
+    }
+    pub fn row(self, inout photos: Avatars, inout engine: TextEngine, f: Frame, icons: Icons, m: u32, p: Theme, selected_color: Option[u32], limit: f32, minimum: f32, status: Option[Icon], pin: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var url=StrBuf.new(); defer (move url).dispose();
+        var width = if status != None { 16.0f32 } else { -5.0f32 };
+        if pin { width += if status != None { 15.0f32 } else { 20.0f32 }; }
+        var text = StrBuf.new();
+        defer (move text).dispose();
+        for pill in self.pills.as_slice() {
+            if pill.node != m || pill.count == 0u64 { continue; }
+            let custom = self.custom_url(photos.emoji, pill, inout url);
+            if custom { text.clear(); text.write_u64(pill.count); } else { self.label(pill, inout text); }
+            let shape = try engine.measure_size(TextRequest { spans: [], text: text.as_slice(), scale: 2.0f32, wrap: false, width: TextWidth.Definite(limit), style: TextStyle { size: 12.0f32, line_height: 18.0f32, tracking: 0.0f32, weight: FontWeight.Medium, ..default } }) else |e| return Err(UiError.Native);
+            width += shape.width + (if custom {47.9f32} else {25.9f32});
+        }
+        if width < minimum { width = minimum; }
+        if width > limit { width = limit; }
+        try f.begin_styled(UiStyle { dir: 1u8, gap: 5.0f32, width, align: 2u8, flex_wrap: true, ..default });
+        for pill in self.pills.as_slice() {
+            if pill.node != m || pill.count == 0u64 { continue; }
+            self.label(pill, inout text);
+            let fg = if pill.mine { selected_color ?? p.accent } else { p.ink };
+            try f.hover_button_begin(pill.target, text.as_slice(), UiStyle { dir: 1u8, height: 24.0f32, radius: 12.0f32, pad_x: 10.45f32, align: 1u8, justify: 1u8, border_width: 0.6f32, border_rgba: if pill.mine { (p.accent & 0xffffff00u32) | 107u32 } else { p.line }, bg_rgba: if pill.mine { p.active } else { p.field }, ..default }, p.hover, p.active);
+            if self.custom_url(photos.emoji, pill, inout url) {
+                try custom_image(f, inout photos, url.as_slice());
+                try f.begin_styled(UiStyle { width: 5.0f32, ..default }); try f.end();
+                text.clear(); text.write_u64(pill.count);
+            }
+            try f.label_styled(text.as_slice(), UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: fg, line_height: 18.0f32, max_width: Some(limit - 20.0f32), ellipsis: true, ..default });
+            try f.end();
+        }
+        if pin || status != None { try f.spacer(1.0f32); }
+        if pin { try icons.draw(f, Icon.Pin, 10.0f32); }
+        if let Some(icon) = status { try icons.draw(f, icon, 11.0f32); }
+        return f.end();
+    }
+    fn button(self, f: Frame, p: Theme, i: usize, w: f32, h: f32, size: f32, active: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let symbol = emoji(i);
+        try f.hover_button_begin(self.buttons[i], symbol, UiStyle { width: w, height: h, radius: 8.0f32, align: 1u8, justify: 1u8, bg_rgba: if active { p.active } else { 0u32 }, ..default }, p.field, p.hover);
+        try f.label_styled(symbol, UiStyle { font_size: size, line_height: size + 4.0f32, fg_rgba: p.ink, ..default });
+        return f.end();
+    }
+    pub fn quick(self, f: Frame, icons: Icons, p: Theme, m: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { dir: 1u8, width: 236.0f32, height: 32.0f32, align: 1u8, gap: 0.5f32, ..default });
+        for i in 0usize..6usize {
+            let mine = if let Some(j) = self.find(m, if self.rocket { lookup(self.book, emoji(i), true) ?? emoji(i) } else { emoji(i) }) { self.pills.as_slice()[j].mine } else { false };
+            try self.button(f, p, i, 33.5f32, 32.0f32, 17.0f32, mine);
+        }
+        try icons.tool(f, Icon.Plus, "More reactions", self.plus, 27.0f32, p.field);
+        try f.end();
+        try f.begin_styled(UiStyle { height: 4.0f32, ..default }); try f.end();
+        try f.begin_styled(UiStyle { height: 0.6f32, width: 236.0f32, bg_rgba: p.line, ..default }); try f.end();
+        try f.begin_styled(UiStyle { height: 4.0f32, ..default }); return f.end();
+    }
+    pub fn notice(self, f: Frame, icons: Icons, p: Theme, width: f32, height: f32, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        var label = StrBuf.new();
+        defer (move label).dispose();
+        label.append("Request failed");
+        if self.status != 0u16 {
+            label.append(" ("); label.write_u64(self.status as u64); label.append(")");
+        }
+        return self.message_notice(f,icons,p,width,height,inout engine,label.as_slice());
+    }
+    pub fn message_notice(self, f: Frame, icons: Icons, p: Theme, width: f32, height: f32, inout engine: TextEngine, text: Slice[u8]) -> Result[(),UiError] can(Alloc,Ffi) {
+        let limit = if width > 444.0f32 { 350.8f32 } else if width > 94.2f32 { width - 93.2f32 } else { 1.0f32 };
+        let shape = try engine.measure_size(TextRequest { spans: [], text, scale: 2.0f32, wrap: true, width: TextWidth.Definite(limit), style: TextStyle { size: 14.0f32, weight: FontWeight.Regular, tracking: 0.0f32, line_height: 21.0f32, ..default } }) else |e| return Err(UiError.Native);
+        let measured = ceil_f64(shape.width as f64) as f32;
+        let w = if measured < limit { measured } else { limit };
+        let h = if shape.height > 36.0f32 { shape.height } else { 36.0f32 };
+        return self.banner(f,icons,p,width,height,text,w + 69.2f32,h + 17.1f32);
+    }
+    fn banner(self, f: Frame, icons: Icons, p: Theme, width: f32, height: f32, text: Slice[u8], w: f32, h: f32) -> Result[(),UiError] can(Alloc,Ffi) {
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: width - w - 12.0f32, y: height - h - 12.0f32 }), width: w, height: h, dir: 1u8, padding: Some(Edges {left:16.55f32,right:8.55f32,top:0.0f32,bottom:0.0f32}), gap: 8.0f32, align: 1u8, radius: 8.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, ..default });
+        try f.status_styled(text, UiStyle { width: w - 69.2f32, font_size: 14.0f32, fg_rgba: p.ink, line_height: 21.0f32, ..default });
+        try icons.tool(f, Icon.Close, "Dismiss error", self.dismiss, 36.0f32, 0u32);
+        return f.end();
+    }
+    pub fn dialog(self, f: Frame, inout photos: Avatars, icons: Icons, p: Theme, width: f32, height: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let w = if width > 400.0f32 { 368.0f32 } else { width - 32.0f32 };
+        let count = if self.rocket { photos.emoji.count() } else { 0usize };
+        let rows = (count + 7usize) / 8usize;
+        let desired = 225.7f32 + (rows as f32)*42.0f32;
+        let h = if desired < height - 20.0f32 { desired } else { height - 20.0f32 };
+        let inner = w - 33.2f32;
+        try f.modal_begin("", UiStyle { width: w, height: h, pad_x: 0.6f32, pad_y: 0.6f32, bg_rgba: p.panel, radius: 16.0f32, border_rgba: p.line, border_width: 0.6f32,
+                shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 16.0f32 }, blur: 48.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }), ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width: w - 1.2f32, height: h - 1.2f32, pad_x: 16.0f32, pad_y: 16.0f32, gap: 16.0f32, overlay_scrollbar: true, ..default });
+        try f.begin_styled(UiStyle { dir: 1u8, width: inner, height: 28.0f32, align: 1u8, ..default });
+        try f.label_styled("Choose reaction", UiStyle { font_size: 16.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32);
+        try icons.tool(f, Icon.Close, "Close", self.close, 28.0f32, 0u32);
+        try f.end();
+        try f.begin_styled(UiStyle { pad_y: 4.0f32, gap: 4.0f32, width: inner, ..default });
+        for row in 0usize..2usize {
+            try f.begin_styled(UiStyle { dir: 1u8, width: inner, height: 38.0f32, gap: 4.0f32, ..default });
+            for i in 0usize..8usize { try self.button(f, p, row * 8usize + i, (inner - 28.0f32) / 8.0f32, 38.0f32, 20.0f32, false); }
+            try f.end();
+        }
+        let offset = if let Some(pos) = f.scroll_position(self.scroll) { pos.offset } else { 0.0f32 };
+        var url = StrBuf.new(); defer (move url).dispose();
+        for row in 0usize..rows {
+            let y = 148.0f32 + (row as f32)*42.0f32 - offset;
+            try f.begin_styled(UiStyle { dir: 1u8, width: inner, height: 38.0f32, gap: 4.0f32, ..default });
+            if y > -84.0f32 && y < h + 42.0f32 {
+                for j in 0usize..8usize {
+                    let i = row*8usize+j;
+                    if i >= count { break; }
+                    try f.hover_button_begin(photos.emoji.button(i), photos.emoji.shortcode(i), UiStyle { width: (inner - 28.0f32)/8.0f32, height: 38.0f32, radius: 10.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+                    photos.emoji.indexed_url(i, inout url);
+                    try custom_image(f, inout photos, url.as_slice());
+                    try f.end();
+                }
+            }
+            try f.end();
+        }
+        try f.end();
+        try f.begin_styled(UiStyle { gap: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: inner, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end();
+        try f.begin_styled(UiStyle { dir: 1u8, width: inner, height: 36.0f32, gap: 8.0f32, ..default });
+        try f.input_styled(self.input, self.custom.as_slice(), "Custom emoji…", UiStyle { width: inner - 76.0f32, height: 36.0f32, font_size: if width <= 640.0f32 { 16.0f32 } else { 14.0f32 }, pad_x: 12.0f32, pad_y: 6.0f32, line_height: 24.0f32, placeholder_rgba: Some(0x93939fffu32), radius: 10.0f32, bg_rgba: p.card, fg_rgba: p.ink, border_rgba: p.line, border_width: 0.6f32, ..default });
+        try f.hover_button_begin(self.submit, "React", UiStyle { width: 68.0f32, height: 36.0f32, radius: 10.0f32, align: 1u8, justify: 1u8, bg_rgba: p.accent, ..default }, p.accent, p.accent);
+        try f.label_styled("React", UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: 0xffffffffu32, ..default });
+        try f.end(); try f.end(); try f.end(); try f.scroll_end(); return f.modal_end();
+    }
+}
+
+@test
+fn reaction_mapping() can(Panic, Alloc) {
+    let book = try JsonDoc.parse("{\"display\":{\":thumbsup:\":\"👍\",\":ok_hand:\":\"👌\"},\"reverse\":{\"❤\":\":heart:\"}}") else |err| panic("book");
+    defer (move book).dispose();
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    for key in [":thumbsup_tone2:", ":thumbsup::skin-tone-3:", ":OK-HAND:", ":workspace:"] { display(book, key, inout out); }
+    assert(out.eq_slice("👍🏼👍🏼👌:workspace:"));
+    assert(slice_eq(lookup(book, "❤", true) ?? "", ":heart:"));
+}
+@test
+fn reaction_counts_and_identity() can(Alloc, Ffi, Block, Panic) {
+    let doc = try JsonDoc.parse("{\"source\":\"Rocket.Chat\",\"accountId\":\"rc\",\"accounts\":[{\"id\":\"rc\",\"name\":\"Alex\"}],\"history\":{\"messages\":[{\"emojiCounts\":{\":joy:\":2,\":heart:\":1},\"myEmoji\":[\":heart:\"],\"raw\":{\"reactions\":{\":joy:\":{\"usernames\":[\"Alex\"]}}}}]}}") else |err| panic("document");
+    defer (move doc).dispose();
+    var items = Reactions.new(JsonDoc.new());
+    defer (move items).dispose();
+    assert(items.reset(doc, doc, doc.root()) == Ok(()));
+    assert(items.pills.len() == 2usize);
+    for p in items.pills.as_slice() { assert(p.mine); }
+    assert(items.pills.as_slice()[0usize].count == 2u64);
+}
+
+impl Reactions {
+    pub fn point(inout self, f: Frame, doc: JsonDoc, chat: Slice[u8], id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let old = self.hover;
+        self.hover = None;
+        for i in 0usize..self.pills.len() {
+            let pill = self.pills.as_slice()[i];
+            if pill.target.id() != id { continue; }
+            self.hover = Some(i);
+            if self.hover == old || self.rocket { break; }
+            let n = parse_u64(doc.obj_get_str_slice(pill.node, "id")) ?? break;
+            if n == 0u64 { break; }
+            let now = try monotonic() else |e| return Err(UiError.Application);
+            if self.cached == Some(i) {
+                if let Some(age) = now.since(self.started) { if age.as_ms() < 60000u64 { break; } }
+            }
+            var body = StrBuf.new();
+            defer (move body).dispose();
+            body.append("{\"action\":\"reaction-people\",\"messageId\":"); body.write_u64(n);
+            body.append(",\"emoji\":");
+            try json_quote(self.key(pill), inout body) else |e| return Err(UiError.Application);
+            body.append("}");
+            let job = try launch::[JsonDoc](f, chat, body.as_slice(), telegram);
+            if let Some(prev) = replace::[Option[Pending[JsonDoc]]](inout self.fetch, Some(move job)) { (move prev).dispose(); }
+            if let Some(prev) = replace::[Option[JsonDoc]](inout self.people, None) { (move prev).dispose(); }
+            self.cached = Some(i);
+            self.started = now;
+            break;
+        }
+        return Ok(self.hover != old);
+    }
+    pub fn loaded(inout self) -> bool can(Alloc, Ffi, Block) {
+        let answer = match self.fetch { Some(job) => job.take(), None => None } ?? return false;
+        if let Some(job) = replace::[Option[Pending[JsonDoc]]](inout self.fetch, None) { (move job).dispose(); }
+        if let Some(prev) = replace::[Option[JsonDoc]](inout self.people, move answer) { (move prev).dispose(); }
+        return self.hover != None;
+    }
+    pub fn tooltip(self, f: Frame, timeline: Target, p: Theme, doc: JsonDoc, ws: JsonDoc, chat: u32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let i = self.hover ?? return Ok(());
+        let pill = self.pills.as_slice()[i];
+        let area = f.bounds(timeline) ?? return Ok(());
+        let b = f.bounds(pill.target) ?? return Ok(());
+        if self.rocket {
+            let raw = doc.obj_get(pill.node, "raw") ?? return Ok(());
+            let reactions = doc.obj_get(raw, "reactions") ?? return Ok(());
+            let entry = doc.obj_get(reactions, self.key(pill)) ?? return Ok(());
+            let users = doc.obj_get(entry, "usernames") ?? return Ok(());
+            return self.show_people(f, p, pill, b, area, doc, ws, chat, inout photos, doc, Some(users), "");
+        }
+        if self.cached != self.hover { return Ok(()); }
+        if let Some(data) = self.people {
+            return self.show_people(f, p, pill, b, area, doc, ws, chat, inout photos, data, data.obj_get(data.root(), "people"), "");
+        }
+        if let Some(job) = self.fetch {
+            let name = if pill.count == 1u64 && pill.mine { "You" } else if pill.count == 1u64 && slice_eq(ws.obj_get_str_slice(chat, "type"), "Direct message") { ws.obj_get_str_slice(chat, "name") } else { "Loading…" };
+            try self.show_people(f, p, pill, b, area, doc, ws, chat, inout photos, doc, None, name);
+        }
+        return Ok(());
+    }
+    fn show_people(self, f: Frame, p: Theme, pill: Pill, b: Rect, area: Rect, doc: JsonDoc, ws: JsonDoc, chat: u32, inout photos: Avatars, data: JsonDoc, list: Option[u32], fallback: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let count = if let Some(n) = list { data.array_len(n) } else if fallback.len() > 0usize { 1usize } else { 0usize };
+        if count == 0usize { return Ok(()); }
+        let h = 46.2f32 + if count > 7usize { 210.0f32 } else { count as f32 * 27.0f32 - 5.0f32 };
+        let origin = tooltip_position(area, b, h, doc.obj_get_bool(pill.node, "mine") == Some(true));
+        try f.begin_styled(UiStyle { absolute: Some(origin), width: 176.0f32, height: h, pad_x: 8.55f32, pad_y: 8.55f32, radius: 12.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 10.0f32 }, blur: 28.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000057u32) }), ..default });
+        var label = StrBuf.new(); defer (move label).dispose();
+        var src = StrBuf.new(); defer (move src).dispose();
+        let custom = self.custom_url(photos.emoji, pill, inout src);
+        if custom {
+            try f.begin_styled(UiStyle { dir: 1u8, gap: 4.0f32, height: 22.5f32, ..default });
+            try custom_image(f, inout photos, src.as_slice());
+            label.write_u64(pill.count);
+        } else { self.label(pill, inout label); }
+        try f.label_styled(label.as_slice(), UiStyle { font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, height: 22.5f32, ..default });
+        if custom { try f.end(); }
+        try f.begin_styled(UiStyle { width: 158.8f32, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end();
+        try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+        try f.begin_styled(UiStyle { gap: 5.0f32, clip: true, height: h - 46.2f32, ..default });
+        var url = StrBuf.new(); defer (move url).dispose();
+        for j in 0usize..count {
+            if j >= 8usize { break; }
+            label.clear(); url.clear();
+            if let Some(a) = list {
+                let item = data.array_get(a, j) ?? break;
+                if self.rocket {
+                    let user = data.str_slice(item);
+                    label.append("@"); label.append(user);
+                    url.append("/api/accounts/"); segment(inout url, ws.obj_get_str_slice(chat, "accountId"));
+                    url.append("/rocket-avatar?u="); segment(inout url, user);
+                } else {
+                    label.append(data.obj_get_str_slice(item, "name"));
+                    if let Some(peer) = data.obj_get(item, "peer") {
+                        let uid = data.obj_get_str_slice(peer, "id");
+                        if let Some(history) = doc.obj_get(doc.root(), "history") {
+                            if let Some(messages) = doc.obj_get(history, "messages") {
+                                var next = doc.array_first_child(messages);
+                                while let Some(m) = next {
+                                    if uid.len() > 0usize && slice_eq(doc.obj_get_str_slice(m, "senderId"), uid) && doc.obj_get_str_slice(m, "avatar").len() > 0usize { url.append(doc.obj_get_str_slice(m, "avatar")); break; }
+                                    next = doc.node_next_sibling(m);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else { label.append(fallback); }
+            try f.begin_styled(UiStyle { dir: 1u8, height: 22.0f32, align: 1u8, gap: 8.0f32, ..default });
+            if !slice_eq(fallback, "Loading…") { try avatar(inout photos, f, url.as_slice(), label.as_slice(), 22.0f32, false, p.light); }
+            try f.label_styled(label.as_slice(), UiStyle { font_size: 12.5f32, line_height: 16.25f32, fg_rgba: p.ink, max_width: Some(128.0f32), ellipsis: true, ..default });
+            try f.end();
+        }
+        try f.end();
+        return f.end();
+    }
+}
+
+fn tooltip_position(area: Rect, b: Rect, h: f32, outgoing: bool) -> Point {
+    var x = if outgoing { b.x + b.width - 176.0f32 } else { b.x };
+    if x + 176.0f32 > area.x + area.width { x = area.x + area.width - 176.0f32; }
+    if x < area.x { x = area.x; }
+    var y = b.y - h - 7.0f32;
+    if y < area.y {
+        y = b.y + b.height + 7.0f32;
+        if y + h > area.y + area.height { y = area.y + area.height - h; }
+        if y < area.y { y = area.y; }
+    }
+    return Point { x, y };
+}
+@test
+fn reaction_tooltip_edges() can(Panic) {
+    let area = Rect { x: 0.0f32, y: 48.0f32, width: 428.0f32, height: 440.0f32 };
+    let fire = Rect { x: 29.0f32, y: 196.0f32, width: 45.0f32, height: 24.0f32 };
+    assert(tooltip_position(area, fire, 95.0f32, true) == Point { x: 0.0f32, y: 94.0f32 });
+    let upper = Rect { x: 401.0f32, y: 51.0f32, width: 21.0f32, height: 24.0f32 };
+    assert(tooltip_position(area, upper, 95.0f32, false) == Point { x: 252.0f32, y: 82.0f32 });
+}
+
+fn custom_image(f: Frame, inout photos: Avatars, url: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let style = UiStyle { width: 17.0f32, height: 17.0f32, ..default };
+    if let Some(img) = try photos.picture(f, url, true) {
+        defer (move img).dispose();
+        let view = img.view();
+        let ratio = (view.width as f32) / (view.height as f32);
+        try f.begin_styled(UiStyle { width: 17.0f32, height: 17.0f32, align: 1u8, justify: 1u8, ..default });
+        try f.image_handle(img, 0u8, UiStyle { width: if ratio > 1.0f32 { 17.0f32 } else { ratio * 17.0f32 }, height: if ratio > 1.0f32 { 17.0f32 / ratio } else { 17.0f32 }, ..default });
+        return f.end();
+    }
+    try f.begin_styled(style); return f.end();
+}

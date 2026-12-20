@@ -1,0 +1,577 @@
+import events.{ Changes };
+import outbox.{ upload_progress };
+import attachments_edit.{ Editor, Preview };
+import api.{ Failure };
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import std.codec.url.{ parse_file_uri_into };
+import attachments_io.{ clipboard_image, pick_one, inspect, edit_spec as encode_edit };
+import std.linux.fs.{ stat };
+import attachments_io.{ Pick, Item, pick, media, record, voice_record, basename, extension, mime };
+import upload_preview.{ UploadPreview };
+import outbox.{ sending_preview, has_pending, Entry, advance, enqueue_preview, local_action, pending_uploads };
+import load.{ Pending, launch };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_find_byte, slice_trim, slice_starts_with };
+import std.core.storage.{ replace };
+import std.linux.rand.{ UuidFormat, uuid_v4 };
+import rune.{ Frame, UiStyle, UiError, Event };
+import rune.scene.{ ClipboardFile, FontWeight, Point };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+
+struct Recording { start: usize, len: usize, ms: u64 }
+pub linear struct Stage { batch: Pick, as_file: bool, voice: Option[Recording] }
+impl Stage {
+    pub fn dispose(own self) can(Alloc, Ffi) { let Stage { batch, as_file: _, voice: _ } = move self; (move batch).dispose(); }
+    fn visual(self, i: usize) -> bool { return !self.as_file && self.batch.files.with::[bool](i, |item: Item| media(item.path.as_slice())) == Some(true); }
+    fn mode(self, i: usize, tg: bool) -> Slice[u8] {
+        if self.voice != None { return "voice"; }
+        return if !tg { "" } else if self.visual(i) { "media" } else { "file" };
+    }
+    fn enqueue(self, inout queue: LinearVec[Entry], text: Slice[u8], reply: Slice[u8], tg: bool, voice: Slice[u8], mentions: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let chat = self.batch.chat.as_slice();
+        let root = self.batch.root.as_slice();
+        let count = if self.voice != None { 1usize } else { self.batch.files.len() };
+        if (self.voice != None) == voice.is_empty() { return Err(UiError.Invalid); }
+        let parent = if root.len() > 0usize { root } else if tg { reply } else { "" };
+        var i = 0usize;
+        while i < count {
+            let first = i;
+            let mode = self.mode(i, tg);
+            var spec = StrBuf.new();
+            if let Err(_) = uuid_v4(UuidFormat.Hyphenated, inout spec) { (move spec).dispose(); return Err(UiError.Application); }
+            let key_end = spec.len();
+            let caption = if i == 0usize && !mentions.is_empty() { text } else if i == 0usize { slice_trim(text) } else { "" };
+            let quote = if !tg && i == 0usize { reply } else { "" };
+            for field in [caption, parent, quote, mode, if i == 0usize { mentions } else { "" }] { if slice_find_byte(field, 0u8) != None { (move spec).dispose(); return Err(UiError.Invalid); } spec.append("\0"); spec.append(field); }
+            spec.append("\0");
+            var label = StrBuf.new(); defer (move label).dispose();
+            label.append(caption);
+            if !voice.is_empty() {
+                if label.is_empty() { label.append("Voice message"); }
+                voice_record(inout spec, voice); i += 1usize;
+            } else { loop {
+                    let _ = self.batch.files.with::[()](i, |file: Item| { if label.is_empty() { label.append(basename(file.path.as_slice())); } record(inout spec, file); });
+                    i += 1usize;
+                    if !tg || i == self.batch.files.len() || !slice_eq(self.mode(i, tg), mode) { break; }
+                }
+            } if label.failed() || spec.failed() { (move spec).dispose(); return Err(UiError.Native); }
+            let preview = try UploadPreview.collect(self.batch.files, first, if voice.is_empty() { i } else { first }, slice_eq(mode, "file"), !caption.is_empty()) else |err| {
+                (move spec).dispose(); return Err(err);
+            };
+            try enqueue_preview(inout queue, chat, root, label.as_slice(), move spec, key_end, move preview);
+        }
+        return Ok(());
+    }
+}
+// Decode local text/uri-list entries, leaving file reads and thumbnails to a worker.
+fn dropped_paths(uris: Slice[u8], editing: bool, inout spec: StrBuf) -> usize can(Alloc) {
+    var at = 0usize; var count = 0usize;
+    while at < uris.len() {
+        let end = at + (slice_find_byte(uris[at..], 10u8) ?? (uris.len() - at));
+        let line = slice_trim(uris[at..end]); at = end + 1usize;
+        if line.is_empty() || line[0usize] == '#' { continue; }
+        if !parse_file_uri_into(line, inout spec) { continue; }
+        spec.append("\0"); count += 1usize;
+        if editing || count > 10usize { break; }
+    }
+    return count;
+}
+fn image_batch(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[Pick, Failure] can(Alloc, Ffi, Block) {
+    let split = slice_find_byte(spec, 0u8) ?? return Err(Failure.InvalidData);
+    let rest = spec[split+1usize..];
+    let end = slice_find_byte(rest, 0u8) ?? return Err(Failure.InvalidData);
+    var batch = try Pick.create(chat, spec[..split]); errdefer (move batch).dispose();
+    let file = try clipboard_image(rest[..end], rest[end+1usize..]);
+    try batch.files.push_or_dispose(move file) else |err| return Err(Failure.Memory);
+    return Ok(move batch);
+}
+fn dropped_batch(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[Pick, Failure] can(Alloc, Ffi, Block) {
+    let split = slice_find_byte(spec, 0u8) ?? return Err(Failure.InvalidData);
+    var batch = try Pick.create(chat, spec[..split]); errdefer (move batch).dispose();
+    var start = split + 1usize;
+    while start < spec.len() {
+        try stop.check() else |e| return Err(Failure.Transport);
+        let end = start + (slice_find_byte(spec[start..], 0u8) ?? return Err(Failure.InvalidData));
+        let file = try inspect(spec[start..end]);
+        try batch.files.push_or_dispose(move file) else |e| return Err(Failure.Memory);
+        start = end + 1usize;
+    }
+    return Ok(move batch);
+}
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("attachment"); }
+pub linear struct Attachments {
+    editing: bool = false,
+    pub editor: Editor, crop: [Target; 10], pub add: Target, more: Target, clear: Target, mode: Target, file: Target, scroll: Target, dismiss: Target,
+    remove: [Target; 10], cards: [Target; 10], from: Option[usize] = None, dest: Option[usize] = None, shown: Option[usize] = None, hovered: Option[usize] = None,
+    // Preview borrows the recording without copying it from a scoped LinearVec visitor.
+    recordings: Vec[u8], job: Option[Pending[Pick]], stages: LinearVec[Stage], queue: LinearVec[Entry], error: bool = false, overflow: bool = false
+}
+impl Attachments {
+    pub fn new() -> Attachments can(Panic) {
+        var crop = [key(0usize); 10]; var remove = [key(0usize); 10]; var cards = [key(1usize); 10];
+        for i in 1usize..10usize { crop[i] = key(i); remove[i] = key(i); cards[i] = key(i); }
+        return Attachments { editor: Editor.new(), crop, add: key(0usize), more: key(1usize), clear: key(2usize), mode: key(3usize), file: key(4usize), scroll: key(5usize), dismiss: key(6usize), remove, cards, recordings: Vec::[u8].new(), job: None, stages: LinearVec::[Stage].new(), queue: LinearVec::[Entry].new(), ..default };
+    }
+    pub fn for_edit() -> Attachments can(Panic) {
+        var files = Attachments.new();
+        files.editing = true;
+        return move files;
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Attachments { editing: _, editor, crop: _, add: _, more: _, clear: _, mode: _, file: _, scroll: _, dismiss: _, remove: _, cards: _, from: _, dest: _, shown: _, hovered: _, recordings, job, stages, queue, error: _, overflow: _ } = move self;
+        (move recordings).dispose(); (move editor).dispose(); if let Some(task) = move job { (move task).dispose(); }
+        (move stages).dispose(); (move queue).dispose();
+    }
+    fn find(self, id: Slice[u8], root: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.stages.len() { if self.stages.with::[bool](i, |s: Stage| s.batch.chat.eq_slice(id) && s.batch.root.eq_slice(root)) == Some(true) { return Some(i); } }
+        return None;
+    }
+    pub fn has(self, id: Slice[u8], root: Slice[u8]) -> bool { return self.find(id, root) != None; }
+    pub fn take_edit(inout self, chat: Slice[u8]) -> Option[Stage] {
+        let i=self.find(chat,"") ?? return None;
+        return self.stages.remove(i);
+    }
+    pub fn restore_edit(inout self, own stage: Stage) -> Result[(),UiError] can(Alloc,Ffi) {
+        try self.stages.push_or_dispose(move stage) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn discard_edit(inout self, chat: Slice[u8], root: Slice[u8]) can(Alloc, Ffi, Block) {
+        if !self.editing { return; }
+        if let Some(task) = replace::[Option[Pending[Pick]]](inout self.job, None) { (move task).dispose(); }
+        if let Some(i) = self.find(chat, root) { self.drop_stage(i); }
+        self.hovered = None; self.error = false; self.overflow = false;
+    }
+    pub fn edit_spec(self, inout spec: StrBuf, chat: Slice[u8], root: Slice[u8], text: Slice[u8], mentions: Slice[u8], caption_path: Slice[u8], caption_body: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.editing { return Err(UiError.Invalid); }
+        let i = self.find(chat, root) ?? return Err(UiError.Invalid);
+        return self.stages.with::[Result[(), UiError]](i, |stage: Stage| {
+            if stage.batch.files.len() != 1usize { return Err(UiError.Invalid); }
+            return stage.batch.files.with::[Result[(), UiError]](0usize, |file: Item| {
+                return encode_edit(inout spec, file, stage.as_file, text, mentions, caption_path, caption_body);
+            }) ?? Err(UiError.Invalid);
+        }) ?? Err(UiError.Invalid);
+    }
+    pub fn stage_input(inout self, f: Frame, chat: Slice[u8], root: Slice[u8], kind: ClipboardFile, data: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if chat.is_empty() || self.editor.open || slice_find_byte(root, 0u8) != None { return Ok(false); }
+        if let Some(job) = self.job { return Ok(false); }
+        if let Some(data) = self.voice(chat, root) { return Ok(false); }
+        var spec = StrBuf.new(); defer (move spec).dispose();
+        spec.append(root); spec.append("\0");
+        let count = if kind == ClipboardFile.Uris { dropped_paths(data, self.editing, inout spec) } else {
+            spec.append(match kind {
+                ClipboardFile.Png => "image.png", ClipboardFile.Jpeg => "image.jpg",
+                ClipboardFile.Webp => "image.webp", ClipboardFile.Gif => "image.gif", _ => return Err(UiError.Invalid)
+            });
+            spec.append("\0"); spec.append(data); 1usize
+        };
+        if spec.failed() { return Err(UiError.Native); }
+        if count == 0usize { return Ok(false); }
+        self.error = false; self.overflow = count > 10usize;
+        if self.overflow { return Ok(true); }
+        let job = try launch::[Pick](f, chat, spec.as_slice(), if kind == ClipboardFile.Uris { dropped_batch } else { image_batch });
+        if let Some(old) = replace::[Option[Pending[Pick]]](inout self.job, Some(move job)) { (move old).dispose(); }
+        return Ok(true);
+    }
+    pub fn stage_voice(inout self, chat: Slice[u8], root: Slice[u8], ms: u64, own bytes: Vec[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        if chat.is_empty() || bytes.is_empty() || self.has(chat, root) { (move bytes).dispose(); return Err(UiError.Invalid); }
+        let batch = try Pick.create(chat, root) else |e| { (move bytes).dispose(); return Err(UiError.Native); };
+        let clip = Recording { ms, start: self.recordings.len(), len: bytes.len() };
+        if clip.start == 0usize { let old = replace::[Vec[u8]](inout self.recordings, move bytes); (move old).dispose(); }
+        else { defer (move bytes).dispose(); try self.recordings.extend_from_slice(bytes.as_slice()) else |e| { (move batch).dispose(); return Err(UiError.Native); }; }
+        try self.stages.push_or_dispose(Stage { batch: move batch, voice: Some(clip), as_file: false }) else |e| { self.recordings.truncate(clip.start); return Err(UiError.Native); };
+        return Ok(());
+    }
+    pub fn voice_duration(self, chat: Slice[u8], root: Slice[u8]) -> u64 {
+        let i = self.find(chat, root) ?? return 0u64;
+        return self.stages.with::[u64](i, |stage: Stage| if let Some(clip) = stage.voice { clip.ms } else { 0u64 }) ?? 0u64;
+    }
+    pub fn voice(self, chat: Slice[u8], root: Slice[u8]) -> Option[Slice[u8]] {
+        let i = self.find(chat, root) ?? return None;
+        let clip = self.stages.with::[Option[Recording]](i, |stage: Stage| stage.voice) ?? return None;
+        let span = clip ?? return None;
+        return Some(self.recordings.as_slice()[span.start..span.start + span.len]);
+    }
+    pub fn discard_voice(inout self, chat: Slice[u8], root: Slice[u8]) can(Alloc, Ffi) {
+        let i = self.find(chat, root) ?? return;
+        if self.stages.with::[bool](i, |s: Stage| s.voice != None) == Some(true) { self.drop_stage(i); }
+    }
+    fn drop_stage(inout self, i: usize) can(Alloc, Ffi) {
+        self.from = None; self.dest = None;
+        if let Some(old) = self.stages.remove(i) {
+            if self.editor.open && self.editor.stage > i { self.editor.stage -= 1usize; }
+            if let Some(span) = old.voice {
+                let end = span.start + span.len; let n = self.recordings.len();
+                let data = self.recordings.as_mut_slice(); for j in end..n { data[j - span.len] = data[j]; }
+                self.recordings.truncate(n - span.len);
+                if self.recordings.is_empty() { let buf = replace::[Vec[u8]](inout self.recordings, Vec::[u8].new()); (move buf).dispose(); }
+                else { for k in 0usize..self.stages.len() { let _ = self.stages.with_mut::[()](k, |inout s: Stage| { if let Some(clip) = s.voice { if clip.start >= end { s.voice = Some(Recording { ms: clip.ms, start: clip.start - span.len, len: clip.len }); } } }); } }
+            }
+            (move old).dispose(); }
+    }
+    pub fn send(inout self, f: Frame, chat: Slice[u8], root: Slice[u8], text: Slice[u8], reply: Slice[u8], telegram: bool, mentions: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !try self.submit_draft(chat, root, text, reply, telegram, mentions) { return Ok(false); }
+        let wake = f.waker(); wake.signal(); (move wake).dispose();
+        return Ok(true);
+    }
+    fn submit_draft(inout self, chat: Slice[u8], root: Slice[u8], text: Slice[u8], reply: Slice[u8], telegram: bool, mentions: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let i = self.find(chat, root) ?? return Ok(false);
+        var entries = LinearVec::[Entry].new(); defer (move entries).dispose();
+        let voice = self.voice(chat, root) ?? ""; let result = self.stages.with::[Result[(), UiError]](i, |s: Stage| s.enqueue(inout entries, text, reply, telegram, voice, mentions)) ?? return Ok(false);
+        try result;
+        try self.queue.append(inout entries) else |e| return Err(UiError.Native);
+        self.drop_stage(i);
+        return Ok(true);
+    }
+    pub fn progress(inout self,events:Changes)->bool {
+        return upload_progress(inout self.queue,events);
+    }
+    pub fn poll(inout self, f: Frame, inout reload: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let updated = try self.editor.poll(f);
+        if let Some(frame) = replace::[Option[Preview]](inout self.editor.result, None) {
+            var value = Some(move frame);
+            let j = self.editor.index;
+            let _ = self.stages.with_mut::[()](self.editor.stage, |inout s: Stage| {
+                    let _ = s.batch.files.with_mut::[()](j, |inout item: Item| {
+                        if let Some(v) = replace::[Option[Preview]](inout value, None) { (move v).apply(inout item); }
+                    }); });
+            if let Some(v) = move value { (move v).dispose(); }
+        }
+        let changed = advance(inout self.queue, f, "", inout reload) || updated;
+        let ready = if let Some(task) = self.job { task.take() ?? return Ok(changed) } else { return Ok(changed); };
+        if let Some(done) = replace::[Option[Pending[Pick]]](inout self.job, None) { (move done).dispose(); }
+        let batch = move ready ?? { self.error = true; return Ok(true); };
+        return self.stage_files(move batch);
+    }
+    fn stage_files(inout self, own incoming: Pick) -> Result[bool, UiError] can(Alloc, Ffi) {
+        var batch = move incoming;
+        if batch.overflow || batch.files.len() == 0usize { self.overflow = batch.overflow; (move batch).dispose(); return Ok(true); }
+        if self.editing {
+            // Cancel keeps the old preview. A replacement starts in media mode.
+            if let Some(i) = self.find(batch.chat.as_slice(), batch.root.as_slice()) { self.drop_stage(i); }
+            try self.stages.push_or_dispose(Stage { batch: move batch, as_file: false, voice: None }) else |e| return Err(UiError.Native);
+            return Ok(true);
+        }
+        if let Some(i) = self.find(batch.chat.as_slice(), batch.root.as_slice()) {
+            defer (move batch).dispose();
+            let ok = self.stages.with_mut::[bool](i, |inout stage: Stage| {
+                    if stage.voice != None || stage.batch.files.len() + batch.files.len() > 10usize { return false; }
+                    return stage.batch.files.append(inout batch.files) == Ok(());
+                }) ?? false;
+            self.overflow = !ok;
+        } else {
+            try self.stages.push_or_dispose(Stage { batch: move batch, as_file: false, voice: None }) else |e| return Err(UiError.Native);
+        }
+        return Ok(true);
+    }
+    pub fn press(inout self, f: Frame, id: u64, chat: Slice[u8], root: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if local_action(inout self.queue, id) { let wake = f.waker(); wake.signal(); (move wake).dispose(); return Ok(true); }
+        if id == self.dismiss.id() { self.error = false; self.overflow = false; return Ok(true); }
+        if id == self.add.id() || !self.editing && id == self.more.id() {
+            if chat.len() == 0usize { return Ok(false); } if let Some(data) = self.voice(chat, root) { return Ok(true); }
+            if let Some(job) = self.job { return Ok(true); }
+            self.error = false; self.overflow = false;
+            let job = try launch::[Pick](f, chat, root, if self.editing { pick_one } else { pick });
+            if let Some(old) = replace::[Option[Pending[Pick]]](inout self.job, Some(move job)) { (move old).dispose(); }
+            return Ok(true);
+        }
+        let i = self.find(chat, root) ?? return Ok(false);
+        if self.editing && (id == self.clear.id() || id == self.remove[0usize].id()) {
+            self.discard_edit(chat, root); return Ok(true);
+        }
+        if id == self.clear.id() { self.drop_stage(i); return Ok(true); }
+        if id == self.mode.id() || id == self.file.id() {
+            let file = id == self.file.id();
+            let _ = self.stages.with_mut::[()](i, |inout stage: Stage| { stage.as_file = file; });
+            return Ok(true);
+        }
+        for j in 0usize..10usize {
+            if self.crop[j].id() == id || self.cards[j].id() == id {
+                if self.editing { if let Some(job) = self.job { return Ok(true); } }
+                var spec = StrBuf.new();
+                let _ = self.stages.with::[()](i, |stage: Stage| {
+                        if !stage.as_file { let _ = stage.batch.files.with::[()](j, |item: Item| { if slice_starts_with(mime(item.path.as_slice()), "image/") { record(inout spec, item); } }); }
+                    });
+                if spec.is_empty() || spec.failed() { (move spec).dispose(); return Ok(false); }
+                try self.editor.start(f, i, j, move spec); return Ok(true);
+            }
+            if self.remove[j].id() == id {
+                let empty = self.stages.with_mut::[bool](i, |inout stage: Stage| {
+                        if let Some(item) = stage.batch.files.remove(j) { (move item).dispose(); }
+                        return stage.batch.files.len() == 0usize;
+                    }) ?? false;
+                if empty { self.drop_stage(i); }
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    pub fn sending_preview(self, chat: Slice[u8], tg: bool, inout label: StrBuf) -> bool can(Alloc) {
+        return sending_preview(self.queue, chat, tg, inout label);
+    }
+    pub fn sending(self, chat: Slice[u8]) -> bool { return has_pending(self.queue, chat); }
+    pub fn pending_rows(self, f: Frame, chat: Slice[u8], root: Slice[u8], w: f32, p: Theme, icons: Icons) -> Result[(), UiError] can(Alloc, Ffi) {
+        try pending_uploads(self.queue, f, chat, root, w, p, icons);
+        if self.error || self.overflow { try f.button_styled(self.dismiss, if self.error { "Cannot open attachment" } else { "Choose up to 10 attachments" }, UiStyle { font_size: 13.0f32, fg_rgba: 0xf28b8bffu32, pad_y: 8.0f32, ..default }); }
+        return Ok(());
+    }
+}
+
+fn reorder(inout files: LinearVec[Item], a: usize, b: usize) -> Result[(), UiError] can(Alloc, Ffi) {
+    if b >= files.len() || a == b { return Ok(()); }
+    let item = files.remove(a) ?? return Ok(());
+    var rest = LinearVec::[Item].new();
+    defer (move rest).dispose();
+    if let Err(_) = rest.reserve(files.len() - b) { (move item).dispose(); return Err(UiError.Native); }
+    while files.len() > b { if let Some(v) = files.remove(b) { try rest.push_or_dispose(move v) else |e| { (move item).dispose(); return Err(UiError.Native); }; } }
+    try files.push_or_dispose(move item) else |e| return Err(UiError.Native);
+    try files.append(inout rest) else |e| return Err(UiError.Native);
+    return Ok(());
+}
+impl Attachments {
+    pub fn drag(inout self, f: Frame, e: Event, chat: Slice[u8], root: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi) {
+        match e {
+            Event.PointerDown(id, b, _, _) => {
+                if b != 0u32 { return Ok(false); }
+                for i in 0usize..10usize { if self.cards[i].id() == id { self.from = Some(i); self.dest = None; self.shown = self.find(chat, root); return Ok(true); } }
+            },
+            Event.Hover(id, x, y) => {
+                if self.from == None {
+                    var hovered: Option[usize] = None;
+                    for i in 0usize..10usize { if self.cards[i].id() == id || self.remove[i].id() == id || self.crop[i].id() == id { hovered = Some(i); break; } }
+                    if self.hovered != hovered { self.hovered = hovered; return Ok(true); }
+                    return Ok(false);
+                }
+                let source = self.from ?? return Ok(false);
+                var dest: Option[usize] = None;
+                for i in 0usize..10usize { if let Some(r) = f.bounds(self.cards[i]) {
+                        if x >= r.x && x <= r.x + r.width && y >= r.y && y <= r.y + r.height {
+                            let after = x > r.x + r.width * 0.5f32;
+                            let slot = if after { i + 1usize } else { i };
+                            dest = Some(if slot > source { slot - 1usize } else { slot }); break;
+                        }
+                } }
+                if self.dest != dest { self.dest = dest; return Ok(true); }
+            },
+            Event.PointerUp(_, _, _, _) => {
+                let source = self.from ?? return Ok(false);
+                let dest = self.dest; self.from = None; self.dest = None;
+                if let Some(i) = self.find(chat, root) { if self.shown == Some(i) { if let Some(j) = dest {
+                            let result = self.stages.with_mut::[Result[(), UiError]](i, |inout s: Stage| reorder(inout s.batch.files, source, j)) ?? return Ok(true);
+                            try result;
+                } } }
+                return Ok(true);
+            },
+            Event.PointerCancel => { if self.from != None { self.from = None; self.dest = None; return Ok(true); } },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn size(inout out: StrBuf, n: u64) can(Alloc) {
+    if n == 0u64 { return; }
+    if n < 1024u64 { out.write_u64(n); out.append(" B"); return; }
+    if n >= 10240u64 && n < 1048576u64 { out.write_u64((n + 512u64) / 1024u64); out.append(" KB"); return; }
+    let unit = if n >= 1048576u64 { 1048576u64 } else { 1024u64 };
+    let tenth = n / unit * 10u64 + (n % unit * 10u64 + unit / 2u64) / unit;
+    out.write_u64(tenth / 10u64); out.append("."); out.write_u64(tenth % 10u64); out.append(if unit == 1024u64 { " KB" } else { " MB" });
+}
+struct Layout { visual: bool, toggle: bool, wrap: bool, bytes: u64, count: usize, video: bool }
+impl Layout {
+    fn row(self) -> f32 { return if self.visual { 96.0f32 } else { 64.0f32 }; }
+    fn dock(self) -> f32 { return self.row() + 58.0f32 + (if self.wrap { 26.0f32 } else { 0.0f32 }); }
+}
+impl Stage {
+    fn layout(self, width: f32, tg: bool, editing:bool, small:bool) -> Layout {
+        let count = self.batch.files.len(); var bytes = 0u64; var capable = false; var video = false;
+        for i in 0usize..count { let _ = self.batch.files.with::[()](i, |item: Item| {
+                    capable = capable || media(item.path.as_slice());
+                    video = video || slice_starts_with(mime(item.path.as_slice()), "video/");
+                    bytes += item.meta.size as u64;
+                }); }
+        let toggle = capable && tg;
+        let required = if editing { (if toggle { 139.0f32 } else { 0.0f32 }) + (if self.as_file || !capable {177.0f32} else {193.0f32}) } else { (if toggle { 150.0f32 } else { 0.0f32 }) + (if count > 1usize { if small { 298.0f32 } else { 391.0f32 } } else { 240.0f32 }) };
+        return Layout { visual: capable && !self.as_file, toggle, wrap: width < required, bytes, count, video };
+    }
+}
+fn column(inner: f32) -> f32 { return if inner > 754.8f32 { 754.8f32 } else { inner }; }
+impl Attachments {
+    pub fn height(self, chat: Slice[u8], root: Slice[u8], w: f32, telegram: bool, small:bool) -> f32 {
+        let i = self.find(chat, root) ?? return 0.0f32;
+        let inner = column(w - (if small {27.2f32} else {29.2f32}));
+        let gap = if self.editing {if small {8.0f32} else {10.0f32}} else {12.0f32};
+        return self.stages.with::[f32](i, |s: Stage| if s.voice != None {0.0f32} else {s.layout(inner,telegram,self.editing,small).dock()+gap}) ?? 0.0f32;
+    }
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, inner: f32, chat: Slice[u8], root: Slice[u8], telegram: bool, small:bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let i = self.find(chat, root) ?? return Ok(());
+        return self.stages.with::[Result[(), UiError]](i, |s: Stage| self.dock(f, icons, p, inner, s, telegram,small)) ?? Ok(());
+    }
+    fn dock(self, f: Frame, icons: Icons, p: Theme, inner: f32, s: Stage, tg: bool, small:bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        if s.voice != None { return Ok(()); } let l = s.layout(inner, tg,self.editing,small);
+        let w = inner - 21.2f32;
+        try f.begin_styled(UiStyle { width: inner, height: l.dock() + (if self.editing {2.0f32} else {4.0f32}), ..default });
+        try f.begin_styled(UiStyle { width: inner, height: l.dock(), pad_x: 10.6f32, pad_y: 8.6f32, gap: 8.0f32, bg_rgba: p.field, radius: 14.0f32, border_rgba: p.line, border_width: 0.6f32, ..default });
+        try f.begin_styled(UiStyle { width: w, dir: if l.wrap { 0u8 } else { 1u8 }, height: if l.wrap { 55.0f32 } else { 29.0f32 }, gap: 8.0f32, align: if l.wrap { 0u8 } else { 1u8 }, ..default });
+        try f.begin_styled(UiStyle { height: 18.0f32, dir: 1u8, align: 1u8, gap: 7.0f32, ..default });
+        var label = StrBuf.new(); defer (move label).dispose();
+        if self.editing {label.append("Replacing");} else {label.write_u64(l.count as u64);} label.append(if l.count > 1usize { " attachments" } else if !l.visual { " file" } else if l.video { " video" } else { " photo" });
+        try f.label_styled(label.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        label.clear(); size(inout label, l.bytes);
+        try f.label_styled(label.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default });
+        if l.count > 1usize && !small {
+            try f.begin_styled(UiStyle { width: 0.6f32, height: 16.5f32, bg_rgba: p.line, ..default }); try f.end();
+            try f.label_styled("Drag to reorder", UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: (p.muted & 0xffffff00u32) | 184u32, ..default });
+        }
+        try f.end();
+        if !l.wrap { try f.spacer(1.0f32); }
+        try f.begin_styled(UiStyle { height: 29.0f32, dir: 1u8, gap: 6.0f32, align: 1u8, ..default });
+        if l.toggle {
+            try f.begin_styled(UiStyle { height: 29.0f32, pad_x: 2.5f32, dir: 1u8, align: 1u8, bg_rgba: p.canvas, radius: 9.0f32, border_rgba: p.line, border_width: 0.6f32, ..default });
+            for file in [false, true] {
+                let active = file == s.as_file; let title = if file { "File" } else { "Media" };
+                try f.hover_button_begin(if file { self.file } else { self.mode }, title, UiStyle { height: 24.0f32, pad_x: 9.0f32, dir: 1u8, gap: 5.0f32, align: 1u8, bg_rgba: if active { p.active } else { 0u32 }, radius: 7.0f32, border_rgba: if active { (p.accent & 0xffffff00u32) | 96u32 } else { 0u32 }, border_width: 0.8f32, ..default }, p.hover, p.active);
+                try icons.draw(f, if file { if active { Icon.File } else { Icon.FileMuted } } else if active { Icon.MediaAccent } else { Icon.Media }, 12.5f32);
+                try f.label_styled(title, UiStyle { font_size: 11.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if active { p.accent } else { p.muted }, ..default }); try f.end();
+            }
+            try f.end();
+        }
+        for plus in [true, false] {
+            if plus && (self.editing || l.count >= 10usize) { continue; }
+            try f.hover_button_begin(if plus { self.more } else { self.clear }, if plus { "Add more files" } else { "Remove all attachments" }, UiStyle { height: 28.0f32, pad_x: 9.0f32, dir: 1u8, align: 1u8, gap: 4.0f32, radius: 8.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, ..default }, p.hover, p.active);
+            try icons.draw(f, if plus { Icon.Plus } else { Icon.TrashMuted }, 13.0f32);
+            if plus { try f.label_styled("Add", UiStyle { font_size: 11.5f32, fg_rgba: p.muted, ..default }); }
+            try f.end();
+        }
+        try f.end(); try f.end();
+        try f.hscroll_begin(self.scroll, UiStyle { width: w, height: l.row() + 6.0f32, dir: 1u8, align: 1u8, pad_x: 2.0f32, gap: 10.0f32, overlay_scrollbar: true, ..default });
+        for i in 0usize..l.count {
+            let result = s.batch.files.with::[Result[(), UiError]](i, |file: Item| self.card(f, icons, p, i, file, !s.as_file && media(file.path.as_slice()), l.count > 1usize)) ?? return Err(UiError.Invalid);
+            try result;
+        }
+        try f.scroll_end(); try f.end(); return f.end();
+    }
+    fn card(self, f: Frame, icons: Icons, p: Theme, i: usize, file: Item, image: bool, order: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let path = file.path.as_slice(); let name = basename(path);
+        let selected = self.dest == Some(i) && self.from != None;
+        let width = if image { 96.0f32 } else if name.len() > 21usize { 268.0f32 } else if self.editing && media(path) {202.0f32} else { 196.0f32 };
+        let height = if image { 96.0f32 } else { 64.0f32 };
+        try f.begin_styled(UiStyle { width, height, bg_rgba: p.panel, border_rgba: if selected { p.accent } else { p.line }, border_width: if selected { 2.0f32 } else { 0.6f32 }, radius: 12.0f32, clip: true, ..default });
+        try f.button_begin(self.cards[i], name, UiStyle { width, height, dir: 1u8, align: 1u8, gap: 9.0f32, pad_x: if image { 0.0f32 } else { 9.5f32 }, ..default });
+        let side = if image { 96.0f32 } else { 46.0f32 };
+        let radius = if image { 12.0f32 } else { 8.0f32 };
+        var label = StrBuf.new(); defer (move label).dispose();
+        if let Some(img) = file.image {
+            try f.image_handle(img, 0u8, UiStyle { width: side, height: side, radius, image_cover: true, ..default });
+        } else {
+            try f.begin_styled(UiStyle { width: if image { side } else { 44.0f32 }, height: side, align: 1u8, justify: 1u8, gap: 1.0f32, bg_rgba: if image { p.field } else { p.expanded_tool() }, radius, ..default });
+            try icons.draw(f, if image { Icon.Play } else { Icon.FileTextAccent }, if image { 20.0f32 } else { 15.0f32 });
+            for c in extension(path) { if label.len() >= 5usize { break; } if c >= 97u8 && c <= 122u8 { let _ = label.push_byte(c - 32u8); } else if (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) { let _ = label.push_byte(c); } }
+            try f.label_styled(if label.is_empty() { "FILE" } else { label.as_slice() }, UiStyle { font_size: 8.5f32, line_height: 8.5f32, font_weight: Some(FontWeight.Bold), fg_rgba: if image { p.muted } else { p.accent }, ..default });
+            try f.end();
+        }
+        if !image {
+            try f.begin_styled(UiStyle { width: width - 105.0f32, gap: 2.0f32, ..default });
+            try f.label_styled(name, UiStyle { max_width: Some(width - 105.0f32), ellipsis: true, font_size: 12.0f32, line_height: 15.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.ink, ..default });
+            label.clear(); size(inout label, file.meta.size as u64);
+            try f.label_styled(label.as_slice(), UiStyle { font_size: 11.0f32, line_height: 13.75f32, fg_rgba: p.muted, ..default }); try f.end();
+        }
+        try f.end();
+        if image && slice_starts_with(mime(path), "video/") {
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: 5.0f32, y: 69.0f32 }), width: 22.0f32, height: 22.0f32, radius: 11.0f32, bg_rgba: 0x0c0e12adu32, align: 1u8, justify: 1u8, ..default });
+            try icons.draw(f, Icon.Play, 11.0f32); try f.end();
+        } else if image && self.hovered == Some(i) && file.meta.size > 0i64 {
+            label.clear(); size(inout label, file.meta.size as u64);
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: 5.0f32, y: 74.0f32 }), height: 17.0f32, pad_x: 6.0f32, radius: 8.5f32, bg_rgba: 0x0c0e12adu32, justify: 1u8, ..default });
+            try f.label_styled(label.as_slice(), UiStyle { font_size: 10.0f32, fg_rgba: 0xf4f7fbffu32, ..default }); try f.end();
+        }
+        if order {
+            label.clear(); label.write_u64((i + 1usize) as u64);
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: 5.0f32, y: 5.0f32 }), width: if image {19.0f32} else if i >= 9usize {22.0f32} else {16.0f32}, height: if image {19.0f32} else {16.0f32}, bg_rgba: 0x0c0e12bdu32, radius: 9.5f32, align: 1u8, justify: 1u8, ..default });
+            try f.label_styled(label.as_slice(), UiStyle { font_size: if image {11.0f32} else {9.5f32}, font_weight: Some(FontWeight.Bold), fg_rgba: 0xffffffffu32, ..default }); try f.end();
+        }
+        if image && slice_starts_with(mime(path), "image/") {
+            try f.hover_button_begin(self.crop[i], "Edit image", UiStyle { absolute: Some(Point { x: width - 57.0f32, y: 5.0f32 }), width: 24.0f32, height: 24.0f32, align: 1u8, justify: 1u8, radius: 12.0f32, bg_rgba: 0x0c0e12c2u32, ..default }, 0x0c0e12e0u32, p.active);
+            try icons.draw(f, Icon.CropWhite, 13.0f32); try f.end();
+        }
+        try f.hover_button_begin(self.remove[i], "Remove attachment", UiStyle { absolute: Some(Point { x: width - (if image { 29.0f32 } else { 33.5f32 }), y: if image { 5.0f32 } else { 20.0f32 } }), width: 24.0f32, height: 24.0f32, align: 1u8, justify: 1u8, radius: 12.0f32, bg_rgba: if image { 0x0c0e12c2u32 } else { 0u32 }, ..default }, p.hover, p.active);
+        try icons.draw(f, Icon.Close, 12.5f32); try f.end(); return f.end();
+    }
+}
+
+@test
+fn attachment_edit_selection() can(Alloc, Ffi, Block, Panic) {
+    let uris = "# comment\r\nhttps://example.invalid/ignore\r\nfile://remote/not-local\r\nfile:///tmp/first%20name.png\r\nfile://localhost/tmp/last.pdf";
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    assert(dropped_paths(uris, true, inout spec) == 1usize && spec.eq_slice("/tmp/first name.png\0"));
+    spec.clear();
+    assert(dropped_paths(uris, false, inout spec) == 2usize && spec.eq_slice("/tmp/first name.png\0/tmp/last.pdf\0"));
+    let meta = try stat("/dev/null") else |e| panic("metadata");
+    var files = Attachments.for_edit(); defer (move files).dispose();
+    for name in ["/tmp/first name.png", "/tmp/last.pdf"] {
+        var batch = try Pick.create("tg:room", "") else |e| panic("stage");
+        let path = try StrBuf.from_slice(name) else |e| panic("name");
+        assert(batch.files.push_or_dispose(Item { encoded: None, path: move path, meta, image: None }) == Ok(()));
+        assert(files.stage_files(move batch) == Ok(true));
+        if media(name) {assert(files.height("tg:room","",390.0f32,true,true)==162.0f32);}
+        let cancel = try Pick.create("tg:room", "") else |e| panic("cancel");
+        assert(files.stage_files(move cancel) == Ok(true));
+        assert(files.stages.len() == 1usize && files.has("tg:room", ""));
+        spec.clear();
+        assert(files.edit_spec(inout spec, "tg:room", "", "caption", "", "", "") == Ok(()));
+        assert(files.stages.with::[bool](0usize, |s: Stage| s.batch.files.len() == 1usize && s.batch.files.with::[bool](0usize, |file: Item| file.path.eq_slice(name)) == Some(true)) == Some(true));
+    }
+    files.discard_edit("tg:room", "");
+    assert(!files.has("tg:room", ""));
+}
+@test
+fn attachment_order_and_batches() can(Alloc, Ffi, Block, Panic) {
+    let info = try stat("/dev/null") else |e| panic("metadata");
+    var batch = try Pick.create("chat", "thread") else |e| panic("stage");
+    for name in ["/tmp/doc.txt", "/tmp/a.png", "/tmp/b.mp4", "/tmp/c.pdf"] {
+        let path = try StrBuf.from_slice(name) else |e| panic("name");
+        assert(batch.files.push_or_dispose(Item { encoded: None, path: move path, meta: info, image: None }) == Ok(()));
+    }
+    var stage = Stage { batch: move batch, as_file: false, voice: None }; defer (move stage).dispose();
+    let layout = stage.layout(390.0f32, true,false,false); assert(layout.toggle && layout.wrap && layout.visual);
+    assert(!stage.layout(740.0f32, false,false,false).toggle);
+    var jobs = LinearVec::[Entry].new(); defer (move jobs).dispose();
+    assert(stage.enqueue(inout jobs, "caption", "quote", true, "", "") == Ok(()));
+    assert(jobs.len() == 3usize); jobs.clear();
+    assert(reorder(inout stage.batch.files, 0usize, 2usize) == Ok(()));
+    assert(stage.batch.files.with::[bool](0usize, |i: Item| i.path.eq_slice("/tmp/a.png")) == Some(true));
+    assert(stage.batch.files.with::[bool](2usize, |i: Item| i.path.eq_slice("/tmp/doc.txt")) == Some(true));
+    assert(stage.enqueue(inout jobs, "caption", "quote", true, "", "") == Ok(()));
+    assert(jobs.len() == 2usize); jobs.clear();
+    assert(stage.enqueue(inout jobs, "caption", "quote", false, "", "") == Ok(()));
+    assert(jobs.len() == 4usize); jobs.clear();
+    stage.as_file = true;
+    assert(!stage.layout(740.0f32, true,false,false).visual);
+    assert(stage.enqueue(inout jobs, "", "", true, "", "") == Ok(())); assert(jobs.len() == 1usize);
+}
+@test
+fn voice_draft_preview_submit_and_discard() can(Alloc, Ffi, Block, Panic) {
+    var state = Attachments.new(); defer (move state).dispose();
+    for index in 0usize..3usize {
+        var audio = Vec::[u8].new();
+        assert(audio.extend_from_slice(if index == 0usize { "OggS\0a" } else if index == 1usize { "OggS\0middle" } else { "OggS\0c" }) == Ok(()));
+        assert(state.stage_voice(if index == 2usize { "other" } else { "room" }, if index == 1usize { "thread" } else { "" }, 1000u64 + (index as u64), move audio) == Ok(()));
+    }
+    assert(state.has("room", "thread") && state.height("room", "thread", 360.0f32, true,true) == 0.0f32);
+    assert(slice_eq(state.voice("room", "thread") ?? "", "OggS\0middle"));
+    assert(state.voice("other", "thread") == None);
+    var duplicate = Vec::[u8].new(); assert(duplicate.extend_from_slice("OggS") == Ok(()));
+    assert(state.voice_duration("room", "thread") == 1001u64);
+    assert(state.stage_voice("room", "thread", 0u64, move duplicate) == Err(UiError.Invalid));
+    state.discard_voice("room", "thread");
+    assert(!state.has("room", "thread") && slice_eq(state.voice("other", "") ?? "", "OggS\0c"));
+    assert(state.submit_draft("room", "", "caption", "quote", false, "") == Ok(true));
+    assert(!state.has("room", "") && state.queue.len() == 1usize);
+    assert(slice_eq(state.voice("other", "") ?? "", "OggS\0c"));
+    assert(state.submit_draft("other", "", "", "reply", true, "") == Ok(true));
+    assert(state.queue.len() == 2usize && state.recordings.is_empty());
+    assert(state.submit_draft("other", "", "", "reply", true, "") == Ok(false));
+}

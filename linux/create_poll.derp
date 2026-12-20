@@ -1,0 +1,245 @@
+import api.{ Failure, telegram };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, parse_u64 };
+
+const INVALID: Slice[u8] = "Enter 2–12 answers and choose a valid answer number.";
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("create poll target"); }
+fn set(inout s: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    s.clear(); try s.push_slice(text) else |e| return Err(UiError.Native); return Ok(());
+}
+
+// DOM maxlength and the server's string schema count UTF-16 code units.
+fn prefix(s: Slice[u8], limit: usize) -> usize {
+    var units = 0usize;
+    for i in 0usize..s.len() {
+        let byte = s[i];
+        if (byte & 192u8) == 128u8 { continue; }
+        units += if byte >= 240u8 { 2usize } else { 1usize };
+        if units > limit { return i; }
+    }
+    return s.len();
+}
+enum InvalidField { Question, LongAnswer, AnswerCount, Correct }
+struct Keys { cancel: Target, submit: Target, question: Target, answers: Target, correct: Target, multiple: Target, voters: Target, scroll: Target }
+pub linear struct CreatePoll {
+    pub open: bool = false, pub error: StrBuf,
+    keys: Keys, room: StrBuf, root: Option[u64] = None, question: StrBuf, answers: StrBuf, correct: StrBuf,
+    multiple: bool = false, voters: bool = false, reset: bool = false, task: Option[Pending[JsonDoc]]
+}
+impl CreatePoll {
+    pub fn new() -> CreatePoll can(Panic) {
+        let keys = Keys { cancel: key(0usize), submit: key(1usize), question: key(2usize), answers: key(3usize), correct: key(4usize), multiple: key(5usize), voters: key(6usize), scroll: key(7usize) };
+        return CreatePoll { keys, room: StrBuf.new(), question: StrBuf.new(), answers: StrBuf.new(), correct: StrBuf.new(), error: StrBuf.new(), task: None, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let CreatePoll { open: _, keys: _, room, root: _, question, answers, correct, multiple: _, voters: _, reset: _, task, error } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move room).dispose(); (move question).dispose(); (move answers).dispose(); (move correct).dispose(); (move error).dispose();
+    }
+    pub fn hide(inout self) {
+        self.open = false; self.question.clear(); self.answers.clear(); self.correct.clear();
+        self.multiple = false; self.voters = false; self.error.clear(); self.room.clear(); self.root = None;
+    }
+    fn busy(self) -> bool { return match self.task { Some(t) => true, None => false }; }
+    pub fn show(inout self, room: Slice[u8], root: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        if self.busy() { return Ok(()); }
+        self.hide(); if room.is_empty() { return Ok(()); }
+        try set(inout self.room, room);
+        if !root.is_empty() { self.root = parse_u64(root); if self.root == None || self.root == Some(0u64) { return Ok(()); } }
+        self.reset = true; self.open = true; return Ok(());
+    }
+    fn payload(self, inout body: StrBuf) -> Result[Option[InvalidField], UiError] can(Alloc) {
+        let question = trim_unicode(self.question.as_slice());
+        if question.is_empty() { return Ok(Some(InvalidField.Question)); }
+        body.append("{\"action\":\"create-poll\",\"question\":");
+        try json_quote(question, inout body) else |e| return Err(UiError.Native);
+        body.append(",\"answers\":[");
+        let text = self.answers.as_slice();
+        var count = 0u64; var start = 0usize;
+        for i in 0usize..(text.len() + 1usize) {
+            if i < text.len() && text[i] != 10u8 { continue; }
+            let item = trim_unicode(text[start..i]); start = i + 1usize;
+            if item.is_empty() { continue; }
+            if prefix(item, 100usize) != item.len() { return Ok(Some(InvalidField.LongAnswer)); }
+            if count >= 12u64 { return Ok(Some(InvalidField.AnswerCount)); }
+            if count > 0u64 { body.append(","); }
+            try json_quote(item, inout body) else |e| return Err(UiError.Native);
+            count += 1u64;
+        }
+        if count < 2u64 { return Ok(Some(InvalidField.AnswerCount)); }
+        let correct = trim_unicode(self.correct.as_slice());
+        if !correct.is_empty() {
+            let index = parse_u64(correct) ?? 0u64;
+            if index == 0u64 || index > count { return Ok(Some(InvalidField.Correct)); }
+            body.append("],\"quiz\":true,\"correctAnswer\":"); body.write_u64(index - 1u64);
+        } else { body.append("],\"quiz\":false"); }
+        body.append(if self.multiple && correct.is_empty() { ",\"multipleChoice\":true" } else { ",\"multipleChoice\":false" });
+        body.append(if self.voters { ",\"publicVoters\":true" } else { ",\"publicVoters\":false" });
+        if let Some(id) = self.root { body.append(",\"messageId\":"); body.write_u64(id); }
+        body.append("}"); ensure(!body.failed(), UiError.Native); return Ok(None);
+    }
+    fn send(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.busy() { return Ok(()); }
+        self.error.clear();
+        var body = StrBuf.new(); defer (move body).dispose();
+        if let Some(field) = try self.payload(inout body) {
+            f.focus(match field { InvalidField.Question => self.keys.question, InvalidField.Correct => self.keys.correct, _ => self.keys.answers });
+            let message = if field == InvalidField.Question || self.answers.is_empty() { "Please fill out this field." } else if field == InvalidField.LongAnswer { "Each answer can have at most 100 characters." } else { INVALID };
+            return set(inout self.error, message);
+        }
+        let job = try launch::[JsonDoc](f, self.room.as_slice(), body.as_slice(), telegram);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move job)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> Option[bool] can(Alloc, Block, Ffi) {
+        let result = match self.task { Some(t) => t.take(), None => None } ?? return None;
+        var failure = Failure.Transport;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            failure = t.failure() ?? Failure.Transport; (move t).dispose();
+        }
+        if let Some(doc) = move result {
+            (move doc).dispose(); self.hide(); return Some(true);
+        }
+        if self.open {
+            self.error.clear();
+            if let Failure.Status(code) = failure { self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")"); }
+            else { self.error.append(if failure == Failure.InvalidData { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+        }
+        return Some(false);
+    }
+}
+
+impl CreatePoll {
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        if !self.open { return Ok(false); }
+        let k = self.keys;
+        match e {
+            Event.Dismiss(_) => { self.hide(); return Ok(true); },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { f.consume_key(); self.hide(); return Ok(true); }
+                if f.focused_id() == Some(k.correct.id()) && (code == 65362u32 || code == 65364u32) {
+                    f.consume_key();
+                    let n = parse_u64(self.correct.as_slice()) ?? 0u64;
+                    let next = if n < 1u64 { 1u64 } else if n > 12u64 { 12u64 } else if code == 65362u32 && n < 12u64 { n + 1u64 } else if code == 65364u32 && n > 1u64 { n - 1u64 } else { n };
+                    self.correct.clear(); self.correct.write_u64(next); self.error.clear(); return Ok(true);
+                }
+            },
+            Event.Submit(id) => {
+                if id == k.question.id() || id == k.correct.id() { try self.send(f); return Ok(true); }
+            },
+            Event.Press(id) => {
+                if id == k.cancel.id() { self.hide(); return Ok(true); }
+                if id == k.submit.id() { try self.send(f); return Ok(true); }
+                if id == k.multiple.id() { self.multiple = !self.multiple; return Ok(true); }
+                if id == k.voters.id() { self.voters = !self.voters; return Ok(true); }
+            },
+            Event.Input(edit) => {
+                if edit.id == k.question.id() { try set(inout self.question, edit.value[..prefix(edit.value, 255usize)]); }
+                else if edit.id == k.answers.id() { try set(inout self.answers, edit.value); }
+                else if edit.id == k.correct.id() {
+                    for digit in edit.value { if digit < 48u8 || digit > 57u8 { return Ok(true); } }
+                    try set(inout self.correct, edit.value);
+                } else { return Ok(false); }
+                self.error.clear(); return Ok(true);
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn label(f: Frame, p: Theme, w: f32, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(title, UiStyle { width: w, font_size: 14.0f32, line_height: 14.0f32, fg_rgba: p.ink, ..default });
+}
+fn check(f: Frame, p: Theme, icons: Icons, w: f32, id: Target, title: Slice[u8], on: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(id, title, UiStyle { width: w, gap: 16.0f32, ..default });
+    try f.begin_styled(UiStyle { width: w + 8.0f32, height: 19.0f32, align: 1u8, justify: 1u8, ..default });
+    try f.begin_styled(UiStyle { width: 13.0f32, height: 13.0f32, align: 1u8, justify: 1u8, radius: 2.0f32, border_rgba: 0x7b7b7dffu32, border_width: if on { 0.0f32 } else { 1.0f32 }, bg_rgba: if on { 0x0075ffffu32 } else if p.light { 0xffffffffu32 } else { 0x161618ffu32 }, ..default });
+    if on { try icons.draw(f, Icon.WhiteCheck, 12.0f32); }
+    try f.end(); try f.end();
+    try label(f, p, w, title);
+    return f.end();
+}
+fn action(f: Frame, p: Theme, id: Target, title: Slice[u8], primary: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if primary { p.ink } else { p.field };
+    let style = UiStyle { height: 32.0f32, width: if primary { 69.14f32 } else { 71.03f32 }, radius: 6.0f32, border_width: 0.56f32, border_rgba: if primary { 0u32 } else { p.line }, bg_rgba: bg, align: 1u8, justify: 1u8, ..default };
+    if disabled { try f.disabled_button_begin(id, title, style); }
+    else { try f.hover_button_begin(id, title, style, if primary { bg } else { p.hover }, bg); }
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if primary { p.canvas } else { p.ink }, ..default });
+    return f.end();
+}
+impl CreatePoll {
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let small = w <= 640.0f32;
+        let outer = if !small { 400.0f32 } else if w < 472.0f32 { w - 32.0f32 } else { 440.0f32 };
+        let width = outer - 33.125f32;
+        let limit = h - (if small { 53.125f32 } else { 65.125f32 });
+        if width <= 0.0f32 || limit <= 0.0f32 { return Ok(()); }
+        let k = self.keys;
+        try f.modal_begin("", UiStyle { width: outer, pad_x: 16.5625f32, pad_y: 16.5625f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 16.0f32 }, blur: 48.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }), ..default });
+        try f.scroll_begin(k.scroll, UiStyle { width, max_height: Some(limit), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        try f.label_styled("Create poll", UiStyle { width, font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        let font = if small { 16.0f32 } else { 14.0f32 };
+        let line = if small { 19.0f32 } else { 17.0f32 };
+        var style = UiStyle { width, height: line + 17.125f32, pad_x: 12.56f32, pad_y: 8.56f32, border_width: 0.56f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, bg_rgba: p.field, radius: 8.0f32, font_size: font, line_height: line, fg_rgba: p.ink, ..default };
+        try label(f, p, width, "Question");
+        try f.named_input(k.question, "Question", self.question.as_slice(), "", Some(255usize), style);
+        try label(f, p, width, "Answers, one per line");
+        style.height = 4.0f32 * font + 17.125f32; style.line_height = font;
+        try f.multiline_input(k.answers, self.answers.as_slice(), "", style);
+        try check(f, p, icons, width, k.multiple, "Allow multiple answers", self.multiple);
+        try check(f, p, icons, width, k.voters, "Show who voted", self.voters);
+        try label(f, p, width, "Correct answer number (quiz)");
+        style.height = line + 17.125f32; style.line_height = line;
+        try f.named_input(k.correct, "Correct answer number (quiz)", self.correct.as_slice(), "", None, style);
+        if !self.error.is_empty() { try f.label_styled(self.error.as_slice(), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); }
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 2u8, gap: 16.0f32, ..default });
+        try action(f, p, k.cancel, "Cancel", false, false); try action(f, p, k.submit, "Create", true, self.busy());
+        try f.end(); try f.scroll_end();
+        if self.reset { try f.scroll_to(k.scroll, 0.0f32); self.reset = false; }
+        return f.modal_end();
+    }
+}
+
+@test
+fn create_poll_regular_and_quiz() can(Alloc, Block, Ffi, Panic) {
+    var form = CreatePoll.new(); defer (move form).dispose();
+    var body = StrBuf.new(); defer (move body).dispose();
+    assert(form.show("tg:demo", "") == Ok(()) && form.open);
+    form.question.append(" Lunch? "); form.answers.append("\n  Soup \r\n\n  Salad\n ");
+    form.multiple = true; form.voters = true;
+    assert(form.payload(inout body) == Ok(None));
+    assert(body.eq_slice("{\"action\":\"create-poll\",\"question\":\"Lunch?\",\"answers\":[\"Soup\",\"Salad\"],\"quiz\":false,\"multipleChoice\":true,\"publicVoters\":true}"));
+    form.hide(); assert(!form.open && !form.multiple && !form.voters && form.question.is_empty() && form.answers.is_empty());
+    assert(form.show("tg:demo", "96") == Ok(()));
+    form.multiple = true; form.correct.append("2"); form.question.append("  Тест \"А\" "); form.answers.append("  Да \n Нет ");
+    body.clear(); assert(form.payload(inout body) == Ok(None));
+    assert(body.eq_slice("{\"action\":\"create-poll\",\"question\":\"Тест \\\"А\\\"\",\"answers\":[\"Да\",\"Нет\"],\"quiz\":true,\"correctAnswer\":1,\"multipleChoice\":false,\"publicVoters\":false,\"messageId\":96}"));
+}
+@test
+fn create_poll_limits() can(Alloc, Block, Ffi, Panic) {
+    var form = CreatePoll.new(); defer (move form).dispose();
+    var body = StrBuf.new(); defer (move body).dispose();
+    assert(form.show("tg:demo", "") == Ok(()));
+    form.question.append("Q"); form.answers.append("A\n\n ");
+    assert(form.payload(inout body) != Ok(None));
+    for i in 1usize..12usize { form.answers.append("\nB"); }
+    body.clear(); form.correct.append("12"); assert(form.payload(inout body) == Ok(None));
+    for value in ["0", "13", "-2", "2.5", "x"] {
+        body.clear(); form.correct.clear(); form.correct.append(value); assert(form.payload(inout body) != Ok(None));
+    }
+    form.correct.clear(); body.clear(); form.answers.append("\nC"); assert(form.payload(inout body) != Ok(None));
+    assert(prefix("я🚀б", 2usize) == 2usize && prefix("я🚀б", 3usize) == 6usize);
+    form.answers.clear(); form.answers.append("A\n");
+    for i in 0usize..50usize { form.answers.append("🚀"); }
+    body.clear(); assert(form.payload(inout body) == Ok(None));
+    form.answers.append("!"); body.clear(); assert(form.payload(inout body) != Ok(None));
+}

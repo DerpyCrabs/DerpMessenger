@@ -1,0 +1,871 @@
+import std.alloc.map.{ StrMap };
+import std.alloc.vec.{ Vec };
+import rune.text.{TextEngine};
+import rune.motion.{ Easing, sample };
+import rune.scene.{GradientSpec, TextRequest, TextStyle, TextWidth, ShadowSpec, ColorRgba};
+import std.core.text.{trim_unicode};
+import shared_rows.{ media_meta, previewable };
+import controls.{ Controls, video };
+import files.{ Downloads, file_row };
+import replies.{ Replies, Row };
+import files.{image_message, attachment, attachment_url, thumbnail_url };
+import avatars.{ Avatars };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiStyle, UiError, ImageHandle, Event };
+import rune.scene.{ CursorShape, Point, FontWeight, CornerRadii, Edges };
+import std.core.math.{ exp_f64 };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_contains, slice_starts_with };
+import std.core.time.{ Instant };
+import std.linux.time.{ monotonic };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import api.{ public_url };
+
+pub struct Box { pub w: f32, pub h: f32 }
+fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
+fn round(n: f32) -> f32 { return ((n + 0.5f32) as u32) as f32; }
+pub fn fit_dimensions(w: f32, h: f32, mw: f32, mh: f32, low: f32) -> Box {
+    let scale = min(1.0f32, min(mw / w, mh / h));
+    var x = round(w * scale); var y = round(h * scale);
+    if x < low && h / w < 1.75f32 {
+        let up = min(low / max(1.0f32, x), mh / max(1.0f32, y));
+        x = round(x * up); y = round(y * up);
+    }
+    x = max(88.0f32, min(x, mw)); y = max(64.0f32, min(y, mh));
+    return Box { w: x, h: y };
+}
+fn fit(w: f32, h: f32, limit: f32, sticker: bool) -> Box {
+    let mw = if sticker { 176.0f32 } else { 400.0f32 };
+    let mh = if sticker { 176.0f32 } else { 380.0f32 };
+    let low = if sticker { 96.0f32 } else { 212.0f32 };
+    let fitted = fit_dimensions(w, h, mw, mh, low);
+    let x = fitted.w;
+    var y = fitted.h;
+    let natural = x * h / w;
+    if natural >= 63.0f32 && natural <= mh + 1.0f32 { y = natural; }
+    let width = min(limit, x);
+    return Box { w: width, h: width * y / x };
+}
+// true for video (including animated stories), false for a photo, None for nonvisual entries.
+pub fn story_kind(d: JsonDoc, s: u32) -> Option[bool] {
+    let media = d.obj_get(s, "media") ?? return None;
+    let kind = d.obj_get_str_slice(media, "kind");
+    let mime = d.obj_get_str_slice(media, "mimeType");
+    if slice_eq(kind, "video") || slice_eq(kind, "animation") || slice_starts_with(mime, "video/") { return Some(true); }
+    if slice_eq(kind, "photo") || slice_starts_with(mime, "image/") { return Some(false); }
+    return None;
+}
+pub fn story_box(d: JsonDoc, s: u32, limit: f32, image: Option[ImageHandle], movie: bool) -> Box {
+    let meta = d.obj_get(s, "media") ?? s;
+    let w = d.obj_get_u64(meta, "width") ?? 0u64;
+    let h = d.obj_get_u64(meta, "height") ?? 0u64;
+    let fit = if w > 0u64 && h > 0u64 {
+        fit_dimensions(w as f32, h as f32, 260.0f32, 380.0f32, 180.0f32)
+    } else if let Some(img) = image {
+        let view = img.view();
+        fit_dimensions(view.width as f32, view.height as f32, 260.0f32, 380.0f32, 180.0f32)
+    } else { Box { w: 220.0f32, h: 320.0f32 } };
+    // Photos fill the story card. Keep their wrapper at the same height as the visible cropped image.
+    let width = if movie { min(limit, fit.w) } else { limit };
+    let height = min(if movie { 360.0f32 } else { 380.0f32 }, width * fit.h / fit.w);
+    return Box { w: width, h: height };
+}
+fn caption(d: JsonDoc, m: u32) -> Slice[u8] {
+    let text = d.obj_get_str_slice(m, "text");
+    if !text.is_empty() { return text; }
+    let story = d.obj_get(m, "story") ?? return "";
+    return d.obj_get_str_slice(story, "caption");
+}
+pub enum Sticker { Picture, Movie, Vector }
+pub fn sticker(doc: JsonDoc, m: u32) -> Option[Sticker] {
+    if !slice_eq(doc.obj_get_str_slice(m, "kind"), "sticker") { return None; }
+    let file = doc.obj_get_str_slice(m, "fileName");
+    let name = if file.len() > 0usize { file } else if let Some(info) = doc.obj_get(m, "media") { doc.obj_get_str_slice(info, "name") } else { "" };
+    let mime = if let Some(meta) = doc.obj_get(m, "media") { doc.obj_get_str_slice(meta, "mimeType") } else { "" };
+    if slice_contains(mime, "tgsticker") || name.len() >= 4usize && slice_eq_ascii_ci(name[name.len() - 4usize..], ".tgs") { return Some(Sticker.Vector); }
+    if slice_starts_with(mime, "video/") || name.len() >= 5usize && slice_eq_ascii_ci(name[name.len() - 5usize..], ".webm") { return Some(Sticker.Movie); }
+    return Some(Sticker.Picture);
+}
+fn display_source(doc: JsonDoc, m: u32) -> Slice[u8] {
+    let url = doc.obj_get_str_slice(m, "attachment");
+    if public_url(url) { return url; }
+    return attachment(doc, m);
+}
+pub fn gallery_source(doc:JsonDoc,m:u32)->Slice[u8] {
+    if !doc.obj_get_str_slice(m,"groupedId").is_empty() && video(doc,m) {return attachment(doc,m);}
+    return source(doc,m);
+}
+fn album_movie(doc:JsonDoc,m:u32)->bool {
+    return video(doc,m) || slice_eq(doc.obj_get_str_slice(m,"kind"),"animation");
+}
+pub fn source(doc: JsonDoc, m: u32) -> Slice[u8] {
+    let url = attachment(doc, m);
+    if let Some(story) = doc.obj_get(m, "story") { return if story_kind(doc, story) == Some(false) { url } else { "" }; }
+    let kind = doc.obj_get_str_slice(m, "kind");
+    if let Some(format) = sticker(doc, m) { return if format == Sticker.Picture { url } else { "" }; }
+    if slice_eq(kind, "animation") || image_message(doc,m) { return url; }
+    let name = doc.obj_get_str_slice(m, "fileName");
+    for ext in [".jpg", ".jpeg", ".png", ".webp"] {
+        if name.len() >= ext.len() && slice_eq_ascii_ci(name[name.len() - ext.len()..], ext) { return url; }
+    }
+    return "";
+}
+pub fn preview(doc: JsonDoc, m: u32, limit: f32, image: Option[ImageHandle]) -> Box {
+    if let Some(media) = doc.obj_get(m, "media") {
+        let w = doc.obj_get_u64(media, "width") ?? 0u64; let h = doc.obj_get_u64(media, "height") ?? 0u64;
+        if w > 0u64 && h > 0u64 { return fit(w as f32, h as f32, limit, slice_eq(doc.obj_get_str_slice(m, "kind"), "sticker")); }
+    }
+    if sticker(doc, m) != None { let size = min(160.0f32, limit); return Box { w: size, h: size }; }
+    if slice_eq(doc.obj_get_str_slice(m, "kind"), "animation") { let width = min(280.0f32, limit); return Box { w: width, h: width * 0.75f32 }; }
+    if let Some(img) = image { return fit(img.view().width as f32, img.view().height as f32, limit, false); }
+    let w = min(320.0f32, limit); return Box { w, h: w * 0.75f32 };
+}
+fn contain(img: ImageHandle, w: f32, h: f32) -> Box {
+    let view = img.view(); let x = view.width as f32; let y = view.height as f32;
+    let scale = min(w / x, h / y); return Box { w: x * scale, h: y * scale };
+}
+fn video_download(f: Frame, icons: Icons, key: Target, right: f32, height: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(key, "Download video", UiStyle { absolute: Some(Point { x: right - 36.0f32, y: 8.0f32 + max(0.0f32, (height - 360.0f32) * 0.5f32) }), width: 28.0f32, height: 28.0f32, align: 1u8, justify: 1u8, radius: 4.0f32, bg_rgba: 0x000000a6u32, ..default }); try icons.draw(f, Icon.Download, 20.0f32); return f.end();
+}
+pub fn sticker_tile(f: Frame, target: Target, download: Target, kind: Sticker, box: Box, image: Option[ImageHandle], p: Theme, icons: Icons, badge: Option[Icon], corners: CornerRadii) -> Result[(), UiError] can(Alloc, Ffi) {
+    let picture = kind == Sticker.Picture;
+    let style = UiStyle { width: box.w, height: box.h, clip: true, ..default };
+    if picture { try f.button_begin(target, "Open sticker", style); } else { try f.begin_styled(style); }
+    if let Some(img) = image {
+        let size = if picture { contain(img, min(176.0f32, img.view().width as f32), min(176.0f32, img.view().height as f32)) } else { contain(img, box.w, box.h) };
+        let round = if picture { Some(CornerRadii { top_left: corners.top_left, top_right: corners.top_right, bottom_left: 0.0f32, bottom_right: 0.0f32 }) } else { None };
+        try f.image_handle(img, 0u8, UiStyle { copyable_image: true, absolute: Some(Point { x: 0.0f32, y: 0.0f32 }), width: size.w, height: size.h, radii: round, ..default });
+    } else if kind == Sticker.Vector {
+        try f.begin_styled(UiStyle { width: box.w, height: box.h, align: 1u8, justify: 1u8, ..default }); try icons.draw(f, Icon.Sticker, 32.0f32); try f.end();
+    }
+    if kind == Sticker.Movie { try video_download(f, icons, download, box.w, box.h); }
+    try f.end();
+    // The inline SVG leaves space below its baseline.
+    if kind == Sticker.Vector { try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end(); }
+    if let Some(icon) = badge {
+        try f.begin_styled(UiStyle { width: box.w, height: 15.0f32, dir: 1u8, align: 2u8, justify: 2u8, ..default });
+        try f.begin_styled(UiStyle { width: if picture { 25.0f32 } else { 11.0f32 }, height: if picture { 14.0f32 } else { 11.0f32 }, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if !picture { 0u32 } else if p.light { 0x0f172a24u32 } else { 0x0f141eadu32 }, ..default }); try icons.draw(f, if icon == Icon.WhiteCheck { Icon.Check } else { icon }, 11.0f32); try f.end(); try f.end();
+    }
+    return Ok(());
+}
+// The CSS background is 220% wide. A percentage position is measured
+// against the difference between the viewport and the background width.
+fn photo_peak(elapsed: Option[u64]) -> f32 {
+    let ms = elapsed ?? return 1.1f32;
+    let t = ((ms % 1400u64) as f64) / 1400.0;
+    let progress = sample(Easing.CubicBezier(0.42, 0.0, 0.58, 1.0), t).value;
+    return (2.4 * progress - 0.1) as f32;
+}
+
+fn placeholder(f: Frame, box: Box, corners: CornerRadii, light: bool, elapsed: Option[u64]) -> Result[(), UiError] can(Alloc, Ffi) {
+    // color-mix in sRGB of raised/background and hover/raised respectively.
+    let base = if light { 0xf4f4f5ffu32 } else { 0x2c2c31ffu32 };
+    let peak = if light { 0xe8e8ecffu32 } else { 0x393940ffu32 };
+    let w = box.w; let h = box.h;
+    let dx = 0.9396926f32; let dy = 0.34202015f32; // 110deg
+    let size = 2.2f32 * w;
+    let span = (size * dx + h * dy) * 0.25f32;
+    let center = photo_peak(elapsed) * w;
+    for offset in [-size, 0.0f32, size] {
+        let x = center + offset;
+        let left = max(0.0f32, x - size * 0.5f32);
+        let right = min(w, x + size * 0.5f32);
+        if right <= left { continue; }
+        let mid = Point { x, y: h * 0.5f32 };
+        let rise = GradientSpec { start: Point { x: x - dx * span, y: mid.y - dy * span }, end: mid,
+            start_color: ColorRgba.from_srgb(base), end_color: ColorRgba.from_srgb(peak) };
+        let fall = GradientSpec { start: mid, end: Point { x: x + dx * span, y: mid.y + dy * span },
+            start_color: ColorRgba.from_srgb(base & 0xffffff00u32), end_color: ColorRgba.from_srgb(base) };
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: left, y: 0.0f32 }), width: right - left, height: h, clip: true, ..default });
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: -left, y: 0.0f32 }), width: w, height: h, radii: Some(corners), gradient: Some(rise), ..default });
+        try f.begin_styled(UiStyle { width: w, height: h, radii: Some(corners), gradient: Some(fall), ..default });
+        try f.end(); try f.end(); try f.end();
+    }
+    return Ok(());
+}
+
+@test fn timeline_photo_motion() can(Panic) {
+    assert(photo_peak(None) == 1.1f32);
+    assert(photo_peak(Some(0u64)) == -0.1f32);
+    assert(photo_peak(Some(700u64)) == 1.1f32);
+    assert(photo_peak(Some(200u64)) == photo_peak(Some(1600u64)));
+}
+
+pub fn tile(f: Frame, target: Target, download: Option[Target], available: f32, box: Box, image: Option[ImageHandle], p: Theme, icons: Icons, badge: Option[Icon], corners: CornerRadii, elapsed: Option[u64]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(target, if download != None { "Open GIF" } else { "Open image" }, UiStyle { width: box.w, height: box.h, align: 1u8, justify: 1u8, clip: true, radii: Some(corners), bg_rgba: p.field, ..default });
+    if let Some(img) = image {
+        let size = if download != None { Box { w: box.w, h: min(box.h, 360.0f32) } } else { contain(img, box.w, box.h) };
+        try f.image_handle(img, 0u8, UiStyle { copyable_image: true, width: size.w, height: size.h, image_cover: download != None, radii: Some(corners), ..default });
+    } else if download == None {
+        try placeholder(f, box, corners, p.light, elapsed);
+    }
+    try f.end();
+    if let Some(key) = download {
+        let x = (available - box.w) * 0.5f32;
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: x + 8.0f32, y: 8.0f32 }), width: 29.4f32, height: 19.0f32, align: 1u8, justify: 1u8, radius: 6.0f32, bg_rgba: 0x0000008fu32, ..default });
+        try f.label_styled("GIF", UiStyle { font_size: 10.0f32, font_weight: Some(FontWeight.Bold), line_height: 15.0f32, fg_rgba: 0xffffffffu32, ..default }); try f.end();
+        try video_download(f, icons, key, x + box.w, box.h);
+    }
+    return status(f, icons, badge, available, box.h);
+}
+fn status(f: Frame, icons: Icons, badge: Option[Icon], available: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if let Some(icon) = badge {
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: available - 27.0f32, y: h - 23.0f32 }), width: 21.0f32, height: 16.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: 0x00000088u32, ..default });
+        try icons.draw(f, icon, 11.0f32); try f.end();
+    }
+    return Ok(());
+}
+fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("gallery target"); }
+// Compare numeric runs as numbers, including IDs larger than u64.
+fn id_before(a:Slice[u8],b:Slice[u8])->bool {
+    var i=0usize;var j=0usize;
+    while i<a.len() && j<b.len() {
+        if a[i]>='0' && a[i]<='9' && b[j]>='0' && b[j]<='9' {
+            while i<a.len() && a[i]=='0' {i+=1usize;}
+            while j<b.len() && b[j]=='0' {j+=1usize;}
+            let x=i;let y=j;
+            while i<a.len() && a[i]>='0' && a[i]<='9' {i+=1usize;}
+            while j<b.len() && b[j]>='0' && b[j]<='9' {j+=1usize;}
+            if i-x!=j-y {return i-x<j-y;}
+            for k in 0usize..(i-x) {
+                if a[x+k]!=b[y+k] {return a[x+k]<b[y+k];}
+            }
+        } else {
+            if a[i]!=b[j] {return a[i]<b[j];}
+            i+=1usize;j+=1usize;
+        }
+    }
+    return i==a.len() && j<b.len();
+}
+fn earlier(doc:JsonDoc,a:u32,b:u32)->bool {
+    let x=doc.obj_get_i64(a,"timestamp") ?? 0i64;
+    let y=doc.obj_get_i64(b,"timestamp") ?? 0i64;
+    if x!=y {return x<y;}
+    return id_before(doc.obj_get_str_slice(a,"id"),doc.obj_get_str_slice(b,"id"));
+}
+enum Collection { Album, Shared, Extend }
+pub linear struct Gallery { controls: Controls,
+    footer:Target, clear_caption:bool=true, shared:bool=false, movie:bool=false, tap:bool=false, stage_pad:f32=0.0f32, stage_side:f32=0.0f32,
+    pub open: bool = false, items: JsonDoc, index: usize = 0usize, total: usize = 0usize,
+    pub jump: Target, save: Target, magnify: Target, origin: Point, pub close: Target, prev: Target, next: Target, stage: Target,
+    zoom: f32 = 1.0f32, dx: f32 = 0.0f32, dy: f32 = 0.0f32, drag: bool = false,
+    pan_origin: Point, panning: bool = false, pointer: Point, click: Option[Instant] = None, click_at: Point, base: Box, w: f32 = 0.0f32, h: f32 = 0.0f32
+}
+impl Gallery {
+    pub fn new() -> Gallery can(Panic) {
+        let zero = Point { x: 0.0f32, y: 0.0f32 };
+        return Gallery { footer:target(7usize),controls: Controls.new(), items: JsonDoc.new(), jump: target(4usize), save: target(5usize), magnify: target(6usize), origin: zero, close: target(0usize), prev: target(1usize), next: target(2usize), stage: target(3usize), pan_origin: zero, pointer: zero, click_at: zero, base: Box { w: 0.0f32, h: 0.0f32 }, ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Gallery { footer:_,clear_caption:_,shared:_,movie:_,tap:_,stage_pad:_,stage_side:_,controls: _, items, open: _, index: _, total: _, jump: _, save: _, magnify: _, origin: _, close: _, prev: _, next: _, stage: _, zoom: _, dx: _, dy: _, drag: _, pan_origin: _, panning: _, pointer: _, click: _, click_at: _, base: _, w: _, h: _ } = move self;
+        (move items).dispose();
+    }
+    fn reset(inout self) can(Ffi) {
+        let m=self.items.array_get(self.items.root(),self.index) ?? return;
+        self.movie=album_movie(self.items,m);
+        self.controls.reset(slice_eq(self.items.obj_get_str_slice(m,"kind"),"animation"));
+        self.reset_zoom();
+    }
+    fn reset_zoom(inout self) {
+        self.zoom = 1.0f32; self.dx = 0.0f32; self.dy = 0.0f32; self.drag = false; self.panning=false; self.tap=false;self.click = None;
+    }
+    pub fn attachment_photo(inout self, url: Slice[u8], title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !attachment_url(url) && !public_url(url) { return Ok(()); }
+        var j = JsonWriter.new();
+        j.begin_array(); j.begin_object();
+        j.field_str("attachment", url);
+        j.field_str("fileName", if title.is_empty() { "Image" } else { title });
+        j.field_str("kind", "photo");
+        j.end_object(); j.end_array();
+        let data = try (move j).finish() else |e| return Err(UiError.Native);
+        defer (move data).dispose();
+        let items = try JsonDoc.parse(data.as_slice()) else |e| return Err(UiError.Application);
+        let old = replace::[JsonDoc](inout self.items, move items); (move old).dispose();
+        self.index = 0usize; self.total = 1usize;
+        self.clear_caption = true; self.open = true; self.reset();
+        return Ok(());
+    }
+    pub fn show(inout self, doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.collect(doc, m, Collection.Album);
+    }
+    pub fn browse(inout self, doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return self.collect(doc, m, Collection.Shared);
+    }
+    pub fn position(self) -> usize { return self.index; }
+    pub fn needs_page(self, previous: usize) -> bool {
+        return self.open && self.index > previous && self.total - self.index <= 3usize;
+    }
+    pub fn extend_shared(inout self, doc: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
+        let current = self.items.array_get(self.items.root(), self.index) ?? return Ok(());
+        let id = self.items.obj_get_str_slice(current, "id");
+        let list = doc.obj_get(doc.root(), "messages") ?? return Ok(());
+        var at = doc.array_first_child(list);
+        while let Some(node) = at {
+            if slice_eq(doc.obj_get_str_slice(node, "id"), id) {
+                return self.collect(doc, node, Collection.Extend);
+            }
+            at = doc.node_next_sibling(node);
+        }
+        return Ok(());
+    }
+    fn collect(inout self, doc: JsonDoc, m: u32, mode: Collection) -> Result[(), UiError] can(Alloc, Ffi) {
+        let shared = mode != Collection.Album;
+        let history = doc.obj_get(doc.root(), "history") ?? doc.root();
+        let list = doc.obj_get(history, "messages") ?? return Ok(());
+        var json = StrBuf.new(); defer (move json).dispose(); json.append("[");
+        var nodes=Vec::[u32].new();defer (move nodes).dispose();
+        var positions=StrMap::[usize].new();defer (move positions).dispose();
+        let group=doc.obj_get_str_slice(m,"groupedId");
+        let chat=doc.obj_get_str_slice(m,"chatId");
+        var at=doc.array_first_child(list);
+        while let Some(node)=at {
+            at=doc.node_next_sibling(node);
+            if shared {
+                if !previewable(doc, node) { continue; }
+            } else {
+                if gallery_source(doc,node).is_empty() {continue;}
+                if !slice_eq(chat,doc.obj_get_str_slice(node,"chatId")) || !slice_eq(group,doc.obj_get_str_slice(node,"groupedId")) {continue;}
+                let id=doc.obj_get_str_slice(node,"id");
+                if !id.is_empty() {
+                    if let Some(i)=positions.get(id) {
+                        if nodes.as_slice()[i]!=m {let _=nodes.set(i,node);}
+                        continue;
+                    }
+                    let _=try positions.insert(id,nodes.len()) else |err| return Err(UiError.Native);
+                }
+            }
+            try nodes.push(node) else |err| return Err(UiError.Native);
+        }
+        // Shared media uses its own ordering from the search response.
+        if !shared {nodes.sort_by(|a,b| earlier(doc,a,b));}
+        let count=nodes.len();var selected:Option[usize]=None;
+        for i in 0usize..count {
+            let node=nodes.as_slice()[i];
+            if node==m {selected=Some(i);}
+            if i>0usize {json.append(",");}
+            try doc.serialize(node,inout json) else |err| return Err(UiError.Native);
+        }
+        json.append("]"); self.index = selected ?? return Ok(());
+        let data = try JsonDoc.parse(json.as_slice()) else |err| return Err(UiError.Application);
+        let old = replace::[JsonDoc](inout self.items, move data); (move old).dispose();
+        self.total = count;
+        // A page arrival must not reset playback, the caption, or a zoom gesture.
+        if mode != Collection.Extend { self.clear_caption = true; self.open = true; self.reset(); }
+        return Ok(());
+    }
+    fn step(inout self, next: bool) can(Ffi) {
+        if next { if self.index + 1usize >= self.total { return; } self.index += 1usize; }
+        else { if self.index == 0usize { return; } self.index -= 1usize; }
+        self.clear_caption=true;self.reset();
+    }
+    fn near(self,x:f32,y:f32)->bool {
+        let dx=x-self.click_at.x;let dy=y-self.click_at.y;
+        return dx*dx+dy*dy<16.0f32;
+    }
+    fn start_pan(inout self,x:f32,y:f32) {
+        self.pointer=Point{x,y}; self.click_at=self.pointer;
+        self.pan_origin=Point{x:self.dx,y:self.dy};
+        self.drag=!self.movie && self.zoom>1.0f32;
+        self.panning=false;
+    }
+    fn motion(inout self,x:f32,y:f32)->bool {
+        self.pointer=Point{x,y};
+        if !self.near(x,y) {
+            self.tap=false;
+            if self.drag { self.panning=true; self.click=None; }
+        }
+        if !self.panning {return false;}
+        // Preserve the original pointer offset even beyond the clamped edge.
+        self.dx=self.pan_origin.x+(x-self.click_at.x);
+        self.dy=self.pan_origin.y+(y-self.click_at.y);
+        self.clamp();
+        return true;
+    }
+    fn shape(self)->CursorShape {
+        if !self.open || self.movie {return CursorShape.Default;}
+        if self.panning {return CursorShape.Grabbing;}
+        let x=self.pointer.x; let y=self.pointer.y;
+        if x<self.origin.x || x>self.origin.x+self.w || y<self.origin.y || y>self.origin.y+self.h {return CursorShape.Default;}
+        if self.shared && !self.inside_media(x,y) {return CursorShape.Default;}
+        return if self.zoom>1.0f32 {CursorShape.Grab} else {CursorShape.ZoomIn};
+    }
+    fn in_stage(self,x:f32,y:f32)->bool {
+        let px=if self.shared {self.stage_side} else {0.0f32};
+        let py=if self.shared {self.stage_pad} else {0.0f32};
+        return x>=self.origin.x-px && x<=self.origin.x+self.w+px && y>=self.origin.y-py && y<=self.origin.y+self.h+py;
+    }
+    fn inside_media(self,x:f32,y:f32)->bool {
+        let inset=if self.movie {0.0f32}else{max(0.0f32,(1.0f32-0.9f32*self.zoom)*self.h*0.5f32)};
+        return x>=self.origin.x && x<=self.origin.x+self.w && y>=self.origin.y+inset && y<=self.origin.y+self.h-inset;
+    }
+    fn clamp(inout self) {
+        let x = max(0.0f32, (self.base.w * self.zoom - self.w) / 2.0f32);
+        let y = max(0.0f32, (self.base.h * self.zoom - self.h) / 2.0f32);
+        self.dx = min(x, max(-x, self.dx)); self.dy = min(y, max(-y, self.dy));
+    }
+    fn scale(inout self, value: f32, pointer: bool) {
+        if value<=1.01f32 {self.zoom=1.0f32;self.dx=0.0f32;self.dy=0.0f32;return;}
+        let zoom = min(8.0f32, value); let ratio = zoom / self.zoom;
+        let x = if pointer { self.pointer.x - self.origin.x - self.w / 2.0f32 } else { 0.0f32 };
+        let y = if pointer { self.pointer.y - self.origin.y - self.h / 2.0f32 } else { 0.0f32 };
+        self.dx = x + (self.dx - x) * ratio; self.dy = y + (self.dy - y) * ratio; self.zoom = zoom; self.clamp();
+    }
+    pub fn jump_to(self, inout locate: StrBuf) can(Alloc) {
+        if let Some(m) = self.items.array_get(self.items.root(), self.index) { locate.clear(); locate.append(self.items.obj_get_str_slice(m,"id")); }
+    }
+    pub fn handle(inout self, f: Frame, e: Event, inout photos: Avatars, inout downloads: Downloads) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if let Some(m) = self.items.array_get(self.items.root(), self.index) {
+            if let Event.Press(id) = e {
+                if id == self.save.id() { try downloads.start_url(f,self.items,m,display_source(self.items,m)); return Ok(true); }
+                if id == self.magnify.id() { self.scale(if self.zoom > 1.0f32 {1.0f32} else {2.5f32},false); return Ok(true); }
+            }
+            if self.movie { if try self.controls.event(f, e, self.w, inout photos, inout downloads, self.items, m, attachment(self.items, m)) { return Ok(true); } } }
+        let changed = self.event(f, e);
+        if let Event.Hover(id,x,y)=e {
+            let arrow=id==self.prev.id() || id==self.next.id();
+            try f.cursor(if arrow && !self.panning {CursorShape.Default} else {self.shape()});
+        } else if changed {try f.cursor(self.shape());}
+        if !self.open { self.controls.fullscreen(f, false); } return Ok(changed);
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> bool can(Ffi) {
+        match e {
+            Event.Press(id) => { if id == self.close.id() { self.open = false; } else if id == self.prev.id() { self.step(false); } else if id == self.next.id() { self.step(true); } },
+            Event.Dismiss(_) => { self.open = false; },
+            Event.KeyDown(key, mods) => {
+                if key == 65307u32 { self.open = false; }
+                else if key == 65361u32 || key == 65363u32 { self.step(key == 65363u32); }
+                else if (mods & 12u32)!=0u32 {return false;}
+                else if !self.movie && (key == 43u32 || key == 61u32) { self.scale(self.zoom * 1.35f32, false); }
+                else if !self.movie && (key == 45u32 || key == 95u32) { self.scale(self.zoom / 1.35f32, false); }
+                else if key == 48u32 && !self.movie { self.reset_zoom(); } else { return false; }
+                f.consume_key();
+            },
+            Event.PointerDown(id,b,x,y) if self.shared => {
+                if b!=0u32 || id==self.prev.id() || id==self.next.id() {return false;}
+                if !self.in_stage(x,y) {return false;}
+                self.start_pan(x,y);self.tap=true;
+            },
+            Event.PointerDown(id, b, x, y) => {
+                if self.movie || b != 0u32 || y < self.origin.y || id == self.prev.id() || id == self.next.id() { return true; }
+                let previous=self.click_at;self.start_pan(x,y);
+                if let Ok(now) = monotonic() {
+                    if let Some(then) = self.click {
+                        if let Some(delta) = now.since(then) {
+                            let dx = x - previous.x; let dy = y - previous.y;
+                            if delta.as_ms() < 450u64 && dx * dx + dy * dy < 36.0f32 {
+                                self.scale(if self.zoom > 1.0f32 { 1.0f32 } else { 2.5f32 }, true); self.click = None; return true;
+                            }
+                        }
+                    }
+                    self.click = Some(now);
+                }
+            },
+            Event.PointerUp(_,b,x,y) if self.shared => {
+                self.drag=false;self.panning=false;let tapped=self.tap;self.tap=false;
+                if !tapped || b!=0u32 || !self.near(x,y) {return true;}
+                if !self.inside_media(x,y) {self.open=false;}
+                else if !self.movie {self.scale(if self.zoom>1.0f32 {1.0f32}else{2.5f32},false);}
+            },
+            Event.PointerUp(_, _, _, _) => { self.drag = false; self.panning=false; },
+            Event.PointerCancel => { self.drag = false;self.tap=false;self.panning=false; },
+            Event.Hover(_, x, y) => {return self.motion(x,y);},
+            Event.Wheel(_, dy) => {
+                if self.movie || !self.in_stage(self.pointer.x,self.pointer.y) {return false;}
+                let ctrl=if let Some(mods)=f.pointer_mods() {mods.ctrl} else {false};
+                let sensitivity=if ctrl {0.008f32} else {0.0022f32};
+                self.scale(self.zoom * (exp_f64((-min(300.0f32, max(-300.0f32, dy)) * sensitivity) as f64) as f32), true); },
+            _ => { return false; }
+        }
+        return true;
+    }
+    pub fn draw(inout self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let m = self.items.array_get(self.items.root(), self.index) ?? return Ok(());
+        let name = self.items.obj_get_str_slice(m, "fileName");
+        let pad = if w <= 640.0f32 { 6.0f32 } else { 8.0f32 };
+        try f.modal_begin("", UiStyle { width: w, height: h, padding: Some(Edges { left: 0.0f32, right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }), radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 0.0f32, bottom_right: 0.0f32 }), bg_rgba: if p.light { p.canvas } else { 0x1c1c1fffu32 }, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: h, ..default });
+        if !self.controls.full {
+            try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), dir: 1u8, gap: if w <= 640.0f32 { 4.0f32 } else { 8.0f32 }, pad_x: pad, align: 1u8, bg_rgba: p.panel, ..default });
+            try f.label_styled(if name.len() > 0usize { name } else { "Image" }, UiStyle { flex_grow: 1.0f32, ellipsis: true, fg_rgba: p.ink, font_size: 14.0f32, font_weight: Some(FontWeight.Bold), ..default });
+            if self.total > 1usize {
+                var info = StrBuf.new(); defer (move info).dispose();
+                info.write_u64(self.index as u64 + 1u64); info.append(" / "); info.write_u64(self.total as u64);
+                try f.label_styled(info.as_slice(), UiStyle { font_size: 12.0f32, line_height: 16.0f32, fg_rgba: p.muted, ..default });
+            }
+            try icons.tool(f, Icon.Close, "Close image", self.close, 32.0f32, 0u32); try f.end();
+        }
+        self.w = w; self.h = if self.controls.full { h } else { max(1.0f32, h - 48.0f32) };
+        self.origin = Point {x:0.0f32,y:if self.controls.full {0.0f32} else {48.0f32}};
+        try f.begin_styled(UiStyle {width:w,height:self.h,..default});
+        self.shared=false;
+        try self.canvas(f,icons,inout photos,m,w,false);
+        try self.navigation(f,icons,p,w,self.h,false); try f.end();
+        try f.end(); return f.modal_end();
+    }
+    fn canvas(inout self, f: Frame, icons: Icons, inout photos: Avatars, m: u32, w: f32, round: bool) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        try f.anchor_begin(self.stage, UiStyle { width: w, height: self.h, clip: true, ..default });
+        let image = if self.movie { try self.controls.picture(inout photos,f,attachment(self.items,m),true) } else { try photos.linked_picture(f, display_source(self.items, m), true) };
+        if let Some(img) = move image {
+            defer (move img).dispose(); self.base = contain(img, w, if round && !self.movie {self.h*0.9f32}else{self.h}); self.clamp();
+            let x = self.base.w * self.zoom; let y = self.base.h * self.zoom;
+            if round {
+                // CSS applies the shadow and rounded clip to the image element, including its letterbox.
+                let bw=w*self.zoom;let bh=self.h*self.zoom*(if self.movie {1.0f32}else{0.9f32});
+                try f.image_handle(img,0u8,UiStyle { copyable_image: !self.movie,
+                    absolute:Some(Point{x:(w-bw)*0.5f32+self.dx,y:(self.h-bh)*0.5f32+self.dy}),
+                    width:bw,height:bh,image_contain:true,radius:8.0f32*self.zoom,
+                    bg_rgba:if self.movie {0x000000ffu32} else {0u32},
+                    shadow:Some(ShadowSpec{offset:Point{x:0.0f32,y:16.0f32},blur:48.0f32,spread:0.0f32,inset:false,color:ColorRgba.from_srgb(0x0000008cu32)}),
+                    ..default });
+            } else {
+                try f.image_handle(img,0u8,UiStyle{ copyable_image: !self.movie,absolute:Some(Point{x:(w-x)*0.5f32+self.dx,y:(self.h-y)*0.5f32+self.dy}),width:x,height:y,..default});
+            }
+        }
+        if self.movie { try self.controls.draw(f, icons, w, self.h, photos.clips.playback(attachment(self.items, m), self.controls.mode())); }
+        return f.end();
+    }
+    fn navigation(self, f: Frame, icons: Icons, p: Theme, w: f32, h: f32, shared: bool) -> Result[(),UiError] can(Alloc,Ffi) {
+        let sz = if shared && w > 787.0f32 {42.0f32} else {36.0f32};
+        let edge=if shared {14.0f32}else{12.0f32};
+        for next in [false, true] {
+            if self.controls.full { break; }
+            if (next && self.index + 1usize >= self.total) || (!next && self.index == 0usize) { continue; }
+            try f.hover_button_begin(if next { self.next } else { self.prev }, if next { "Next image" } else { "Previous image" }, UiStyle { absolute: Some(Point { x: if next { w - sz - edge } else { edge }, y: (h-sz) / 2.0f32 }), width: sz, height: sz, backdrop_blur:if shared {8.0f32} else {0.0f32},hover_ms:if shared {145u32} else {0u32},radius: if shared {sz/2.0f32} else {6.0f32}, bg_rgba: if shared {0xffffff1fu32} else {p.panel}, border_rgba: if shared {0xffffff2eu32}else{p.line}, border_width: 0.6f32, align: 1u8, justify: 1u8, ..default }, if shared {0xffffff3du32}else{p.field}, if shared {0xffffff50u32}else{p.hover});
+            try icons.draw(f, if shared { if next { Icon.WhiteRight } else { Icon.WhiteLeft } } else if next { Icon.Right } else { Icon.Left }, 18.0f32); try f.end();
+        }
+        return Ok(());
+    }
+}
+@test
+fn photo_sizing() can(Panic) {
+    let narrow = fit(152.0f32, 427.0f32, 400.0f32, false);
+    assert(narrow.w == 135.0f32 && narrow.h > 379.0f32 && narrow.h < 380.0f32);
+    let square = fit(512.0f32, 512.0f32, 361.0f32, false);
+    assert(square.w == 361.0f32 && square.h == 361.0f32);
+    assert(fit(80.0f32, 60.0f32, 400.0f32, false).w == 212.0f32);
+}
+
+pub fn columns(total: usize, left: usize) -> usize {
+    if total == 3usize && left == 3usize { return 1usize; }
+    if left == 4usize { return 2usize; }
+    return if left > 3usize { 3usize } else { left };
+}
+fn aspect(w: f32, h: f32) -> f32 { return max(0.67f32, min(2.0f32, w / h)); }
+fn tile_ratio(doc: JsonDoc, node: u32, f: Frame, inout photos: Avatars) -> Result[f32, UiError] can(Alloc, Ffi, Block) {
+    if let Some(meta) = doc.obj_get(node, "media") {
+        let w = doc.obj_get_u64(meta, "width") ?? 0u64; let h = doc.obj_get_u64(meta, "height") ?? 0u64;
+        if w > 0u64 && h > 0u64 { return Ok(aspect(w as f32, h as f32)); }
+    }
+    if album_movie(doc,node) {return Ok(1.0f32);}
+    let cached = try photos.picture(f, source(doc, node), false);
+    if let Some(img) = move cached {
+        defer (move img).dispose();
+        return Ok(aspect(img.view().width as f32, img.view().height as f32));
+    }
+    return Ok(1.0f32);
+}
+fn album_label(doc: JsonDoc, part: u32) -> Slice[u8] {
+    let name = doc.obj_get_str_slice(part, "fileName");
+    return if name.is_empty() {doc.obj_get_str_slice(part,"kind")} else {name};
+}
+fn item_actions(f:Frame,doc:JsonDoc,first:u32,part:u32,replies:Replies,row:Row,w:f32,p:Theme,icons:Icons)->Result[(),UiError] can(Alloc,Ffi) {
+    let show = if replies.menu { replies.hover == Some(part) } else {
+        (replies.hover == Some(first) && (replies.tile_id == row.photo.id() || replies.tile_id == row.download.id() || replies.tile_id == row.item_menu.id())) ||
+        f.focused_id() == Some(row.item_menu.id()) || f.focused_id()==Some(row.download.id()) || f.focused_id() == Some(row.photo.id())
+    };
+    if show {
+        var label = StrBuf.new(); defer (move label).dispose();
+        label.append("Actions for "); label.append(album_label(doc,part));
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: w - 40.0f32, y: 4.0f32 }), width: 36.0f32, height: 36.0f32, ..default });
+        try icons.tool(f, Icon.More, label.as_slice(), row.item_menu, 36.0f32, p.panel);
+        try f.end();
+    }
+    return Ok(());
+}
+fn tile_background(replies: Replies, part: u32, p: Theme) -> u32 {
+    return (p.hover & 0xffffff00u32) | ((255.0f32 * replies.highlight(part)) as u32);
+}
+pub fn file_album(f:Frame,doc:JsonDoc,first:u32,total:usize,width:f32,replies:Replies,p:Theme,icons:Icons)->Result[(),UiError] can(Alloc,Ffi) {
+    var part=first;
+    try f.begin_styled(UiStyle{width,..default});
+    for i in 0usize..total {
+        if i>0usize {
+            part=doc.node_next_sibling(part) ?? return Err(UiError.Application);
+            try f.begin_styled(UiStyle{width,height:0.6f32,bg_rgba:p.line,..default});try f.end();
+        }
+        let row=replies.row(part) ?? return Err(UiError.Application);
+        if i>0usize {try f.anchor_begin(row.anchor,UiStyle{width,height:52.0f32,bg_rgba:tile_background(replies,part,p),..default});}
+        let can_open=image_message(doc,part) || video(doc,part);
+        try file_row(f,p,icons,doc,part,if can_open {row.photo}else{row.download},width,true,can_open);
+        if i>0usize {
+            try item_actions(f,doc,first,part,replies,row,width,p,icons);
+            try f.end();
+        }
+    }
+    return f.end();
+}
+pub fn album(f: Frame, doc: JsonDoc, first: u32, total: usize, width: f32, replies: Replies, inout photos: Avatars, visible: bool, p: Theme, icons: Icons, badge: Option[Icon], corners: CornerRadii) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var at = Some(first); var left = total; var height = 0.0f32;
+    try f.begin_styled(UiStyle { width, gap: 2.0f32, ..default });
+    while left > 0usize {
+        let n = columns(total, left);
+        var nodes = [0u32; 3]; var ratios = [1.0f32; 3]; var sum = 0.0f32;
+        for i in 0usize..n {
+            let part = at ?? return Err(UiError.Application);
+            nodes[i] = part;
+            let ratio = try tile_ratio(doc, part, f, inout photos);
+            ratios[i] = ratio; sum += ratio; at = doc.node_next_sibling(part);
+        }
+        let h = if total == 3usize { width * (if left == total { 0.5625f32 } else { 0.28125f32 }) } else { width / sum };
+        let space = width - 2.0f32 * ((n - 1usize) as f32);
+        height += h + (if left == total { 0.0f32 } else { 2.0f32 });
+        try f.begin_styled(UiStyle { width, height: h, dir: 1u8, gap: 2.0f32, ..default });
+        for i in 0usize..n {
+            let part = nodes[i]; let row = replies.row(part) ?? return Err(UiError.Application);
+            let w = space * ratios[i] / sum;
+            let edge = Some(CornerRadii {
+                    top_left: if i == 0usize && left == total { corners.top_left } else { 0.0f32 },
+                    top_right: if i + 1usize == n && left == total { corners.top_right } else { 0.0f32 },
+                    bottom_left: if i == 0usize && left == n { corners.bottom_left } else { 0.0f32 },
+                    bottom_right: if i + 1usize == n && left == n { corners.bottom_right } else { 0.0f32 } });
+            if part != first { try f.anchor_begin(row.anchor, UiStyle { width: w, height: h, bg_rgba:tile_background(replies,part,p), ..default }); }
+            var label = StrBuf.new(); defer (move label).dispose();
+            label.append("Open "); label.append(album_label(doc,part));
+            let trigger = if gallery_source(doc,part).is_empty() {row.download} else {row.photo};
+            try f.button_begin(trigger, label.as_slice(), UiStyle { width: w, height: h, radii: edge, bg_rgba: p.field, ..default });
+            let movie=album_movie(doc,part);
+            var poster=StrBuf.new();defer (move poster).dispose();
+            if movie {thumbnail_url(inout poster,doc,part,true);}
+            let image = try photos.picture(f, if movie {poster.as_slice()} else {source(doc, part)}, visible);
+            if let Some(img) = move image {
+                defer (move img).dispose();
+                try f.image_handle(img, 0u8, UiStyle { copyable_image: !movie, width: w, height: h, radii: edge, image_cover: true, ..default });
+            }
+            if movie {
+                try f.begin_styled(UiStyle{absolute:Some(Point{x:(w-32.0f32)*0.5f32,y:(h-32.0f32)*0.5f32}),width:32.0f32,height:32.0f32,align:1u8,justify:1u8,radius:16.0f32,bg_rgba:0x18181ba6u32,..default});
+                try icons.draw(f,Icon.Play,16.0f32);try f.end();
+            }
+            try f.end();
+            if part != first {
+                try item_actions(f,doc,first,part,replies,row,w,p,icons);
+                try f.end();
+            }
+        }
+        try f.end(); left -= n;
+    }
+    try status(f, icons, badge, width, height);
+    return f.end();
+}
+@test
+fn album_geometry() can(Panic) {
+    assert(columns(3usize, 3usize) == 1usize && columns(3usize, 2usize) == 2usize);
+    assert(columns(7usize, 7usize) == 3usize && columns(7usize, 4usize) == 2usize);
+    assert(columns(6usize, 3usize) == 3usize && columns(5usize, 2usize) == 2usize);
+    assert(aspect(1.0f32, 4.0f32) == 0.67f32 && aspect(5.0f32, 1.0f32) == 2.0f32);
+}
+
+@test
+fn sticker_formats() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[{\"kind\":\"sticker\",\"attachment\":\"/api/accounts/tg/telegram-media/crew\"},{\"kind\":\"sticker\",\"media\":{\"name\":\"demo.WEBM\",\"width\":512,\"height\":256},\"attachment\":\"/api/accounts/tg/telegram-media/demo\"},{\"kind\":\"sticker\",\"media\":{\"mimeType\":\"application/x-tgsticker\"}},{\"kind\":\"sticker\",\"fileName\":\"a.TGS\"},{\"kind\":\"animation\"}]") else |e| panic("stickers"); defer (move d).dispose();
+    var next = d.array_first_child(d.root());
+    let ordinary: Option[Sticker] = None;
+    let absent: Option[ImageHandle] = None; defer { if let Some(img) = move absent { (move img).dispose(); } }
+    for expected in [Some(Sticker.Picture), Some(Sticker.Movie), Some(Sticker.Vector), Some(Sticker.Vector), ordinary] {
+        let m = next ?? panic("missing"); next = d.node_next_sibling(m);
+        assert(sticker(d, m) == expected);
+        assert((source(d, m).len() > 0usize) == (expected == Some(Sticker.Picture)));
+        let box = preview(d, m, 400.0f32, absent);
+        if expected == Some(Sticker.Picture) { assert(box.w == 160.0f32 && box.h == 160.0f32); }
+        if expected == None { assert(box.w == 280.0f32 && box.h == 210.0f32); }
+        if expected == Some(Sticker.Movie) { assert(box.w == 176.0f32 && box.h == 88.0f32); }
+    }
+}
+
+fn lightbox_button(f:Frame,icons:Icons,icon:Icon,name:Slice[u8],target:Target)->Result[(),UiError] can(Alloc,Ffi) {
+    try f.hover_button_begin(target,name,UiStyle{width:34.0f32,height:34.0f32,hover_ms:145u32,radius:17.0f32,bg_rgba:0xffffff17u32,align:1u8,justify:1u8,..default},0xffffff33u32,0xffffff40u32);
+    try icons.draw(f,icon,18.0f32);return f.end();
+}
+impl Gallery {
+    pub fn lightbox(inout self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, vw: f32, vh: f32,inout engine:TextEngine) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        if self.controls.full { return self.draw(f,p,icons,inout photos,vw,vh); }
+        let m = self.items.array_get(self.items.root(),self.index) ?? return Ok(());
+        let margin = if vw <= 640.0f32 {12.0f32} else {32.0f32};
+        let w = max(1.0f32,min(1220.0f32,vw-margin)-1.1f32);
+        let h = max(1.0f32,min(880.0f32,vh-margin)-1.1f32);
+        let movie=self.movie;
+        self.shared=true;
+        let text=trim_unicode(caption(self.items,m));
+        let inner=max(1.0f32,w-44.0f32);
+        var footer=0.0f32;
+        if !text.is_empty() {
+            let size=try engine.measure_size(TextRequest{text,spans:[],scale:2.0f32,wrap:true,width:TextWidth.Definite(inner),style:TextStyle{size:13.5f32,line_height:19.575f32,tracking:0.0f32,weight:FontWeight.Regular,..default}}) else |err| return Err(UiError.Native);
+            footer=min(120.0f32,26.55f32+size.height);
+        }
+        let stage = max(1.0f32,h-69.55f32-footer);
+        let px = if vw <= 820.0f32 {12.0f32} else {64.0f32};
+        let py = if vw <= 820.0f32 {12.0f32} else {18.0f32};
+        self.stage_pad=py;self.stage_side=px;self.w = max(1.0f32,w-2.0f32*px); self.h = max(1.0f32,stage-2.0f32*py);
+        self.origin = Point {x:(vw-self.w)/2.0f32,y:(vh-h)/2.0f32+69.55f32+py};
+        let radius=if vw<=640.0f32 {13.45f32} else {15.45f32};
+        try f.modal_begin("",UiStyle {width:w+1.1f32,height:h+1.1f32,pad_x:0.55f32,pad_y:0.55f32,border_rgba:p.line,border_width:0.55f32,radius:radius+0.55f32,clip:true,bg_rgba:0x080a0ef0u32,..default});
+        try f.begin_styled(UiStyle {width:w,height:69.55f32,dir:1u8,pad_x:22.0f32,align:1u8,gap:8.0f32,bg_rgba:0x0000007au32,
+            radii:Some(CornerRadii{top_left:radius,top_right:radius,bottom_left:0.0f32,bottom_right:0.0f32}),..default});
+        let title = self.items.obj_get_str_slice(m,"fileName");
+        var count=StrBuf.new();defer (move count).dispose();
+        if self.total>1usize { count.write_u64(self.index as u64+1u64); count.append(" / "); count.write_u64(self.total as u64); }
+        let counter=try engine.measure_size(TextRequest{text:count.as_slice(),spans:[],scale:2.0f32,wrap:false,width:TextWidth.Definite(w),style:TextStyle{size:12.0f32,line_height:18.0f32,tracking:0.0f32,weight:FontWeight.SemiBold,..default}}) else |err| return Err(UiError.Native);
+        let count_space=if self.total>1usize {counter.width+4.0f32+8.0f32} else {0.0f32};
+        let left=max(1.0f32,w-44.0f32-14.0f32-count_space-(if movie {186.0f32} else {228.0f32}));
+        try f.begin_styled(UiStyle {width:left+6.0f32,gap:2.0f32,..default});
+        try f.label_styled(if title.len() > 0usize {title} else if movie {"Video"} else {"Photo"},UiStyle {width:left,ellipsis:true,font_size:14.0f32,line_height:21.0f32,font_weight:Some(FontWeight.SemiBold),..default});
+        var info = StrBuf.new(); defer (move info).dispose(); media_meta(inout info,self.items,m,true);
+        try f.label_styled(info.as_slice(),UiStyle {width:left,ellipsis:true,font_size:12.0f32,line_height:18.0f32,fg_rgba:0xffffffabu32,..default}); try f.end();
+        if self.total>1usize {
+            try f.label_styled(count.as_slice(),UiStyle {flex_grow:1.0f32,font_size:12.0f32,font_weight:Some(FontWeight.SemiBold),fg_rgba:0xffffffb8u32,..default});
+        }
+        if !movie {
+            let zoomed=self.zoom>1.0f32;
+            try lightbox_button(f,icons,if zoomed {Icon.WhiteZoomOut} else {Icon.WhiteZoomIn},if zoomed {"Fit to screen"} else {"Zoom in"},self.magnify);
+        }
+        try f.hover_button_begin(self.jump,"Show in chat",UiStyle {width:102.0f32,height:32.0f32,hover_ms:145u32,hover_border_rgba:Some(p.accent),border_width:0.55f32,border_rgba:0xffffff2eu32,align:1u8,justify:1u8,radius:16.0f32,bg_rgba:0xffffff1au32,..default},p.accent,p.accent);
+        try f.label_styled("Show in chat",UiStyle{font_size:12.5f32,font_weight:Some(FontWeight.Medium),fg_rgba:0xffffffffu32,..default});try f.end();
+        try lightbox_button(f,icons,Icon.WhiteDownload,"Download",self.save);
+        try lightbox_button(f,icons,Icon.WhiteClose,"Close preview",self.close); try f.end();
+        try f.begin_styled(UiStyle {width:w,height:stage,align:1u8,justify:1u8,..default});
+        try self.canvas(f,icons,inout photos,m,self.w,true);
+        try self.navigation(f,icons,p,w,stage,true); try f.end();
+        if footer > 0.0f32 {
+            try f.scroll_begin(self.footer,UiStyle{width:w,height:footer,padding:Some(Edges{left:22.0f32,right:22.0f32,top:12.55f32,bottom:14.0f32}),overlay_scrollbar:true,bg_rgba:0x00000085u32,
+                radii:Some(CornerRadii{top_left:0.0f32,top_right:0.0f32,bottom_left:radius,bottom_right:radius}),..default});
+            if self.clear_caption {try f.scroll_to(self.footer,0.0f32);self.clear_caption=false;}
+            try f.label_styled(trim_unicode(caption(self.items,m)),UiStyle{width:inner,center_text:true,font_size:13.5f32,line_height:19.575f32,fg_rgba:0xffffffebu32,..default});
+            try f.scroll_end();
+        }
+        return f.modal_end();
+    }
+}
+
+@test fn shared_preview_hit_bounds() can(Alloc,Panic) {
+    var g=Gallery.new();defer (move g).dispose();
+    g.origin=Point{x:80.0f32,y:104.0f32};g.w=775.0f32;g.h=500.0f32;
+    assert(!g.inside_media(200.0f32,120.0f32));
+    assert(g.inside_media(200.0f32,140.0f32));
+    assert(!g.inside_media(200.0f32,590.0f32));
+    g.zoom=2.5f32;
+    assert(g.inside_media(200.0f32,120.0f32));
+    assert(!g.inside_media(200.0f32,610.0f32));
+    g.click_at=Point{x:25.0f32,y:8.0f32};
+    assert(g.near(27.0f32,9.0f32) && !g.near(28.0f32,12.0f32));
+}
+
+@test
+fn album_video_requires_group_for_gallery() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("[{\"kind\":\"video\",\"attachment\":\"/api/accounts/tg/telegram-media/a\"},{\"kind\":\"video\",\"attachment\":\"/api/accounts/tg/telegram-media/b\",\"groupedId\":\"g\"}]") else |e| panic("data");
+    defer (move d).dispose();
+    let a=d.array_first_child(d.root()) ?? panic("first");
+    let b=d.node_next_sibling(a) ?? panic("second");
+    assert(gallery_source(d,a).is_empty());
+    assert(slice_eq(gallery_source(d,b),"/api/accounts/tg/telegram-media/b"));
+    assert(source(d,b).is_empty());
+}
+
+@test
+fn gallery_chronology() can(Alloc,Ffi,Panic) {
+    let d=try JsonDoc.parse("{\"messages\":[{\"id\":\"10\",\"timestamp\":15,\"chatId\":\"a\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/0\"},{\"id\":\"3\",\"timestamp\":10,\"chatId\":\"a\",\"kind\":\"animation\",\"attachment\":\"/api/accounts/tg/telegram-media/1\"},{\"id\":\"2\",\"timestamp\":15,\"chatId\":\"a\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/2\"},{\"id\":\"3\",\"timestamp\":10,\"chatId\":\"a\",\"kind\":\"animation\",\"attachment\":\"/api/accounts/tg/telegram-media/3\"},{\"id\":\"4\",\"timestamp\":9,\"chatId\":\"a\",\"kind\":\"video\",\"attachment\":\"/api/accounts/tg/telegram-media/4\"},{\"id\":\"5\",\"timestamp\":20,\"chatId\":\"b\",\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/5\"}]}") else |err| panic("gallery");
+    defer (move d).dispose();
+    var g=Gallery.new();defer (move g).dispose();
+    let list=d.obj_get(d.root(),"messages") ?? panic("list");
+    let selected=d.array_get(list,1usize) ?? panic("gif");
+    assert(g.show(d,selected)==Ok(()));
+    assert(g.index==0usize && g.total==3usize && g.movie);
+    let gif=g.items.array_get(g.items.root(),0usize) ?? panic("first");
+    assert(slice_eq(attachment(g.items,gif),attachment(d,selected)));
+    g.step(true);
+    assert(!g.movie && g.index==1usize);
+    let second=g.items.array_get(g.items.root(),g.index) ?? panic("second");
+    assert(slice_eq(g.items.obj_get_str_slice(second,"id"),"2"));
+    assert(g.browse(d,selected)==Ok(()));
+    assert(g.index==1usize && g.total==6usize);
+    assert(id_before("m9","m12") && !id_before("m12","m9"));
+}
+
+@test
+fn pan_threshold_and_edge_return() can(Alloc,Panic) {
+    var g=Gallery.new();defer (move g).dispose();
+    g.open=true;g.w=936.0f32;g.h=648.0f32;g.origin=Point{x:0.0f32,y:48.0f32};
+    g.base=Box{w:648.0f32,h:648.0f32};
+    assert(!g.in_stage(468.0f32,47.0f32));
+    g.start_pan(468.0f32,372.0f32);
+    assert(g.shape()==CursorShape.ZoomIn && !g.motion(510.0f32,372.0f32));
+    g.scale(2.5f32,false);
+    g.start_pan(468.0f32,372.0f32);
+    assert(!g.motion(471.0f32,372.0f32) && g.dx==0.0f32 && g.shape()==CursorShape.Grab);
+    assert(g.motion(472.0f32,372.0f32) && g.dx==4.0f32 && g.shape()==CursorShape.Grabbing);
+    assert(g.motion(930.0f32,372.0f32) && g.dx==342.0f32);
+    assert(g.motion(928.0f32,372.0f32) && g.dx==342.0f32);
+    assert(g.motion(468.0f32,372.0f32) && g.dx==0.0f32);
+    g.reset_zoom();
+    g.shared=true;g.stage_pad=18.0f32;g.stage_side=64.0f32;
+    assert(g.in_stage(468.0f32,47.0f32) && !g.inside_media(468.0f32,47.0f32));
+}
+
+fn preview_page(count: usize) -> JsonDoc can(Alloc, Panic) {
+    var page = StrBuf.new(); defer (move page).dispose();
+    page.append("{\"messages\":[");
+    for i in 0usize..count {
+        if i > 0usize { page.append(","); }
+        page.append("{\"id\":\""); page.write_u64(i as u64);
+        page.append("\",\"kind\":\"file\",\"fileName\":\"item.png\",\"media\":{\"mimeType\":\"");
+        page.append(if i == 1usize { "application/octet-stream" } else { "image/png" });
+        page.append("\"},\"attachment\":\"/api/accounts/tg/telegram-media/");
+        page.write_u64(i as u64); page.append("\"}");
+    }
+    page.append("]}");
+    return try JsonDoc.parse(page.as_slice()) else |e| panic("page");
+}
+
+@test
+fn shared_preview_pages() can(Alloc, Ffi, Panic) {
+    var g = Gallery.new(); defer (move g).dispose();
+    let all = preview_page(7usize); defer (move all).dispose();
+    let first = preview_page(5usize);
+    defer (move first).dispose();
+    let rows = first.obj_get(first.root(), "messages") ?? panic("messages");
+    let start = first.array_first_child(rows) ?? panic("photo");
+    assert(g.browse(first, start) == Ok(()));
+    assert(g.total == 4usize && !g.needs_page(0usize));
+    g.step(true);
+    assert(g.needs_page(0usize) && g.position() == 1usize);
+    let next = g.items.array_get(g.items.root(), g.position()) ?? panic("next");
+    assert(slice_eq(g.items.obj_get_str_slice(next, "id"), "2"));
+    g.zoom = 2.5f32; g.dx = 13.0f32; g.clear_caption = false;
+    assert(g.extend_shared(all) == Ok(()));
+    assert(g.total == 6usize && g.position() == 1usize && !g.needs_page(0usize));
+    assert(g.zoom == 2.5f32 && g.dx == 13.0f32 && !g.clear_caption);
+    g.step(true);
+    assert(g.zoom == 1.0f32 && !g.needs_page(1usize));
+    g.step(true); assert(g.needs_page(2usize));
+    g.step(false); assert(!g.needs_page(3usize));
+}
+
+@test fn public_attachment_gallery() can(Alloc, Ffi, Panic) {
+    var g = Gallery.new(); defer (move g).dispose();
+    for invalid in ["file:///etc/hosts", "https://user@example.com/photo"] {
+        assert(g.attachment_photo(invalid, "") == Ok(()) && !g.open);
+    }
+    let url = "https://example.org/a.jpg?size=2&v=1";
+    assert(g.attachment_photo(url, "A \"photo\"") == Ok(()) && g.open && g.total == 1usize && !g.movie);
+    let node = g.items.array_get(g.items.root(), 0usize) ?? panic("photo");
+    assert(slice_eq(display_source(g.items, node), url));
+    assert(slice_eq(g.items.obj_get_str_slice(node, "fileName"), "A \"photo\""));
+    assert(attachment(g.items, node).is_empty());
+    let local = "/api/chats/rc%3A3/messages/4303/attachment?fileId=launch";
+    assert(g.attachment_photo(local, "") == Ok(()));
+    let image = g.items.array_get(g.items.root(), 0usize) ?? panic("local photo");
+    assert(slice_eq(display_source(g.items, image), local));
+    assert(slice_eq(g.items.obj_get_str_slice(image, "fileName"), "Image"));
+}

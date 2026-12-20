@@ -1,0 +1,388 @@
+import api.{ Failure, request_json, segment };
+import avatars.{ Avatars };
+import http_client.{ HttpPool };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ Point, FontWeight };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ Utf8, trim_unicode, slice_eq, slice_eq_ascii_ci, slice_contains_ascii_ci, slice_starts_with, parse_hex_u64 };
+import std.linux.reactor.{ Cancellation };
+import unicode.{ Normalization, normalize, next_scalar, category, to_lowercase, to_uppercase };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("mention target"); }
+fn eligible(telegram: bool, kind: Slice[u8]) -> bool {
+    if telegram { return slice_eq_ascii_ci(kind, "Group") || slice_eq_ascii_ci(kind, "Forum"); }
+    return slice_contains_ascii_ci(kind, "group") || slice_contains_ascii_ci(kind, "channel");
+}
+
+fn space(bytes: Slice[u8], cp: u32) -> bool {
+    return cp == 65279u32 || (cp != 133u32 && trim_unicode(bytes).is_empty());
+}
+fn find(text: Slice[u8], start: usize, end: usize) -> Option[usize] can(Ffi) {
+    if start != end || end == 0usize || end > text.len() { return None; }
+    var cursor = end;
+    while cursor > 0usize {
+        let last = cursor; cursor -= 1usize;
+        while cursor > 0usize && (text[cursor] & 192u8) == 128u8 { cursor -= 1usize; }
+        let atom = text[cursor..last]; var i = 0usize;
+        let cp = next_scalar(Utf8.checked(atom) ?? return None, inout i) ?? return None;
+        if space(atom, cp) { break; }
+        if cp == 64u32 {
+            if cursor == 0usize { return Some(cursor); }
+            var prev = cursor - 1usize;
+            while prev > 0usize && (text[prev] & 192u8) == 128u8 { prev -= 1usize; }
+            let bytes = text[prev..cursor]; var j = 0usize;
+            if space(bytes, next_scalar(Utf8.checked(bytes) ?? return None, inout j) ?? return None) { return Some(cursor); }
+            break;
+        }
+    }
+    return None;
+}
+
+fn folded(text: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc, Ffi) {
+    let decomposed = try normalize(Utf8.checked(text) ?? return Err(UiError.Invalid), Normalization.Nfkd) else |e| return Err(UiError.Native);
+    defer (move decomposed).dispose();
+    var plain = StrBuf.new(); defer (move plain).dispose();
+    let utf = Utf8.checked(decomposed.as_slice()) ?? return Err(UiError.Invalid);
+    var at = 0usize;
+    loop {
+        let start = at;
+        let cp = next_scalar(utf, inout at) ?? break;
+        // utf8proc categories Mn, Mc, Me.
+        let kind = category(cp as i32);
+        if kind < 6i32 || kind > 8i32 { plain.append(decomposed.as_slice()[start..at]); }
+    }
+    ensure(!plain.failed(), UiError.Native);
+    let lower = try to_lowercase(Utf8.checked(plain.as_slice()) ?? return Err(UiError.Invalid)) else |e| return Err(UiError.Native);
+    return Ok(move lower);
+}
+
+fn prefix(text: Slice[u8], query: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi) {
+    let name = try folded(text); defer (move name).dispose();
+    return Ok(slice_starts_with(name.as_slice(), query));
+}
+fn matches(doc: JsonDoc, n: u32, telegram: bool, query: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi) {
+    if doc.obj_get_bool(n, "isSelf") == Some(true) || (doc.obj_get_str_slice(n, "id").is_empty() && doc.obj_get_str_slice(n, "_id").is_empty()) { return Ok(false); }
+    let handle = doc.obj_get_str_slice(n, "username");
+    if !telegram && handle.is_empty() { return Ok(false); }
+    if query.is_empty() { return Ok(true); }
+    if try prefix(handle, query) { return Ok(true); }
+    let name = doc.obj_get_str_slice(n, "name");
+    let utf = Utf8.checked(name) ?? return Err(UiError.Invalid);
+    var start = 0usize; var at = 0usize;
+    loop {
+        let last = at;
+        let cp = next_scalar(utf, inout at) ?? break;
+        if space(name[last..at], cp) {
+            if try prefix(name[start..last], query) { return Ok(true); }
+            start = at;
+        }
+    }
+    return prefix(name[start..], query);
+}
+linear struct Pages { room: StrBuf, first: JsonDoc, second: JsonDoc }
+struct Match { second: bool, node: u32 }
+impl Pages {
+    pub fn dispose(own self) can(Alloc) {
+        let Pages { room, first, second } = move self;
+        (move room).dispose(); (move first).dispose(); (move second).dispose();
+    }
+    fn filter(self, telegram: bool, query: Slice[u8], inout rows: Vec[Match]) -> Result[(), UiError] can(Alloc, Ffi) {
+        let q = try folded(query); defer (move q).dispose();
+        try collect(self.first, false, telegram, q.as_slice(), inout rows);
+        try collect(self.second, true, telegram, q.as_slice(), inout rows);
+        return Ok(());
+    }
+}
+
+fn collect(doc: JsonDoc, second: bool, telegram: bool, query: Slice[u8], inout rows: Vec[Match]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let list = doc.obj_get(doc.root(), "members") ?? return Ok(());
+    var item = doc.array_first_child(list);
+    while let Some(n) = item {
+        if rows.len() >= 200usize { break; }
+        if try matches(doc, n, telegram, query) {
+            try rows.push(Match { second, node: n }) else |e| return Err(UiError.Native);
+        }
+        item = doc.node_next_sibling(n);
+    }
+    return Ok(());
+}
+fn more(doc: JsonDoc) -> bool {
+    let list = doc.obj_get(doc.root(), "members") ?? return false;
+    return doc.array_len(list) == 100usize && (doc.obj_get_u64(doc.root(), "total") ?? 200u64) > 100u64;
+}
+fn fetch(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[Pages, Failure] can(Alloc, Ffi, Block) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    path.append("chats/"); segment(inout path, id); path.append("/members?count=100&offset=0");
+    ensure(!path.failed(), Failure.Memory);
+    let first = try request_json(pool, path.as_slice(), "", stop);
+    var second = JsonDoc.new();
+    if more(first) {
+        path.clear(); path.append("chats/"); segment(inout path, id); path.append("/members?count=100&offset=100");
+        if path.failed() { (move first).dispose(); (move second).dispose(); return Err(Failure.Memory); }
+        let doc = try request_json(pool, path.as_slice(), "", stop) else |e| { (move first).dispose(); (move second).dispose(); return Err(e); };
+        let empty = replace::[JsonDoc](inout second, move doc); (move empty).dispose();
+    }
+    var room = StrBuf.new(); room.append(id);
+    if room.failed() { (move first).dispose(); (move second).dispose(); (move room).dispose(); return Err(Failure.Memory); }
+    return Ok(Pages { room: move room, first: move first, second: move second });
+}
+
+fn replacement(doc: JsonDoc, n: u32, inout out: StrBuf, inout peer: StrBuf) can(Alloc) {
+    let user = doc.obj_get_str_slice(n, "username");
+    if !user.is_empty() { out.append("@"); out.append(user); }
+    else {
+        let first = doc.obj_get_str_slice(n, "firstName");
+        out.append(if first.is_empty() { doc.obj_get_str_slice(n, "name") } else { first });
+    }
+    let id = doc.obj_get_str_slice(n, "id");
+    if slice_starts_with(id, "u:") { peer.append(id); }
+    if !out.is_empty() { out.append(" "); }
+}
+
+pub linear struct Mentions {
+    pub active: Option[Target], pub changed: bool = false, pub peer: StrBuf, pub start: usize = 0usize, pub length: usize = 0usize,
+    room: StrBuf, account: StrBuf, telegram: bool = false, token: StrBuf, cache: LinearVec[Pages], page: usize = 0usize,
+    task: Option[Pending[Pages]], rows: Vec[Match], keys: [Target; 200], scroll: Target, selected: usize = 0usize, reveal: bool = false
+}
+impl Mentions {
+    pub fn new() -> Mentions can(Panic) {
+        var keys = [key(0usize); 200];
+        for i in 1usize..200usize { keys[i] = key(i); }
+        return Mentions { active: None, peer: StrBuf.new(), room: StrBuf.new(), account: StrBuf.new(), token: StrBuf.new(),
+            cache: LinearVec::[Pages].new(), task: None, rows: Vec::[Match].new(), keys, scroll: key(200usize), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Mentions { active: _, changed: _, peer, start: _, length: _, room, account, telegram: _, token, cache, page: _, task, rows, keys: _, scroll: _, selected: _, reveal: _ } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move peer).dispose(); (move room).dispose(); (move account).dispose(); (move token).dispose(); (move cache).dispose(); (move rows).dispose();
+    }
+    pub fn offset(self) -> usize { return self.start; }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.active = None; self.rows.clear(); self.token.clear(); self.changed = false;
+        if let Some(t) = replace::[Option[Pending[Pages]]](inout self.task, None) { (move t).dispose(); }
+    }
+    fn filter(inout self) -> Result[(), UiError] can(Alloc, Ffi) {
+        self.rows.clear(); self.selected = 0usize; self.reveal = true;
+        return filter_page(self.cache, self.page, self.telegram, self.token.as_slice()[1usize..], inout self.rows);
+    }
+    pub fn update(inout self, f: Frame, editor: Target, text: Slice[u8], ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let telegram = slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram");
+        if !eligible(telegram, ws.obj_get_str_slice(chat, "type")) { self.hide(); return Ok(()); }
+        let range = f.input_selection(editor) ?? { self.hide(); return Ok(()); };
+        let start = find(text, range.start, range.end) ?? { self.hide(); return Ok(()); };
+        let room = ws.obj_get_str_slice(chat, "id");
+        let token = text[start..range.end];
+        if !slice_eq(room, self.room.as_slice()) { self.hide(); self.room.clear(); self.room.append(room); }
+        if self.active == Some(editor) && self.start == start && slice_eq(token, self.token.as_slice()) { return Ok(()); }
+        self.active = Some(editor); self.telegram = telegram; self.start = start;
+        self.account.clear(); self.account.append(ws.obj_get_str_slice(chat, "accountId"));
+        self.token.clear(); self.token.append(token); self.rows.clear();
+        ensure(!self.token.failed() && !self.account.failed() && !self.room.failed(), UiError.Native);
+        if let Some(t) = self.task { return Ok(()); }
+        for i in 0usize..self.cache.len() {
+            if self.cache.with::[bool](i, |pages| { return slice_eq(room, pages.room.as_slice()); }) == Some(true) {
+                self.page = i;
+                return self.filter();
+            }
+        }
+        let task = try launch::[Pages](f, room, "", fetch);
+        if let Some(t) = replace::[Option[Pending[Pages]]](inout self.task, Some(move task)) { (move t).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let reply = match self.task { Some(t) => t.take(), None => None };
+        if let Some(result) = move reply {
+            if let Some(t) = replace::[Option[Pending[Pages]]](inout self.task, None) { (move t).dispose(); }
+            if let Some(pages) = move result {
+                if self.cache.len() >= 60usize { if let Some(old) = self.cache.remove(0usize) { (move old).dispose(); } }
+                self.page = self.cache.len();
+                try self.cache.push_or_dispose(move pages) else |e| return Err(UiError.Native);
+                try self.filter();
+            } else { self.hide(); }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    fn choose(inout self, f: Frame, index: usize, inout value: StrBuf) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let editor = self.active ?? return Ok(());
+        let end = self.start + self.token.len();
+        if end > value.len() || !slice_eq(value.as_slice()[self.start..end], self.token.as_slice()) { self.hide(); return Ok(()); }
+        var out = StrBuf.new(); defer (move out).dispose();
+        self.peer.clear();
+        let row = self.rows.as_slice()[index];
+        pick(self.cache, self.page, row, inout out, inout self.peer);
+        ensure(!self.peer.failed() && !out.failed(), UiError.Native);
+        if out.is_empty() { return Ok(()); }
+        try f.replace_range(editor, self.start, end, out.as_slice(), inout value);
+        self.hide(); self.length = out.len() - 1usize; self.changed = true; f.focus(editor);
+        return Ok(());
+    }
+    pub fn event(inout self, f: Frame, e: Event, inout value: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        self.changed = false;
+        let editor = self.active ?? return Ok(false);
+        let count = self.rows.len();
+        match e {
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { self.hide(); f.consume_key(); return Ok(true); }
+                if count == 0usize || f.focused_id() != Some(editor.id()) { return Ok(false); }
+                if code == 65293u32 || code == 65421u32 || code == 65289u32 || code == 65056u32 {
+                    try self.choose(f, self.selected, inout value);
+                } else if code == 65362u32 || code == 65364u32 {
+                    self.selected = (self.selected + (if code == 65364u32 { 1usize } else { count - 1usize })) % count;
+                    self.reveal = true;
+                } else { return Ok(false); }
+                f.consume_key(); return Ok(true);
+            },
+            Event.Press(id) => {
+                for i in 0usize..count {
+                    if self.keys[i].id() == id { try self.choose(f, i, inout value); return Ok(true); }
+                }
+                if id != editor.id() { self.hide(); }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+    pub fn draw(inout self, f: Frame, p: Theme, x: f32, bottom: f32, w: f32, screen: f32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.rows.is_empty() || w <= 80.0f32 || screen < 40.0f32 { return Ok(()); }
+        var h = 9.12f32 + 40.0f32 * (self.rows.len() as f32);
+        if h > screen * 0.32f32 { h = screen * 0.32f32; }
+        if h > 260.0f32 { h = 260.0f32; }
+        try f.begin_styled(UiStyle { absolute: Some(Point { x, y: bottom - 4.0f32 - h }), width: w, height: h, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.56f32, radius: 8.0f32, pad_x: 0.56f32, pad_y: 0.56f32, clip: true, ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width: w - 1.12f32, height: h - 1.12f32, pad_x: 4.0f32, pad_y: 4.0f32, overlay_scrollbar: true, ..default });
+        for i in 0usize..self.rows.len() {
+            let row = self.rows.as_slice()[i];
+            let result = self.cache.with::[Result[(), UiError]](self.page, |pages| {
+                    if row.second { return option(f, p, w - 9.12f32, self.keys[i], i == self.selected, pages.second, row.node, self.account.as_slice(), self.telegram, inout photos); }
+                    return option(f, p, w - 9.12f32, self.keys[i], i == self.selected, pages.first, row.node, self.account.as_slice(), self.telegram, inout photos);
+                });
+            try (result ?? Err(UiError.Invalid));
+        }
+        if self.reveal { f.reveal(self.keys[self.selected]); self.reveal = false; }
+        try f.scroll_end(); return f.end();
+    }
+}
+fn avatar_url(doc: JsonDoc, n: u32, account: Slice[u8], telegram: bool, inout url: StrBuf) can(Alloc) {
+    if telegram {
+        let id = doc.obj_get_str_slice(n, "id");
+        if doc.obj_get_bool(n, "hasAvatar") != Some(true) || id.is_empty() { return; }
+        url.append("/api/accounts/"); segment(inout url, account); url.append("/telegram-media/avatar%3A");
+        segment(inout url, id); url.append("%40"); segment(inout url, doc.obj_get_str_slice(n, "avatarId"));
+    } else {
+        let avatar = doc.obj_get_str_slice(n, "avatar");
+        if !avatar.is_empty() { url.append(avatar); return; }
+        url.append("/api/accounts/"); segment(inout url, account); url.append("/rocket-avatar?u=");
+        segment(inout url, doc.obj_get_str_slice(n, "username"));
+    }
+}
+fn fallback(f: Frame, doc: JsonDoc, n: u32, name: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let utf = Utf8.checked(name) ?? return Err(UiError.Invalid);
+    var letters = StrBuf.new(); defer (move letters).dispose();
+    var first = 0u32; var at = 0usize; var word = true;
+    loop {
+        let start = at; let cp = next_scalar(utf, inout at) ?? break;
+        if start == 0usize { first = if cp > 65535u32 { 55296u32 + ((cp - 65536u32) >> 10u32) } else { cp }; }
+        if space(name[start..at], cp) { word = true; continue; }
+        if word {
+            let last = !letters.is_empty(); letters.append(name[start..at]); if last { break; } word = false;
+        }
+    }
+    let tones = [0x4e8df5ffu32, 0x46ba43ffu32, 0xd95574ffu32, 0x6c61dfffu32];
+    var bg = tones[(first % 4u32) as usize];
+    let color = doc.obj_get_str_slice(n, "color");
+    if color.len() == 7usize && color[0usize] == 35u8 {
+        if let Some(rgb) = parse_hex_u64(color[1usize..]) { bg = ((rgb as u32) << 8u32) | 255u32; }
+    }
+    let upper = try to_uppercase(Utf8.checked(letters.as_slice()) ?? return Err(UiError.Invalid)) else |e| return Err(UiError.Native);
+    defer (move upper).dispose();
+    let initials = doc.obj_get_str_slice(n, "initials");
+    try f.begin_styled(UiStyle { width: 28.0f32, height: 28.0f32, radius: 14.0f32, bg_rgba: bg, align: 1u8, justify: 1u8, clip: true, ..default });
+    try f.label_styled(if initials.is_empty() { upper.as_slice() } else { initials }, UiStyle { font_size: 11.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: 0xffffffffu32, ..default });
+    return f.end();
+}
+fn option(f: Frame, p: Theme, w: f32, target: Target, selected: bool, doc: JsonDoc, n: u32, account: Slice[u8], telegram: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let name = doc.obj_get_str_slice(n, "name"); let user = doc.obj_get_str_slice(n, "username");
+    let label = if name.is_empty() { user } else { name };
+    var url = StrBuf.new(); defer (move url).dispose();
+    avatar_url(doc, n, account, telegram, inout url);
+    try f.hover_button_begin(target, label, UiStyle { width: w, height: 40.0f32, pad_x: 8.0f32, dir: 1u8, gap: 10.0f32, align: 1u8, radius: 6.0f32, bg_rgba: if selected { p.hover } else { 0u32 }, ..default }, p.hover, p.hover);
+    if !(try photos.draw(f, url.as_slice(), 28.0f32)) { try fallback(f, doc, n, if label.is_empty() { "User" } else { label }); }
+    try f.label_styled(label, UiStyle { font_size: 14.0f32, fg_rgba: p.ink, max_width: Some(if user.is_empty() { w - 54.0f32 } else { (w - 64.0f32) * 0.6f32 }), ellipsis: true, ..default });
+    if !user.is_empty() {
+        var handle = StrBuf.new(); defer (move handle).dispose(); handle.append("@"); handle.append(user);
+        try f.label_styled(handle.as_slice(), UiStyle { font_size: 12.0f32, fg_rgba: p.muted, max_width: Some((w - 64.0f32) * 0.4f32), ellipsis: true, ..default });
+    }
+    return f.end();
+}
+fn filter_page(cache: LinearVec[Pages], page: usize, telegram: bool, query: Slice[u8], inout rows: Vec[Match]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return cache.with::[Result[(), UiError]](page, |pages| {
+            return pages.filter(telegram, query, inout rows);
+        }) ?? Err(UiError.Invalid);
+}
+fn pick(cache: LinearVec[Pages], page: usize, row: Match, inout out: StrBuf, inout peer: StrBuf) can(Alloc) {
+    let _ = cache.with::[()](page, |pages| {
+            if row.second { replacement(pages.second, row.node, inout out, inout peer); }
+            else { replacement(pages.first, row.node, inout out, inout peer); }
+        });
+}
+
+@test
+fn mentions_token() can(Panic, Ffi) {
+    assert(eligible(true, "Forum") && eligible(false, "Public channel"));
+    assert(!eligible(true, "Channel") && !eligible(false, "Direct"));
+    assert(find("@", 1usize, 1usize) == Some(0usize));
+    assert(find("abc@a", 5usize, 5usize) == None);
+    assert(find("@@a", 3usize, 3usize) == None);
+    assert(find(" @abc", 3usize, 4usize) == None);
+    assert(find("🌟 @А текст", 8usize, 8usize) == Some(5usize));
+    assert(find(" @a ", 4usize, 4usize) == None);
+}
+
+@test
+fn mentions_filter_and_select() can(Panic, Alloc, Ffi, Block) {
+    var m = Mentions.new(); defer (move m).dispose();
+    let first = try JsonDoc.parse("{\"members\":[{\"id\":\"u:5\",\"name\":\"Zoé Álvarez\",\"firstName\":\"Zoé\"},{\"id\":\"u:1\",\"isSelf\":true,\"username\":\"alice\"},{\"username\":\"ali\"}]}") else |e| panic("first");
+    let second = try JsonDoc.parse("{\"members\":[{\"_id\":\"3\",\"username\":\"Alex\"}]}") else |e| panic("second");
+    try m.cache.push_or_dispose(Pages { room: StrBuf.new(), first: move first, second: move second }) else |e| panic("cache");
+    m.telegram = true; m.token.append("@AL");
+    try m.filter() else |e| panic("filter");
+    assert(m.rows.len() == 2usize);
+    var out = StrBuf.new(); defer (move out).dispose();
+    pick(m.cache, m.page, m.rows.as_slice()[0usize], inout out, inout m.peer);
+    assert(out.eq_slice("Zoé ") && m.peer.eq_slice("u:5"));
+    out.clear(); m.peer.clear();
+    m.telegram = false;
+    try m.filter() else |e| panic("rocket");
+    assert(m.rows.len() == 1usize);
+    pick(m.cache, m.page, m.rows.as_slice()[0usize], inout out, inout m.peer);
+    assert(out.eq_slice("@Alex ") && m.peer.is_empty());
+}
+
+@test
+fn mentions_paging_and_avatar_paths() can(Alloc, Panic) {
+    var payload = StrBuf.new(); defer (move payload).dispose();
+    payload.append("{\"members\":[");
+    for i in 0usize..100usize { if i > 0usize { payload.append(","); } payload.append("{}"); }
+    payload.append("]");
+    for suffix in ["}", ",\"total\":100}", ",\"total\":201}"] {
+        var json = StrBuf.new(); defer (move json).dispose();
+        json.append(payload.as_slice()); json.append(suffix);
+        let doc = try JsonDoc.parse(json.as_slice()) else |e| panic("member page");
+        defer (move doc).dispose();
+        assert(more(doc) == (doc.obj_get_u64(doc.root(), "total") != Some(100u64)));
+    }
+    let member = try JsonDoc.parse("{\"id\":\"u:89\",\"hasAvatar\":true,\"avatarId\":\"a/2\",\"username\":\"lisa\"}") else |e| panic("member");
+    defer (move member).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    avatar_url(member, member.root(), "tg:1", true, inout url);
+    assert(url.eq_slice("/api/accounts/tg%3A1/telegram-media/avatar%3Au%3A89%40a%2F2"));
+    url.clear();
+    avatar_url(member, member.root(), "r", false, inout url);
+    assert(url.eq_slice("/api/accounts/r/rocket-avatar?u=lisa"));
+}

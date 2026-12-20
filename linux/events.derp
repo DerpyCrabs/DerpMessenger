@@ -1,0 +1,354 @@
+import activity.{ People };
+import std.alloc.map.{ fnv1a_64 };
+import rune.{ Frame, Wake, UiError };
+import api.{ Failure, events };
+import http_client.{ HttpPool };
+import std.alloc.arc.{ Arc };
+import std.alloc.vec.{ LinearVec };
+import std.alloc.str.{ StrBuf };
+import std.core.float.{ is_finite };
+import std.core.cause.{ Reason };
+import std.core.storage.{ Unstored };
+import std.core.time.{ Duration, Instant };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with };
+import std.codec.json_dom.{ JsonDoc };
+import std.linux.effect_runtime.{ Program, Runtime, RunOptions, Children };
+import std.linux.mutex.{ Mutex };
+import std.linux.task.{ Fiber };
+import std.linux.reactor.{ Cancellation, wait_until };
+import std.linux.time.{ monotonic };
+import std.linux.posix.{ Rejected };
+
+pub struct UploadProgress { pub fraction: f64, pub sending: bool }
+pub struct Changes {
+    pub activity: bool = false, pub pins: bool = false,
+    queue_room: Option[u64] = None, all_queues: bool = false,
+    pub workspace: bool = false, pub history: bool = false, pub online: Option[bool] = None,
+    // Keep at most eight distinct upload UUIDs between UI wakes. This data
+    // outlives the SSE JSON document and is copied out with the other changes.
+    ids: [u8; 288] = [0u8; 288], fractions: [f64; 8], sending: [bool; 8] = [false; 8],
+    count: usize = 0usize, next: usize = 0usize
+}
+impl Changes {
+    pub fn new() -> Changes { return Changes { fractions: [0.0; 8], ..default }; }
+    // The hash only selects queues to refresh. Responses are always bound to
+    // the original chat ID, so a collision can only cause an extra read.
+    fn queue(inout self, id: Slice[u8]) {
+        let key = fnv1a_64(id);
+        if id.is_empty() || (self.queue_room != None && self.queue_room != Some(key)) { self.all_queues = true; }
+        self.queue_room = Some(key);
+    }
+    pub fn check_queue(self, id: Slice[u8]) -> bool {
+        return self.all_queues || (self.queue_room != None && self.queue_room == Some(fnv1a_64(id)));
+    }
+    pub fn progress(self, id: Slice[u8]) -> Option[UploadProgress] {
+        let i = self.index(id) ?? return None;
+        return Some(UploadProgress { fraction: self.fractions[i], sending: self.sending[i] });
+    }
+    fn index(self, id: Slice[u8]) -> Option[usize] {
+        if id.len() != 36usize { return None; }
+        for i in 0usize..self.count {
+            let start = i * 36usize;
+            if slice_eq(self.ids[start..start + 36usize], id) { return Some(i); }
+        }
+        return None;
+    }
+    fn upload(inout self, id: Slice[u8], progress: UploadProgress) -> bool {
+        if id.len() != 36usize { return false; }
+        if let Some(i) = self.index(id) {
+            if self.fractions[i] == progress.fraction && self.sending[i] == progress.sending { return false; }
+            self.fractions[i] = progress.fraction; self.sending[i] = progress.sending;
+            return true;
+        }
+        let start = self.next * 36usize;
+        for i in 0usize..36usize { self.ids[start + i] = id[i]; }
+        self.fractions[self.next] = progress.fraction; self.sending[self.next] = progress.sending;
+        self.next = (self.next + 1usize) % 8usize;
+        if self.count < 8usize { self.count += 1usize; }
+        return true;
+    }
+}
+fn upload_progress(doc: JsonDoc) -> UploadProgress {
+    let raw = doc.obj_get_f64(doc.root(), "progress") ?? 0.0;
+    return UploadProgress {
+        fraction: if is_finite(raw) { raw } else { 0.0 },
+        sending: slice_eq(doc.obj_get_str_slice(doc.root(), "stage"), "sending")
+    };
+}
+linear struct Mailbox { deliveries: LinearVec[JsonDoc], people: People, selected: StrBuf, dirty: Changes, online: Option[bool] = None }
+impl Mailbox {
+    fn status(inout self, online: bool) -> bool {
+        if self.online == Some(online) { return false; }
+        if online && self.online == Some(false) {
+            self.dirty.workspace = true;
+            self.dirty.all_queues = true;
+            if !self.selected.is_empty() { self.dirty.history = true; }
+        }
+        self.online = Some(online);
+        self.dirty.online = self.online;
+        return true;
+    }
+    fn take(inout self) -> Changes {
+        let changes = self.dirty;
+        self.dirty = Changes.new();
+        return changes;
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Mailbox { deliveries, people, selected, dirty: _, online: _ } = move self;
+        (move deliveries).dispose();
+        (move people).dispose();
+        (move selected).dispose();
+    }
+}
+linear struct Reader { mail: Arc[Mutex[Mailbox]], wake: Wake }
+impl Reader {
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let Reader { mail, wake } = move self;
+        (move mail).dispose();
+        (move wake).dispose();
+    }
+    fn status(self, online: bool) can(Block, Ffi) {
+        let changed = self.mail.with::[bool](|box: Mutex[Mailbox]| {
+                return box.with::[bool](|inout m| m.status(online));
+            });
+        if changed { self.wake.signal(); }
+    }
+    fn notify(self, inout doc: JsonDoc, queue: bool, delivered: bool) can(Alloc,Block,Ffi) {
+        self.mail.with::[()](|box: Mutex[Mailbox]| {
+            box.with::[()](|inout m| {
+                let id = doc.obj_get_str_slice(doc.root(),"chatId");
+                m.dirty.workspace = true;
+                if queue { m.dirty.queue(id); }
+                if !m.selected.is_empty() && (id.is_empty() || m.selected.eq_slice(id)) {
+                    if slice_eq(doc.obj_get_str_slice(doc.root(),"kind"),"pins") { m.dirty.pins = true; }
+                    else { m.dirty.history = true; }
+                }
+                if delivered {
+                    let _ = m.deliveries.push_or_dispose(replace::[JsonDoc](inout doc,JsonDoc.new()));
+                }
+            });
+        });
+        self.wake.signal();
+    }
+    fn change(self, data: Slice[u8]) can(Alloc, Block, Ffi) {
+        var doc = try JsonDoc.parse(data) else |e| { var empty = JsonDoc.new(); self.notify(inout empty,true,false); (move empty).dispose(); return; };
+        defer (move doc).dispose();
+        let kind = doc.obj_get_str_slice(doc.root(), "kind");
+        if slice_eq(kind, "activity") {
+            let now = try monotonic() else |e| return;
+            let changed = self.mail.with::[bool](|box: Mutex[Mailbox]| {
+                return box.with::[bool](|inout m| {
+                    if !m.people.receive(inout doc,now) { return false; }
+                    m.dirty.activity = true;
+                    return true;
+                });
+            });
+            if changed { self.wake.signal(); }
+            return;
+        }
+        if slice_eq(kind, "upload") { return; }
+        if slice_eq(kind, "upload-progress") {
+            let id = doc.obj_get_str_slice(doc.root(), "uploadId");
+            let progress = upload_progress(doc);
+            let changed = self.mail.with::[bool](|box: Mutex[Mailbox]| {
+                    return box.with::[bool](|inout m| m.dirty.upload(id, progress));
+                });
+            if changed { self.wake.signal(); }
+            return;
+        }
+        let queue = slice_eq(kind,"outbox") || slice_eq(kind,"message-delivered");
+        let delivery = slice_eq(kind,"message-delivered") ||
+            (slice_eq(kind,"outbox") && slice_eq(doc.obj_get_str_slice(doc.root(),"action"),"delivered"));
+        let live = if let Some(message) = doc.obj_get(doc.root(),"message") {
+            slice_eq(kind,"message-live") && doc.obj_get_bool(message,"mine") == Some(true) && doc.obj_get(message,"requestId") != None
+        } else { false };
+        self.notify(inout doc,queue,delivery || live);
+    }
+}
+
+// The server emits a single JSON data line per event. HTTP chunk boundaries
+// may split any UTF-8 byte or contain several events.
+fn listen(reader: Reader, pool: HttpPool, stop: Cancellation, inout delay: u64) -> Result[(), Failure] can(Alloc, Ffi, Block) {
+    var res = try events(pool, stop);
+    defer (move res).dispose();
+    ensure(res.status == 200u16, Failure.Status(res.status));
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    var change = false;
+    var ready = false;
+    while true {
+        let n = try res.read_chunk(stop, 45000u64) else |e| return Err(Failure.Transport);
+        if n == 0usize { break; }
+        for c in res.chunk() {
+            if c == 10u8 {
+                let value = slice_trim(line.as_slice());
+                if value.len() == 0usize {
+                    if ready { delay = 500u64; reader.status(true); }
+                    change = false; ready = false;
+                } else if slice_starts_with(value, "event:") {
+                    change = slice_eq(value, "event: change");
+                    ready = slice_eq(value, "event: ready");
+                }
+                else if change && slice_starts_with(value, "data:") { reader.change(value[5usize..]); }
+                line.clear();
+            } else {
+                ensure(line.len() < 1048576usize, Failure.InvalidData);
+                try line.push_byte(c) else |e| return Err(Failure.Memory);
+            }
+        }
+    }
+    return Ok(());
+}
+
+fn run(inout reader: Reader, rt: Runtime, inout children: Children) -> Result[(), Reason[Failure, Failure]] can(Alloc, Ffi, Block) {
+    let pool = try HttpPool.new() else |e| { reader.status(false); return Err(Reason::[Failure, Failure].Fail(Failure.Transport)); };
+    defer (move pool).dispose();
+    var delay = 500u64;
+    while true {
+        let _ = listen(reader, pool, rt.token(), inout delay);
+        reader.status(false);
+        let now = try monotonic() else |e| break;
+        let span = Duration.from_ms(delay) ?? break;
+        if let Err(_) = wait_until(now.after(span), rt.token()) { break; }
+        delay = if delay >= 5000u64 { 10000u64 } else { delay * 2u64 };
+    }
+    return Ok(());
+}
+
+pub linear struct Stream { fiber: Fiber[(), Failure], mail: Arc[Mutex[Mailbox]] }
+impl Stream {
+    pub fn new(f: Frame) -> Result[Stream, UiError] can(Alloc, Ffi, Block) {
+        let box = try Mutex::[Mailbox].new(Mailbox { deliveries: LinearVec::[JsonDoc].new(), people: People.new(), selected: StrBuf.new(), dirty: Changes.new(), ..default }) else |e| {
+            let Rejected { item, code: _ } = move e;
+            (move item).dispose();
+            return Err(UiError.Native);
+        };
+        let mail = try Arc::[Mutex[Mailbox]].new(move box) else |e| {
+            let Unstored { item, reason: _ } = move e;
+            (move item).dispose();
+            return Err(UiError.Native);
+        };
+        errdefer (move mail).dispose();
+        let copy = mail.clone() ?? return Err(UiError.Native);
+        let program = Program::[Reader, (), Failure] {
+            state: Reader { mail: move copy, wake: f.waker() }, run: run,
+            defect: |e| Failure.Transport, finalize: |inout state, exit| Ok(()),
+            on_exit: |own reader: Reader, exit| { (move reader).dispose(); }
+        };
+        let fiber = try (move program).fork_detach(RunOptions.root(), Cancellation.none()) else |e| {
+            let Rejected { item, code: _ } = move e;
+            (move item).dispose();
+            return Err(UiError.Native);
+        };
+        return Ok(Stream { fiber: move fiber, mail: move mail });
+    }
+    pub fn select(self, id: Slice[u8]) can(Alloc, Block) {
+        self.mail.with::[()](|box: Mutex[Mailbox]| {
+                box.with::[()](|inout m| {
+                    m.selected.clear();
+                    let _ = m.selected.push_slice(id);
+                    m.dirty.history = false;
+                    m.dirty.pins = false;
+                });
+            });
+    }
+    pub fn activity(self, chat: Slice[u8], thread: Slice[u8], direct: bool, inout text: StrBuf) can(Alloc,Block) {
+        self.mail.with::[()](|box: Mutex[Mailbox]| {
+            box.with::[()](|inout m| m.people.status(chat,thread,direct,inout text));
+        });
+    }
+    pub fn take(self, f: Frame, inout deliveries: LinearVec[JsonDoc]) -> Changes can(Alloc,Block,Ffi) {
+        var due: Option[Instant] = None;
+        let now = try monotonic() else |e| Instant.at_ns(0u64);
+        let changes = self.mail.with::[Changes](|box: Mutex[Mailbox]| {
+            return box.with::[Changes](|inout m| {
+                if m.people.expire(now,inout due) { m.dirty.activity = true; }
+                if m.deliveries.len() > 0usize {
+                    let batch = replace::[LinearVec[JsonDoc]](inout m.deliveries,LinearVec::[JsonDoc].new());
+                    let old = replace::[LinearVec[JsonDoc]](inout deliveries,move batch);
+                    (move old).dispose();
+                }
+                return m.take();
+            });
+        });
+        if due != None { f.arm(now,due); }
+        return changes;
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Stream { fiber, mail } = move self;
+        let _ = fiber.interrupt(None);
+        (move fiber).dispose();
+        (move mail).dispose();
+    }
+}
+
+@test
+fn event_stream_status_changes() can(Alloc, Panic) {
+    var mail = Mailbox { deliveries: LinearVec::[JsonDoc].new(), people: People.new(), selected: StrBuf.new(), dirty: Changes.new(), ..default };
+    defer (move mail).dispose();
+    assert(mail.take().online == None);
+    assert(mail.status(true));
+    assert(!mail.status(true));
+    let first = mail.take();
+    assert(first.online == Some(true) && !first.workspace && !first.history);
+    assert(!mail.status(true) && mail.take().online == None);
+    mail.selected.append("chat");
+    assert(mail.status(false));
+    assert(mail.take().online == Some(false));
+    assert(!mail.status(false) && mail.take().online == None);
+    assert(mail.status(true));
+    let again = mail.take();
+    assert(again.online == Some(true) && again.workspace && again.history);
+    assert(mail.status(false) && mail.status(true));
+    assert(mail.take().online == Some(true));
+    assert(mail.take().online == None);
+}
+
+@test
+fn event_stream_uploads() can(Alloc, Panic) {
+    var mail = Mailbox { deliveries: LinearVec::[JsonDoc].new(), people: People.new(), selected: StrBuf.new(), dirty: Changes.new(), ..default };
+    defer (move mail).dispose();
+    let first = "7e130b80-0839-41aa-ba88-960341cc2f1e";
+    let second = "7e130b80-0839-41aa-ba88-960341cc2f1f";
+    let initial = UploadProgress { fraction: -1.0, sending: false };
+    let complete = UploadProgress { fraction: 1.0, sending: false };
+    let sending = UploadProgress { fraction: 1.0, sending: true };
+    let partial = UploadProgress { fraction: 0.5625, sending: false };
+    assert(!mail.dirty.upload("", initial));
+    assert(mail.dirty.upload(first, initial));
+    assert(!mail.dirty.upload(first, initial));
+    assert(mail.dirty.upload(second, complete));
+    assert(mail.dirty.upload(second, sending));
+    assert(mail.dirty.upload(first, partial));
+    let changes = mail.take();
+    assert(!changes.workspace && !changes.history && changes.online == None);
+    let a = changes.progress(first) ?? panic("first");
+    let b = changes.progress(second) ?? panic("second");
+    assert(a.fraction == 0.5625 && !a.sending);
+    assert(b.fraction == 1.0 && b.sending);
+    assert(changes.progress("") == None && mail.take().progress(first) == None);
+}
+
+@test
+fn event_stream_upload_stages() can(Alloc, Panic) {
+    let expected = [-1.0, 0.0, 0.5, 0.999, 1.0, 0.0, 0.0];
+    var i = 0usize;
+    for s in ["{\"progress\":-1,\"stage\":\"sending\"}", "{\"progress\":0}", "{\"progress\":0.5}", "{\"progress\":0.999}", "{\"progress\":1}", "{\"stage\":\"sending\"}", "{}"] {
+        let doc = try JsonDoc.parse(s) else |e| panic("progress");
+        defer (move doc).dispose();
+        let progress = upload_progress(doc);
+        assert(progress.fraction == expected[i]);
+        assert(progress.sending == (i == 0usize || i == 5usize));
+        i += 1usize;
+    }
+}
+
+@test
+fn background_queue_events() can(Panic) {
+    var changes = Changes.new();
+    assert(!changes.check_queue("tg:1"));
+    changes.queue("rc:3"); changes.queue("rc:3");
+    assert(changes.check_queue("rc:3") && !changes.check_queue("tg:1"));
+    changes.queue("tg:1");
+    assert(changes.check_queue("rc:3") && changes.check_queue("tg:1"));
+}

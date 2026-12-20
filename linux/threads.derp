@@ -1,0 +1,606 @@
+import voice.{ Voice };
+import audio.{ Audio };
+import attachments.{ Attachments };
+import expressions.{ Picker };
+import links.{ message_link };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.core.storage.{ replace };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_trim };
+import std.core.datetime.{ month_name };
+import std.linux.time.{ local_time, wall_clock };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Edges, FontWeight };
+import rune.text.{ TextEngine };
+import settings.{ Preferences, Theme };
+import icons.{ Icons, Icon };
+import avatars.{ Avatars };
+import load.{ Pending, launch };
+import api.{ Failure, segment, history_get, mark_read };
+import messages.{ pending_text, timeline, avatar };
+import outbox.{ Delivery, Entry, enqueue };
+import mutations.{ Mutation };
+import replies.{ Replies, reply_count };
+import reactions.{ Reactions, dictionary };
+import composer.{ measure, draw, column };
+import mentions.{ Mentions };
+
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("threads"); }
+fn put(inout dst: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(value) else |e| return Err(UiError.Native); return Ok(());
+}
+fn entries(doc: JsonDoc) -> Option[u32] {
+    let obj = doc.obj_get(doc.root(), "history") ?? doc.root();
+    return doc.obj_get(obj, "messages");
+}
+fn find(doc: JsonDoc, id: Slice[u8]) -> Option[u32] {
+    let list = entries(doc) ?? return None;
+    var at = doc.array_first_child(list);
+    while let Some(m) = at {
+        if slice_eq(doc.obj_get_str_slice(m, "id"), id) { return Some(m); }
+        at = doc.node_next_sibling(m);
+    }
+    return None;
+}
+fn append(inout json: StrBuf, doc: JsonDoc, node: u32) -> Result[(), UiError] can(Alloc) {
+    if json.as_slice()[json.len() - 1usize] != 91u8 { json.append(","); }
+    try doc.serialize(node, inout json) else |e| return Err(UiError.Native);
+    return Ok(());
+}
+fn copy_page(inout json: StrBuf, doc: JsonDoc, root: Slice[u8], skip: JsonDoc) -> Result[(), UiError] can(Alloc) {
+    let list = entries(doc) ?? return Ok(());
+    var at = doc.array_first_child(list);
+    while let Some(m) = at {
+        at = doc.node_next_sibling(m);
+        let id = doc.obj_get_str_slice(m, "id");
+        if slice_eq(root, id) || find(skip, id) != None { continue; }
+        try append(inout json, doc, m);
+    }
+    return Ok(());
+}
+fn combine(chat: JsonDoc, old: JsonDoc, page: JsonDoc, root: Slice[u8], more: bool) -> Result[JsonDoc, UiError] can(Alloc) {
+    var json = StrBuf.new(); defer (move json).dispose();
+    json.append("{\"messages\":[");
+    let empty = JsonDoc.new(); defer (move empty).dispose();
+    if root.len() > 0usize {
+        if let Some(m) = find(chat, root) { try append(inout json, chat, m); }
+        else if let Some(m) = find(page, root) { try append(inout json, page, m); }
+        else if let Some(m) = find(old, root) { try append(inout json, old, m); }
+    }
+    if more && root.len() == 0usize { try copy_page(inout json, old, root, page); }
+    try copy_page(inout json, page, root, empty);
+    if more && root.len() > 0usize { try copy_page(inout json, old, root, page); }
+    json.append("]}");
+    return Ok(try JsonDoc.parse(json.as_slice()) else |e| return Err(UiError.Application));
+}
+struct ThreadPosition { offset: f32, node: Option[u32], edge: f32, bottom: bool }
+linear struct CachedThread {
+    chat: StrBuf, root: StrBuf, data: JsonDoc, cursor: StrBuf, depth: usize, offset: Option[ThreadPosition]
+}
+impl CachedThread {
+    pub fn dispose(own self) can(Alloc) {
+        let CachedThread { chat, root, data, cursor, depth: _, offset: _ } = move self;
+        (move chat).dispose(); (move root).dispose(); (move data).dispose(); (move cursor).dispose();
+    }
+}
+fn cached_index(cache: LinearVec[CachedThread], chat: Slice[u8], root: Slice[u8]) -> Option[usize] {
+    for i in 0usize..cache.len() {
+        if cache.with::[bool](i, |entry: CachedThread| entry.chat.eq_slice(chat) && entry.root.eq_slice(root)) ?? false { return Some(i); }
+    }
+    return None;
+}
+fn temporary(failure: Failure) -> bool {
+    if let Failure.Status(code) = failure { return code >= 500u16 || code == 408u16 || code == 429u16; }
+    return failure == Failure.Transport;
+}
+pub linear struct Threads { pub composing: bool = false, pub attachments: Attachments,
+    pub open: bool = false, pub toggle: Target, pub close: Target, mark_all: Target, share: Target, copied: Option[Instant] = None, back: Target, more: Target, pub search: Target, pub editor: Target, pub send: Target, pub scroll: Target, pub last: Target,
+    filters: [Target; 4], filter: usize = 0usize, from_list: bool = false,
+    pub extra:usize=0usize, pub root: StrBuf, query: StrBuf, pub draft: StrBuf, cursor: StrBuf, pub locate: StrBuf,
+    read_job: Option[Pending[JsonDoc]] = None, read_requested: bool = false, unread_on_open: bool = false,
+    job: Option[Pending[JsonDoc]] = None, adding: bool = false, failed: bool = false,
+    cache: LinearVec[CachedThread], loaded_chat: StrBuf, loaded_root: StrBuf,
+    position: Option[ThreadPosition] = None, align_row: bool = false, restoring: bool = false,
+    pub reason: StrBuf, pub report: bool = false, retry_at: Option[Instant] = None, retried: bool = false,
+    depth: usize = 1usize, received: usize = 0usize, staging: JsonDoc, next_cursor: StrBuf,
+    pub data: JsonDoc, buttons: Vec[Target], pub replies: Replies, pub mutation: Mutation, pub reactions: Reactions, delivery: Delivery
+}
+impl Threads {
+    pub fn new() -> Threads can(Alloc, Ffi, Block, Panic) {
+        return Threads { reason: StrBuf.new(), cache: LinearVec::[CachedThread].new(), loaded_chat: StrBuf.new(), loaded_root: StrBuf.new(), staging: JsonDoc.new(), next_cursor: StrBuf.new(), attachments: Attachments.new(), toggle: key(0usize), close: key(1usize), mark_all: key(14usize), share: key(13usize), back: key(2usize), more: key(3usize), search: key(4usize), editor: key(5usize), send: key(6usize), scroll: key(7usize), last: key(8usize), filters: [key(9usize), key(10usize), key(11usize), key(12usize)], root: StrBuf.new(), query: StrBuf.new(), draft: StrBuf.new(), cursor: StrBuf.new(), locate: StrBuf.new(), data: JsonDoc.new(), buttons: Vec::[Target].new(), replies: Replies.new(), mutation: Mutation.new(), reactions: Reactions.new(dictionary() ?? panic("emoji")), delivery: Delivery.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Threads { report:_, reason, cache, loaded_chat, loaded_root, position:_, align_row:_, restoring:_, retry_at:_, retried:_, staging, next_cursor, depth:_, received:_, composing:_, extra:_, mark_all: _, read_job, read_requested: _, unread_on_open: _, attachments, open: _, toggle: _, close: _, share: _, copied: _, back: _, more: _, search: _, editor: _, send: _, scroll: _, last: _, filters: _, filter: _, from_list: _, root, query, draft, cursor, locate, job, adding: _, failed: _, data, buttons, replies, mutation, reactions, delivery } = move self;
+        (move reason).dispose(); (move cache).dispose(); (move loaded_chat).dispose(); (move loaded_root).dispose();
+        (move staging).dispose(); (move next_cursor).dispose();
+        if let Some(j) = move read_job { (move j).dispose(); }
+        if let Some(j) = move job { (move j).dispose(); }
+        (move attachments).dispose(); (move root).dispose(); (move query).dispose(); (move draft).dispose(); (move cursor).dispose(); (move locate).dispose(); (move data).dispose(); (move buttons).dispose(); (move replies).dispose(); (move mutation).dispose(); (move reactions).dispose(); (move delivery).dispose();
+    }
+    fn capture_position(inout self, f: Frame) {
+        if !self.open || self.loaded_root.is_empty() || self.restoring || self.align_row { return; }
+        let pos = f.scroll_position(self.scroll) ?? return;
+        if let Some(area) = f.bounds(self.scroll) { if area.height <= 0.0f32 { return; } }
+        self.position = None;
+        if pos.limit - pos.offset <= 56.0f32 { return; }
+        var keep = ThreadPosition { offset: pos.offset, node: None, edge: 0.0f32, bottom: false };
+        if let Some(row) = self.replies.first_visible(f, self.scroll) {
+            if let Some(area) = f.bounds(self.scroll) {
+                if let Some(bounds) = f.bounds(row.anchor) {
+                    keep.node = Some(row.node);
+                    // A partially clipped row can wrap differently after a resize.
+                    // Keep the following row stationary by measuring the lower edge.
+                    keep.bottom = bounds.y < area.y - 1.0f32;
+                    keep.edge = bounds.y - area.y + (if keep.bottom { bounds.height } else { 0.0f32 });
+                }
+            }
+        }
+        self.position = Some(keep);
+    }
+    pub fn hide(inout self, f: Frame) can(Alloc, Ffi, Block) {
+        self.capture_position(f);
+        if let Some(j) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move j).dispose(); }
+        if self.mutation.confirming && !self.mutation.busy() { self.mutation.clear(); } self.reactions.picker = None; self.replies.menu = false; self.open = false; self.filter = 0usize; self.query.clear(); self.locate.clear(); self.replies.stop();
+    }
+    fn fetch_page(inout self, f: Frame, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var path = StrBuf.new(); defer (move path).dispose();
+        path.append("chats/"); segment(inout path, chat);
+        if self.root.is_empty() {
+            path.append("/threads?count=50&type="); path.append(["all", "following", "unread", "all"][self.filter]);
+            let q = slice_trim(self.query.as_slice()); if q.len() > 0usize { path.append("&q="); segment(inout path, q); }
+        } else { path.append("/messages/"); segment(inout path, self.root.as_slice()); path.append("/thread?count=50"); }
+        if !self.next_cursor.is_empty() { path.append("&cursor="); segment(inout path, self.next_cursor.as_slice()); }
+        let job = try launch::[JsonDoc](f, path.as_slice(), "", history_get);
+        if let Some(j) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move job)) { (move j).dispose(); }
+        return Ok(());
+    }
+    pub fn load(inout self, f: Frame, chat: Slice[u8], more: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.retry_at = None; self.retried = false; self.reason.clear();
+        self.received = 0usize;
+        let previous = replace::[JsonDoc](inout self.staging, JsonDoc.new()); (move previous).dispose();
+        self.next_cursor.clear();
+        if more { try put(inout self.next_cursor, self.cursor.as_slice()); }
+        self.adding = more; self.failed = false;
+        return self.fetch_page(f, chat);
+    }
+    // Transfer the active document on navigation. No JSON copy or retained Rune nodes.
+    fn remember(inout self) can(Alloc) {
+        if self.loaded_root.is_empty() { return; }
+        let entry = CachedThread {
+            chat: replace::[StrBuf](inout self.loaded_chat, StrBuf.new()),
+            root: replace::[StrBuf](inout self.loaded_root, StrBuf.new()),
+            data: replace::[JsonDoc](inout self.data, JsonDoc.new()),
+            cursor: replace::[StrBuf](inout self.cursor, StrBuf.new()),
+            depth: self.depth, offset: self.position
+        };
+        let _ = self.cache.push_or_dispose(move entry);
+        if self.cache.len() > 40usize {
+            if let Some(old) = self.cache.remove(0usize) { (move old).dispose(); }
+        }
+    }
+    fn restore_cached(inout self, chat: Slice[u8], root: Slice[u8]) -> bool can(Alloc) {
+        let index = cached_index(self.cache, chat, root) ?? return false;
+        let entry = self.cache.remove(index) ?? return false;
+        let CachedThread { chat: room, root: mid, data, cursor, depth, offset } = move entry;
+        let old_chat = replace::[StrBuf](inout self.loaded_chat, move room); (move old_chat).dispose();
+        let old_root = replace::[StrBuf](inout self.loaded_root, move mid); (move old_root).dispose();
+        let old_data = replace::[JsonDoc](inout self.data, move data); (move old_data).dispose();
+        let old_cursor = replace::[StrBuf](inout self.cursor, move cursor); (move old_cursor).dispose();
+        self.depth = depth; self.position = offset;
+        return true;
+    }
+    pub fn show(inout self, f: Frame, chat: Slice[u8], root: Slice[u8], back: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.capture_position(f);
+        self.copied = None; try self.replies.select_composer(inout self.mutation,chat,root); self.open = true; self.composing = !root.is_empty(); self.from_list = back; self.locate.clear();self.extra=0usize;
+        self.read_requested = false;
+        self.unread_on_open = back && if let Some(row) = find(self.data, root) { self.data.obj_get_bool(row, "threadUnread") == Some(true) } else { false };
+        if !self.root.eq_slice(root) { self.draft.clear(); }
+        try put(inout self.root, root);
+        self.remember();
+        self.position = None; self.align_row = false; self.reactions.picker = None;
+        self.depth = 1usize; self.cursor.clear(); self.buttons.clear();
+        self.restoring = !root.is_empty() && self.restore_cached(chat, root);
+        if self.restoring {
+            try self.replies.reset(self.data);
+            return self.load(f, chat, false);
+        }
+        let empty = JsonDoc.new();
+        defer (move empty).dispose();
+        let initial = if back { try combine(self.data, empty, empty, root, false) } else { JsonDoc.new() };
+        let old = replace::[JsonDoc](inout self.data, move initial); (move old).dispose();
+        try self.replies.reset(self.data);
+        return self.load(f, chat, false);
+    }
+    pub fn poll(inout self, f: Frame, ws: JsonDoc, chat: u32, bundle: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        var changed = self.replies.tick(f);
+        if let Some(deadline) = self.retry_at {
+            if let Ok(now) = monotonic() {
+                if now.before(deadline) { f.arm(now, self.retry_at); }
+                else {
+                    try self.load(f, ws.obj_get_str_slice(chat, "id"), self.adding);
+                    self.retried = true;
+                }
+            }
+        }
+        if let Some(start) = self.copied {
+            if let Ok(now) = monotonic() {
+                if let Some(age) = now.since(start) {
+                    if age.as_ms() >= 1800u64 { self.copied = None; changed = true; }
+                    else { f.arm(now, start.after(Duration.from_ns(1800000000u64))); }
+                }
+            }
+        }
+        if !self.root.is_empty() && self.replies.scrolled(f, self.scroll) { changed = true; }
+        if !self.locate.is_empty() {
+            if let Some(row) = self.replies.find(self.data, self.locate.as_slice()) {
+                if self.replies.jump(f, self.scroll, row) { self.locate.clear(); changed = true; }
+            }
+        }
+        let answer = match self.job { Some(j) => j.take(), None => None } ?? return Ok(changed);
+        let failure = match self.job { Some(j) => j.failure(), None => None };
+        if let Some(j) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move j).dispose(); }
+        if let Some(page) = move answer {
+            defer (move page).dispose();
+            if let Some(status) = page.obj_get_u64(page.root(), "historyFailure") {
+                self.fail(f, Failure.Status(status as u16), page.obj_get_str_slice(page.root(), "reason"));
+                return Ok(true);
+            }
+            if entries(page) == None {
+                self.fail(f, Failure.InvalidData, "The workspace server returned an unexpected response.");
+                return Ok(true);
+            }
+            let cursor = page.obj_get_str_slice(page.root(), "cursor");
+            if self.next_cursor.eq_slice(cursor) { self.next_cursor.clear(); }
+            else { try put(inout self.next_cursor, cursor); }
+            // Keep the displayed replies intact until every previously loaded page is ready.
+            let merged = if self.received == 0usize {
+                try combine(bundle, self.data, page, self.root.as_slice(), self.adding)
+            } else { try combine(bundle, self.staging, page, self.root.as_slice(), true) };
+            self.received += 1usize;
+            if !self.adding && self.received < self.depth && !self.next_cursor.is_empty() {
+                let previous = replace::[JsonDoc](inout self.staging, move merged);
+                (move previous).dispose();
+                try self.fetch_page(f, ws.obj_get_str_slice(chat, "id"));
+                return Ok(changed);
+            }
+            if self.received > 1usize {
+                let previous = replace::[JsonDoc](inout self.staging, JsonDoc.new());
+                (move previous).dispose();
+            }
+            if !self.root.is_empty() && self.adding { self.depth += 1usize; }
+            try put(inout self.cursor, self.next_cursor.as_slice()) else |err| { (move merged).dispose(); return Err(err); };
+            self.capture_position(f);
+            let old = replace::[JsonDoc](inout self.data, move merged);
+            if let Some(saved) = self.position {
+                var keep = saved;
+                if let Some(node) = saved.node { keep.node = find(self.data, old.obj_get_str_slice(node, "id")); }
+                self.position = Some(keep);
+                self.align_row = self.locate.is_empty();
+            }
+            if let Some(node) = self.reactions.picker { self.reactions.picker = find(self.data, old.obj_get_str_slice(node, "id")); }
+            (move old).dispose();
+            if !self.root.is_empty() {
+                try put(inout self.loaded_chat, ws.obj_get_str_slice(chat, "id"));
+                try put(inout self.loaded_root, self.root.as_slice());
+            }
+            self.buttons.clear();
+            if let Some(list) = entries(self.data) {
+                for i in 0usize..self.data.array_len(list) { try self.buttons.push(Target.fresh(i) ?? return Err(UiError.Native)) else |e| return Err(UiError.Native); }
+            }
+            try self.replies.reset(self.data); try self.reactions.reset(self.data, ws, chat);
+            if self.extra>0usize && !self.locate.is_empty() && !self.cursor.is_empty() && self.replies.find(self.data,self.locate.as_slice())==None {
+                self.extra-=1usize;try self.load(f,ws.obj_get_str_slice(chat,"id"),true);
+            }
+            if !self.locate.is_empty() { let wake = f.waker(); wake.signal(); (move wake).dispose(); }
+            else if !self.root.is_empty() && !self.adding {
+                let near = if let Some(scroll) = f.scroll_position(self.scroll) { scroll.limit - scroll.offset <= 56.0f32 } else { true };
+                if near { f.reveal(self.last); }
+                let wake = f.waker(); wake.signal(); (move wake).dispose();
+            }
+        } else {
+            let why = failure ?? Failure.InvalidData;
+            self.fail(f, why, if why == Failure.Transport { "Failed to fetch" } else { "The workspace server returned an unexpected response." });
+        }
+        return Ok(true);
+    }
+    fn fail(inout self, f: Frame, why: Failure, reason: Slice[u8]) can(Alloc, Ffi) {
+        if !self.root.is_empty() && !self.retried && temporary(why) {
+            if let Ok(now) = monotonic() {
+                self.retry_at = now.after(Duration.from_ns(600000000u64));
+                f.arm(now, self.retry_at);
+                return;
+            }
+        }
+        self.failed = self.adding || self.loaded_root.is_empty();
+        if self.failed {
+            self.reason.append(reason);
+            self.report = !self.root.is_empty() && !temporary(why);
+        }
+    }
+}
+fn when(ms: i64, inout out: StrBuf) can(Alloc, Ffi) {
+    out.clear();
+    let stamp = try local_time(ms / 1000i64) else |e| return;
+    let now = try wall_clock() else |e| return;
+    let today = try local_time(now.unix_secs()) else |e| return;
+    if today.year == stamp.year && today.month == stamp.month && today.day == stamp.day {
+        if stamp.hour < 10u8 { out.append("0"); } out.write_u64(stamp.hour as u64); out.append(":");
+        if stamp.minute < 10u8 { out.append("0"); } out.write_u64(stamp.minute as u64);
+    } else { out.append(month_name(stamp.month)); out.append(" "); out.write_u64(stamp.day as u64); }
+}
+fn label(f: Frame, text: Slice[u8], color: u32, size: f32, bold: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(text, UiStyle { font_size: size, line_height: size * 1.5f32, fg_rgba: color, font_weight: Some(if bold { FontWeight.SemiBold } else { FontWeight.Regular }), ..default });
+}
+fn unread(ws: JsonDoc, chat: u32, d: JsonDoc, m: u32) -> bool {
+    if d.obj_get_bool(m, "threadUnread") == Some(true) { return true; }
+    return unread_thread(ws, chat, d.obj_get_str_slice(m, "id"));
+}
+fn unread_thread(ws: JsonDoc, chat: u32, root: Slice[u8]) -> bool {
+    let ids = ws.obj_get(chat, "unreadThreads") ?? return false;
+    var at = ws.array_first_child(ids);
+    while let Some(i) = at { if slice_eq(ws.str_slice(i), root) { return true; } at = ws.node_next_sibling(i); }
+    return false;
+}
+impl Threads {
+    pub fn poll_read(inout self) -> bool can(Alloc, Block, Ffi) {
+        let reply = match self.read_job { Some(job) => job.take(), None => None } ?? return false;
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.read_job, None) { (move old).dispose(); }
+        if let Some(doc) = move reply { (move doc).dispose(); return true; }
+        return false;
+    }
+    pub fn read_visible(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if !self.open || self.root.is_empty() || self.failed || !self.locate.is_empty() || !slice_eq(ws.obj_get_str_slice(chat, "source"), "Rocket.Chat") { return Ok(()); }
+        if let Some(job) = self.job { return Ok(()); }
+        if let Some(job) = self.read_job { return Ok(()); }
+        let root = self.root.as_slice();
+        let wanted = self.unread_on_open || unread_thread(ws, chat, root);
+        if !wanted { self.read_requested = false; return Ok(()); }
+        if self.read_requested { return Ok(()); }
+        let pos = f.scroll_position(self.scroll) ?? return Ok(());
+        if pos.limit - pos.offset > 40.0f32 { return Ok(()); }
+        let area = f.bounds(self.scroll) ?? return Ok(());
+        let last = self.replies.latest_node() ?? return Ok(());
+        let row = self.replies.row(last) ?? return Ok(());
+        let rect = f.bounds(row.bubble) ?? return Ok(());
+        if area.height <= 0.0f32 || rect.height <= 0.0f32 || rect.y >= area.y + area.height || rect.y + rect.height <= area.y { return Ok(()); }
+        var body = StrBuf.new(); defer (move body).dispose();
+        body.append("{\"threadId\":");
+        try json_quote(root, inout body) else |e| return Err(UiError.Native);
+        body.append("}"); ensure(!body.failed(), UiError.Native);
+        let task = try launch::[JsonDoc](f, ws.obj_get_str_slice(chat, "id"), body.as_slice(), mark_read);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.read_job, Some(move task)) { (move old).dispose(); }
+        self.read_requested = true; self.unread_on_open = false;
+        return Ok(());
+    }
+    pub fn edit(inout self, f: Frame, chat: Slice[u8], id: u64, value: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if id == self.reactions.input.id() { try put(inout self.reactions.custom, value); return Ok(true); }
+        if id == self.editor.id() { try put(inout self.draft, value); return Ok(true); }
+        if id == self.search.id() { try put(inout self.query, value); try self.load(f, chat, false); return Ok(true); }
+        return Ok(false);
+    }
+    pub fn post(inout self, chat: Slice[u8], inout sends: LinearVec[Entry]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let text = slice_trim(self.draft.as_slice());
+        if !self.open || self.root.is_empty() || text.len() == 0usize { return Ok(()); }
+        try enqueue(inout sends, chat, text, self.replies.chosen.as_slice(), false, self.root.as_slice(), ""); self.replies.chosen.clear();
+        self.draft.clear(); return Ok(());
+    }
+    fn share_url(self, ws: JsonDoc, chat: u32, inout url: StrBuf) can(Alloc) {
+        message_link(ws, chat, self.root.as_slice(), self.root.as_slice(), inout url);
+    }
+    pub fn press(inout self, f: Frame, chat: Slice[u8], id: u64, ws: JsonDoc, room: Option[u32]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.share.id() && self.open && !self.root.is_empty() {
+            var url = StrBuf.new(); defer (move url).dispose();
+            self.share_url(ws, room ?? return Ok(true), inout url);
+            if !url.is_empty() && !url.failed() {
+                try f.copy(url.as_slice());
+                let now = try monotonic() else |e| return Ok(true);
+                self.copied = Some(now); f.arm(now, now.after(Duration.from_ns(1800000000u64)));
+            }
+            return Ok(true);
+        }
+        if id == self.mark_all.id() && self.open && self.root.is_empty() {
+            if let Some(active) = self.read_job { return Ok(true); }
+            let task = try launch::[JsonDoc](f, chat, "{\"readThreads\":true}", mark_read);
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.read_job, Some(move task)) { (move old).dispose(); }
+            return Ok(true);
+        }
+        if id == self.close.id() || id == self.toggle.id() && self.open && self.root.is_empty() { self.hide(f); return Ok(true); }
+        if id == self.toggle.id() || id == self.back.id() { try self.show(f, chat, "", false); return Ok(true); }
+        if !self.open { return Ok(false); }
+        if id == self.more.id() { try self.load(f, chat, if self.failed { self.adding } else { !self.cursor.is_empty() }); return Ok(true); }
+        if !self.root.is_empty() { return Ok(false); }
+        for i in 0usize..4usize { if id == self.filters[i].id() { self.filter = i; try self.load(f, chat, false); return Ok(true); } }
+        for i in 0usize..self.buttons.len() {
+            if self.buttons.as_slice()[i].id() != id { continue; }
+            let m = self.data.array_get(entries(self.data) ?? return Ok(false), i) ?? return Ok(false);
+            let root = try StrBuf.from_slice(self.data.obj_get_str_slice(m, "id")) else |e| return Err(UiError.Native);
+            defer (move root).dispose();
+            try self.show(f, chat, root.as_slice(), true); return Ok(true);
+        }
+        return Ok(false);
+    }
+    fn card(self, f: Frame, p: Theme, w: f32, m: u32, target: Target, is_unread: bool, mention: bool, icons: Icons, inout photos: Avatars, small: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let name = self.data.obj_get_str_slice(m, "author");
+        let text = self.data.obj_get_str_slice(m, "text");
+        let file = self.data.obj_get_str_slice(m, "fileName");
+        let stamp = self.data.obj_get_i64(m, "timestamp") ?? 0i64;
+        let count = reply_count(self.data, m);
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        let size = if small { 28.0f32 } else { 32.0f32 };
+        let inner = w - size - 31.2f32;
+        try f.hover_button_begin(target, name, UiStyle { width: w, dir: 1u8, pad_x: 10.6f32, pad_y: 10.6f32, gap: 10.0f32, bg_rgba: if is_unread { (p.accent & 0xffffff00u32) | 18u32 } else { 0u32 }, border_rgba: if is_unread { (p.accent & 0xffffff00u32) | 56u32 } else { 0u32 }, border_width: 0.6f32, radius: 10.0f32, clip: true, ..default }, p.field, p.active);
+        try avatar(inout photos, f, self.data.obj_get_str_slice(m, "avatar"), name, size, false, p.light);
+        try f.begin_styled(UiStyle { width: inner, gap: 6.0f32, ..default });
+        try f.begin_styled(UiStyle { width: inner, dir: 1u8, justify: 3u8, align: 1u8, ..default });
+        try f.label_styled(name, UiStyle { font_size: 13.0f32, line_height: 19.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, max_width: Some(inner - 48.0f32), ellipsis: true, ..default });
+        when(stamp, inout buf); try label(f, buf.as_slice(), p.muted, 11.0f32, false); try f.end();
+        try f.begin_styled(UiStyle { width: inner, max_height: Some(34.5f32), clip: true, ..default });
+        try f.label_styled(if text.len() > 0usize { text } else if file.len() > 0usize { file } else { "Attachment" }, UiStyle { width: inner, font_size: 12.5f32, line_height: 17.25f32, fg_rgba: p.muted, ..default }); try f.end();
+        try f.begin_styled(UiStyle { width: inner, height: 23.0f32, dir: 1u8, align: 1u8, gap: 6.0f32, ..default });
+        try icons.draw(f, Icon.ThreadsAccent, 12.0f32); buf.clear(); buf.write_u64(count); buf.append(if count == 1u64 { " reply" } else { " replies" });
+        try label(f, buf.as_slice(), p.accent, 11.5f32, true);
+        when(self.data.obj_get_i64(m, "threadLastAt") ?? stamp, inout buf); try label(f, buf.as_slice(), p.muted, 11.5f32, false);
+        for badge in [true, false] {
+            if badge && !is_unread || !badge && !mention { continue; }
+            try f.begin_styled(UiStyle { height: 16.0f32, pad_x: 6.0f32, justify: 1u8, bg_rgba: if badge { p.accent } else { p.active }, radius: 8.0f32, ..default });
+            try label(f, if badge { "Unread" } else { "@" }, if badge { if p.light { 0xffffffffu32 } else { 0x101720ffu32 } } else { p.accent }, 10.5f32, true); try f.end();
+        }
+        try f.end(); try f.end(); return f.end();
+    }
+    fn status(self, f: Frame, p: Theme, w: f32, empty: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let loading = if let Some(j) = self.job { true } else { self.retry_at != None };
+        if self.failed || !loading && !self.cursor.is_empty() {
+            try f.button_styled(self.more, if self.failed { "Retry" } else { "Load more threads" }, UiStyle { height: 32.0f32, width: w, fg_rgba: p.accent, font_size: 13.0f32, ..default });
+        } else if empty {
+            try f.begin_styled(UiStyle { width: w, align: 1u8, pad_y: 24.0f32, ..default });
+            try label(f, if loading { "Loading threads…" } else { ["No threads in this room", "No threads you participated in", "No unread threads", "No threads with mentions"][self.filter] }, p.muted, 13.0f32, false); try f.end();
+        }
+        return Ok(());
+    }
+    fn listing(self, f: Frame, p: Theme, w: f32, h: f32, ws: JsonDoc, chat: u32, icons: Icons, inout photos: Avatars, small: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try f.begin_styled(UiStyle { width: w, pad_x: 10.0f32, pad_y: 10.0f32, gap: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w - 20.0f32, dir: 1u8, height: 32.0f32, pad_x: 9.0f32, gap: 7.0f32, align: 1u8, bg_rgba: p.field, radius: 8.0f32, ..default });
+        try icons.draw(f, Icon.Search, 14.0f32);
+        try f.input_styled(self.search, self.query.as_slice(), "Search threads...", UiStyle { width: w - 60.0f32, height: 32.0f32, font_size: if small { 16.0f32 } else { 13.0f32 }, pad_y: 6.0f32, fg_rgba: p.ink, focus_width: 0.0f32, ..default }); try f.end();
+        try f.begin_styled(UiStyle { width: w - 20.0f32, dir: 1u8, gap: 4.0f32, ..default });
+        for i in 0usize..4usize {
+            let active = i == self.filter; let name = ["All", "Following", "Unread", "Mentions"][i];
+            try f.hover_button_begin(self.filters[i], name, UiStyle { height: 26.0f32, pad_x: if w < 300.0f32 { 4.0f32 } else { 9.5f32 }, radius: 13.0f32, justify: 1u8, bg_rgba: if active { p.active } else { p.field }, border_rgba: if active { (p.accent & 0xffffff00u32) | 115u32 } else { p.line }, border_width: 0.6f32, ..default }, p.hover, p.active);
+            try f.label_styled(name, UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: if active { p.accent } else { p.muted }, ..default }); try f.end();
+        }
+        try f.end(); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: h - 134.0f32, pad_x: 8.0f32, pad_y: 8.0f32, gap: 4.0f32, overlay_scrollbar: true, ..default });
+        var empty = true;
+        if let Some(list) = entries(self.data) {
+            for i in 0usize..self.buttons.len() {
+                let m = self.data.array_get(list, i) ?? continue;
+                let fresh = unread(ws, chat, self.data, m);
+                let mention = self.data.obj_get_bool(m, "threadMentioned") == Some(true);
+                if self.filter == 1usize && self.data.obj_get_bool(m, "threadParticipating") != Some(true) || self.filter == 2usize && !fresh || self.filter == 3usize && !mention { continue; }
+                empty = false;
+                try self.card(f, p, w - 16.0f32, m, self.buttons.as_slice()[i], fresh, mention, icons, inout photos, small);
+            }
+        }
+        try self.status(f, p, w - 16.0f32, empty); return f.scroll_end();
+    }
+}
+impl Threads {
+    pub fn panel(inout self, f: Frame, bundle: JsonDoc, activity: Slice[u8], prefs: Preferences, w: f32, h: f32, ws: JsonDoc, chat: u32, icons: Icons, inout photos: Avatars, inout engine: TextEngine, sends: LinearVec[Entry], small: bool, inout picker: Picker, inout mentions: Mentions, book: JsonDoc, audio: Audio, voice: Voice, can_record: bool, can_dictate: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let p = prefs.theme(); let listing = self.root.is_empty();
+        if !listing && entries(self.data) == None && find(bundle, self.root.as_slice()) != None {
+            let initial = try combine(bundle, self.data, self.data, self.root.as_slice(), false);
+            let old = replace::[JsonDoc](inout self.data, move initial); (move old).dispose();
+            try self.replies.reset(self.data);
+            try self.reactions.reset(self.data, ws, chat);
+        }
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), dir: 1u8, pad_x: 8.0f32, align: 1u8, gap: 8.0f32, bg_rgba: p.panel, ..default });
+        if self.from_list { try icons.tool(f, Icon.ArrowLeft, "Back to threads", self.back, 32.0f32, 0u32); }
+        try f.label_styled(if listing { "Threads" } else { "Thread" }, UiStyle { font_size: 15.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32);
+        if !activity.is_empty() {
+            try f.status_styled(activity, UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, ellipsis: true, max_width: Some(w - (if self.from_list { 195.0f32 } else { 159.0f32 })), ..default });
+        }
+        if !listing {
+            var url = StrBuf.new(); defer (move url).dispose();
+            self.share_url(ws, chat, inout url);
+            if !url.is_empty() && !url.failed() { try icons.tool(f, if self.copied != None { Icon.Check } else { Icon.Link }, if self.copied != None { "Thread link copied" } else { "Copy thread link" }, self.share, 32.0f32, 0u32); }
+        }
+        if listing { if let Some(ids) = ws.obj_get(chat, "unreadThreads") { if ws.array_len(ids) > 0usize {
+            try icons.tool(f, Icon.DoubleCheck, "Mark all threads read", self.mark_all, 32.0f32, 0u32);
+        } } }
+        try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        if listing { try self.listing(f, p, w, h, ws, chat, icons, inout photos, small); }
+        else {
+            let editing = self.mutation.editing;
+            let input = if editing { self.mutation.text.as_slice() } else { self.draft.as_slice() };
+            let l = try measure(inout engine, if voice.active() { "" } else { input }, w, small, prefs.compact, editing, inout self.replies.keys,self.data,false, if editing { self.mutation.extra(w,self.replies.viewport.x) } else { self.attachments.height(ws.obj_get_str_slice(chat, "id"), self.root.as_slice(), w, false,small) + voice.extra(self.attachments, ws.obj_get_str_slice(chat, "id"), self.root.as_slice(), small, prefs.compact) });
+            let readonly = if let Some(perms) = ws.obj_get(chat, "permissions") { ws.obj_get_bool(perms, "canSendMessages") == Some(false) } else { false };
+            let replying = editing || !readonly && !self.replies.chosen.is_empty();
+            // The one-pixel end anchor is part of the 10px bottom padding.
+            try f.scroll_begin(self.scroll, UiStyle {
+                scroll_fade: p.history_edges(), width: w, bg_rgba: p.canvas,
+                height: h - 48.0f32 - 6.0f32 - 8.0f32 - l.total(replying),
+                padding: Some(Edges { left: 12.0f32, right: 12.0f32, top: 10.0f32, bottom: 9.0f32 }),
+                overlay_scrollbar: true, ..default });
+            if self.restoring {
+                try self.reactions.reset(self.data, ws, chat);
+                self.restoring = false;
+                if self.position != None { self.align_row = self.locate.is_empty(); }
+                else if self.locate.is_empty() { f.reveal(self.last); }
+            }
+            let loading = if let Some(j) = self.job { true } else { self.retry_at != None };
+            if !self.failed && (!loading || (!self.adding && !self.loaded_root.is_empty())) && !self.cursor.is_empty() {
+                try f.button_styled(self.more, "More replies", UiStyle { height: 32.0f32, width: w - 24.0f32, fg_rgba: p.accent, font_size: 13.0f32, ..default });
+            }
+            try timeline(inout engine, self.reactions, self.replies, readonly, self.delivery, inout photos, icons, prefs, ws, chat, self.data, f, w - 24.0f32, small, true, true, audio,None);
+            try pending_text(sends, f, ws, chat, self.root.as_slice(), "", w - 24.0f32, p, icons, self.data, small, true, self.replies, self.reactions, inout engine, inout photos, audio);
+            if editing {try self.mutation.files.pending_rows(f,ws.obj_get_str_slice(chat,"id"),"",w-24.0f32,p,icons);}
+            try self.attachments.pending_rows(f, ws.obj_get_str_slice(chat, "id"), self.root.as_slice(), w - 24.0f32, p, icons);
+            if self.failed || (loading && (self.adding || self.loaded_root.is_empty())) {
+                try f.begin_styled(UiStyle { pad_x: 4.0f32, pad_y: 8.0f32, ..default });
+                if self.failed {
+                    try f.begin_styled(UiStyle { width: w - 32.0f32, dir: 1u8, align: 1u8, gap: 10.0f32,
+                        pad_x: 10.0f32, pad_y: 8.0f32, radius: 10.0f32, border_width: 0.56f32,
+                        border_rgba: p.line, bg_rgba: (p.panel & 0xffffff00u32) | 224u32, ..default });
+                    try f.label_styled(self.reason.as_slice(), UiStyle { flex_grow: 1.0f32, max_width: Some(w - 112.0f32), font_size: 12.5f32, line_height: 18.75f32, fg_rgba: p.muted, ..default });
+                    try f.button_styled(self.more, "Retry", UiStyle { pad_x: 10.0f32, pad_y: 4.0f32, radius: 8.0f32,
+                        bg_rgba: (p.accent & 0xffffff00u32) | (if p.light {31u32} else {41u32}), fg_rgba: p.accent, font_size: 12.0f32, font_weight: Some(FontWeight.Medium), ..default });
+                    try f.end();
+                } else { try label(f, "Loading replies…", p.muted, 12.5f32, false); }
+                try f.end();
+            }
+            try f.anchor_begin(self.last, UiStyle { height: 1.0f32, width: 1.0f32, ..default }); try f.end(); try f.scroll_end();
+            if self.align_row {
+                self.align_row = false;
+                if let Some(keep) = self.position {
+                    try f.scroll_to(self.scroll, keep.offset);
+                    if let Some(node) = keep.node {
+                        if let Some(row) = self.replies.row(node) {
+                            try f.scroll_anchor(self.scroll, row.anchor, keep.edge, keep.bottom);
+                        }
+                    }
+                }
+            }
+            if let Some(y) = self.replies.offset { try f.scroll_to(self.scroll, y); }
+            var summary = StrBuf.new(); defer (move summary).dispose();
+            if replying { self.replies.preview(self.data, inout summary); }
+            try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+            try draw(f, icons, p, l, self.replies.keys,self.data,w, input, if editing { self.mutation.editor } else { self.editor }, self.send, readonly && !editing, if editing { "Edit message" } else if replying { summary.as_slice() } else { "" }, if editing { self.mutation.cancel } else { self.replies.cancel }, editing, true, picker.thread, picker.active == Some(picker.thread), self.attachments, ws.obj_get_str_slice(chat, "id"), self.root.as_slice(), false, voice, can_record, can_dictate,self.mutation,self.replies.viewport.x,inout photos);
+            if mentions.active==Some(if editing {self.mutation.editor} else {self.editor}) {try mentions.draw(f,p,(w-column(w))*0.5f32,h-l.total(replying)-7.44f32,column(w),h,inout photos);}
+            if picker.active == Some(picker.thread) { let width = if small || w < 390.0f32 { w - 16.0f32 } else { 374.0f32 }; try picker.draw(f, p, icons, book, w - 8.0f32 - width, h - 13.5f32 - l.total(replying), width, h, small, inout photos); }
+        }
+        return f.end();
+    }
+}
+@test
+fn thread_pages() can(Alloc, Panic) {
+    let chat = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"root\"}]}}") else |e| panic("chat");
+    defer (move chat).dispose();
+    let older = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"}]}") else |e| panic("older");
+    defer (move older).dispose();
+    let newer = try JsonDoc.parse("{\"messages\":[{\"id\":\"2\"},{\"id\":\"3\"}]}") else |e| panic("newer");
+    defer (move newer).dispose();
+    let doc = try combine(chat, newer, older, "root", true) else |e| panic("merge");
+    defer (move doc).dispose();
+    let list = entries(doc) ?? panic("missing");
+    assert(doc.array_len(list) == 4usize);
+    for i in 0usize..4usize {
+        let m = doc.array_get(list, i) ?? panic("missing message");
+        assert(slice_eq(doc.obj_get_str_slice(m, "id"), ["root", "1", "2", "3"][i]));
+    }
+}
+
+@test
+fn thread_retry_status() can(Panic) {
+    for code in [408u16, 429u16, 500u16, 503u16] { assert(temporary(Failure.Status(code))); }
+    for code in [400u16, 403u16, 404u16] { assert(!temporary(Failure.Status(code))); }
+    assert(temporary(Failure.Transport));
+    assert(!temporary(Failure.InvalidData));
+}

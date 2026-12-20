@@ -1,0 +1,166 @@
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_eq, parse_u64 };
+import rune.{ UiError };
+
+fn history(d: JsonDoc) -> u32 { return d.obj_get(d.root(), "history") ?? d.root(); }
+pub fn earlier_cursor(d: JsonDoc) -> Slice[u8] { return d.obj_get_str_slice(history(d), "cursor"); }
+
+// Preserve the most recent copy of a message when the pages overlap.
+pub fn prepend_page(current: JsonDoc, older: JsonDoc, refresh: bool) -> Result[JsonDoc, UiError] can(Alloc) {
+    return combine(current, older, refresh, None);
+}
+
+// Retain previously read pages on both sides only where the server window
+// still meets the old history. A missing ID inside that window is a deletion.
+pub fn refresh_anchor(old: JsonDoc, own incoming: JsonDoc) -> Result[JsonDoc, UiError] can(Alloc) {
+    let list = incoming.obj_get(history(incoming), "messages") ?? return Ok(move incoming);
+    let first = incoming.array_first_child(list) ?? return Ok(move incoming);
+    let head = incoming.obj_get_str_slice(first, "id");
+    let last = boundary(incoming);
+    let existing = old.obj_get(history(old), "messages") ?? return Ok(move incoming);
+    var row = old.array_first_child(existing);
+    var tail: Option[u32] = None;
+    var start = false;
+    while let Some(node) = row {
+        row = old.node_next_sibling(node);
+        let id = old.obj_get_str_slice(node, "id");
+        if slice_eq(head, id) { start = true; }
+        if start && slice_eq(last, id) { tail = row; break; }
+    }
+    if !start { return Ok(move incoming); }
+    defer (move incoming).dispose();
+    return combine(incoming, old, true, tail);
+}
+
+fn combine(current: JsonDoc, older: JsonDoc, refresh: bool, tail: Option[u32]) -> Result[JsonDoc, UiError] can(Alloc) {
+    var buf = StrBuf.new(); defer (move buf).dispose();
+    buf.append("{\"history\":{\"messages\":[");
+    let existing = current.obj_get(history(current), "messages") ?? return Err(UiError.Invalid);
+    let incoming = older.obj_get(history(older), "messages") ?? return Err(UiError.Invalid);
+    var comma = false;
+    var at = older.array_first_child(incoming);
+    while let Some(row) = at {
+        at = older.node_next_sibling(row);
+        let id = older.obj_get_str_slice(row, "id");
+        var next = current.array_first_child(existing);
+        var duplicate = false;
+        while let Some(m) = next {
+            if slice_eq(current.obj_get_str_slice(m, "id"), id) { duplicate = true; break; }
+            next = current.node_next_sibling(m);
+        }
+        if duplicate { if refresh { break; } continue; }
+        if comma { buf.append(","); }
+        try older.serialize(row, inout buf) else |err| return Err(UiError.Native);
+        comma = true;
+    }
+    var next = current.array_first_child(existing);
+    while let Some(m) = next {
+        if comma { buf.append(","); }
+        try current.serialize(m, inout buf) else |err| return Err(UiError.Native);
+        comma = true; next = current.node_next_sibling(m);
+    }
+    var suffix = tail;
+    while let Some(m) = suffix {
+        buf.append(",");
+        try older.serialize(m, inout buf) else |err| return Err(UiError.Native);
+        suffix = older.node_next_sibling(m);
+    }
+    buf.append("]");
+    if refresh || !slice_eq(earlier_cursor(current), earlier_cursor(older)) { if let Some(cursor) = older.obj_get(history(older), "cursor") {
+            buf.append(",\"cursor\":"); try older.serialize(cursor, inout buf) else |err| return Err(UiError.Native);
+    } }
+    if let Some(parent) = current.obj_get(history(current), "anchorParent") {
+        buf.append(",\"anchorParent\":"); try current.serialize(parent, inout buf) else |err| return Err(UiError.Native);
+    }
+    buf.append("}");
+    for key in ["drafts", "outbox"] {
+        if let Some(field) = current.obj_get(current.root(), key) {
+            buf.append(",\""); buf.append(key); buf.append("\":");
+            try current.serialize(field, inout buf) else |err| return Err(UiError.Native);
+        }
+    }
+    buf.append("}");
+    return Ok(try JsonDoc.parse(buf.as_slice()) else |err| return Err(UiError.Invalid));
+}
+
+@test
+fn merge_earlier_messages() can(Alloc, Panic) {
+    let a = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"2\",\"text\":\"new\"}],\"cursor\":\"two\"},\"drafts\":[]}") else |e| panic("current");
+    defer (move a).dispose();
+    let b = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"}],\"cursor\":\"one\"}") else |e| panic("older");
+    defer (move b).dispose();
+    let d = try prepend_page(a, b, false) else |e| panic("merge"); defer (move d).dispose();
+    let rows = d.obj_get(history(d), "messages") ?? panic("messages");
+    assert(d.array_len(rows) == 2usize && slice_eq(earlier_cursor(d), "one") && d.obj_get(d.root(), "drafts") != None);
+    assert(slice_eq(d.obj_get_str_slice(d.array_get(rows, 1usize) ?? panic("second"), "text"), "new"));
+}
+
+// A live update replaces the newest page. Retain the loaded prefix only if
+// the two windows overlap, so a jump to a different anchor cannot splice gaps.
+pub fn refresh_page(old: JsonDoc, own incoming: JsonDoc) -> Result[JsonDoc, UiError] can(Alloc) {
+    if earlier_cursor(incoming).is_empty() { return Ok(move incoming); }
+    let rows = incoming.obj_get(history(incoming), "messages") ?? return Ok(move incoming);
+    let first = incoming.array_first_child(rows) ?? return Ok(move incoming);
+    let key = incoming.obj_get_str_slice(first, "id");
+    let previous = old.obj_get(history(old), "messages") ?? return Ok(move incoming);
+    var at = old.array_first_child(previous);
+    while let Some(row) = at {
+        if slice_eq(old.obj_get_str_slice(row, "id"), key) {
+            defer (move incoming).dispose();
+            return prepend_page(incoming, old, true);
+        }
+        at = old.node_next_sibling(row);
+    }
+    return Ok(move incoming);
+}
+@test
+fn live_refresh_retains_loaded_prefix() can(Alloc, Panic) {
+    let a = try JsonDoc.parse("{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"},{\"id\":\"3\"}]}") else |e| panic("old"); defer (move a).dispose();
+    let b = try JsonDoc.parse("{\"messages\":[{\"id\":\"2\"},{\"id\":\"4\"}],\"cursor\":\"2\"}") else |e| panic("update");
+    let d = try refresh_page(a, move b) else |e| panic("refresh"); defer (move d).dispose();
+    let rows = d.obj_get(history(d), "messages") ?? panic("messages");
+    assert(d.array_len(rows) == 3usize && earlier_cursor(d).is_empty());
+    assert(slice_eq(d.obj_get_str_slice(d.array_get(rows, 2usize) ?? panic("end"), "id"), "4"));
+}
+
+pub fn boundary(d: JsonDoc) -> Slice[u8] {
+    let rows = d.obj_get(history(d), "messages") ?? return "";
+    let count = d.array_len(rows);
+    if count == 0usize { return ""; }
+    return d.obj_get_str_slice(d.array_get(rows, count - 1usize) ?? return "", "id");
+}
+
+pub fn anchor_cursor(inout d: JsonDoc) -> Result[(), UiError] can(Alloc) {
+    let root = history(d);
+    if d.obj_get(root, "cursor") != None { return Ok(()); }
+    let rows = d.obj_get(root, "messages") ?? return Ok(());
+    let first = d.array_first_child(rows) ?? return Ok(());
+    let id = d.obj_get_str_slice(first, "id");
+    if id.is_empty() || parse_u64(id) == None { return Ok(()); }
+    var key = StrBuf.new(); defer (move key).dispose(); key.append(id);
+    ensure(!key.failed(), UiError.Native);
+    let node = try d.add_str(key.as_slice()) else |err| return Err(UiError.Native);
+    let _ = try d.obj_set(root, "cursor", node) else |err| return Err(UiError.Native);
+    return Ok(());
+}
+@test
+fn around_cursor_policy() can(Alloc, Panic) {
+    var d = try JsonDoc.parse("{\"messages\":[{\"id\":\"10\"},{\"id\":\"11\"}]}") else |e| panic("data"); defer (move d).dispose();
+    try anchor_cursor(inout d) else |e| panic("cursor");
+    assert(slice_eq(earlier_cursor(d), "10") && slice_eq(boundary(d), "11"));
+    var stop = try JsonDoc.parse("{\"cursor\":null,\"messages\":[{\"id\":\"1\"}]}") else |e| panic("end"); defer (move stop).dispose();
+    try anchor_cursor(inout stop) else |e| panic("cursor"); assert(earlier_cursor(stop).is_empty());
+    let repeated = try prepend_page(d, d, false) else |e| panic("merge"); defer (move repeated).dispose();
+    assert(earlier_cursor(repeated).is_empty());
+}
+@test
+fn around_update_keeps_pages_and_applies_deletions() can(Alloc, Panic) {
+    let old = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"1\"},{\"id\":\"2\"},{\"id\":\"3\"},{\"id\":\"4\"},{\"id\":\"5\"}],\"cursor\":\"prev\"}}") else |e| panic("old"); defer (move old).dispose();
+    let update = try JsonDoc.parse("{\"messages\":[{\"id\":\"2\",\"text\":\"edited\"},{\"id\":\"4\"}],\"anchorParent\":\"topic\"}") else |e| panic("data");
+    let d = try refresh_anchor(old, move update) else |e| panic("merge"); defer (move d).dispose();
+    let rows = d.obj_get(history(d), "messages") ?? panic("messages");
+    assert(d.array_len(rows) == 4usize && slice_eq(earlier_cursor(d), "prev") && slice_eq(boundary(d), "5"));
+    assert(slice_eq(d.obj_get_str_slice(history(d), "anchorParent"), "topic"));
+    assert(slice_eq(d.obj_get_str_slice(d.array_get(rows, 1usize) ?? panic("row"), "text"), "edited"));
+}

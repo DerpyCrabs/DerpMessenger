@@ -1,0 +1,51 @@
+import local_config.{ config_dir, read_local, persist };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonWriter };
+
+// The viewport and any visible folder rail constrain layout, not the saved preference.
+fn preferred(value: u64, minimum: u64, maximum: u64) -> u32 {
+    if value < minimum { return 0u32; }
+    return (if value > maximum { maximum } else { value }) as u32;
+}
+
+pub fn load_widths() -> (u32, u32) can(Alloc, Ffi, Block) {
+    var dir = StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir, "layout");
+    let doc = read_local(dir.as_slice(), "widths"); defer (move doc).dispose();
+    let side = doc.obj_get_u64(doc.root(), "sidebar") ?? 0u64;
+    let panel = doc.obj_get_u64(doc.root(), "inspector") ?? 0u64;
+    return (preferred(side, 60u64, 480u64), preferred(panel, 280u64, 520u64));
+}
+
+pub fn save_widths(side: u32, panel: u32) can(Alloc, Ffi, Block) {
+    var dir = StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir, "layout");
+    if side == 0u32 && panel == 0u32 {
+        let _ = persist(dir.as_slice(), "widths", "");
+        return;
+    }
+    var j = JsonWriter.new(); j.begin_object();
+    if side != 0u32 { j.field_u64("sidebar", side as u64); }
+    if panel != 0u32 { j.field_u64("inspector", panel as u64); }
+    j.end_object();
+    let data = try (move j).finish() else |e| return; defer (move data).dispose();
+    let _ = persist(dir.as_slice(), "widths", data.as_slice());
+}
+
+pub fn load_split()->(f32,bool,bool) can(Alloc,Ffi,Block) {
+    var dir=StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir,"layout");
+    let doc=read_local(dir.as_slice(),"split"); defer (move doc).dispose();
+    let ratio=doc.obj_get_f64(doc.root(),"splitRatio") ?? 0.5;
+    return (if ratio>=0.0 && ratio<=1.0 {ratio as f32} else {0.5f32},
+        doc.obj_get_bool(doc.root(),"tgCollapsed")==Some(true),
+        doc.obj_get_bool(doc.root(),"rcCollapsed")==Some(true));
+}
+pub fn save_split(ratio:f32,tg:bool,rc:bool) can(Alloc,Ffi,Block) {
+    var dir=StrBuf.new(); defer (move dir).dispose();
+    config_dir(inout dir,"layout");
+    var j=JsonWriter.new();j.begin_object();
+    j.field_f64("splitRatio",ratio as f64);j.field_bool("tgCollapsed",tg);j.field_bool("rcCollapsed",rc);j.end_object();
+    let data=try (move j).finish() else |e| return;defer (move data).dispose();
+    let _=persist(dir.as_slice(),"split",data.as_slice());
+}

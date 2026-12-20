@@ -1,0 +1,531 @@
+import std.linux.ipc.{ memfd_create_sealed };
+import clips.{ pixels, limit_preview_threads, prefer_vpx };
+import std.linux.ffi.{ CString };
+import gstreamer.{ init, gst_parse_launch, gst_bin_get_by_name, gst_element_factory_make, g_signal_connect_data, gst_object_unref, gst_element_set_state, GST_STATE_PAUSED, GST_STATE_NULL, gst_app_sink_try_pull_preroll, gst_mini_object_unref };
+import api.{ Failure, local_origin, patch_message, segment };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_find_byte, slice_rfind_byte, slice_eq_ascii_ci, slice_starts_with, slice_contains, parse_u64 };
+import dbus.{ DbusConnection, DbusMessage, Iter };
+import std.codec.url.{ parse_file_uri_into };
+import std.linux.fs.{ File, Metadata, stat, O_CLOEXEC, O_NONBLOCK, create_temp_file, remove_file };
+import std.linux.rand.{ UuidFormat, uuid_v4 };
+import std.linux.reactor.{ Cancellation };
+import http_client.{ HttpPool, Request, HttpClientErr, HttpFailure, Header };
+import rune.{ ImageHandle, UiError };
+import image.{ Image, decode_display, probe_dimensions, resize_rgba_cover };
+
+pub fn basename(path: Slice[u8]) -> Slice[u8] {
+    if let Some(i) = slice_rfind_byte(path, 47u8) { return path[i + 1usize..]; }
+    return path;
+}
+pub fn extension(path: Slice[u8]) -> Slice[u8] {
+    let name = basename(path);
+    let dot = slice_rfind_byte(name, 46u8) ?? return "";
+    return name[dot + 1usize..];
+}
+pub fn mime(path: Slice[u8]) -> Slice[u8] {
+    let ext = extension(path);
+    let keys = ["jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "mp4", "m4v", "mov", "webm", "ogv", "mkv", "3gp", "pdf", "txt", "csv", "json", "zip", "mp3", "ogg", "wav", "flac", "m4a", "opus", "svg", "heic"];
+    let values = ["image/jpeg", "image/jpeg", "image/png", "image/gif", "image/webp", "image/avif", "image/bmp", "video/mp4", "video/x-m4v", "video/quicktime", "video/webm", "video/ogg", "video/x-matroska", "video/3gpp", "application/pdf", "text/plain", "text/csv", "application/json", "application/zip", "audio/mpeg", "audio/ogg", "audio/wav", "audio/flac", "audio/mp4", "audio/ogg", "image/svg+xml", "image/heic"];
+    for i in 0usize..keys.len() { if slice_eq_ascii_ci(ext, keys[i]) { return values[i]; } }
+    return "application/octet-stream";
+}
+pub fn media(path: Slice[u8]) -> bool {
+    let kind = mime(path);
+    return slice_starts_with(kind, "image/") || slice_starts_with(kind, "video/");
+}
+pub linear struct Item { pub encoded: Option[Vec[u8]], pub path: StrBuf, pub meta: Metadata, pub image: Option[ImageHandle] }
+impl Item {
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let Item { encoded, path, meta: _, image } = move self; if let Some(bytes) = move encoded { (move bytes).dispose(); } (move path).dispose(); if let Some(img) = move image { (move img).dispose(); }
+    }
+}
+pub linear struct Pick { pub chat: StrBuf, pub root: StrBuf, pub files: LinearVec[Item], pub overflow: bool }
+impl Pick {
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let Pick { chat, root, files, overflow: _ } = move self; (move chat).dispose(); (move root).dispose(); (move files).dispose();
+    }
+    pub fn create(id: Slice[u8], thread: Slice[u8]) -> Result[Pick, Failure] can(Alloc) {
+        let chat = try StrBuf.from_slice(id) else |e| return Err(Failure.Memory); errdefer (move chat).dispose();
+        let root = try StrBuf.from_slice(thread) else |e| return Err(Failure.Memory);
+        return Ok(Pick { chat: move chat, root: move root, files: LinearVec::[Item].new(), overflow: false });
+    }
+}
+fn thumbnail(file: File, meta: Metadata) -> Option[ImageHandle] can(Alloc, Ffi, Block) {
+    if meta.size > 25165824i64 { return None; }
+    var data = StrBuf.new(); defer (move data).dispose();
+    let _ = try file.read_into(inout data, 25165824usize) else |e| return None;
+    let _ = try probe_dimensions(data.as_slice(), 24576000u64, 25165824usize) else |e| return None;
+    let src = try decode_display(data.as_slice()) else |e| return None;
+    let side = if src.width()>src.height() {src.width()} else {src.height()};
+    if side<=800u32 {
+        let (width,height,pixels)=(move src).into_parts();
+        return ImageHandle.new(width,height,(width as usize)*4usize,move pixels);
+    }
+    defer (move src).dispose();
+    let w=((src.width() as u64)*800u64/(side as u64)) as u32;
+    let h=((src.height() as u64)*800u64/(side as u64)) as u32;
+    let img=try resize_rgba_cover(src,if w==0u32 {1u32} else {w},if h==0u32 {1u32} else {h}) else |e| return None;
+    let (width,height,pixels)=(move img).into_parts();
+    return ImageHandle.new(width,height,(width as usize)*4usize,move pixels);
+
+}
+pub fn clipboard_image(name: Slice[u8], bytes: Slice[u8]) -> Result[Item, Failure] can(Alloc, Ffi, Block) {
+    let fd = try memfd_create_sealed("clipboard", bytes) else |err| return Err(Failure.InvalidData);
+    let file = File.from_owned_fd(move fd);
+    defer { let _ = (move file).close(); }
+    let meta = try file.metadata() else |e| return Err(Failure.InvalidData);
+    var encoded = Vec::[u8].new(); errdefer (move encoded).dispose();
+    try encoded.extend_from_slice(bytes) else |err| return Err(Failure.Memory);
+    let path = try StrBuf.from_slice(name) else |err| return Err(Failure.Memory);
+    let image = thumbnail(file, meta);
+    return Ok(Item { encoded: Some(move encoded), path: move path, meta, image: move image });
+}
+pub fn inspect(path: Slice[u8]) -> Result[Item, Failure] can(Alloc, Ffi, Block) {
+    ensure(slice_starts_with(path, "/") && slice_find_byte(path, 0u8) == None, Failure.InvalidData);
+    let file = try File.open(path, O_CLOEXEC | O_NONBLOCK, 0u32) else |e| return Err(Failure.InvalidData);
+    defer { let _ = (move file).close(); }
+    let meta = try file.metadata() else |e| return Err(Failure.InvalidData);
+    ensure(meta.is_file && meta.size >= 0i64, Failure.InvalidData);
+    let owned = try StrBuf.from_slice(path) else |e| return Err(Failure.Memory);
+    let image = if slice_starts_with(mime(path), "image/") { thumbnail(file, meta) } else if slice_starts_with(mime(path), "video/") { video_thumbnail(file) } else { None };
+    return Ok(Item { encoded: None, path: move owned, meta, image: move image });
+}
+const DESKTOP: Slice[u8] = "org.freedesktop.portal.Desktop";
+const REQUEST: Slice[u8] = "org.freedesktop.portal.Request";
+
+fn open_request(multiple: bool) -> Result[DbusMessage, Failure] can(Alloc, Ffi) {
+    let msg = try DbusMessage.new_method_call(DESKTOP, "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser", "OpenFile") else |e| return Err(Failure.InvalidData);
+    errdefer (move msg).dispose();
+    var out = Iter.writer(msg);
+    out.append_str("");
+    out.append_str(if multiple { "Attach files" } else { "Replace attachment" });
+    var guard = out.container(); guard.open_array("{sv}");
+    var options = guard.cursor();
+    options.append_dict_bool("multiple", multiple);
+    (move guard).end(options.finish());
+    ensure(!out.failed, Failure.Memory);
+    return Ok(move msg);
+}
+
+fn selected(msg: DbusMessage) -> Result[LinearVec[StrBuf], Failure] can(Alloc, Ffi) {
+    var uris = LinearVec::[StrBuf].new(); errdefer (move uris).dispose();
+    var input = Iter.reader(msg);
+    let status = input.read_u32_opt() ?? return Err(Failure.InvalidData);
+    if status == 1u32 { return Ok(move uris); }
+    ensure(status == 0u32 && input.dict_get_str_array("uris", inout uris), Failure.InvalidData);
+    return Ok(move uris);
+}
+
+fn choose(multiple: bool, stop: Cancellation) -> Result[LinearVec[StrBuf], Failure] can(Alloc, Ffi, Block) {
+    try stop.check() else |e| return Err(Failure.Transport);
+    let bus = try DbusConnection.connect_session_private() else |e| return Err(Failure.Transport);
+    defer (move bus).dispose();
+    let msg = try open_request(multiple); defer (move msg).dispose();
+    let reply = try bus.call_blocking(msg, 5000i32) else |e| return Err(Failure.Transport);
+    defer (move reply).dispose();
+    var path = StrBuf.new(); defer (move path).dispose();
+    var input = Iter.reader(reply);
+    ensure(input.read_object_path_into(inout path), Failure.InvalidData);
+    // The portal unicasts Response to this private connection, including when
+    // the user responds before the OpenFile method returns.
+    loop {
+        if let Err(e) = stop.check() {
+            if let Ok(close) = DbusMessage.new_method_call(DESKTOP, path.as_slice(), REQUEST, "Close") {
+                let _ = bus.send(move close); bus.flush();
+            }
+            return Err(Failure.Transport);
+        }
+        if let Some(event) = bus.pop() {
+            defer (move event).dispose();
+            if slice_eq(event.sender_str(), reply.sender_str()) && path.eq_slice(event.path()) &&
+               slice_eq(event.interface_name(), REQUEST) && slice_eq(event.member(), "Response") {
+                return selected(event);
+            }
+        } else { ensure(bus.read_write(100i32), Failure.Transport); }
+    }
+}
+pub fn pick(pool: HttpPool, id: Slice[u8], thread: Slice[u8], stop: Cancellation) -> Result[Pick, Failure] can(Alloc, Ffi, Block) {
+    return pick_files(id, thread, stop, true);
+}
+pub fn pick_one(pool: HttpPool, id: Slice[u8], thread: Slice[u8], stop: Cancellation) -> Result[Pick, Failure] can(Alloc, Ffi, Block) {
+    return pick_files(id, thread, stop, false);
+}
+fn pick_files(id: Slice[u8], thread: Slice[u8], stop: Cancellation, multiple: bool) -> Result[Pick, Failure] can(Alloc, Ffi, Block) {
+    var uris = try choose(multiple, stop); defer (move uris).dispose();
+    ensure(multiple || uris.len() <= 1usize, Failure.InvalidData);
+    var result = try Pick.create(id, thread); errdefer (move result).dispose();
+    while uris.len() > 0usize {
+        if result.files.len() == 10usize { result.overflow = true; break; }
+        try stop.check() else |e| return Err(Failure.Transport);
+        let uri = uris.remove(0usize) ?? return Err(Failure.InvalidData); defer (move uri).dispose();
+        var path = StrBuf.new(); defer (move path).dispose();
+        ensure(parse_file_uri_into(uri.as_slice(), inout path), Failure.InvalidData);
+        let file = try inspect(path.as_slice());
+        try result.files.push_or_dispose(move file) else |e| return Err(Failure.Memory);
+    }
+    return Ok(move result);
+}
+
+// The worker receives only paths and the identity observed when the user chose
+// them. Recheck the opened descriptor before exposing any bytes to the server.
+fn inline_bytes(inout spec: StrBuf, bytes: Slice[u8]) can(Alloc) { spec.append("edited:"); spec.write_u64(bytes.len() as u64); spec.append("\0"); spec.append(bytes); }
+pub fn voice_record(inout spec: StrBuf, bytes: Slice[u8]) can(Alloc) { spec.append("voice.ogg\0"); inline_bytes(inout spec, bytes); }
+pub fn record(inout spec: StrBuf, item: Item) can(Alloc) {
+    spec.append(item.path.as_slice()); spec.append("\0");
+    if let Some(bytes) = item.encoded { inline_bytes(inout spec, bytes.as_slice()); }
+    else { identity(inout spec, item.meta); }
+}
+fn identity(inout out: StrBuf, m: Metadata) can(Alloc) {
+    out.write_u64(m.dev_major as u64); out.append("."); out.write_u64(m.dev_minor as u64); out.append(".");
+    out.write_u64(m.ino); out.append("."); out.write_i64(m.size); out.append(".");
+    out.write_i64(m.mtime_sec); out.append("."); out.write_i64(m.mtime_nsec); out.append("\0");
+}
+pub fn take(spec: Slice[u8], inout at: usize) -> Option[Slice[u8]] {
+    let begin = at; let n = slice_find_byte(spec[at..], 0u8) ?? return None;
+    at += n + 1usize; return Some(spec[begin..begin + n]);
+}
+fn header(inout out: StrBuf, boundary: Slice[u8], path: Slice[u8]) can(Alloc) {
+    out.append("--"); out.append(boundary); out.append("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
+    for byte in basename(path) {
+        if byte == 34u8 { out.append("%22"); } else if byte == 10u8 { out.append("%0A"); } else if byte == 13u8 { out.append("%0D"); } else { let _ = out.push_byte(byte); }
+    }
+    out.append("\"\r\nContent-Type: "); out.append(mime(path)); out.append("\r\n\r\n");
+}
+fn field(inout out: StrBuf, boundary: Slice[u8], name: Slice[u8], value: Slice[u8]) can(Alloc) {
+    out.append("--"); out.append(boundary); out.append("\r\nContent-Disposition: form-data; name=\""); out.append(name); out.append("\"\r\n\r\n"); out.append(value); out.append("\r\n");
+}
+linear struct Encoder { file: Option[File], remaining: u64, at: usize, finished: bool, editing: bool }
+impl Encoder {
+    fn new(editing: bool) -> Encoder { return Encoder { file: None, at: 0usize, remaining: 0u64, finished: false, editing }; }
+    fn dispose(own self) can(Ffi, Block) { let Encoder { file, remaining: _, at: _, finished: _, editing: _ } = move self; if let Some(fd) = move file { let _ = (move fd).close(); } }
+    fn next(inout self, inout out: StrBuf, spec: Slice[u8], boundary: Slice[u8]) -> Result[bool, HttpClientErr] can(Alloc, Ffi, Block) {
+        if self.finished { return Ok(false); }
+        if let Some(fd) = self.file {
+            if self.remaining > 0u64 {
+                var buffer = [0u8; 65536];
+                let n = try fd.read((inout buffer).as_mut_slice()) else |e| return Err(HttpClientErr.Transfer(e));
+                ensure(n > 0usize && (n as u64) <= self.remaining, HttpClientErr.Configure);
+                self.remaining -= n as u64;
+                out.append(buffer[..n]); return Ok(true);
+            }
+            if let Some(old) = replace::[Option[File]](inout self.file, None) { let _ = (move old).close(); }
+            out.append("\r\n");
+        } else if self.remaining > 0u64 {
+            let count = if self.remaining > 65536u64 { 65536usize } else { self.remaining as usize };
+            out.append(spec[self.at..self.at + count]); self.at += count; self.remaining -= count as u64;
+            if self.remaining == 0u64 { out.append("\r\n"); }
+            return Ok(true);
+        }
+        if self.at == 0usize {
+            for name in ["uploadId", "text", "threadId", "quoteMessageId", "mediaKind", "mentions"] {
+                let value = take(spec, inout self.at) ?? return Err(HttpClientErr.Configure);
+                // PATCH with an empty caption must explicitly clear the previous text.
+                if !value.is_empty() || (self.editing && slice_eq_ascii_ci(name, "text")) { field(inout out, boundary, name, value); }
+            }
+            ensure(self.at < spec.len(), HttpClientErr.Configure);
+        }
+        if self.at == spec.len() { out.append("--"); out.append(boundary); out.append("--\r\n"); self.finished = true; return Ok(true); }
+        let path = take(spec, inout self.at) ?? return Err(HttpClientErr.Configure);
+        let begin = self.at;
+        let descriptor = take(spec, inout self.at) ?? return Err(HttpClientErr.Configure);
+        if slice_starts_with(descriptor, "edited:") {
+            let n = (parse_u64(descriptor[7usize..]) ?? return Err(HttpClientErr.Configure)) as usize;
+            ensure(n <= spec.len() - self.at, HttpClientErr.Configure);
+            header(inout out, boundary, path); self.remaining = n as u64; if n == 0usize { out.append("\r\n"); } return Ok(true);
+        }
+        let fd = try File.open(path, O_CLOEXEC | O_NONBLOCK, 0u32) else |e| return Err(HttpClientErr.Configure);
+        errdefer { let _ = (move fd).close(); }
+        let m = try fd.metadata() else |e| return Err(HttpClientErr.Configure);
+        var actual = StrBuf.new(); defer (move actual).dispose(); identity(inout actual, m);
+        ensure(m.is_file && m.size >= 0i64 && actual.eq_slice(spec[begin..self.at]), HttpClientErr.Configure);
+        self.remaining = m.size as u64; header(inout out, boundary, path);
+        if let Some(old) = replace::[Option[File]](inout self.file, Some(move fd)) { let _ = (move old).close(); }
+        return Ok(true);
+    }
+}
+fn receipt(doc: JsonDoc) -> bool { return receipt_at(doc,doc.root()); }
+pub fn receipt_at(doc: JsonDoc, node: u32) -> bool {
+    if let Some(messages) = doc.obj_get(node, "messages") {
+        var current = doc.array_first_child(messages);
+        if current == None { return false; }
+        while let Some(node) = current {
+            if doc.obj_get_str_slice(node, "id").len() == 0usize { return false; }
+            current = doc.node_next_sibling(node);
+        }
+        return true;
+    }
+    return doc.obj_get_str_slice(node, "id").len() > 0usize;
+}
+// The optional first PATCH belongs to the album caption owner. The normal
+// upload descriptor which follows always carries the selected part's own text.
+pub fn edit_spec(inout spec: StrBuf, item: Item, as_file: bool, text: Slice[u8], mentions: Slice[u8], caption_path: Slice[u8], caption_body: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    ensure(spec.is_empty() && caption_path.is_empty() == caption_body.is_empty(), UiError.Invalid);
+    for value in [caption_path, caption_body, text, mentions] { ensure(slice_find_byte(value, 0u8) == None, UiError.Invalid); }
+    spec.append(caption_path); spec.append("\0"); spec.append(caption_body); spec.append("\0");
+    try uuid_v4(UuidFormat.Hyphenated, inout spec) else |e| return Err(UiError.Application);
+    spec.append("\0"); spec.append(text); spec.append("\0\0\0");
+    spec.append(if !as_file && media(item.path.as_slice()) { "media" } else { "file" });
+    spec.append("\0"); spec.append(mentions); spec.append("\0");
+    record(inout spec, item);
+    ensure(!spec.failed(), UiError.Native);
+    return Ok(());
+}
+// A failed file transfer cannot roll back an already committed album caption.
+pub linear struct EditReceipt { pub saved: StrBuf, pub failure: Option[Failure] }
+impl EditReceipt {
+    pub fn dispose(own self) can(Alloc) {
+        let EditReceipt { saved, failure: _ } = move self;
+        (move saved).dispose();
+    }
+}
+pub fn edit_upload(pool: HttpPool, path: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[EditReceipt, Failure] can(Alloc, Ffi, Block) {
+    var at = 0usize;
+    let caption_path = take(spec, inout at) ?? return Err(Failure.InvalidData);
+    let caption_body = take(spec, inout at) ?? return Err(Failure.InvalidData);
+    ensure(!path.is_empty() && at < spec.len() && caption_path.is_empty() == caption_body.is_empty(), Failure.InvalidData);
+    let saved = try StrBuf.from_slice(caption_body) else |e| return Err(Failure.Memory);
+    errdefer (move saved).dispose();
+    if !caption_path.is_empty() {
+        let result = try patch_message(pool, caption_path, caption_body, stop);
+        (move result).dispose();
+    }
+    let file = try multipart(pool, path, spec[at..], Transfer.Edit, stop) else |e| {
+        if saved.is_empty() {return Err(e);}
+        return Ok(EditReceipt {saved: move saved, failure: Some(e)});
+    };
+    (move file).dispose();
+    return Ok(EditReceipt {saved: move saved, failure: None});
+}
+enum Transfer { Send, Edit, Transcribe }
+pub fn upload(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    return multipart(pool, chat, spec, Transfer.Send, stop);
+}
+pub fn transcribe(pool: HttpPool, bytes: Slice[u8], unused: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    ensure(!bytes.is_empty(), Failure.InvalidData);
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    spec.append("\0\0\0\0\0\0"); voice_record(inout spec, bytes); ensure(!spec.failed(), Failure.Memory);
+    return multipart(pool, "", spec.as_slice(), Transfer.Transcribe, stop);
+}
+fn multipart(pool: HttpPool, target: Slice[u8], spec: Slice[u8], op: Transfer, stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose(); url.append(origin.as_slice()); url.append("/api/");
+    match op {
+        Transfer.Transcribe => url.append("voice/transcribe"),
+        Transfer.Edit => url.append(target),
+        Transfer.Send => { url.append("chats/"); segment(inout url, target); url.append("/attachments"); }
+    }
+    var media_type = StrBuf.new(); defer (move media_type).dispose(); media_type.append("multipart/form-data; boundary=");
+    let start = media_type.len();
+    try uuid_v4(UuidFormat.Hyphenated, inout media_type) else |e| return Err(Failure.Memory);
+    ensure(!media_type.failed() && !url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let request = Request { method: if op == Transfer.Edit { "PATCH" } else { "POST" }, url: url.as_slice(), media: media_type.as_slice(), extra_headers: Some(headers[..]), timeout_ms: 1800000u64, ..default };
+    var cause = HttpFailure.new();
+    var body = Encoder.new(op == Transfer.Edit); defer (move body).dispose();
+    var res = try pool.upload(request, stop, inout cause, |inout chunk: StrBuf| { return body.next(inout chunk, spec, media_type.as_slice()[start..]); }) else |e| return Err(Failure.Transport);
+    defer (move res).dispose();
+    ensure(res.status >= 200u16 && res.status < 300u16, Failure.Status(res.status));
+    var result = StrBuf.new(); defer (move result).dispose();
+    try res.collect_body(stop, 30000u64, 33554432usize, inout cause, inout result) else |e| return Err(Failure.Transport);
+    let doc = try JsonDoc.parse(result.as_slice()) else |e| return Err(Failure.InvalidData);
+    errdefer (move doc).dispose();
+    ensure(op == Transfer.Transcribe || receipt(doc), Failure.InvalidData);
+    return Ok(move doc);
+}
+
+@test
+fn attachment_chunk_identity() can(Alloc, Ffi, Block, Panic) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    let file = try create_temp_file("/tmp", "derpmessenger-file-", inout path) else |e| panic("temp");
+    defer { let _ = remove_file(path.as_slice()); }
+    defer { let _ = (move file).close(); }
+    let bytes = "A\0B\r\nПривет!";
+    assert(file.write_all(bytes) == Ok(()));
+    let item = try inspect(path.as_slice()) else |e| panic("stat");
+    defer (move item).dispose();
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    spec.append("abc\0caption\0topic\0\0file\0\0");
+    record(inout spec, item);
+    var body = Encoder.new(false); defer (move body).dispose();
+    var out = StrBuf.new(); defer (move out).dispose();
+    assert(body.next(inout out, spec.as_slice(), "boundary") == Ok(true));
+    assert(slice_contains(out.as_slice(), "name=\"text\"\r\n\r\ncaption\r\n"));
+    assert(slice_contains(out.as_slice(), "name=\"threadId\"\r\n\r\ntopic\r\n"));
+    assert(!slice_contains(out.as_slice(), "quoteMessageId"));
+    out.clear();
+    assert(body.next(inout out, spec.as_slice(), "boundary") == Ok(true));
+    assert(out.eq_slice(bytes));
+    out.clear();
+    assert(body.next(inout out, spec.as_slice(), "boundary") == Ok(true));
+    assert(out.eq_slice("\r\n--boundary--\r\n"));
+    out.clear(); assert(body.next(inout out, spec.as_slice(), "boundary") == Ok(false));
+    assert(file.write_all("changed") == Ok(()));
+    var changed = Encoder.new(false); defer (move changed).dispose();
+    assert(changed.next(inout out, spec.as_slice(), "boundary") == Err(HttpClientErr.Configure));
+}
+@test
+fn attachment_header_and_receipt() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose();
+    header(inout out, "key", "/home/name/image\"\r\n.JPG");
+    assert(out.eq_slice("--key\r\nContent-Disposition: form-data; name=\"file\"; filename=\"image%22%0D%0A.JPG\"\r\nContent-Type: image/jpeg\r\n\r\n"));
+    for s in ["{\"id\":\"123\"}", "{\"messages\":[{\"id\":\"abc\"},{\"id\":\"c\"}]}"] {
+        let doc = try JsonDoc.parse(s) else |e| panic("json"); defer (move doc).dispose(); assert(receipt(doc));
+    }
+    for s in ["{}", "{\"messages\":[]}", "{\"messages\":[{\"id\":\"abc\"},{}]}"] {
+        let doc = try JsonDoc.parse(s) else |e| panic("json"); defer (move doc).dispose(); assert(!receipt(doc));
+    }
+}
+
+fn video_thumbnail(file: File) -> Option[ImageHandle] can(Alloc, Ffi, Block) {
+    if !init() { return None; }
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    spec.append("filesrc location=/proc/self/fd/"); spec.write_u64(file.raw_fd() as u64);
+    spec.append(" ! decodebin name=decoder ! videoscale ! videoconvert ! video/x-raw,format=RGBA,width=(int)[1,384],height=(int)[1,384],pixel-aspect-ratio=(fraction)1/1 ! appsink name=frames sync=false max-buffers=1 drop=true wait-on-eos=false enable-last-sample=false");
+    if spec.failed() { return None; }
+    let c = try CString.from_slice(spec.as_slice()) else |e| return None; defer (move c).dispose();
+    trust(RawPtr) {
+        let pipe = gst_parse_launch(c.as_ptr(), null_mut::[u8]()); if ptr_is_null(pipe) { return None; }
+        defer { let _ = gst_element_set_state(pipe, GST_STATE_NULL); gst_object_unref(pipe); }
+        let sink = gst_bin_get_by_name(pipe, c_literal("frames")); if ptr_is_null(sink) { return None; } defer gst_object_unref(sink);
+        let dec = gst_bin_get_by_name(pipe, c_literal("decoder"));
+        if !ptr_is_null(dec) {
+            defer gst_object_unref(dec);
+            limit_preview_threads(dec);
+            let vp = gst_element_factory_make(c_literal("vp9dec"), null_ptr::[u8]());
+            if !ptr_is_null(vp) {
+                gst_object_unref(vp);
+                let _ = g_signal_connect_data(dec, c_literal("autoplug-select"), prefer_vpx as usize, pipe, null_ptr::[u8](), 0u32);
+            }
+        }
+        if gst_element_set_state(pipe, GST_STATE_PAUSED) == 0i32 { return None; }
+        let sample = gst_app_sink_try_pull_preroll(sink, 1500000000u64);
+        if ptr_is_null(sample) { return None; } defer gst_mini_object_unref(sample);
+        return pixels(sample);
+    }
+}
+
+pub fn source_pixels(spec: Slice[u8]) -> Result[Image, Failure] can(Alloc, Ffi, Block) {
+    var at = 0usize;
+    let path = take(spec, inout at) ?? return Err(Failure.InvalidData);
+    let begin = at;
+    let descriptor = take(spec, inout at) ?? return Err(Failure.InvalidData);
+    var data = StrBuf.new(); defer (move data).dispose();
+    if !slice_starts_with(descriptor, "edited:") {
+        let file = try File.open(path, O_CLOEXEC | O_NONBLOCK, 0u32) else |e| return Err(Failure.InvalidData);
+        defer { let _ = (move file).close(); }
+        let m = try file.metadata() else |e| return Err(Failure.InvalidData);
+        var actual = StrBuf.new(); defer (move actual).dispose(); identity(inout actual, m);
+        ensure(m.is_file && m.size >= 0i64 && m.size <= 25165824i64 && actual.eq_slice(spec[begin..at]), Failure.InvalidData);
+        let _ = try file.read_into(inout data, 25165824usize) else |e| return Err(Failure.InvalidData);
+    }
+    let payload = if slice_starts_with(descriptor, "edited:") { spec[at..] } else { data.as_slice() };
+    let _ = try probe_dimensions(payload, 24576000u64, 104857600usize) else |e| return Err(Failure.InvalidData);
+    return Ok(try decode_display(payload) else |e| return Err(Failure.InvalidData));
+}
+
+@test
+fn image_edit_multipart_chunks() can(Alloc, Ffi, Block, Panic) {
+    var body = Encoder.new(false); defer (move body).dispose();
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    spec.append("key\0caption\0\0\0media\0\0a.png\0edited:65538\0");
+    let block = [7u8; 65536]; spec.append(block[..]); spec.append("X\0b.png\0edited:2\0YZ");
+    var chunk = StrBuf.new(); defer (move chunk).dispose();
+    for i in 0usize..6usize {
+        chunk.clear(); assert(body.next(inout chunk, spec.as_slice(), "cut") == Ok(true));
+        if i == 0usize { assert(slice_contains(chunk.as_slice(), "a.png")); }
+        if i == 1usize { assert(chunk.eq_slice(block[..])); }
+        if i == 2usize { assert(chunk.eq_slice("X\0\r\n")); }
+        if i == 3usize { assert(slice_contains(chunk.as_slice(), "b.png")); }
+        if i == 4usize { assert(chunk.eq_slice("YZ\r\n")); }
+        if i == 5usize { assert(chunk.eq_slice("--cut--\r\n")); }
+    }
+}
+@test
+fn voice_multipart_and_dictation() can(Alloc, Ffi, Block, Panic) {
+    for dictation in [false, true] {
+        var spec = StrBuf.new(); defer (move spec).dispose();
+        spec.append(if dictation { "\0\0\0\0\0\0" } else { "id\0caption\0topic\0\0voice\0\0" });
+        voice_record(inout spec, "OggS\0OpusHead");
+        var body = Encoder.new(false); defer (move body).dispose();
+        var chunk = StrBuf.new(); defer (move chunk).dispose();
+        assert(body.next(inout chunk, spec.as_slice(), "cut") == Ok(true));
+        assert(slice_contains(chunk.as_slice(), "name=\"file\"; filename=\"voice.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"));
+        assert(slice_contains(chunk.as_slice(), "name=\"mediaKind\"\r\n\r\nvoice\r\n") == !dictation);
+        assert(slice_contains(chunk.as_slice(), "name=\"text\"") == !dictation);
+        chunk.clear(); assert(body.next(inout chunk, spec.as_slice(), "cut") == Ok(true)); assert(chunk.eq_slice("OggS\0OpusHead\r\n"));
+        chunk.clear(); assert(body.next(inout chunk, spec.as_slice(), "cut") == Ok(true)); assert(chunk.eq_slice("--cut--\r\n"));
+    }
+}
+@test
+fn edit_upload_caption_owner_and_replacement() can(Alloc, Ffi, Block, Panic) {
+    let meta = try stat("/dev/null") else |e| panic("metadata");
+    let path = try StrBuf.from_slice("image.png") else |e| panic("filename");
+    var bytes = Vec::[u8].new(); assert(bytes.extend_from_slice("ab\0cd") == Ok(()));
+    let item = Item { path: move path, meta, encoded: Some(move bytes), image: None };
+    defer (move item).dispose();
+    var spec = StrBuf.new(); defer (move spec).dispose();
+    let owner = "chats/tg%3A1/messages/10";
+    let caption = "{\"text\":\"New caption\"}";
+    let mentions = "[{\"offset\":0,\"length\":4,\"peerId\":\"u:5\"}]";
+    assert(edit_spec(inout spec, item, false, "", "", owner, "") == Err(UiError.Invalid));
+    assert(edit_spec(inout spec, item, false, "bad\0text", "", "", "") == Err(UiError.Invalid));
+    for album in [false, true] {
+        spec.clear();
+        let first = if album { owner } else { "" };
+        let json = if album { caption } else { "" };
+        let text = if album { "Anna" } else { "" };
+        assert(edit_spec(inout spec, item, album, text, if album { mentions } else { "" }, first, json) == Ok(()));
+        var at = 0usize;
+        assert(slice_eq_ascii_ci(take(spec.as_slice(), inout at) ?? panic("path"), first));
+        assert(slice_eq_ascii_ci(take(spec.as_slice(), inout at) ?? panic("body"), json));
+        let payload = spec.as_slice()[at..]; var idx = 0usize;
+        let uuid=take(payload, inout idx) ?? panic("uploadId");
+        assert(uuid.len()==36usize);
+        var body = Encoder.new(true); defer (move body).dispose();
+        var out = StrBuf.new(); defer (move out).dispose();
+        assert(body.next(inout out, payload, "cut") == Ok(true));
+        assert(slice_contains(out.as_slice(), if album { "name=\"text\"\r\n\r\nAnna\r\n" } else { "name=\"text\"\r\n\r\n\r\n" }));
+        assert(slice_contains(out.as_slice(), if album { "name=\"mediaKind\"\r\n\r\nfile\r\n" } else { "name=\"mediaKind\"\r\n\r\nmedia\r\n" }));
+        assert(slice_contains(out.as_slice(), mentions) == album);
+        assert(!slice_contains(out.as_slice(), caption) && !slice_contains(out.as_slice(), "threadId"));
+        out.clear(); assert(body.next(inout out, payload, "cut") == Ok(true)); assert(out.eq_slice("ab\0cd\r\n"));
+        out.clear(); assert(body.next(inout out, payload, "cut") == Ok(true)); assert(out.eq_slice("--cut--\r\n"));
+    }
+}
+
+@test
+fn portal_file_selection() can(Alloc, Ffi, Panic) {
+    for multiple in [false, true] {
+        let request = try open_request(multiple) else |e| panic("OpenFile");
+        defer (move request).dispose();
+        assert(slice_eq(request.signature_str(), "ssa{sv}"));
+        var args = Iter.reader(request);
+        assert(args.advance() && args.advance());
+        assert(args.dict_get_bool("multiple") == Some(multiple));
+    }
+    for status in [0u32, 1u32, 2u32] {
+        let msg = try DbusMessage.new_signal("/request", REQUEST, "Response") else |e| panic("Response");
+        defer (move msg).dispose();
+        var out = Iter.writer(msg); out.append_u32(status);
+        var guard = out.container(); guard.open_array("{sv}");
+        var results = guard.cursor();
+        if status == 0u32 {
+            let paths = ["file:///tmp/a%20b.png", "file:///tmp/c.txt"];
+            results.append_dict_str_array("uris", paths[..]);
+        }
+        (move guard).end(results.finish());
+        assert(!out.failed);
+        match selected(msg) {
+            Ok(uris) => {
+                defer (move uris).dispose();
+                assert((status == 0u32 && uris.len() == 2usize) || (status == 1u32 && uris.len() == 0usize));
+            },
+            Err(e) => { assert(status == 2u32); },
+        }
+    }
+}

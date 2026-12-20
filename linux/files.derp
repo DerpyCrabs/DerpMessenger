@@ -1,0 +1,243 @@
+import api.{ local_origin, Failure, public_get };
+import load.{ launch, Pending };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_contains, slice_starts_with, slice_rfind_byte, trim_unicode, slice_eq };
+import std.core.registration.{ Target };
+import std.linux.fs.{ create_temp_file, remove_file, rename_noreplace, create_dir_all };
+import std.linux.proc.{ Command, getenv_slice };
+import std.linux.reactor.{ Cancellation };
+import http_client.{ HttpPool, Request, HttpFailure };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+
+pub fn attachment(doc: JsonDoc, m: u32) -> Slice[u8] {
+    let url = if doc.obj_get(m,"video_url")!=None {trim_unicode(doc.obj_get_str_slice(m,"video_url"))} else if slice_eq(doc.obj_get_str_slice(m,"kind"),"media") {
+        let data=doc.obj_get(m,"attachment") ?? return "";
+        doc.obj_get_str_slice(data,"url")
+    } else {doc.obj_get_str_slice(m,"attachment")};
+    return if attachment_url(url) { url } else { "" };
+}
+pub fn attachment_url(url: Slice[u8]) -> bool {
+    return (slice_starts_with(url, "/api/accounts/") && slice_contains(url, "/telegram-media/")) ||
+        (slice_starts_with(url, "/api/chats/") && slice_contains(url, "/messages/") && slice_contains(url, "/attachment"));
+}
+pub fn image_message(d:JsonDoc,m:u32)->bool {
+    let kind=d.obj_get_str_slice(m,"kind");
+    let media=d.obj_get(m,"media") ?? 0xffffffffu32;
+    return slice_eq(kind,"photo") || slice_eq(kind,"image") || slice_starts_with(d.obj_get_str_slice(media,"mimeType"),"image/");
+}
+
+pub fn thumbnail_url(inout out:StrBuf, d:JsonDoc, m:u32, telegram:bool) can(Alloc) {
+    let src=attachment(d,m);
+    if src.is_empty() {return;}
+    let image=image_message(d,m);
+    if !telegram {if image {out.append(src);} return;}
+    for i in 0usize..src.len() {
+        if (src[i]!='?' && src[i]!='&') || !slice_starts_with(src[i+1usize..],"fileId=") {continue;}
+        let start=i+8usize;
+        var end=start;
+        while end<src.len() && src[end]!='&' {end+=1usize;}
+        let id=src[start..end];
+        let link=d.obj_get(m,"linkPreview") ?? 0xffffffffu32;
+        if slice_eq(id,"story") {out.append(src[..end]);out.append("-thumb");out.append(src[end..]);}
+        else if slice_eq(id,"preview") && (d.obj_get_bool(link,"hasPhoto") ?? false) {
+            out.append(src[..start]);out.append("poster");out.append(src[end..]);
+        } else if image {out.append(src);}
+        return;
+    }
+    out.append(src);out.append(if slice_contains(src,"?") {"&fileId=thumb"} else {"?fileId=thumb"});
+}
+fn name(doc: JsonDoc, m: u32) -> Slice[u8] {
+    if doc.obj_get(m,"title_link")!=None || doc.obj_get(m,"video_url")!=None {
+        let title=doc.obj_get_str_slice(m,"title");
+        return if title.is_empty() {"Attachment"} else {title};
+    }
+    if let Some(data)=doc.obj_get(m,"attachment") {
+        let label=doc.obj_get_str_slice(data,"name");if !label.is_empty(){return label;}
+    }
+    let s = doc.obj_get_str_slice(m, "fileName"); if s.len() > 0usize { return s; }
+    if let Some(raw) = doc.obj_get(m, "raw") { if let Some(file) = doc.obj_get(raw, "file") {
+            let n = doc.obj_get_str_slice(file, "name"); if n.len() > 0usize { return n; }
+    } }
+    return "Attachment";
+}
+fn size(doc: JsonDoc, m: u32) -> u64 {
+    if let Some(meta) = doc.obj_get(m, "media") { let n = doc.obj_get_u64(meta, "size") ?? 0u64; if n > 0u64 { return n; } }
+    if let Some(raw) = doc.obj_get(m, "raw") { if let Some(file) = doc.obj_get(raw, "file") { return doc.obj_get_u64(file, "size") ?? 0u64; } }
+    return 0u64;
+}
+pub fn subtitle(inout out: StrBuf, title: Slice[u8], bytes: u64) can(Alloc) {
+    let s = trim_unicode(title);
+    if let Some(dot) = slice_rfind_byte(s, 46u8) {
+        let ext = s[dot + 1usize..]; if ext.len() <= 8usize {
+            for c in ext {
+                if c >= 97u8 && c <= 122u8 { let _ = out.push_byte(c - 32u8); }
+                else if (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) { let _ = out.push_byte(c); }
+                else { out.clear(); break; }
+            }
+    } }
+    if bytes == 0u64 { if out.is_empty() { out.append("Download"); } return; }
+    if !out.is_empty() { out.append(" · "); }
+    if bytes >= 10485760u64 { out.write_u64(bytes / 1048576u64 + (if bytes % 1048576u64 >= 524288u64 { 1u64 } else { 0u64 })); out.append(" MB"); }
+    else if bytes >= 1048576u64 { let tenths = (bytes * 10u64 + 524288u64) / 1048576u64; out.write_u64(tenths / 10u64); out.append("."); out.write_u64(tenths % 10u64); out.append(" MB"); }
+    else if bytes >= 1024u64 { out.write_u64((bytes + 512u64) / 1024u64); out.append(" KB"); }
+    else { out.write_u64(bytes); out.append(" B"); }
+}
+fn directory() -> Result[StrBuf, Failure] can(Alloc, Block, Ffi) {
+    if let Ok(cmd) = Command.new("/usr/bin/xdg-user-dir") {
+        var q = move cmd; defer (move q).dispose();
+        if q.arg("DOWNLOAD") == Ok(()) { if let Ok(result) = q.output(4096usize) {
+                defer (move result).dispose();
+                let s = result.stdout.as_slice();
+                if result.exit_code == 0i32 && s.len() > 1usize && s[0usize] == 47u8 {
+                    return Ok(try StrBuf.from_slice(s[..s.len() - (if s[s.len() - 1usize] == 10u8 { 1usize } else { 0usize })]) else |e| return Err(Failure.Memory));
+                }
+        } }
+    }
+    var home = StrBuf.new(); errdefer (move home).dispose();
+    ensure(getenv_slice("HOME", inout home) == Ok(true) && slice_starts_with(home.as_slice(), "/"), Failure.InvalidData);
+    home.append("/Downloads"); ensure(!home.failed(), Failure.Memory); return Ok(move home);
+}
+fn basename(s: Slice[u8]) -> Slice[u8] {
+    var at = 0usize;
+    for i in 0usize..s.len() { if s[i] == 47u8 || s[i] == 92u8 { at = i + 1usize; } }
+    while at < s.len() && (s[at] == 46u8 || s[at] <= 32u8) { at += 1usize; }
+    if at == s.len() { return "Attachment"; }
+    for b in s[at..] { if b < 32u8 || b == 127u8 { return "Attachment"; } }
+    return s[at..];
+}
+fn save(pool: HttpPool, url: Slice[u8], label: Slice[u8], stop: Cancellation) -> Result[StrBuf, Failure] can(Alloc, Block, Ffi) {
+    let local=slice_starts_with(url,"/api/");
+    var uri = if local {try local_origin()} else {StrBuf.new()}; defer (move uri).dispose();
+    uri.append(url);
+    if local {uri.append(if slice_contains(url, "?") { "&download=1" } else { "?download=1" });}
+    ensure(!uri.failed(),Failure.Memory);
+    var cause = HttpFailure.new();
+    let req = if local { Request { method: "GET", url: uri.as_slice(), ..default } }
+        else { try public_get(url, 30000u64) };
+    var response = try pool.stream(req, stop, inout cause) else |e| return Err(Failure.Transport);
+    defer (move response).dispose(); ensure(response.status == 200u16, Failure.Status(response.status));
+    let dir = try directory(); defer (move dir).dispose();
+    try create_dir_all(dir.as_slice(), 448u32) else |e| return Err(Failure.InvalidData);
+    var tmp = StrBuf.new(); defer (move tmp).dispose();
+    let file = try create_temp_file(dir.as_slice(), ".derp-", inout tmp) else |e| return Err(Failure.InvalidData);
+    errdefer { let _ = remove_file(tmp.as_slice()); }
+    {
+        let output = move file; defer { let _ = (move output).close(); }
+        while (try response.read_chunk(stop, 30000u64) else |e| return Err(Failure.Transport)) > 0usize {
+            try output.write_all(response.chunk()) else |e| return Err(Failure.InvalidData);
+        }
+        try output.sync() else |e| return Err(Failure.InvalidData);
+    }
+    let base = basename(label); let split = slice_rfind_byte(base, 46u8) ?? base.len();
+    let dot = if base.len() - split <= 32usize { split } else { base.len() };
+    // Reserve room for a numbered suffix without splitting a UTF-8 character.
+    var end = dot;
+    if end + base.len() - dot > 248usize { end = 248usize - (base.len() - dot); while end > 0usize && (base[end] & 192u8) == 128u8 { end -= 1usize; } }
+    var path = StrBuf.new(); defer (move path).dispose();
+    for i in 0usize..10000usize {
+        path.clear(); path.append(dir.as_slice()); path.append("/"); let offset = path.len();
+        path.append(base[..end]); if i > 0usize { path.append(" ("); path.write_u64(i as u64); path.append(")"); } path.append(base[dot..]); ensure(!path.failed(), Failure.Memory);
+        match rename_noreplace(tmp.as_slice(), path.as_slice()) {
+            Ok(_) => { return Ok(try StrBuf.from_slice(path.as_slice()[offset..]) else |e| return Err(Failure.Memory)); },
+            Err(code) => { if code != 17i32 { return Err(Failure.InvalidData); } }
+        }
+    }
+    return Err(Failure.InvalidData);
+}
+
+pub linear struct Downloads { jobs: LinearVec[Pending[StrBuf]] }
+impl Downloads {
+    pub fn new() -> Downloads can(Panic) { return Downloads { jobs: LinearVec::[Pending[StrBuf]].new() }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) { let Downloads { jobs } = move self; (move jobs).dispose(); }
+    pub fn start(inout self, f: Frame, doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        return self.start_url(f,doc,m,attachment(doc,m));
+    }
+    pub fn start_url(inout self, f:Frame, doc:JsonDoc, m:u32, url:Slice[u8]) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        if url.is_empty() { return Ok(()); }
+        let job = try launch::[StrBuf](f, url, name(doc, m), save);
+        try self.jobs.push_or_dispose(move job) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Block, Ffi) {
+        var changed = false; var i = self.jobs.len();
+        while i > 0usize { i -= 1usize;
+            let result = self.jobs.with::[Option[Option[StrBuf]]](i, |job: Pending[StrBuf]| job.take()) ?? None;
+            if let Some(done) = move result {
+                changed = true;
+                if let Some(saved) = move done { (move saved).dispose(); }
+                if let Some(job) = self.jobs.remove(i) { (move job).dispose(); }
+            }
+        }
+        return changed;
+    }
+}
+
+fn file_details(inout sub:StrBuf,doc:JsonDoc,m:u32,title:Slice[u8]) can(Alloc) {
+    subtitle(inout sub,title,size(doc,m));
+    if doc.obj_get(m,"title_link")!=None && !sub.eq_slice("Download") {sub.append(" · Download");}
+}
+pub fn file_width(inout engine: TextEngine, doc: JsonDoc, m: u32, limit: f32, caption: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+    var sub = StrBuf.new(); defer (move sub).dispose();
+    let title = name(doc, m); file_details(inout sub,doc,m,title);
+    var width = caption;
+    for first in [true, false] {
+        let run = try engine.measure_size(TextRequest { spans: [], text: if first { title } else { sub.as_slice() }, scale: 2.0f32, wrap: false, width: TextWidth.Definite(limit), style: TextStyle { size: if first { 13.5f32 } else { 11.5f32 }, line_height: 18.0f32, tracking: 0.0f32, weight: if first { FontWeight.Medium } else { FontWeight.Regular }, ..default } }) else |e| return Err(UiError.Native);
+        if run.width + 95.2f32 > width { width = run.width + 95.2f32; }
+    }
+    return Ok(if width > limit { limit } else { width });
+}
+pub fn file_card(f: Frame, p: Theme, icons: Icons, doc: JsonDoc, m: u32, target: Target, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return file_row(f,p,icons,doc,m,target,width,false,false);
+}
+pub fn file_row(f:Frame,p:Theme,icons:Icons,doc:JsonDoc,m:u32,target:Target,width:f32,group:bool,preview:bool)->Result[(),UiError] can(Alloc,Ffi) {
+    var sub = StrBuf.new(); defer (move sub).dispose();
+    let title = name(doc, m); file_details(inout sub,doc,m,title);
+    if group {
+        var label=StrBuf.new();defer (move label).dispose();
+        label.append("Open "); label.append(title);
+        try f.button_begin(target,label.as_slice(),UiStyle{width,height:52.0f32,dir:1u8,pad_x:6.0f32,gap:10.0f32,align:1u8,..default});
+    } else {
+        try f.hover_button_begin(target, title, UiStyle { width, height: 53.125f32, dir: 1u8, pad_x: 9.55f32, gap: 10.0f32, align: 1u8, radius: 12.0f32, bg_rgba: (p.canvas & 0xffffff00u32) | 107u32, border_rgba: if p.light { 0x0000000bu32 } else { 0xffffff0bu32 }, border_width: 0.6f32, ..default }, (p.accent & 0xffffff00u32) | 28u32, p.hover);
+    }
+    try f.begin_styled(UiStyle { width: 36.0f32, height: 36.0f32, align: 1u8, justify: 1u8, radius: 10.0f32, bg_rgba: (p.accent & 0xffffff00u32) | 41u32, ..default });
+    try icons.draw(f, if preview {Icon.Media} else {Icon.File}, 18.0f32); try f.end();
+    let space=if group {96.0f32} else {95.2f32};
+    let inner = if width > space { width - space } else { 1.0f32 };
+    try f.begin_styled(UiStyle { width: inner, gap: 1.0f32, ..default });
+    try f.label_styled(title, UiStyle { width: inner, ellipsis: true, font_size: 13.5f32, font_weight: Some(FontWeight.Medium), line_height: 17.55f32, fg_rgba: p.ink, ..default });
+    try f.label_styled(sub.as_slice(), UiStyle { width: inner, ellipsis: true, font_size: 11.5f32, line_height: 14.375f32, fg_rgba: p.muted, ..default });
+    try f.end(); if !group {try icons.draw(f, Icon.Download, 16.0f32);} return f.end();
+}
+@test
+fn document_labels() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose();
+    subtitle(inout out, "report.csv  ", 23u64); assert(out.eq_slice("CSV · 23 B")); out.clear();
+    subtitle(inout out, "notes", 0u64); assert(out.eq_slice("Download")); out.clear();
+    subtitle(inout out, "Flight plan.pdf", 2345678u64); assert(out.eq_slice("PDF · 2.2 MB")); out.clear();
+    subtitle(inout out, "file.zip", 13526600u64); assert(out.eq_slice("ZIP · 13 MB")); out.clear();
+    subtitle(inout out, "text", 1536u64); assert(out.eq_slice("2 KB"));
+    assert(slice_eq(basename("../../.report.csv"), "report.csv"));
+    assert(slice_eq(basename(".."), "Attachment"));
+}
+
+@test
+fn shared_thumbnail_urls() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("[{\"kind\":\"file\",\"attachment\":\"/api/accounts/tg/telegram-media/6\",\"media\":{\"mimeType\":\"image/jpeg\"},\"linkPreview\":{\"hasPhoto\":true}},{\"kind\":\"file\",\"attachment\":\"/api/accounts/tg/telegram-media/6?v=2\",\"media\":{\"mimeType\":\"image/jpeg\"},\"linkPreview\":{\"hasPhoto\":true}},{\"kind\":\"file\",\"attachment\":\"/api/accounts/tg/telegram-media/6?fileId=story&v=3\",\"media\":{\"mimeType\":\"image/jpeg\"},\"linkPreview\":{\"hasPhoto\":true}},{\"kind\":\"file\",\"attachment\":\"/api/accounts/tg/telegram-media/6?v=4&fileId=preview\",\"media\":{\"mimeType\":\"image/jpeg\"},\"linkPreview\":{\"hasPhoto\":true}},{\"kind\":\"file\",\"attachment\":\"/api/accounts/tg/telegram-media/6?fileId=story-thumb\",\"media\":{\"mimeType\":\"image/jpeg\"},\"linkPreview\":{\"hasPhoto\":true}}]") else |e| panic("thumbs");
+    defer (move d).dispose();
+    var out=StrBuf.new();defer (move out).dispose();
+    let expected=["/api/accounts/tg/telegram-media/6?fileId=thumb", "/api/accounts/tg/telegram-media/6?v=2&fileId=thumb", "/api/accounts/tg/telegram-media/6?fileId=story-thumb&v=3", "/api/accounts/tg/telegram-media/6?v=4&fileId=poster", "/api/accounts/tg/telegram-media/6?fileId=story-thumb"];
+    for i in 0usize..expected.len() {
+        let m=d.array_get(d.root(),i) ?? panic("missing image");
+        assert(image_message(d,m));
+        out.clear();thumbnail_url(inout out,d,m,true);
+        assert(out.eq_slice(expected[i]));
+        out.clear();thumbnail_url(inout out,d,m,false);
+        assert(out.eq_slice(attachment(d,m)));
+    }
+}

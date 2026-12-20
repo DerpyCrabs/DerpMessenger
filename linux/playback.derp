@@ -1,0 +1,270 @@
+import api.{ playback_file, spool, Failure, MediaLoad, PlaybackFile, local_origin, public_url, playback_media };
+import http_client.{ HttpPool, StreamingResponse };
+import std.linux.reactor.{ Cancellation };
+import std.linux.ffi.{ CString };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_starts_with, slice_contains, parse_u64 };
+import gstreamer.{ init, gst_element_factory_make, gst_parse_launch, gst_bin_get_by_name, gst_object_unref, gst_util_set_object_arg };
+
+import std.linux.fs.{ File };
+import std.linux.time.{ sleep };
+import std.core.time.{ Duration };
+import std.core.cause.{ Reason };
+import std.alloc.mem.{ alloc_typed, free_typed };
+import std.linux.effect_runtime.{ Program, RunOptions, Runtime, Children };
+import std.linux.task.{ Fiber };
+import std.linux.posix.{ Rejected };
+import gstreamer.{ GST_STATE_READY, gst_element_set_state, g_signal_connect_data, gst_buffer_new_allocate, GstMiniObject, GstMappedBuffer, gst_app_src_set_size, gst_app_src_end_of_stream };
+
+linear struct Download { body: StreamingResponse, file: File }
+impl Download {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Download { body, file } = move self;
+        (move body).dispose(); let _ = (move file).close();
+    }
+}
+
+fn download(inout job: Download, rt: Runtime, inout group: Children) -> Result[(), Reason[Failure, Failure]] can(Alloc, Block, Ffi) {
+    loop {
+        let n = try job.body.read_chunk(rt.token(), 10000u64) else |e| return Err(Reason::[Failure, Failure].Fail(Failure.Transport));
+        if n == 0usize { return Ok(()); }
+        try job.file.write_all(job.body.chunk()) else |e| return Err(Reason::[Failure, Failure].Fail(Failure.InvalidData));
+    }
+}
+
+// appsrc reads the growing anonymous file in push mode. It can seek back
+// through the downloaded prefix without issuing a second HTTP request.
+linear struct Reader {
+    file: File, fiber: Fiber[(), Failure], length: i64,
+    offset: AtomicUsize, stopped: AtomicUsize, error: AtomicUsize
+}
+impl Reader {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Reader { file, fiber, length: _, offset: _, stopped: _, error: _ } = move self;
+        let _ = fiber.interrupt(None); (move fiber).dispose(); let _ = (move file).close();
+    }
+    fn next(self, dst: MutSlice[u8]) -> Result[usize, Failure] can(Block, Ffi) {
+        loop {
+            if self.stopped.load(Ordering.Acquire) != 0usize { return Ok(0usize); }
+            let at = self.offset.load(Ordering.Acquire);
+            let done = self.fiber.is_done();
+            let n = try self.file.pread(at as u64, dst) else |e| return Err(Failure.InvalidData);
+            if n > 0usize { self.offset.store(at + n, Ordering.Release); return Ok(n); }
+            if done {
+                if let Some(exit) = self.fiber.poll() { ensure(exit.cause() == None, Failure.Transport); }
+                return Ok(0usize);
+            }
+            let _ = sleep(Duration.from_ns(5000000u64));
+        }
+    }
+}
+
+fn seek_data(src: *mut u8, at: u64, data: *mut u8) -> i32 can(RawPtr) {
+    let reader = data as *mut Reader;
+    if at > i64.MAX as u64 || ((*reader).length >= 0i64 && at > (*reader).length as u64) { return 0i32; }
+    (*reader).offset.store(at as usize, Ordering.Release); return 1i32;
+}
+
+fn need_data(src: *mut u8, amount: u32, data: *mut u8) can(RawPtr, Block, Ffi) {
+    let reader = data as *mut Reader;
+    var bytes = [0u8; 32768];
+    let first = (*reader).offset.load(Ordering.Acquire) == 0usize;
+    let n = try (*reader).next(bytes.as_mut_slice()) else |e| {
+        (*reader).error.store(1usize, Ordering.Release); let _ = gst_app_src_end_of_stream(src); return;
+    };
+    if n == 0usize {
+        if (*reader).stopped.load(Ordering.Acquire) == 0usize {
+            if let Ok(meta) = (*reader).file.metadata() { gst_app_src_set_size(src, meta.size); }
+        }
+        let _ = gst_app_src_end_of_stream(src); return;
+    }
+    // With a declared byte size oggdemux first seeks to the last granule for
+    // duration. Defer that query until EOF when the server cannot seek.
+    if first && (*reader).length >= 0i64 && (n >= 4usize && !slice_starts_with(bytes[..n], "OggS") || (*reader).fiber.is_done()) {
+        gst_app_src_set_size(src, (*reader).length);
+    }
+    let buf = GstMiniObject.adopt(gst_buffer_new_allocate(null_mut::[u8](), n, null_mut::[u8]()));
+    var map = GstMappedBuffer.map(buf.raw(), true);
+    let ok = map.write(bytes[..n]); (move map).dispose();
+    if !ok {
+        (move buf).dispose(); (*reader).error.store(1usize, Ordering.Release);
+        let _ = gst_app_src_end_of_stream(src); return;
+    }
+    let _ = (move buf).push(src);
+}
+
+// Input exclusively owns the stable reader allocation. The worker transfers it
+// before attaching callbacks, and the decoder stops its pipeline before disposal.
+@trusted_send
+pub linear struct Input {
+    reader: *mut Reader,
+    file: Option[PlaybackFile],
+    location: StrBuf,
+    local: bool,
+}
+impl Input {
+    pub fn from_file(own file: PlaybackFile) -> Input {
+        return Input { reader: null_mut::[Reader](), file: Some(move file), location: StrBuf.new(), local: true };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Input { reader, file, location, local: _ } = move self;
+        if !ptr_is_null(reader as *mut u8) {
+            trust(RawPtr) { (move *reader).dispose(); free_typed::[Reader](reader); }
+        }
+        if let Some(fd) = move file { (move fd).dispose(); }
+        (move location).dispose();
+    }
+    pub fn stop(self) {
+        if !ptr_is_null(self.reader as *mut u8) { trust(RawPtr) { (*self.reader).stopped.store(1usize, Ordering.Release); } }
+    }
+    pub fn failed(self) -> bool {
+        return !ptr_is_null(self.reader as *mut u8) && trust(RawPtr) { (*self.reader).error.load(Ordering.Acquire) != 0usize };
+    }
+    // Some demuxers cache that a chunked stream has no duration. At EOS a
+    // READY transition lets them rediscover the now complete local stream.
+    pub fn rewind_cached(self, pipe: *mut u8) -> bool can(Ffi, RawPtr) {
+        return !ptr_is_null(self.reader as *mut u8) && (*self.reader).fiber.is_done() &&
+            gst_element_set_state(pipe, GST_STATE_READY) != 0i32;
+    }
+    pub fn partial(self) -> bool {
+        if let Some(file) = self.file { return file.partial; }
+        return false;
+    }
+    // Never interpolate a URL into GStreamer's pipeline description.
+    pub fn pipeline(self, downstream: Slice[u8]) -> *mut u8 can(Alloc, Ffi, RawPtr) {
+        if !init() { return null_mut::[u8](); }
+        var spec = StrBuf.new(); defer (move spec).dispose();
+        let progressive = !ptr_is_null(self.reader as *mut u8);
+        if progressive {
+            spec.append("appsrc name=media_source stream-type=seekable format=bytes blocksize=32768");
+        } else if let Some(file) = self.file {
+            spec.append("filesrc location=/proc/self/fd/");
+            spec.write_u64(file.fd.raw_fd() as u64);
+        } else {
+            spec.append("souphttpsrc name=media_source timeout=15 retries=0 ssl-strict=true");
+            if self.local { spec.append(" automatic-redirect=false"); }
+        }
+        spec.append(downstream);
+        if spec.failed() { return null_mut::[u8](); }
+        let c = try CString.from_slice(spec.as_slice()) else |e| return null_mut::[u8]();
+        defer (move c).dispose();
+        let pipe = gst_parse_launch(c.as_ptr(), null_mut::[u8]());
+        if ptr_is_null(pipe) || (!progressive && self.location.is_empty()) { return pipe; }
+        let src = gst_bin_get_by_name(pipe, c_literal("media_source"));
+        if ptr_is_null(src) { gst_object_unref(pipe); return null_mut::[u8](); }
+        defer gst_object_unref(src);
+        if progressive {
+            let _ = g_signal_connect_data(src, c_literal("seek-data"), seek_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
+            let _ = g_signal_connect_data(src, c_literal("need-data"), need_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
+        } else { gst_util_set_object_arg(src, c_literal("location"), self.location.as_ptr()); }
+        return pipe;
+    }
+}
+
+// A new or stale plugin registry can take hundreds of milliseconds to scan.
+// Overlap it with startup. The media worker still checks initialization, so
+// neither a failed fork nor an early picker click blocks the frame loop.
+pub fn warm_registry() can(Alloc, Block, Ffi) {
+    let task = Program::[(), bool, Failure] {
+        state: (), run: |inout state, rt, inout group| Ok(init()),
+        defect: |e| Failure.InvalidData, finalize: |inout state, exit| Ok(()),
+        on_exit: |own state, exit| {}
+    };
+    let fiber = try (move task).fork_detach(RunOptions.root(), Cancellation.none()) else |e| {
+        let Rejected { item, code: _ } = move e;
+        (move item).dispose(); return;
+    };
+    (move fiber).dispose();
+}
+
+fn available() -> bool can(Ffi) {
+    trust(RawPtr) {
+        let src = gst_element_factory_make(c_literal("souphttpsrc"), null_ptr::[u8]());
+        if ptr_is_null(src) { return false; }
+        gst_object_unref(src);
+        return true;
+    }
+}
+
+fn address(url: Slice[u8]) -> Result[Input, Failure] can(Alloc, Ffi) {
+    let local = slice_starts_with(url, "/api/");
+    ensure((local || public_url(url)) && !slice_contains(url, "\0"), Failure.InvalidData);
+    var location = if local { try local_origin() } else { StrBuf.new() };
+    errdefer (move location).dispose();
+    try location.push_slice(url) else |e| return Err(Failure.Memory);
+    return Ok(Input { reader: null_mut::[Reader](), file: None, location: move location, local });
+}
+
+fn progressive(own body: StreamingResponse) -> Result[Input, Failure] can(Alloc, Ffi, Block) {
+    if body.status != 200u16 { let status = body.status; (move body).dispose(); return Err(Failure.Status(status)); }
+    var length = -1i64;
+    if let Some(header) = body.header("Content-Length") {
+        let n = parse_u64(header) ?? u64.MAX;
+        if n > i64.MAX as u64 { (move body).dispose(); return Err(Failure.InvalidData); }
+        length = n as i64;
+    }
+    let file = try playback_file() else |e| { (move body).dispose(); return Err(e); };
+    errdefer { let _ = (move file).close(); }
+    let writer = try file.borrow().duplicate() else |e| { (move body).dispose(); return Err(Failure.InvalidData); };
+    let program = Program::[Download, (), Failure] {
+        state: Download { body: move body, file: File.from_owned_fd(move writer) },
+        run: download, defect: |e| Failure.Transport, finalize: |inout state, exit| Ok(()),
+        on_exit: |own job: Download, exit| { (move job).dispose(); }
+    };
+    let fiber = try (move program).fork_detach(RunOptions.root(), Cancellation.none()) else |e| {
+        let Rejected { item, code: _ } = move e;
+        (move item).dispose(); return Err(Failure.Memory);
+    };
+    let reader = alloc_typed::[Reader](1usize);
+    if ptr_is_null(reader as *mut u8) { let _ = fiber.interrupt(None); (move fiber).dispose(); return Err(Failure.Memory); }
+    trust(RawPtr) {
+        *reader = Reader { file: move file, fiber: move fiber, length,
+            offset: AtomicUsize.new(0usize), stopped: AtomicUsize.new(0usize), error: AtomicUsize.new(0usize) };
+    }
+    return Ok(Input { file: None, reader, location: StrBuf.new(), local: true });
+}
+
+pub fn prepare(pool: HttpPool, url: Slice[u8], stop: Cancellation, load: MediaLoad) -> Result[Input, Failure] can(Alloc, Block, Ffi) {
+    try stop.check() else |e| return Err(Failure.Transport);
+    ensure(init(), Failure.InvalidData);
+    let source = try playback_media(pool, url, stop, load, load == MediaLoad.Play && available());
+    if let Some(body) = move source {
+        if load == MediaLoad.Play { return progressive(move body); }
+        var response = move body; defer (move response).dispose();
+        let preview = load == MediaLoad.Preview;
+        let file = try spool(inout response, stop, if preview { 524288u64 } else { u64.MAX }, preview);
+        return Ok(Input.from_file(move file));
+    }
+    return address(url);
+}
+
+@test fn media_addresses() can(Alloc, Block, Ffi, Panic) {
+    for invalid in ["file:///etc/hosts", "/other", "https://user@example.com/path", "data:audio/ogg,", "/api/a\0b"] {
+        if let Ok(source) = address(invalid) { (move source).dispose(); panic("invalid address"); }
+    }
+    let external = "https://example.org/a%20b.webm?x=1&z=2";
+    let remote = try address(external) else |e| panic("external");
+    defer (move remote).dispose();
+    assert(!remote.local && remote.location.eq_slice(external));
+    let local = try address("/api/chats/rc%3A3/messages/1/attachment?fileId=x") else |e| panic("local");
+    defer (move local).dispose();
+    assert(local.local && slice_starts_with(local.location.as_slice(), "http://127.0.0.1:"));
+}
+
+@test fn progressive_media_seek() can(Alloc, Block, Ffi, Panic) {
+    let body = try StreamingResponse.from_bytes(200u16, "", "0123456789") else |e| panic("fixture");
+    let source = try progressive(move body) else |e| panic("source");
+    defer (move source).dispose();
+    var buffer = [0u8; 4];
+    trust(RawPtr) {
+        let reader = source.reader;
+        assert((*reader).next(buffer.as_mut_slice()) == Ok(4usize) && buffer[0] == 48u8);
+        assert(seek_data(null_mut::[u8](), 8u64, reader as *mut u8) == 1i32);
+        assert((*reader).next(buffer.as_mut_slice()) == Ok(2usize) && buffer[0] == 56u8);
+        assert((*reader).next(buffer.as_mut_slice()) == Ok(0usize));
+        assert(seek_data(null_mut::[u8](), 1u64, reader as *mut u8) == 1i32);
+        assert((*reader).next(buffer.as_mut_slice()) == Ok(4usize) && buffer[0] == 49u8);
+        source.stop();
+        assert((*reader).next(buffer.as_mut_slice()) == Ok(0usize));
+    }
+}

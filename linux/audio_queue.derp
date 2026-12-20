@@ -1,0 +1,100 @@
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import std.core.text.{ parse_u64, slice_eq };
+import std.core.storage.{ replace };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import api.{ Failure, segment, request_json };
+import load.{ launch, Pending };
+import files.{ attachment };
+import rune.{ Frame };
+
+fn number(d: JsonDoc, node: u32) -> Option[u64] { return parse_u64(d.obj_get_str_slice(node, "id")); }
+fn unheard(d: JsonDoc, node: u32) -> bool {
+    return slice_eq(d.obj_get_str_slice(node, "kind"), "voice") && d.obj_get_bool(node, "mine") != Some(true) && d.obj_get_bool(node, "mediaUnread") == Some(true) && attachment(d, node).len() > 0usize;
+}
+fn next_voice(pool: HttpPool, chat: Slice[u8], current: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let id = parse_u64(current) ?? return Err(Failure.InvalidData);
+    var best = 0u64; var found = StrBuf.new(); defer (move found).dispose();
+    var path = StrBuf.new(); defer (move path).dispose(); path.append("chats/"); segment(inout path, chat); path.append("/telegram"); ensure(!path.failed(), Failure.Memory);
+    var body = StrBuf.new(); defer (move body).dispose(); var cursor = 0u64;
+    let start = "{\"action\":\"shared-media\",\"kind\":\"voice\",\"count\":50"; body.append(start); body.append("}");
+    loop {
+        ensure(!body.failed(), Failure.Memory);
+        let page = try request_json(pool, path.as_slice(), body.as_slice(), stop); defer (move page).dispose();
+        let messages = page.obj_get(page.root(), "messages") ?? return Err(Failure.InvalidData);
+        var end = page.obj_get_bool(page.root(), "hasMore") != Some(true); var m = page.array_first_child(messages);
+        while let Some(node) = m {
+            m = page.node_next_sibling(node);
+            let n = number(page, node) ?? continue;
+            if n <= id { end = true; continue; }
+            if best > 0u64 && n >= best || !slice_eq(page.obj_get_str_slice(node, "chatId"), chat) || !unheard(page, node) { continue; }
+            found.clear(); try page.serialize(node, inout found) else |err| return Err(Failure.Memory); best = n;
+        }
+        if end { break; }
+        let offset = page.obj_get(page.root(), "nextOffset") ?? break;
+        let next = page.obj_get_u64(offset, "messageId") ?? break;
+        if next == 0u64 || cursor > 0u64 && next >= cursor { break; } cursor = next;
+        body.clear(); body.append(start); body.append(",\"offset\":"); try page.serialize(offset, inout body) else |err| return Err(Failure.Memory); body.append("}");
+    }
+    if best == 0u64 { return Ok(JsonDoc.new()); }
+    let doc = try JsonDoc.parse(found.as_slice()) else |err| return Err(Failure.InvalidData); return Ok(move doc);
+}
+struct Item { id: u64, start: usize, end: usize }
+pub linear struct Queue { job: Option[Pending[JsonDoc]], entries: Vec[Item], messages: StrBuf }
+impl Queue {
+    pub fn new() -> Queue { return Queue { job: None, entries: Vec::[Item].new(), messages: StrBuf.new() }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Queue { job, entries, messages } = move self; if let Some(p) = move job { (move p).dispose(); } (move entries).dispose(); (move messages).dispose();
+    }
+    pub fn reset(inout self, d: JsonDoc, chat: Slice[u8]) can(Alloc, Ffi, Block) {
+        self.cancel(); self.entries.clear(); self.messages.clear();
+        let history = d.obj_get(d.root(), "history") ?? d.root();
+        let messages = d.obj_get(history, "messages") ?? return;
+        var m = d.array_first_child(messages);
+        while let Some(node) = m {
+            m = d.node_next_sibling(node); if !unheard(d, node) || !slice_eq(d.obj_get_str_slice(node, "chatId"), chat) { continue; }
+            let id = number(d, node) ?? continue;
+            let start = self.messages.len(); try d.serialize(node, inout self.messages) else |e| return;
+            try self.entries.push(Item { id, start, end: self.messages.len() }) else |err| return;
+        }
+    }
+    pub fn cancel(inout self) can(Alloc, Ffi, Block) {
+        if let Some(p) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move p).dispose(); }
+    }
+    pub fn waiting(self) -> bool { if let Some(p) = self.job { return true; } return false; }
+    pub fn begin(inout self, f: Frame, chat: Slice[u8], id: Slice[u8]) can(Alloc, Ffi, Block) {
+        self.cancel();
+        let job = try launch::[JsonDoc](f, chat, id, next_voice) else |err| return;
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move job)) { (move old).dispose(); }
+    }
+    fn local(self, id: u64) -> Option[JsonDoc] can(Alloc) {
+        var best: Option[Item] = None;
+        for item in self.entries.as_slice() { if item.id <= id { continue; } if let Some(prev) = best { if item.id >= prev.id { continue; } } best = Some(item); }
+        let next = best ?? return None;
+        let doc = try JsonDoc.parse(self.messages.as_slice()[next.start..next.end]) else |err| return None; return Some(move doc);
+    }
+    pub fn poll(inout self, id: Slice[u8]) -> Option[JsonDoc] can(Alloc, Ffi, Block) {
+        if let Some(p) = self.job {
+            let ready = p.take() ?? return None;
+            self.cancel();
+            if let Some(page) = move ready { if page.obj_get(page.root(), "id") != None { return Some(move page); } (move page).dispose(); return None; }
+            return self.local(parse_u64(id) ?? return None);
+        }
+        return None;
+    }
+}
+@test
+fn queue_skips_heard_outgoing_and_other_chats() can(Alloc, Ffi, Block, Panic) {
+    var q = Queue.new(); defer (move q).dispose();
+    var text = StrBuf.new(); defer (move text).dispose(); text.append("{\"messages\":[");
+    for i in [9u64, 5u64, 3u64, 2u64, 4u64, 1u64] {
+        if i != 9u64 { text.append(","); }
+        text.append("{\"kind\":\"voice\",\"id\":\""); text.write_u64(i); text.append("\",\"attachment\":\"/api/accounts/tg/telegram-media/sound\",\"chatId\":"); text.append(if i == 2u64 { "\"other\"" } else { "\"active\"" });
+        text.append(",\"mediaUnread\":"); text.append(if i == 3u64 { "false" } else { "true" }); text.append(",\"mine\":"); text.append(if i == 4u64 { "true" } else { "false" }); text.append("}");
+    }
+    text.append("]}");
+    let d = try JsonDoc.parse(text.as_slice()) else |e| panic("queue fixture"); defer (move d).dispose();
+    q.reset(d, "active"); let item = q.local(1u64) ?? panic("next voice"); defer (move item).dispose(); assert(number(item, item.root()) == Some(5u64));
+}

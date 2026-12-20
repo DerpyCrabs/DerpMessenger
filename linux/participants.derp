@@ -1,0 +1,559 @@
+import api.{ Failure, telegram, request_json, segment };
+import avatars.{ Avatars };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf, append_scalar };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ Utf8, trim_unicode, slice_eq, slice_starts_with };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic, wall_clock, local_time };
+import unicode.{ next_scalar, to_lowercase };
+import forward.{ matches_query };
+
+pub fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("management target"); }
+pub fn assign(inout s: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) { s.clear(); try s.push_slice(value) else |e| return Err(UiError.Native); return Ok(()); }
+pub fn flag(d: JsonDoc, node: u32, name: Slice[u8]) -> bool { return d.obj_get_bool(node, name) == Some(true); }
+pub fn peer(d: JsonDoc, n: u32) -> Slice[u8] { return d.obj_get_str_slice(d.obj_get(n, "peer") ?? return "", "id"); }
+pub fn cancel(inout slot: Option[Pending[JsonDoc]]) can(Alloc, Ffi, Block) { if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout slot, None) { (move t).dispose(); } }
+pub fn start(inout slot: Option[Pending[JsonDoc]], f: Frame, id: Slice[u8], own w: JsonWriter) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let body = try (move w).finish() else |e| return Err(UiError.Native); defer (move body).dispose(); cancel(inout slot);
+    let task = try launch::[JsonDoc](f, id, body.as_slice(), telegram);
+    if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout slot, Some(move task)) { (move old).dispose(); }
+    return Ok(());
+}
+pub fn take(inout slot: Option[Pending[JsonDoc]], inout error: StrBuf) -> Option[Option[JsonDoc]] can(Alloc, Ffi, Block) {
+    let result = match slot { Some(t) => t.take(), None => None } ?? return None;
+    if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout slot, None) {
+        if let Some(reason) = t.failure() {
+            error.clear(); if let Failure.Status(code) = reason { error.append("Request failed ("); error.write_u64(code as u64); error.append(")"); }
+            else { error.append(if reason == Failure.InvalidData { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+        }
+        (move t).dispose();
+    }
+    return Some(move result);
+}
+pub fn debounce(f: Frame) -> Option[Instant] can(Ffi) {
+    let now = try monotonic() else |e| return None;
+    let due = now.after(Duration.from_ns(200000000u64)); f.arm(now, due); return due;
+}
+pub fn ready(f: Frame, inout due: Option[Instant]) -> bool can(Ffi) {
+    let end = due ?? return false; if let Ok(now) = monotonic() { if now.before(end) { f.arm(now, due); return false; } } due = None; return true;
+}
+pub struct Row { pub doc: usize, pub node: u32, pub target: Target, pub expanded: bool = false }
+pub linear struct Rows { pub docs: LinearVec[JsonDoc], pub rows: Vec[Row] }
+impl Rows {
+    pub fn new() -> Rows { return Rows { docs: LinearVec::[JsonDoc].new(), rows: Vec::[Row].new() }; }
+    pub fn dispose(own self) can(Alloc) { let Rows { docs, rows } = move self; (move docs).dispose(); (move rows).dispose(); }
+    pub fn clear(inout self) can(Alloc) { self.docs.clear(); self.rows.clear(); }
+    pub fn add(inout self, own data: JsonDoc, field: Slice[u8], actors: bool) -> Result[(), UiError] can(Alloc) {
+        let page = self.docs.len(); try self.docs.push_or_dispose(move data) else |e| return Err(UiError.Native);
+        let d = self.docs.at[page];
+        let list = d.obj_get(d.root(), field) ?? return Ok(());
+        let events = slice_eq(field, "events") && !actors;
+        var next = d.array_first_child(list);
+        while let Some(n) = next {
+            next = d.node_next_sibling(n);
+            let node = if actors { d.obj_get(n, "actor") ?? continue } else { n };
+            let id = if events { d.obj_get_str_slice(node, "id") } else { peer(d, node) };
+            if id.is_empty() { continue; }
+            var duplicate = false;
+            for i in 0usize..self.rows.len() {
+                let old = self.rows.as_slice()[i]; let prev = self.docs.at[old.doc];
+                if slice_eq(if events { prev.obj_get_str_slice(old.node, "id") } else { peer(prev, old.node) }, id) {
+                    let _ = self.rows.set(i, Row { node, doc: page, target: old.target, expanded: old.expanded }); duplicate = true; break;
+                }
+            }
+            if duplicate { continue; }
+            let target = Target.fresh(self.rows.len()) ?? return Err(UiError.Native);
+            try self.rows.push(Row { node, doc: page, target, ..default }) else |e| return Err(UiError.Native);
+        }
+        return Ok(());
+    }
+}
+enum Page { List, Person, Admin, Restrict, Confirm, Add }
+enum Confirm { Remove, Unban, Demote }
+enum Op { Members, More, Search, Invite, Edit }
+pub linear struct Participants {
+    pub open: bool = false, keys: [Target; 46], room: StrBuf, account: StrBuf, settings: JsonDoc,
+    data: Rows, found: Rows, query: StrBuf, error: StrBuf, notice: StrBuf, rank: StrBuf, invite: StrBuf,
+    page: Page = Page.List, filter: usize = 0usize, selected: usize = 0usize, online: bool = false, group: bool = false,
+    op: Op = Op.Members, confirm: Confirm = Confirm.Remove, offset: Option[u64] = None, until: usize = 0usize, menu: bool = false,
+    changes: [bool; 23] = [false; 23], due: Option[Instant] = None, job: Option[Pending[JsonDoc]] = None, reset: bool = false
+}
+impl Participants {
+    pub fn new() -> Participants can(Panic) { return Participants { keys: [key(0usize), key(1usize), key(2usize), key(3usize), key(4usize), key(5usize), key(6usize), key(7usize), key(8usize), key(9usize), key(10usize), key(11usize), key(12usize), key(13usize), key(14usize), key(15usize), key(16usize), key(17usize), key(18usize), key(19usize), key(20usize), key(21usize), key(22usize), key(23usize), key(24usize), key(25usize), key(26usize), key(27usize), key(28usize), key(29usize), key(30usize), key(31usize), key(32usize), key(33usize), key(34usize), key(35usize), key(36usize), key(37usize), key(38usize), key(39usize), key(40usize), key(41usize), key(42usize), key(43usize), key(44usize), key(45usize)], room: StrBuf.new(), account: StrBuf.new(), settings: JsonDoc.new(), data: Rows.new(), found: Rows.new(), query: StrBuf.new(), error: StrBuf.new(), notice: StrBuf.new(), rank: StrBuf.new(), invite: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Participants { open: _, keys: _, room, account, settings, data, found, query, error, notice, rank, invite, page: _, filter: _, selected: _, online: _, group: _, op: _, confirm: _, offset: _, until: _, menu: _, changes: _, due: _, job, reset: _ } = move self;
+        if let Some(t) = move job { (move t).dispose(); }
+        (move room).dispose(); (move account).dispose(); (move settings).dispose(); (move data).dispose(); (move found).dispose(); (move query).dispose(); (move error).dispose(); (move notice).dispose(); (move rank).dispose(); (move invite).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Block, Ffi) { self.open = false; self.op = Op.Members; self.menu = false; self.due = None; cancel(inout self.job); self.data.clear(); self.found.clear(); self.query.clear(); self.notice.clear(); self.error.clear(); self.offset = None; }
+}
+
+fn filter_name(i: usize) -> Slice[u8] { return match i { 1usize => "admins", 2usize => "restricted", 3usize => "removed", _ => "members" }; }
+fn filter_label(i: usize) -> Slice[u8] { return match i { 1usize => "Administrators", 2usize => "Restricted users", 3usize => "Removed users", _ => "Members" }; }
+fn admin_name(i: usize) -> Slice[u8] { return match i { 0usize => "changeInfo", 1usize => "postMessages", 2usize => "editMessages", 3usize => "deleteMessages", 4usize => "banUsers", 5usize => "inviteUsers", 6usize => "pinMessages", 7usize => "addAdmins", 8usize => "anonymous", 9usize => "manageCall", 10usize => "other", 11usize => "manageTopics", 12usize => "postStories", 13usize => "editStories", 14usize => "deleteStories", 15usize => "manageDirectMessages", 16usize => "manageRanks", 17usize => "manageLinkedPeers", _ => "" }; }
+fn admin_label(i: usize) -> Slice[u8] { return match i { 0usize => "Change chat info", 1usize => "Post messages", 2usize => "Edit messages", 3usize => "Delete messages", 4usize => "Ban users", 5usize => "Invite users", 6usize => "Pin messages", 7usize => "Add administrators", 8usize => "Remain anonymous", 9usize => "Manage video chats", 10usize => "Manage chat", 11usize => "Manage topics", 12usize => "Post stories", 13usize => "Edit stories", 14usize => "Delete stories", 15usize => "Manage direct messages", 16usize => "Manage member tags", 17usize => "Manage linked chats", _ => "" }; }
+fn restriction_name(i: usize) -> Slice[u8] { return match i { 0usize => "sendPlain", 1usize => "sendPhotos", 2usize => "sendVideos", 3usize => "sendRoundvideos", 4usize => "sendAudios", 5usize => "sendVoices", 6usize => "sendDocs", 7usize => "sendStickers", 8usize => "sendGifs", 9usize => "sendGames", 10usize => "sendInline", 11usize => "embedLinks", 12usize => "sendPolls", 13usize => "sendReactions", 14usize => "inviteUsers", 15usize => "pinMessages", 16usize => "changeInfo", 17usize => "manageTopics", 18usize => "editRank", 19usize => "manageLinkedPeers", _ => "" }; }
+fn restriction_label(i: usize) -> Slice[u8] { return match i { 0usize => "Send text messages", 1usize => "Send photos", 2usize => "Send videos", 3usize => "Send video messages", 4usize => "Send music", 5usize => "Send voice messages", 6usize => "Send files", 7usize => "Send stickers", 8usize => "Send GIFs", 9usize => "Send games", 10usize => "Use inline bots", 11usize => "Embed links", 12usize => "Send polls", 13usize => "Send reactions", 14usize => "Add users", 15usize => "Pin messages", 16usize => "Change chat info", 17usize => "Create topics", 18usize => "Change member tag", 19usize => "Manage linked chats", _ => "" }; }
+fn rights(d: JsonDoc, name: Slice[u8]) -> bool { return flag(d, d.obj_get(d.root(), "rights") ?? return false, name); }
+fn grant(d: JsonDoc, i: usize) -> bool { return flag(d, d.obj_get(d.root(), "grantableAdminRights") ?? return false, admin_name(i)); }
+fn visible(d: JsonDoc, i: usize) -> bool {
+    let broadcast = flag(d, d.root(), "broadcast");
+    if i == 1usize || i == 2usize || i == 15usize { return broadcast; }
+    if i == 8usize { return !broadcast; }
+    if i == 11usize { return flag(d, d.root(), "forum"); }
+    return true;
+}
+fn blocked(d: JsonDoc, base: Option[u32], i: usize) -> bool {
+    let n = base ?? return false;
+    return flag(d, n, restriction_name(i)) || (i <= 12usize && flag(d, n, "sendMessages")) || (i >= 1usize && i <= 6usize && flag(d, n, "sendMedia"));
+}
+pub fn copy(d: JsonDoc) -> Result[JsonDoc, UiError] can(Alloc) {
+    var text = StrBuf.new(); defer (move text).dispose(); try d.serialize(d.root(), inout text) else |e| return Err(UiError.Native);
+    return Ok(try JsonDoc.parse(text.as_slice()) else |err| return Err(UiError.Native));
+}
+impl Participants {
+    pub fn show(inout self, f: Frame, room: Slice[u8], account: Slice[u8], online: bool, settings: JsonDoc, filter: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.hide(); try assign(inout self.room, room); try assign(inout self.account, account);
+        self.group = slice_starts_with(room, account) && room.len() > account.len() && slice_starts_with(room[account.len() + 1usize..], "g:");
+        (move replace::[JsonDoc](inout self.settings, try copy(settings))).dispose();
+        self.filter = 0usize; for i in 0usize..4usize { if slice_eq(filter, filter_name(i)) { self.filter = i; } }
+        self.online = online; self.open = true; self.page = Page.List; self.reset = true; return self.load(f, false);
+    }
+    fn busy(self) -> bool { return self.op == Op.Invite || self.op == Op.Edit; }
+    fn loading(self) -> bool { return self.due != None || match self.job { Some(t) => !self.busy(), None => false }; }
+    fn load(inout self, f: Frame, more: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.due = None; if !self.online || self.busy() { return Ok(()); }
+        self.error.clear(); var w = JsonWriter.new(); w.begin_object();
+        if self.page == Page.Add {
+            w.field_str("action", "search-peers"); w.field_str("query", self.query.as_slice()); w.end_object();
+            self.op = Op.Search; return self.other(f, move w, true);
+        }
+        self.op = if more { Op.More } else { Op.Members };
+        w.field_str("action", "members"); w.field_str("filter", filter_name(self.filter)); w.field_str("query", self.query.as_slice());
+        if more { if let Some(n) = self.offset { w.field_u64("offset", n); } }
+        w.end_object(); return start(inout self.job, f, self.room.as_slice(), move w);
+    }
+    fn other(inout self, f: Frame, own w: JsonWriter, search: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        let body = try (move w).finish() else |e| return Err(UiError.Native); defer (move body).dispose(); cancel(inout self.job);
+        var path = StrBuf.new(); defer (move path).dispose();
+        path.append(if search { "accounts/" } else { "chats/" }); segment(inout path, if search { self.account.as_slice() } else { self.room.as_slice() }); path.append(if search { "/telegram" } else { "/members" });
+        ensure(!path.failed(), UiError.Native);
+        let t = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move t)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        if !self.open { return Ok(false); }
+        if ready(f, inout self.due) { try self.load(f, false); }
+        let reply = take(inout self.job, inout self.error) ?? return Ok(false);
+        let action = self.op; self.op = Op.Members;
+        let doc = move reply ?? return Ok(true);
+        if action == Op.Search { try self.found.add(move doc, "peers", false); }
+        else if action == Op.More || action == Op.Members {
+            self.offset = doc.obj_get_u64(doc.root(), "nextOffset");
+            if action == Op.Members { self.data.clear(); }
+            try self.data.add(move doc, "people", false);
+        } else {
+            defer (move doc).dispose(); dirty = true; self.page = Page.List; self.query.clear(); self.reset = true;
+            if let Some(n) = doc.obj_get(doc.root(), "missingUserIds") { if doc.array_len(n) > 0usize {
+                    self.notice.append("Telegram could not add "); self.notice.append(self.invite.as_slice()); self.notice.append(". Share an invitation link with them instead."); self.page = Page.Add;
+            } }
+            try self.load(f, false);
+        }
+        return Ok(true);
+    }
+}
+
+impl Participants {
+    fn person(self) -> Row { return self.data.rows.as_slice()[self.selected]; }
+    fn role(self, s: Slice[u8]) -> bool { let r = self.person(); return slice_eq(self.data.docs.at[r.doc].obj_get_str_slice(r.node, "role"), s); }
+    fn editable(self) -> bool { let r = self.person(); return flag(self.data.docs.at[r.doc], r.node, "editable"); }
+    fn can_admin(self) -> bool { let r = self.person(); let d = self.data.docs.at[r.doc]; return self.editable() && !self.role("removed") && rights(self.settings, "manageAdmins") && slice_starts_with(peer(d, r.node), "u:"); }
+    fn can_restrict(self) -> bool { return self.editable() && !self.role("admin") && rights(self.settings, "restrictMembers"); }
+    fn until_date(self) -> u64 { let r = self.person(); return self.data.docs.at[r.doc].obj_get_u64(r.node, "untilDate") ?? 0u64; }
+    fn disabled(self, i: usize) -> bool {
+        if self.page == Page.Admin { return !grant(self.settings, i); }
+        return blocked(self.settings, self.settings.obj_get(self.settings.root(), "defaultRestrictions"), i);
+    }
+    fn editor(inout self, admin: bool) -> Result[(), UiError] can(Alloc) {
+        let r = self.person(); let d = self.data.docs.at[r.doc]; let n = r.node;
+        self.page = if admin { Page.Admin } else { Page.Restrict }; self.reset = true;
+        if admin {
+            try assign(inout self.rank, d.obj_get_str_slice(n, "rank"));
+            let existing = self.role("admin"); let current = d.obj_get(n, "adminRights");
+            for i in 0usize..18usize {
+                self.changes[i] = if existing { if let Some(obj) = current { flag(d, obj, admin_name(i)) } else { false } }
+                else { visible(self.settings, i) && grant(self.settings, i) && i != 7usize && i != 8usize && i != 10usize };
+            }
+        } else {
+            self.until = if self.until_date() > 0u64 { 3usize } else { 0usize };
+            let current = d.obj_get(n, "restrictions");
+            for i in 0usize..20usize { self.changes[i] = blocked(d, current, i); }
+            self.changes[20usize] = if let Some(obj) = current { flag(d, obj, "viewMessages") } else { false };
+        }
+        return Ok(());
+    }
+    fn change(self, now: u64) -> JsonWriter can(Alloc) {
+        let r = self.person(); let d = self.data.docs.at[r.doc];
+        var w = JsonWriter.new(); w.begin_object(); w.field_str("action", "edit-member"); w.field_str("userId", peer(d, r.node)); w.begin_field_object("change");
+        if self.page == Page.Admin || self.page == Page.Confirm && self.confirm == Confirm.Demote {
+            w.field_str("kind", "admin"); w.begin_field_object("rights");
+            if self.page == Page.Admin {
+                if self.group { w.field_bool("changeInfo", true); }
+                else { for i in 0usize..18usize { if self.role("admin") || visible(self.settings, i) { w.field_bool(admin_name(i), self.changes[i]); } } }
+            }
+            w.end_object(); w.field_str("rank", if self.page == Page.Admin { self.rank.as_slice() } else { "" });
+        } else if self.page == Page.Restrict {
+            w.field_str("kind", "restrict"); w.begin_field_object("restrictions");
+            for i in 0usize..20usize { w.field_bool(restriction_name(i), self.changes[i]); }
+            w.field_bool("viewMessages", self.changes[20usize]); w.field_bool("sendMessages", false); w.field_bool("sendMedia", false); w.end_object();
+            w.field_u64("untilDate", match self.until { 1usize => now + 86400u64, 2usize => now + 604800u64, 3usize => self.until_date(), _ => 0u64 });
+        } else { w.field_str("kind", if self.confirm == Confirm.Remove { "remove" } else { "unban" }); }
+        w.end_object(); w.end_object(); return move w;
+    }
+    fn save(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.online || self.busy() { return Ok(()); }
+        if self.page == Page.Admin && !self.group {
+            var any = false; for i in 0usize..18usize { any = any || self.changes[i]; }
+            if !any { return assign(inout self.error, "Select at least one permission. Use Remove administrator to revoke the role."); }
+        }
+        let now = try wall_clock() else |e| return Err(UiError.Native);
+        let w = self.change(((now.unix_ms() ?? 0i64) / 1000i64) as u64);
+        self.error.clear(); self.notice.clear(); self.op = Op.Edit; return start(inout self.job, f, self.room.as_slice(), move w);
+    }
+    fn candidates(inout self, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
+        self.found.clear();
+        let lower = try to_lowercase(Utf8.checked(self.query.as_slice()) ?? return Err(UiError.Native)) else |e| return Err(UiError.Native); defer (move lower).dispose();
+        let chats = ws.obj_get(ws.root(), "chats") ?? return Ok(());
+        var next = ws.array_first_child(chats);
+        var w = JsonWriter.new(); w.begin_object(); w.begin_field_array("peers");
+        while let Some(c) = next {
+            next = ws.node_next_sibling(c);
+            if !self.account.eq_slice(ws.obj_get_str_slice(c, "accountId")) { continue; }
+            let id = ws.obj_get_str_slice(c, "id"); let pos = self.account.len() + 1usize;
+            if id.len() <= pos || !slice_starts_with(id[pos..], "u:") { continue; }
+            let title = ws.obj_get_str_slice(c, "name"); if !matches_query(title, lower.as_slice()) { continue; }
+            w.begin_object(); w.begin_field_object("peer"); w.field_str("id", id[pos..]); w.end_object();
+            w.field_str("title", title); w.field_str("avatar", ws.obj_get_str_slice(c, "avatar")); w.end_object();
+        }
+        w.end_array(); w.end_object();
+        let bytes = try (move w).finish() else |e| return Err(UiError.Native); defer (move bytes).dispose();
+        let d = try JsonDoc.parse(bytes.as_slice()) else |err| return Err(UiError.Native);
+        return self.found.add(move d, "peers", false);
+    }
+    fn back(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.page == Page.List { self.hide(); return Ok(()); }
+        self.page = if self.page == Page.Add || self.page == Page.Person { Page.List } else { Page.Person };
+        self.reset = true; self.menu = false; self.query.clear(); self.notice.clear(); self.error.clear();
+        if self.page == Page.List { return self.load(f, false); } return Ok(());
+    }
+}
+
+impl Participants {
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        let k = self.keys;
+        if self.busy() { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { if self.menu { self.menu = false; } else { self.hide(); } return Ok(true); },
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); if self.menu { self.menu = false; } else { self.hide(); } return Ok(true); } },
+            Event.Input(edit) => {
+                if edit.id == k[3usize].id() && self.online {
+                    try assign(inout self.query, edit.value); self.error.clear(); cancel(inout self.job);
+                    if self.page == Page.Add { try self.candidates(ws); }
+                    self.due = debounce(f); if self.due == None { try self.load(f, false); } return Ok(true);
+                }
+                if edit.id == k[4usize].id() && self.page == Page.Admin { try assign(inout self.rank, edit.value); return Ok(true); }
+            },
+            Event.Submit(id) => { if id == k[4usize].id() && self.page == Page.Admin { try self.save(f); return Ok(true); } },
+            Event.Press(id) => {
+                if id == k[0usize].id() || id == k[5usize].id() { try self.back(f); return Ok(true); }
+                if id == k[1usize].id() { self.hide(); return Ok(true); }
+                if self.page == Page.List {
+                    for i in 0usize..(if self.group { 2usize } else { 4usize }) {
+                        if id == k[15usize + i].id() && self.online {
+                            self.filter = i; self.data.clear(); self.query.clear(); self.offset = None; try self.load(f, false); return Ok(true);
+                        }
+                    }
+                    if id == k[7usize].id() && !self.loading() && self.offset != None { try self.load(f, true); return Ok(true); }
+                    if id == k[8usize].id() && self.online && rights(self.settings, "manageInvites") {
+                        cancel(inout self.job); self.due = None; self.page = Page.Add; self.query.clear(); self.notice.clear(); self.error.clear(); self.reset = true;
+                        try self.candidates(ws); return Ok(true);
+                    }
+                    for i in 0usize..self.data.rows.len() {
+                        if self.data.rows.as_slice()[i].target.id() == id {
+                            cancel(inout self.job); self.due = None; self.selected = i; self.page = Page.Person; self.reset = true; self.notice.clear(); self.error.clear(); return Ok(true);
+                        }
+                    }
+                } else if self.page == Page.Add && self.online && rights(self.settings, "manageInvites") {
+                    for j in 0usize..self.found.rows.len() { let row = self.found.rows.as_slice()[j];
+                        if row.target.id() != id { continue; }
+                        var w = JsonWriter.new(); { let d = self.found.docs.at[row.doc]; let who = peer(d, row.node);
+                            if !slice_starts_with(who, "u:") { (move w).dispose(); continue; }
+                            self.invite.clear(); self.invite.append(d.obj_get_str_slice(row.node, "title"));
+                            w.begin_object(); w.field_str("userId", who); w.end_object(); }
+                        self.op = Op.Invite; self.due = None; self.notice.clear(); self.error.clear(); try self.other(f, move w, false); return Ok(true);
+                    }
+                } else if self.page == Page.Person && self.online {
+                    if id == k[9usize].id() && self.can_admin() { try self.editor(true); return Ok(true); }
+                    if id == k[10usize].id() && self.can_restrict() && !self.group && !self.role("removed") { try self.editor(false); return Ok(true); }
+                    if id == k[11usize].id() && self.can_restrict() {
+                        self.page = Page.Confirm; self.confirm = if self.role("removed") { Confirm.Unban } else { Confirm.Remove }; self.reset = true; return Ok(true);
+                    }
+                } else if self.page == Page.Admin || self.page == Page.Restrict || self.page == Page.Confirm {
+                    if id == k[6usize].id() { try self.save(f); return Ok(true); }
+                    if self.page == Page.Confirm { return Ok(false); }
+                    if self.page == Page.Admin && id == k[12usize].id() && self.role("admin") { self.page = Page.Confirm; self.confirm = Confirm.Demote; self.error.clear(); self.reset = true; return Ok(true); }
+                    if self.page == Page.Restrict {
+                        if id == k[13usize].id() { self.menu = true; return Ok(true); }
+                        if self.menu { for i in 0usize..4usize { if option_id(k[13usize], i) == id { self.menu = false; self.until = i; f.focus(k[13usize]); return Ok(true); } } }
+                    }
+                    for i in 0usize..20usize { if id == k[20usize + i].id() && !self.disabled(i) { self.changes[i] = !self.changes[i]; return Ok(true); } }
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn line(f: Frame, w: f32, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) { try f.begin_styled(UiStyle { width: w, height: 0.56f32, bg_rgba: p.line, ..default }); return f.end(); }
+pub fn text(f: Frame, s: Slice[u8], color: u32) -> Result[(), UiError] can(Alloc, Ffi) { return f.label_styled(s, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: color, ..default }); }
+pub fn permission_box(f: Frame, p: Theme, checked: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let fill = if disabled { p.line } else if checked { if p.light { 0x0075ffffu32 } else { 0x45b7f5ffu32 } } else if p.light { 0xffffffffu32 } else { 0x171719ffu32 };
+    try f.begin_styled(UiStyle { width: 16.0f32, height: 16.0f32, radius: 3.0f32, align: 1u8, justify: 1u8, bg_rgba: fill, border_width: if checked { 0.0f32 } else { 1.0f32 }, border_rgba: if disabled { p.line } else { 0x858585ffu32 }, ..default });
+    if checked { try f.label_styled("✓", UiStyle { font_size: 15.0f32, line_height: 16.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: if disabled { p.muted } else if p.light { 0xffffffffu32 } else { 0x161618ffu32 }, ..default }); }
+    return f.end();
+}
+pub fn paragraph(f: Frame, w: f32, s: Slice[u8], color: u32, heading: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    if s.is_empty() { return Ok(()); }
+    try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: if heading { 7.0f32 } else { 4.0f32 }, ..default });
+    try f.label_styled(s, UiStyle { width: w - 16.0f32, font_size: if heading { 14.0f32 } else { 13.0f32 }, line_height: if heading { 21.0f32 } else { 20.15f32 }, font_weight: if heading { Some(FontWeight.Bold) } else { None }, fg_rgba: color, ..default }); return f.end(); }
+fn field(f: Frame, p: Theme, w: f32, key: Target, title: Slice[u8], value: Slice[u8], hint: Slice[u8], limit: Option[usize]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, gap: 4.0f32, ..default });
+    if !title.is_empty() { try text(f, title, p.ink); }
+    try f.named_input(key, title, value, hint, limit, UiStyle { width: w - 16.0f32, height: 38.12f32, pad_x: 8.56f32, pad_y: 8.56f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, radius: 6.0f32, fg_rgba: p.ink, font_size: 14.0f32, line_height: 21.0f32, placeholder_rgba: Some(p.muted), ..default }); return f.end(); }
+
+fn avatar(f: Frame, p: Theme, inout photos: Avatars, url: Slice[u8], name: Slice[u8], initials: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if !url.is_empty() && try photos.draw(f, url, 28.0f32) { return Ok(()); }
+    var letters = StrBuf.new(); defer (move letters).dispose();
+    if !initials.is_empty() { letters.append(initials); } else {
+        let s = Utf8.checked(name) ?? return Err(UiError.Application);
+        var start = true; var next = 0usize;
+        loop { let from = next; let cp = next_scalar(s, inout next) ?? break;
+            if trim_unicode(name[from..next]).is_empty() { start = true; continue; }
+            if start { let last = !letters.is_empty(); append_scalar(inout letters, cp); if last { break; } start = false; } } }
+    try f.begin_styled(UiStyle { width: 28.0f32, height: 28.0f32, radius: 14.0f32, align: 1u8, justify: 1u8, bg_rgba: p.field, clip: true, ..default });
+    try text(f, letters.as_slice(), p.ink); return f.end(); }
+fn preview_avatar(inout buf: StrBuf, d: JsonDoc, node: u32, account: Slice[u8], id: Slice[u8]) can(Alloc) {
+    if d.obj_get_bool(node, "hasAvatar") != Some(true) { return; }
+    buf.append("/api/accounts/"); segment(inout buf, account); buf.append("/telegram-media/avatar%3A"); segment(inout buf, id); buf.append("%40"); segment(inout buf, d.obj_get_str_slice(node, "avatarId")); }
+
+pub fn avatar_row(f: Frame, p: Theme, inout photos: Avatars, d: JsonDoc, node: u32, account: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var url = StrBuf.new(); defer (move url).dispose(); preview_avatar(inout url, d, node, account, peer(d, node));
+    if url.is_empty() { url.append(d.obj_get_str_slice(node, "avatar")); }
+    return avatar(f, p, inout photos, url.as_slice(), d.obj_get_str_slice(node, "title"), d.obj_get_str_slice(node, "initials"));
+}
+pub fn minimum(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
+pub fn header(f: Frame, p: Theme, icons: Icons, outer: f32, limit: f32, back: Target, close: Target, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.modal_begin("", UiStyle { width: outer, max_height: Some(limit), pad_x: 0.56f32, pad_y: 0.56f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.56f32, radius: 12.0f32, clip: true, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 12.0f32 }, blur: 36.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000033u32) }), ..default });
+    try f.begin_styled(UiStyle { width: outer - 1.12f32, height: 47.44f32, dir: 1u8, align: 1u8, pad_x: 12.0f32, ..default });
+    try f.begin_styled(UiStyle { width: 4.0f32, ..default }); try f.end(); try icons.tool(f, Icon.ArrowLeft, "Back", back, 32.0f32, 0u32); try f.spacer(1.0f32);
+    try f.label_styled(title, UiStyle { max_width: Some(outer - 110.0f32), ellipsis: true, font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, ..default });
+    try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close dialog", close, 32.0f32, 0u32); try f.end(); return line(f, outer - 1.12f32, p); }
+pub fn button(f: Frame, p: Theme, id: Target, s: Slice[u8], disabled: bool, danger: bool, raised: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { height: 32.0f32, align: 1u8, justify: 1u8, pad_x: 12.0f32, radius: 6.0f32, bg_rgba: if raised { p.field } else { 0u32 }, ..default };
+    if disabled { try f.disabled_button_begin(id, s, style); } else { try f.hover_button_begin(id, s, style, p.hover, p.active); }
+    try text(f, s, if disabled { p.muted } else if danger { 0xf87171ffu32 } else { p.ink }); return f.end();
+}
+pub fn field_style(w: f32, p: Theme) -> UiStyle { return UiStyle { width: w, height: 38.12f32, pad_x: 8.56f32, pad_y: 8.56f32, bg_rgba: p.field, border_width: 0.56f32, border_rgba: p.line, radius: 6.0f32, fg_rgba: p.ink, font_size: 14.0f32, line_height: 21.0f32, placeholder_rgba: Some(p.muted), ..default }; }
+pub fn stamp(inout s: StrBuf, date: i64) can(Alloc, Ffi) {
+    let tm = try local_time(date) else |e| return;
+    s.write_u64(tm.month as u64); s.append("/"); s.write_u64(tm.day as u64); s.append("/"); s.write_u64(tm.year as u64);
+    s.append(", "); s.write_u64(((tm.hour + 11u8) % 12u8 + 1u8) as u64);
+    for part in [tm.minute, tm.second] { s.append(":"); if part < 10u8 { s.append("0"); } s.write_u64(part as u64); }
+    s.append(if tm.hour >= 12u8 { " PM" } else { " AM" });
+}
+
+fn nav(f: Frame, p: Theme, icons: Icons, w: f32, id: Target, s: Slice[u8], disabled: bool, add: bool, danger: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let style = UiStyle { width: w, height: 40.0f32, dir: 1u8, pad_x: 8.0f32, align: 1u8, gap: 12.0f32, radius: 6.0f32, ..default };
+    if disabled { try f.disabled_button_begin(id, s, style); } else { try f.hover_button_begin(id, s, style, p.hover, p.active); }
+    if add { try icons.draw(f, Icon.Plus, 16.0f32); }
+    try f.label_styled(s, UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if disabled { p.muted } else if danger { 0xf87171ffu32 } else { p.ink }, ..default });
+    if !add && !danger { try icons.draw(f, Icon.Right, 16.0f32); } return f.end();
+}
+fn rank(d: JsonDoc, node: u32) -> Slice[u8] { let title = d.obj_get_str_slice(node, "rank"); return if title.is_empty() { d.obj_get_str_slice(node, "role") } else { title }; }
+fn person_row(f: Frame, p: Theme, icons: Icons, w: f32, inout photos: Avatars, d: JsonDoc, row: Row, account: Slice[u8], add: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let title = d.obj_get_str_slice(row.node, "title");
+    let style = UiStyle { width: w, height: if add { 44.0f32 } else { 55.0f32 }, dir: 1u8, pad_x: 8.0f32, align: 1u8, gap: 12.0f32, radius: 6.0f32, ..default };
+    if disabled { try f.disabled_button_begin(row.target, title, style); } else { try f.hover_button_begin(row.target, title, style, p.hover, p.active); }
+    // The web selector expands the avatar across the row. Keep its declared
+    // 28px diameter and give the available space to the title instead.
+    try avatar_row(f, p, inout photos, d, row.node, account);
+    try f.begin_styled(UiStyle { flex_grow: 1.0f32, ..default });
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, max_width: Some(w - 84.0f32), ellipsis: true, ..default });
+    if !add {
+        var info = StrBuf.new(); defer (move info).dispose();
+        if flag(d, row.node, "self") { info.append("You · "); } info.append(rank(d, row.node));
+        try f.label_styled(info.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, max_width: Some(w - 84.0f32), ellipsis: true, ..default });
+    }
+    try f.end(); try icons.draw(f, if add { Icon.Plus } else { Icon.Right }, 16.0f32); return f.end();
+}
+impl Participants {
+    fn list(self, f: Frame, p: Theme, icons: Icons, w: f32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let k = self.keys; let add = self.page == Page.Add;
+        if !add {
+            try f.hscroll_begin(k[14usize], UiStyle { width: w, height: 37.0f32, dir: 1u8, pad_x: 4.0f32, pad_y: 4.0f32, gap: 4.0f32, overlay_scrollbar: true, ..default });
+            for i in 0usize..(if self.group { 2usize } else { 4usize }) {
+                try f.hover_button_begin(k[15usize + i], filter_label(i), UiStyle { height: 29.0f32, pad_x: 8.0f32, justify: 1u8, radius: 6.0f32, bg_rgba: if i == self.filter { p.hover } else { 0u32 }, ..default }, p.hover, p.active);
+                try text(f, filter_label(i), p.ink); try f.end();
+            }
+            try f.scroll_end();
+        }
+        try field(f, p, w, k[3usize], if add { "Search people" } else { "Search participants" }, self.query.as_slice(), "", None);
+        if !add && rights(self.settings, "manageInvites") { try nav(f, p, icons, w, k[8usize], "Add member", !self.online, true, false); }
+        if add {
+            for row in self.found.rows.as_slice() {
+                let d = self.found.docs.at[row.doc];
+                if slice_starts_with(peer(d, row.node), "u:") { try person_row(f, p, icons, w, inout photos, d, row, self.account.as_slice(), true, self.busy() || !self.online); }
+            }
+        } else { for row in self.data.rows.as_slice() { try person_row(f, p, icons, w, inout photos, self.data.docs.at[row.doc], row, self.account.as_slice(), false, false); } }
+        if self.loading() { try text(f, "Loading people…", p.ink); }
+        else if !add && self.data.rows.is_empty() { try text(f, "No participants found", p.ink); }
+        if !add && self.offset != None { try button(f, p, k[7usize], "Load more", self.loading() || !self.online, false, false); }
+        return Ok(());
+    }
+    fn title(self) -> Slice[u8] {
+        return match self.page {
+            Page.List => filter_label(self.filter), Page.Add => "Add member", Page.Admin => "Administrator permissions", Page.Restrict => "User permissions",
+            Page.Confirm => match self.confirm { Confirm.Remove => "Remove member?", Confirm.Demote => "Remove administrator?", Confirm.Unban => "Allow this user to rejoin?" }, _ => "Participant"
+        };
+    }
+    fn profile(self, f: Frame, p: Theme, icons: Icons, w: f32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let k = self.keys; let r = self.person(); let d = self.data.docs.at[r.doc];
+        try f.begin_styled(UiStyle { width: w, pad_x: 4.0f32, pad_y: 4.0f32, dir: 1u8, gap: 4.0f32, align: 1u8, ..default });
+        try avatar_row(f, p, inout photos, d, r.node, self.account.as_slice());
+        try f.label_styled(d.obj_get_str_slice(r.node, "title"), UiStyle { font_size: 14.0f32, line_height: 21.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, max_width: Some(w * 0.55f32), ellipsis: true, ..default });
+        try f.label_styled(rank(d, r.node), UiStyle { font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default }); try f.end();
+        if !self.editable() { return paragraph(f, w, if flag(d, r.node, "self") { "You cannot change your own role here." } else if self.role("owner") { "The owner cannot be changed here." } else { "You do not have permission to edit this administrator." }, p.muted, false); }
+        if self.can_admin() { try nav(f, p, icons, w, k[9usize], if self.role("admin") { "Edit administrator" } else { "Add as administrator" }, !self.online, false, false); }
+        if self.can_restrict() {
+            if !self.group && !self.role("removed") { try nav(f, p, icons, w, k[10usize], "Restrict user", !self.online, false, false); }
+            try nav(f, p, icons, w, k[11usize], if self.role("removed") { "Allow to rejoin" } else { "Remove member" }, !self.online, false, true);
+        }
+        return Ok(());
+    }
+}
+
+impl Participants {
+    fn confirmation(self, f: Frame, p: Theme, w: f32, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        var s = StrBuf.new(); defer (move s).dispose(); s.append(title);
+        match self.confirm {
+            Confirm.Demote => s.append(" will lose administrator permissions and remain a member."),
+            Confirm.Unban => s.append(" will be able to join again using an invitation. This does not add them automatically."),
+            Confirm.Remove => { s.append(" will be removed from "); s.append(self.settings.obj_get_str_slice(self.settings.root(), "title")); s.append(". Their existing messages will remain."); }
+        }
+        try f.label_styled(s.as_slice(), UiStyle { width: w, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        return Ok(());
+    }
+    fn permissions(self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let admin = self.page == Page.Admin; let k = self.keys;
+        if admin && self.group { return paragraph(f, w, "Administrators in this basic group share the same role.", p.muted, false); }
+        if !admin { try paragraph(f, w, "Choose what this user is allowed to do. Group-wide restrictions still apply.", p.muted, false); }
+        for i in 0usize..(if admin { 18usize } else { 20usize }) {
+            if admin && !visible(self.settings, i) || !admin && i == 17usize && !flag(self.settings, self.settings.root(), "forum") { continue; }
+            let name = if admin { admin_label(i) } else { restriction_label(i) };
+            let disabled = self.disabled(i) || self.busy();
+            let checked = if admin { self.changes[i] } else { !self.changes[i] && !self.disabled(i) };
+            let style = UiStyle { width: w, height: 40.0f32, pad_x: 8.0f32, dir: 1u8, align: 1u8, gap: 12.0f32, radius: 6.0f32, ..default };
+            if disabled { try f.disabled_button_begin(k[20usize + i], name, style); } else { try f.hover_button_begin(k[20usize + i], name, style, p.hover, p.active); }
+            try f.label_styled(name, UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if disabled { p.muted } else { p.ink }, ..default });
+            try permission_box(f, p, checked, disabled);
+            try f.end();
+        }
+        if admin {
+            try field(f, p, w, k[4usize], "Administrator title (optional)", self.rank.as_slice(), "", Some(16usize));
+        } else {
+            let date = self.until_date(); var custom = StrBuf.new(); defer (move custom).dispose();
+            custom.append("Until "); if date > 0u64 { stamp(inout custom, date as i64); }
+            let options = ["Forever", "1 day", "1 week", custom.as_slice()];
+            try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, gap: 4.0f32, ..default });
+            try text(f, "Restriction duration", p.ink);
+            try f.select(k[13usize], "Restriction duration", Some(self.until), self.menu, options[..(if date > 0u64 { 4usize } else { 3usize })], field_style(w - 16.0f32, p));
+            try f.end();
+        }
+        return Ok(());
+    }
+
+    fn edit(self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.keys; let r = self.person(); let doc = self.data.docs.at[r.doc]; let title = doc.obj_get_str_slice(r.node, "title");
+        let confirm = self.page == Page.Confirm;
+        if confirm { try self.confirmation(f, p, w, title); }
+        else {
+            try paragraph(f, w, title, p.muted, false); try self.permissions(f, p, icons, w);
+            if self.page == Page.Admin && self.role("admin") { try nav(f, p, icons, w, k[12usize], "Remove administrator", self.busy() || !self.online, false, true); }
+        }
+        return Ok(());
+    }
+    fn footer(self, f: Frame, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.keys; let confirm = self.page == Page.Confirm;
+        try line(f, w, p);
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, pad_x: 8.0f32, pad_y: 8.0f32, gap: 16.0f32, align: 1u8, ..default }); try f.spacer(1.0f32);
+        try button(f, p, k[5usize], "Cancel", self.busy(), false, true);
+        let label = if self.busy() { if confirm { "Please wait…" } else { "Saving…" } } else if confirm { match self.confirm { Confirm.Demote => "Remove administrator", Confirm.Remove => "Remove member", Confirm.Unban => "Allow to rejoin" } } else { "Save" };
+        try button(f, p, k[6usize], label, self.busy() || !self.online, confirm, !confirm);
+        return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc, inout avatars: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let outer = minimum(w - 24.0f32, 440.0f32); let limit = minimum(h * 0.85f32, 680.0f32); let width = outer - 17.12f32; let editing = self.page == Page.Admin || self.page == Page.Restrict || self.page == Page.Confirm;
+        let sticky = editing && limit >= 190.0f32;
+        let room = limit - 65.12f32 - (if sticky { 48.56f32 } else { 0.0f32 }); let k = self.keys;
+        if !self.open || room <= 0.0f32 || width <= 0.0f32 { return Ok(()); }
+        if self.page == Page.Person {
+            let r = self.person(); try header(f, p, icons, outer, limit, k[0usize], k[1usize], self.data.docs.at[r.doc].obj_get_str_slice(r.node, "title"));
+        } else { try header(f, p, icons, outer, limit, k[0usize], k[1usize], self.title()); }
+        try f.begin_styled(UiStyle { width: outer - 1.12f32, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+        try f.scroll_begin(k[2usize], UiStyle { width, max_height: Some(room), overlay_scrollbar: true, ..default });
+        if self.page == Page.List || self.page == Page.Add { try self.list(f, p, icons, width, inout avatars); }
+        else if self.page == Page.Person { try self.profile(f, p, icons, width, inout avatars); }
+        else { try self.edit(f, p, icons, width); if !sticky { try self.footer(f, p, width); } }
+        try paragraph(f, width, self.notice.as_slice(), p.muted, false);
+        try paragraph(f, width, self.error.as_slice(), 0xf87171ffu32, false);
+        if !self.online { try paragraph(f, width, "Connect to Telegram to manage participants.", p.muted, false); }
+        try f.scroll_end(); if self.reset { try f.scroll_to(k[2usize], 0.0f32); self.reset = false; }
+        if sticky { try self.footer(f, p, width); }
+        try f.end(); return f.modal_end();
+    }
+}
+
+@test
+fn management_roles_and_restrictions() can(Alloc, Ffi, Block, Panic) {
+    var m = Participants.new(); defer (move m).dispose();
+    let settings = try JsonDoc.parse("{\"rights\":{\"manageAdmins\":true,\"restrictMembers\":true},\"grantableAdminRights\":{\"changeInfo\":true,\"addAdmins\":true,\"postMessages\":true},\"defaultRestrictions\":{\"sendMedia\":true}}") else |e| panic("settings");
+    (move replace::[JsonDoc](inout m.settings, move settings)).dispose();
+    let people = try JsonDoc.parse("{\"people\":[{\"peer\":{\"id\":\"u:12\"},\"role\":\"member\",\"editable\":true,\"restrictions\":{\"sendPolls\":true},\"untilDate\":123},{\"peer\":{\"id\":\"u:13\"},\"role\":\"owner\",\"editable\":false}]}") else |e| panic("people");
+    assert(m.data.add(move people, "people", false) == Ok(()));
+    assert(m.can_admin() && m.can_restrict());
+    assert(m.editor(true) == Ok(()));
+    assert(m.changes[0usize] && !m.changes[1usize] && !m.changes[7usize]);
+    assert(m.editor(false) == Ok(()));
+    assert(m.until == 3usize && m.disabled(1usize) && !m.disabled(0usize) && m.changes[12usize]);
+    m.until = 2usize;
+    let writer = m.change(500u64); let body = try (move writer).finish() else |e| panic("change"); defer (move body).dispose();
+    let d = try JsonDoc.parse(body.as_slice()) else |e| panic("payload"); defer (move d).dispose();
+    let edit = d.obj_get(d.root(), "change") ?? panic("change");
+    assert(slice_eq(d.obj_get_str_slice(d.root(), "userId"), "u:12") && slice_eq(d.obj_get_str_slice(edit, "kind"), "restrict"));
+    assert(d.obj_get_u64(edit, "untilDate") == Some(605300u64));
+    let restrictions = d.obj_get(edit, "restrictions") ?? panic("restrictions");
+    assert(flag(d, restrictions, "sendPolls") && !flag(d, restrictions, "sendPhotos"));
+    m.selected = 1usize;
+    assert(!m.can_admin() && !m.can_restrict());
+    m.op = Op.Edit; m.hide(); assert(!m.busy() && m.data.rows.is_empty());
+}

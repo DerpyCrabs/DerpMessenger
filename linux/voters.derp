@@ -1,0 +1,350 @@
+import participants.{ stamp };
+import api.{ telegram, Failure, segment };
+import load.{ Pending, launch };
+import std.core.storage.{ replace };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with, parse_u64 };
+import std.core.registration.{ Target };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("voters"); }
+struct Item { node: u32, target: Target }
+fn item(inout list: Vec[Item], node: u32) -> Result[(), UiError] can(Alloc) {
+    try list.push(Item { node, target: Target.fresh(list.len()) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native); return Ok(());
+}
+fn append_people(doc: JsonDoc, list: u32, inout buf: StrBuf) -> Result[(), UiError] can(Alloc) {
+    var next = doc.array_first_child(list);
+    while let Some(node) = next {
+        if buf.len() > 1usize { buf.append(","); }
+        try doc.serialize(node, inout buf) else |e| return Err(UiError.Native); next = doc.node_next_sibling(node);
+    }
+    return Ok(());
+}
+fn page(old: JsonDoc, data: JsonDoc) -> Result[JsonDoc, UiError] can(Alloc) {
+    var buf = StrBuf.new(); defer (move buf).dispose(); buf.append("[");
+    try append_people(old, old.root(), inout buf);
+    if let Some(list) = data.obj_get(data.root(), "people") { try append_people(data, list, inout buf); }
+    buf.append("]"); return Ok(try JsonDoc.parse(buf.as_slice()) else |e| return Err(UiError.Native));
+}
+enum ListKind { Votes, Receipts, Reactions }
+fn title(kind: ListKind) -> Slice[u8] { return match kind { ListKind.Votes => "Poll results", ListKind.Receipts => "Read receipts", ListKind.Reactions => "Reactions" }; }
+fn empty_text(kind: ListKind, data: JsonDoc) -> Slice[u8] {
+    if kind == ListKind.Reactions { return if data.obj_get_bool(data.root(), "anonymous") == Some(true) { "Reactions are anonymous" } else { "No reactions" }; }
+    if kind == ListKind.Receipts {
+        let state = data.obj_get_str_slice(data.root(), "state");
+        let keys = ["available", "unread", "expired", "privacy", "own-privacy", "too-large"];
+        let labels = ["No readers yet", "Not read yet", "Read dates expired", "Read dates are private", "Your read dates are private", "Read receipts unavailable in large groups"];
+        for i in 0usize..keys.len() { if slice_eq(state, keys[i]) { return labels[i]; } }
+        return "Read receipts unavailable";
+    }
+    let reason = data.obj_get_str_slice(data.root(), "unavailable");
+    return if slice_eq(reason, "broadcast") { "Voter identities are hidden in channels" } else if slice_eq(reason, "vote-required") { "Vote to see participants" } else if slice_eq(reason, "deleted") { "This poll is no longer available" } else { "No votes" };
+}
+pub linear struct Voters {
+    kind: ListKind = ListKind.Votes,
+    first: StrBuf, last: StrBuf, phone: StrBuf, fields: [Target; 3], save: Target, remove: Target, editing: bool = false, confirm: bool = false, saving: bool = false,
+    pub open: bool = false, pub close: Target, scroll: Target, more: Target, copy: Target, contact: Target, question: JsonDoc, people: JsonDoc, profile: JsonDoc, person: Option[u32] = None, chat: StrBuf, cursor: StrBuf, option: usize = 0usize, message: u64 = 0u64, tabs: Vec[Item], rows: Vec[Item], job: Option[Pending[JsonDoc]] = None, error: StrBuf, copied: Option[Instant] = None
+}
+impl Voters {
+    pub fn new() -> Voters can(Panic) { return Voters { first: StrBuf.new(), last: StrBuf.new(), phone: StrBuf.new(), fields: [key(5usize), key(6usize), key(7usize)], save: key(8usize), remove: key(9usize), close: key(0usize), scroll: key(1usize), more: key(2usize), copy: key(3usize), contact: key(4usize), question: JsonDoc.new(), people: JsonDoc.new(), profile: JsonDoc.new(), chat: StrBuf.new(), cursor: StrBuf.new(), tabs: Vec::[Item].new(), rows: Vec::[Item].new(), error: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Voters { kind: _, first, last, phone, fields: _, save: _, remove: _, editing: _, confirm: _, saving: _, open: _, close: _, scroll: _, more: _, copy: _, contact: _, question, people, profile, person: _, chat, cursor, option: _, message: _, tabs, rows, job, error, copied: _ } = move self;
+        if let Some(task) = move job { (move task).dispose(); }
+        (move first).dispose(); (move last).dispose(); (move phone).dispose(); (move question).dispose(); (move people).dispose(); (move profile).dispose(); (move chat).dispose(); (move cursor).dispose(); (move tabs).dispose(); (move rows).dispose(); (move error).dispose();
+    }
+    fn cancel(inout self) can(Alloc, Block, Ffi) { if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); } }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) { self.open = false; self.cancel(); }
+    pub fn show_profile(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let account = ws.obj_get_str_slice(chat, "accountId");
+        let id = ws.obj_get_str_slice(chat, "id");
+        if !slice_starts_with(id, account) || id.len() <= account.len() + 1usize || id[account.len()] != 58u8 { return Ok(()); }
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        buf.append("{\"peer\":{\"id\":");
+        try json_quote(id[account.len() + 1usize..], inout buf) else |e| return Err(UiError.Native);
+        buf.append("},\"name\":");
+        try json_quote(ws.obj_get_str_slice(chat, "name"), inout buf) else |e| return Err(UiError.Native);
+        buf.append("}");
+        let peer = try JsonDoc.parse(buf.as_slice()) else |e| return Err(UiError.Native);
+        (move replace::[JsonDoc](inout self.people, move peer)).dispose();
+        self.editing = false; self.confirm = false; self.saving = false; self.open = true;
+        self.chat.clear(); self.chat.append(account); self.person = Some(self.people.root());
+        return self.load(f, false);
+    }
+    pub fn show(inout self, f: Frame, d: JsonDoc, m: u32, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !(try self.prepare(ListKind.Votes, d, m, chat)) { return Ok(()); }
+        return self.load(f, false);
+    }
+    pub fn show_receipts(inout self, f: Frame, d: JsonDoc, m: u32, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !(try self.prepare(ListKind.Receipts, d, m, chat)) { return Ok(()); }
+        return self.load(f, false);
+    }
+    pub fn show_reactions(inout self, f: Frame, d: JsonDoc, m: u32, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !(try self.prepare(ListKind.Reactions, d, m, chat)) { return Ok(()); }
+        return self.load(f, false);
+    }
+    fn prepare(inout self, kind: ListKind, d: JsonDoc, m: u32, chat: Slice[u8]) -> Result[bool, UiError] can(Alloc) {
+        let mid = parse_u64(d.obj_get_str_slice(m, "id")) ?? (d.obj_get_u64(m, "id") ?? return Ok(false));
+        if mid == 0u64 || chat.is_empty() { return Ok(false); }
+        let source = if kind == ListKind.Votes { d.obj_get(m, "poll") } else if kind == ListKind.Reactions { d.obj_get(m, "emojiCounts") } else { None };
+        if source == None && kind != ListKind.Receipts { return Ok(false); }
+        if let Some(node) = source {
+            if kind == ListKind.Reactions && d.obj_first_child(node) == None { return Ok(false); }
+        }
+        self.tabs.clear(); self.kind = kind; self.message = mid;
+        if let Some(node) = source {
+            var buf = StrBuf.new(); defer (move buf).dispose();
+            try d.serialize(node, inout buf) else |e| return Err(UiError.Native);
+            let q = try JsonDoc.parse(buf.as_slice()) else |e| return Err(UiError.Native);
+            (move replace::[JsonDoc](inout self.question, move q)).dispose();
+            let root = self.question.root();
+            var next = self.question.obj_first_child(root);
+            if kind == ListKind.Votes {
+                try item(inout self.tabs, root);
+                let list = self.question.obj_get(root, "answers") ?? return Ok(false);
+                next = self.question.array_first_child(list);
+            }
+            while let Some(n) = next { try item(inout self.tabs, n); next = self.question.node_next_sibling(n); }
+        }
+        self.editing = false; self.saving = false; self.confirm = false; self.person = None; self.option = 0usize; self.chat.clear(); self.chat.append(chat); self.open = true; return Ok(true);
+    }
+    fn people_body(self, more: bool, inout body: StrBuf) -> Result[(), UiError] can(Alloc) {
+        let route = match self.kind { ListKind.Votes => "poll-votes", ListKind.Reactions => "reaction-people", ListKind.Receipts => "read-receipts" };
+        body.append("{\"action\":\""); body.append(route); body.append("\",\"messageId\":"); body.write_u64(self.message);
+        if self.kind == ListKind.Reactions {
+            body.append(",\"emoji\":"); try json_quote(self.question.node_key_slice(self.tabs.as_slice()[self.option].node), inout body) else |e| return Err(UiError.Native);
+        } else if self.kind == ListKind.Votes {
+            if self.option != 0usize { body.append(",\"option\":"); try json_quote(self.question.obj_get_str_slice(self.tabs.as_slice()[self.option].node, "option"), inout body) else |e| return Err(UiError.Native); }
+            if more { body.append(",\"offset\":"); try json_quote(self.cursor.as_slice(), inout body) else |e| return Err(UiError.Native); }
+
+        }
+        body.append("}"); return Ok(());
+    }
+    fn load(inout self, f: Frame, more: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.cancel(); self.error.clear(); self.copied = None;
+        var body = StrBuf.new(); defer (move body).dispose(); var path = StrBuf.new(); defer (move path).dispose();
+        if let Some(node) = self.person {
+            let peer = self.people.obj_get(node, "peer") ?? return Ok(());
+            path.append(self.chat.as_slice()); path.append(":"); path.append(self.people.obj_get_str_slice(peer, "id"));
+            if self.saving { try self.payload(inout body); } else { body.append("{\"action\":\"profile\"}"); }
+        } else {
+            if !more { self.cursor.clear(); self.rows.clear(); (move replace::[JsonDoc](inout self.people, JsonDoc.new())).dispose(); }
+            path.append(self.chat.as_slice()); try self.people_body(more, inout body);
+        }
+        ensure(!path.failed() && !body.failed(), UiError.Native);
+        let task = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), telegram);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if let Some(end) = self.copied { if let Ok(now) = monotonic() { if !now.before(end) { self.copied = None; return Ok(true); } f.arm(now, Some(end)); } }
+        let ready = match self.job { Some(task) => task.take(), None => None } ?? return Ok(false);
+        var code = 0u16;
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) {
+            if let Some(reason) = task.failure() { if let Failure.Status(status) = reason { code = status; } }
+            (move task).dispose(); }
+        let data = move ready ?? { self.saving = false; self.error.append("Request failed"); if code > 0u16 { self.error.append(" ("); self.error.write_u64(code as u64); self.error.append(")"); } return Ok(true); };
+        if self.saving { (move data).dispose(); self.saving = false; self.editing = false; self.confirm = false; try self.load(f, false); return Ok(true); }
+        if self.person != None { (move replace::[JsonDoc](inout self.profile, move data)).dispose(); return Ok(true); }
+        defer (move data).dispose();
+        let merged = try page(self.people, data); (move replace::[JsonDoc](inout self.people, move merged)).dispose();
+        self.cursor.clear(); if self.kind == ListKind.Votes { self.cursor.append(data.obj_get_str_slice(data.root(), "nextOffset")); }
+        self.rows.clear(); var next = self.people.array_first_child(self.people.root());
+        while let Some(node) = next { try item(inout self.rows, node); next = self.people.node_next_sibling(node); }
+        if self.rows.is_empty() { self.error.append(empty_text(self.kind, data)); }
+        return Ok(true);
+    }
+    pub fn press(inout self, f: Frame, id: u64, account: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if id == self.close.id() { self.hide(); return Ok(true); }
+        if self.person != None {
+            if id == self.contact.id() {
+                self.editing = true; self.confirm = false;
+                self.first.clear(); self.first.append(self.profile.obj_get_str_slice(self.profile.root(), "firstName"));
+                self.last.clear(); self.last.append(self.profile.obj_get_str_slice(self.profile.root(), "lastName"));
+                self.phone.clear(); self.phone.append(self.profile.obj_get_str_slice(self.profile.root(), "phone")); return Ok(true); }
+            if self.editing && !self.saving && (id == self.save.id() || id == self.remove.id()) {
+                if id == self.remove.id() && !self.confirm { self.confirm = true; return Ok(true); }
+                self.confirm = id == self.remove.id();
+                if !self.confirm && self.first.is_empty() { f.focus(self.fields[0usize]); return Ok(true); }
+                self.saving = true; try self.load(f, false); return Ok(true); }
+            if id == self.copy.id() {
+                var url = StrBuf.new(); defer (move url).dispose(); self.link(inout url); try f.copy(url.as_slice());
+                if let Ok(now) = monotonic() { self.copied = now.after(Duration.from_ns(1800000000u64)); f.arm(now, self.copied); } return Ok(true); }
+            return Ok(false);
+        }
+        for i in 0usize..self.tabs.len() { if self.tabs.as_slice()[i].target.id() == id { self.option = i; try self.load(f, false); return Ok(true); } }
+        if id == self.more.id() { if let Some(job) = self.job { return Ok(true); } try self.load(f, true); return Ok(true); }
+        for i in 0usize..self.rows.len() { let row = self.rows.as_slice()[i]; if id == row.target.id() { self.person = Some(row.node); self.chat.clear(); self.chat.append(account); try self.load(f, false); return Ok(true); } }
+        return Ok(false);
+    }
+    fn user(self) -> Slice[u8] {
+        let s = slice_trim(self.profile.obj_get_str_slice(self.profile.root(), "username")); var i = 0usize; while i < s.len() && s[i] == 64u8 { i += 1usize; } return s[i..];
+    }
+    fn link(self, inout out: StrBuf) can(Alloc) {
+        let username = self.user(); if username.len() > 0usize { out.append("https://t.me/"); segment(inout out, username); return; }
+        let node = self.person ?? return; let peer = self.people.obj_get(node, "peer") ?? return;
+        let id = self.people.obj_get_str_slice(peer, "id"); if slice_starts_with(id, "u:") && parse_u64(id[2usize..]) != None { out.append("tg://user?id="); out.append(id[2usize..]); }
+    }
+}
+fn row(f: Frame, p: Theme, icons: Icons, target: Target, icon: Icon, name: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(target, name, UiStyle { flex_grow: 1.0f32, height: 36.0f32, dir: 1u8, pad_x: 8.0f32, gap: 10.0f32, align: 1u8, radius: 7.0f32, ..default }, p.hover, p.active);
+    try icons.draw(f, icon, 16.0f32); try f.label_styled(name, UiStyle { font_size: 13.0f32, line_height: 19.5f32, ellipsis: true, flex_grow: 1.0f32, fg_rgba: p.ink, ..default }); return f.end();
+}
+fn heading(f: Frame, p: Theme, text: Slice[u8], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(text, UiStyle { max_width: Some(width), font_size: 14.0f32, font_weight: Some(FontWeight.Bold), fg_rgba: p.ink, line_height: 21.0f32, ..default });
+}
+impl Voters {
+    fn options(self, node: u32, inout out: StrBuf) can(Alloc, Ffi) {
+        if self.kind == ListKind.Receipts {
+            if let Some(tm) = self.people.obj_get_i64(node, "readAt") { stamp(inout out, tm); }
+            else if let Some(n) = parse_u64(self.people.obj_get_str_slice(node, "readAt")) { stamp(inout out, n as i64); }
+            return;
+        }
+        if self.kind != ListKind.Votes { return; }
+        let list = self.people.obj_get(node, "options") ?? return;
+        var next = self.people.array_first_child(list);
+        while let Some(a) = next {
+            for i in 1usize..self.tabs.len() {
+                let tab = self.tabs.as_slice()[i];
+                if slice_eq(self.question.obj_get_str_slice(tab.node, "option"), self.people.str_slice(a)) {
+                    if !out.is_empty() { out.append(", "); } out.append(self.question.obj_get_str_slice(tab.node, "text")); break; }
+            }
+            next = self.people.node_next_sibling(a);
+        }
+    }
+    fn results(self, f: Frame, p: Theme, icons: Icons, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.kind != ListKind.Receipts { try f.begin_styled(UiStyle { width, ..default }); if self.kind == ListKind.Votes { try heading(f, p, self.question.obj_get_str_slice(self.question.root(), "question"), width); }
+            try f.begin_styled(UiStyle { width, dir: 1u8, flex_wrap: true, gap: 4.0f32, ..default });
+            for i in 0usize..self.tabs.len() {
+                let tab = self.tabs.as_slice()[i]; let title = if self.kind == ListKind.Reactions { self.question.node_key_slice(tab.node) } else if i == 0usize { "All votes" } else { self.question.obj_get_str_slice(tab.node, "text") };
+                try f.hover_button_begin(tab.target, title, UiStyle { pad_x: 8.0f32, pad_y: 8.0f32, radius: 6.0f32, bg_rgba: if self.option == i { p.hover } else { 0u32 }, ..default }, p.hover, p.active);
+                try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, max_width: Some(width - 16.0f32), fg_rgba: p.ink, ..default }); try f.end();
+            }
+            try f.end(); try f.end();
+            if !self.rows.is_empty() || self.kind == ListKind.Reactions { try f.begin_styled(UiStyle { height: 4.0f32, ..default }); try f.end(); } }
+        for entry in self.rows.as_slice() {
+            var detail = StrBuf.new(); defer (move detail).dispose(); self.options(entry.node, inout detail);
+            try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, gap: 4.0f32, ..default });
+            try row(f, p, icons, entry.target, Icon.Account, self.people.obj_get_str_slice(entry.node, "name"));
+            if !detail.is_empty() { try f.label_styled(detail.as_slice(), UiStyle { max_width: Some(width * 0.55f32), font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default }); }
+            try f.end();
+        }
+        if !self.cursor.is_empty() {
+            try f.hover_button_begin(self.more, "Show more", UiStyle { width, pad_x: 8.0f32, pad_y: 8.0f32, radius: 6.0f32, ..default }, p.hover, p.active);
+            try f.label_styled("Show more", UiStyle { font_size: 13.0f32, line_height: 19.5f32, fg_rgba: p.ink, ..default }); try f.end(); }
+        return Ok(());
+    }
+    fn details(self, f: Frame, p: Theme, icons: Icons, width: f32, node: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let root = self.profile.root(); var text = StrBuf.new(); defer (move text).dispose();
+        for field in ["firstName", "lastName"] { let name = self.profile.obj_get_str_slice(root, field); if name.len() > 0usize { if !text.is_empty() { text.append(" "); } text.append(name); } }
+        try f.begin_styled(UiStyle { width, gap: 8.0f32, ..default });
+        try heading(f, p, if text.is_empty() { self.people.obj_get_str_slice(node, "name") } else { text.as_slice() }, width);
+        for field in ["username", "phone", "bio", "birthday"] {
+            text.clear();
+            if slice_eq(field, "username") { if self.user().len() > 0usize { text.append("@"); text.append(self.user()); } }
+            else if slice_eq(field, "birthday") { if let Some(date) = self.profile.obj_get(root, field) { for part in ["day", "month", "year"] { if let Some(n) = self.profile.obj_get_u64(date, part) { if !text.is_empty() { text.append("."); } text.write_u64(n); } } } }
+            else { text.append(self.profile.obj_get_str_slice(root, field)); }
+            if text.is_empty() { continue; }
+            try f.begin_styled(UiStyle { width, pad_y: 4.0f32, ..default }); try f.label_styled(text.as_slice(), UiStyle { max_width: Some(width), font_size: 13.0f32, line_height: 20.15f32, fg_rgba: p.muted, ..default }); try f.end();
+        }
+        text.clear(); self.link(inout text);
+        if !text.is_empty() {
+            text.clear(); if self.copied != None { text.append("Link copied"); } else if self.user().len() > 0usize { text.append("Copy link (t.me/"); text.append(self.user()); text.append(")"); } else { text.append("Copy user link"); }
+            try f.begin_styled(UiStyle { width, dir: 1u8, ..default }); try row(f, p, icons, self.copy, if self.copied != None { Icon.Check } else { Icon.Link }, text.as_slice()); try f.end();
+        }
+        if self.editing { try self.form(f, p, width); } else {
+            try f.begin_styled(UiStyle { width, dir: 1u8, ..default }); try row(f, p, icons, self.contact, Icon.Account, if self.profile.obj_get_bool(root, "isContact") == Some(true) { "Edit contact" } else { "Add contact" }); try f.end(); }
+        return f.end();
+    }
+    pub fn panel(self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), pad_x: 6.0f32, dir: 1u8, align: 1u8, ..default });
+        try f.label_styled(if self.person == None { title(self.kind) } else { "Profile" }, UiStyle { font_size: 15.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: h - 48.0f32, pad_x: 12.0f32, pad_y: 12.0f32, gap: 4.0f32, overlay_scrollbar: true, ..default });
+        let busy = match self.job { Some(task) => true, None => false };
+        if let Some(node) = self.person { if self.editing || (!busy && self.error.is_empty()) { try self.details(f, p, icons, w - 24.0f32, node); } } else { try self.results(f, p, icons, w - 24.0f32); }
+        if busy || !self.error.is_empty() { try f.label_styled(if busy { "Loading…" } else { self.error.as_slice() }, UiStyle { font_size: 13.0f32, line_height: 20.0f32, fg_rgba: p.muted, max_width: Some(w - 24.0f32), ..default }); }
+        try f.scroll_end(); return f.end();
+    }
+}
+impl Voters {
+    fn payload(self, inout body: StrBuf) -> Result[(), UiError] can(Alloc) {
+        if self.confirm { body.append("{\"action\":\"delete-contact\"}"); return Ok(()); }
+        body.append("{\"action\":\"set-contact\",\"firstName\":"); try json_quote(self.first.as_slice(), inout body) else |e| return Err(UiError.Native);
+        body.append(",\"lastName\":"); try json_quote(self.last.as_slice(), inout body) else |e| return Err(UiError.Native);
+        body.append(",\"phone\":"); try json_quote(self.phone.as_slice(), inout body) else |e| return Err(UiError.Native); body.append("}"); return Ok(());
+    }
+    pub fn input(inout self, id: u64, value: Slice[u8]) -> Result[bool, UiError] can(Alloc) {
+        if !self.open || !self.editing { return Ok(false); }
+        if id == self.fields[0usize].id() { self.first.clear(); try self.first.push_slice(value) else |e| return Err(UiError.Native); }
+        else if id == self.fields[1usize].id() { self.last.clear(); try self.last.push_slice(value) else |e| return Err(UiError.Native); }
+        else if id == self.fields[2usize].id() { self.phone.clear(); try self.phone.push_slice(value) else |e| return Err(UiError.Native); }
+        else { return Ok(false); } return Ok(true);
+    }
+    pub fn submit(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if self.open && self.editing { for i in 0usize..3usize { if f.focused_id() == Some(self.fields[i].id()) { let id = self.save.id(); return self.press(f, id, ""); } } } return Ok(false);
+    }
+    fn form(self, f: Frame, p: Theme, width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let labels = ["First name", "Last name", "Phone"];
+        for i in 0usize..3usize {
+            try f.label_styled(labels[i], UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+            let value = if i == 0usize { self.first.as_slice() } else if i == 1usize { self.last.as_slice() } else { self.phone.as_slice() };
+            try f.named_input(self.fields[i], labels[i], value, "", Some(if i == 2usize { 32usize } else { 80usize }), UiStyle { width, height: 41.125f32, pad_x: 12.56f32, pad_y: 8.56f32, font_size: 16.0f32, line_height: 24.0f32, bg_rgba: p.field, fg_rgba: p.ink, radius: 8.0f32, border_rgba: (p.ink & 0xffffff00u32) | 32u32, border_width: 0.6f32, ..default });
+        }
+        for remove in [false, true] {
+            if remove && self.profile.obj_get_bool(self.profile.root(), "isContact") != Some(true) { continue; }
+            let text = if !remove { "Save" } else if self.confirm { "Confirm removal" } else { "Remove contact" };
+            try f.hover_button_begin(if remove { self.remove } else { self.save }, text, UiStyle { width, pad_x: 12.0f32, pad_y: 6.0f32, radius: 6.0f32, ..default }, p.hover, p.active);
+            try f.label_styled(text, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); try f.end();
+        }
+        return Ok(());
+    }
+}
+@test
+fn voter_page_order() can(Alloc, Panic) {
+    let old = try JsonDoc.parse("[{\"name\":\"Anna\"}]") else |e| panic("first"); defer (move old).dispose();
+    let data = try JsonDoc.parse("{\"people\":[{\"name\":\"Max\"}]}") else |e| panic("next"); defer (move data).dispose();
+    let merged = try page(old, data) else |e| panic("merge"); defer (move merged).dispose();
+    let first = merged.array_first_child(merged.root()) ?? panic("empty");
+    let second = merged.node_next_sibling(first) ?? panic("lost page");
+    assert(slice_eq(merged.obj_get_str_slice(first, "name"), "Anna"));
+    assert(slice_eq(merged.obj_get_str_slice(second, "name"), "Max"));
+    assert(merged.node_next_sibling(second) == None);
+}
+@test
+fn contact_actions() can(Alloc, Block, Ffi, Panic) {
+    var v = Voters.new(); defer (move v).dispose(); v.first.append("A\"B");
+    var body = StrBuf.new(); defer (move body).dispose(); try v.payload(inout body) else |e| panic("contact");
+    let data = try JsonDoc.parse(body.as_slice()) else |e| panic("json"); defer (move data).dispose();
+    assert(slice_eq(data.obj_get_str_slice(data.root(), "firstName"), "A\"B"));
+    assert(slice_eq(data.obj_get_str_slice(data.root(), "action"), "set-contact"));
+    v.confirm = true; body.clear(); try v.payload(inout body) else |e| panic("remove");
+    assert(body.eq_slice("{\"action\":\"delete-contact\"}"));
+}
+@test
+fn people_requests() can(Alloc, Ffi, Block, Panic) {
+    var v = Voters.new(); defer (move v).dispose(); var body = StrBuf.new(); defer (move body).dispose();
+    let msg = try JsonDoc.parse("{\"id\":\"51\",\"emojiCounts\":{\"👍\":2,\"🎉\":1},\"poll\":{\"answers\":[{\"text\":\"Yes\",\"option\":\"01\"}]}}") else |e| panic("message"); defer (move msg).dispose();
+    assert(v.prepare(ListKind.Reactions, msg, msg.root(), "tg:42") == Ok(true)); assert(v.tabs.len() == 2usize);
+    try v.people_body(false, inout body) else |e| panic("reactors");
+    assert(body.eq_slice("{\"action\":\"reaction-people\",\"messageId\":51,\"emoji\":\"👍\"}"));
+    body.clear(); v.option = 1usize; try v.people_body(false, inout body) else |e| panic("second");
+    assert(body.eq_slice("{\"action\":\"reaction-people\",\"messageId\":51,\"emoji\":\"🎉\"}"));
+    body.clear(); assert(v.prepare(ListKind.Receipts, msg, msg.root(), "tg:42") == Ok(true)); assert(v.option == 0usize && v.tabs.is_empty());
+    try v.people_body(false, inout body) else |e| panic("readers"); assert(body.eq_slice("{\"action\":\"read-receipts\",\"messageId\":51}"));
+    body.clear(); assert(v.prepare(ListKind.Votes, msg, msg.root(), "tg:42") == Ok(true)); v.option = 1usize; v.cursor.append("more");
+    try v.people_body(true, inout body) else |e| panic("votes"); assert(body.eq_slice("{\"action\":\"poll-votes\",\"messageId\":51,\"option\":\"01\",\"offset\":\"more\"}"));
+}
+@test
+fn people_empty() can(Alloc, Panic) {
+    let info = try JsonDoc.parse("{\"state\":\"own-privacy\",\"anonymous\":true}") else |e| panic("data"); defer (move info).dispose();
+    assert(slice_eq(empty_text(ListKind.Receipts, info), "Your read dates are private")); assert(slice_eq(empty_text(ListKind.Reactions, info), "Reactions are anonymous"));
+}

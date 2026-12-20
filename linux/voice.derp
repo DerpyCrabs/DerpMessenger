@@ -1,0 +1,168 @@
+import recorder.{ Recorder, Capture };
+import voice_preview.{ VoicePreview, duration };
+import attachments.{ Attachments };
+import attachments_io.{ transcribe };
+import load.{ Pending, launch };
+import rune.{ Frame, Event, UiStyle, UiError };
+import rune.scene.{ FontWeight, ByteRange };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ slice_trim };
+import std.codec.json_dom.{ JsonDoc };
+
+enum Intent { Preview, Send, Text }
+pub enum Update { None, Changed, Send, Inserted }
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("voice"); }
+fn clock(inout text: StrBuf, ms: u64) can(Alloc) {
+    let s = ms / 1000u64;
+    text.write_u64(s / 60u64); text.append(":"); if s % 60u64 < 10u64 { text.append("0"); } text.write_u64(s % 60u64);
+}
+fn phrase(inout out: StrBuf, base: Slice[u8], range: ByteRange, text: Slice[u8]) can(Alloc) {
+    if range.start > 0usize && range.start <= base.len() && slice_trim(base[range.start - 1usize..range.start]).len() > 0usize { out.append(" "); }
+    out.append(slice_trim(text));
+    if range.end < base.len() && slice_trim(base[range.end..range.end + 1usize]).len() > 0usize { out.append(" "); }
+}
+pub linear struct Voice {
+    pub mic: Target, discard: Target, stop: Target, send: Target, to_text: Target,
+    recorder: Recorder, preview: VoicePreview, job: Option[Pending[JsonDoc]], chat: StrBuf, root: StrBuf, error: StrBuf, intent: Intent = Intent.Preview
+}
+impl Voice {
+    pub fn new() -> Voice can(Panic) { return Voice { mic: key(0usize), discard: key(1usize), stop: key(2usize), send: key(3usize), to_text: key(4usize), recorder: Recorder.new(), preview: VoicePreview.new(), job: None, chat: StrBuf.new(), root: StrBuf.new(), error: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Voice { mic: _, discard: _, stop: _, send: _, to_text: _, recorder, preview, job, chat, root, error, intent: _ } = move self;
+        (move recorder).dispose(); (move preview).dispose(); if let Some(j) = move job { (move j).dispose(); }
+        (move chat).dispose(); (move root).dispose(); (move error).dispose();
+    }
+    pub fn active(self) -> bool { return self.recorder.status != Capture.Idle && self.recorder.status != Capture.Failed; }
+    pub fn busy(self) -> bool { if let Some(j) = self.job { return true; } return false; }
+    fn cancel_job(inout self) can(Alloc, Ffi, Block) {
+        if let Some(j) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move j).dispose(); } self.error.clear();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        self.cancel_job(); self.preview.stop(); self.recorder.cancel(); self.chat.clear(); self.root.clear(); self.intent = Intent.Preview;
+    }
+    pub fn bind(inout self, chat: Slice[u8], root: Slice[u8], enabled: bool, files: Attachments) can(Alloc, Ffi, Block) {
+        if !self.chat.is_empty() && (!enabled || !self.chat.eq_slice(chat) || !self.root.eq_slice(root) || ((self.active() || self.recorder.status == Capture.Failed) && files.has(chat, root)) || (self.busy() && files.voice(chat, root) == None)) { self.reset(); }
+    }
+    fn remember(inout self, chat: Slice[u8], root: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        self.chat.clear(); self.root.clear(); self.chat.append(chat); self.root.append(root);
+        ensure(!self.chat.failed() && !self.root.failed(), UiError.Native); return Ok(());
+    }
+    fn dictate(inout self, f: Frame, bytes: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.cancel_job(); self.preview.stop();
+        let job = try launch::[JsonDoc](f, bytes, "", transcribe);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move job)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn stop_action(self, id: u64, shortcut: bool, can_dictate: bool) -> Option[Intent] {
+        if shortcut || id == self.stop.id() { return Some(Intent.Preview); }
+        if id == self.send.id() { return Some(Intent.Send); }
+        if can_dictate && id == self.to_text.id() { return Some(Intent.Text); }
+        return None;
+    }
+    pub fn event(inout self, f: Frame, e: Event, chat: Slice[u8], root: Slice[u8], inout files: Attachments, shortcut: bool, allowed: bool, can_dictate: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let id = match e { Event.Press(target) => target, _ => 0u64 };
+        if self.active() {
+            if id == self.discard.id() { self.reset(); return Ok(true); }
+            let intent = self.stop_action(id, shortcut, can_dictate) ?? return Ok(false);
+            if self.recorder.status == Capture.Recording {
+                self.intent = intent; self.recorder.stop(f);
+            }
+            return Ok(true);
+        }
+        if let Some(bytes) = files.voice(chat, root) {
+            if id == self.preview.discard.id() { self.reset(); files.discard_voice(chat, root); return Ok(true); }
+            if id == self.preview.cancel.id() { self.cancel_job(); return Ok(true); }
+            if id == self.preview.to_text.id() && can_dictate { try self.remember(chat, root); try self.dictate(f, bytes); return Ok(true); }
+            if self.preview.handle(f, e, bytes, files.voice_duration(chat, root)) { try self.remember(chat, root); return Ok(true); }
+        } else if allowed && (id == self.mic.id() || shortcut) && !files.has(chat, root) {
+            self.reset(); try self.remember(chat, root);
+            let _ = self.recorder.start(f);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    pub fn poll(inout self, f: Frame, inout files: Attachments, editor: Target, inout draft: StrBuf) -> Result[Update, UiError] can(Alloc, Ffi, Block) {
+        let playing = self.preview.poll(f);
+        let changed = self.recorder.poll(f);
+        if let Some(bytes) = self.recorder.take() {
+            let room = self.chat.as_slice(); let root = self.root.as_slice();
+            let ms = duration(bytes.as_slice());
+            try files.stage_voice(room, root, ms, move bytes);
+            if self.intent == Intent.Send { return Ok(Update.Send); }
+            if self.intent == Intent.Text { if let Some(data) = files.voice(room, root) { try self.dictate(f, data); } }
+            return Ok(Update.Changed);
+        }
+        if let Some(task) = self.job {
+            if let Some(result) = task.take() {
+                self.cancel_job();
+                if let Some(doc) = move result {
+                    defer (move doc).dispose();
+                    let text = slice_trim(doc.obj_get_str_slice(doc.root(), "text"));
+                    if text.len() == 0usize { self.error.append("No speech detected. You can listen to the recording or try again."); return Ok(Update.Changed); }
+                    let range = f.input_selection(editor) ?? return Ok(Update.Changed);
+                    var out = StrBuf.new(); defer (move out).dispose();
+                    phrase(inout out, draft.as_slice(), range, text);
+                    ensure(!out.failed(), UiError.Native);
+                    try f.replace_selection(editor, out.as_slice(), inout draft);
+                    files.discard_voice(self.chat.as_slice(), self.root.as_slice()); self.reset(); return Ok(Update.Inserted);
+                }
+                self.error.append("Transcription failed. Check the connection and try again."); return Ok(Update.Changed);
+        } }
+        return Ok(if playing || changed { Update.Changed } else { Update.None });
+    }
+    pub fn extra(self, files: Attachments, chat: Slice[u8], root: Slice[u8], small: bool, compact: bool) -> f32 {
+        if self.recorder.status == Capture.Failed { return 26.0f32; }
+        if files.voice(chat, root) == None { return 0.0f32; }
+        return self.preview.height(if small { 38.0f32 } else if compact { 28.0f32 } else { 34.0f32 }, self.error.as_slice()) + (if small { 6.0f32 } else { 8.0f32 });
+    }
+    pub fn staged(self, f: Frame, icons: Icons, p: Theme, w: f32, size: f32, files: Attachments, chat: Slice[u8], root: Slice[u8], can_dictate: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.recorder.status == Capture.Failed {
+            try f.label_styled("Could not record audio. Check your input device and try again.", UiStyle { font_size: 13.0f32, fg_rgba: 0xe65055ffu32, width: w, line_height: 18.0f32, ellipsis: true, ..default });
+        }
+        if files.voice(chat, root) != None { try self.preview.draw(f, icons, p, w, size, can_dictate, self.busy(), self.error.as_slice(), files.voice_duration(chat, root)); }
+        return Ok(());
+    }
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, w: f32, size: f32, can_dictate: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let recording = self.recorder.status == Capture.Recording;
+        let dictate = can_dictate;
+        try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, gap: 6.0f32, width: w, height: size, ..default });
+        try icons.tool(f, Icon.TrashMuted, "Discard recording", self.discard, size, 0u32);
+        try f.begin_styled(UiStyle { width: 8.0f32, height: 8.0f32, radius: 4.0f32, bg_rgba: 0xe65055ffu32, ..default }); try f.end();
+        var time = StrBuf.new(); defer (move time).dispose(); clock(inout time, self.recorder.elapsed_ms);
+        try f.label_styled(time.as_slice(), UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.SemiBold), tabular_nums: true, fg_rgba: p.ink, ..default });
+        let remaining = w - size - 62.0f32 - (if recording { size * 2.0f32 + 12.0f32 + (if dictate { 72.0f32 } else { 0.0f32 }) } else { 0.0f32 });
+        if remaining > 4.0f32 { try f.label_styled(if recording { "Recording" } else { "Finishing…" }, UiStyle { max_width: Some(remaining), ellipsis: true, font_size: 13.0f32, fg_rgba: p.muted, ..default }); }
+        try f.spacer(1.0f32);
+        if recording {
+            if dictate {
+                try f.hover_button_begin(self.to_text, "To text", UiStyle { height: size, width: 66.0f32, radius: 10.0f32, align: 1u8, justify: 1u8, bg_rgba: (p.accent & 0xffffff00u32) | 31u32, ..default }, p.hover, p.active);
+                try f.label_styled("To text", UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default }); try f.end();
+            }
+            try f.hover_button_begin(self.stop, "Stop and preview", UiStyle { width: size, height: size, radius: 10.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+            try f.begin_styled(UiStyle { width: 14.0f32, height: 14.0f32, radius: 2.0f32, border_rgba: p.muted, border_width: 1.6f32, ..default }); try f.end(); try f.end();
+            try icons.tool(f, Icon.Send, "Send voice message", self.send, size, p.accent);
+        }
+        return f.end();
+    }
+}
+@test
+fn voice_clock_and_spacing() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose();
+    clock(inout out, 60999u64); assert(out.eq_slice("1:00")); out.clear();
+    phrase(inout out, "Яxyz!", ByteRange { start: 2usize, end: 5usize }, " речь "); assert(out.eq_slice(" речь ")); out.clear();
+    phrase(inout out, "A B", ByteRange { start: 2usize, end: 3usize }, "test"); assert(out.eq_slice("test"));
+}
+@test
+fn voice_capture_actions() can(Alloc, Ffi, Block, Panic) {
+    var v = Voice.new(); defer (move v).dispose();
+    assert(v.stop_action(v.to_text.id(), false, true) == Some(Intent.Text));
+    assert(v.stop_action(v.to_text.id(), false, false) == None);
+    assert(v.stop_action(v.stop.id(), false, true) == Some(Intent.Preview));
+    assert(v.stop_action(0u64, true, true) == Some(Intent.Preview));
+    assert(v.stop_action(v.send.id(), false, true) == Some(Intent.Send));
+    v.reset(); assert(!v.active() && v.intent == Intent.Preview);
+}

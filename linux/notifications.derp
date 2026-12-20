@@ -1,0 +1,152 @@
+import api.{ telegram };
+import load.{ Pending, launch };
+import icons.{ Icons, Icon };
+import rune.{ Frame, UiStyle, UiError, Event };
+import rune.scene.{ Point };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.core.text.{ parse_u64 };
+import std.core.storage.{ replace };
+import std.core.registration.{ Target };
+import std.codec.json_dom.{ JsonDoc };
+
+fn earliest(doc: JsonDoc) -> Option[u64] {
+    let list = doc.obj_get(doc.root(), "messages") ?? return None;
+    var at = doc.array_first_child(list);
+    var first: Option[u64] = None;
+    while let Some(node) = at {
+        let id = parse_u64(doc.obj_get_str_slice(node, "id")) ?? 0u64;
+        if id > 0u64 && id <= (first ?? id) { first = Some(id); }
+        at = doc.node_next_sibling(node);
+    }
+    return first;
+}
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("notifications"); }
+enum State { Idle, Finding, Jumping, Marking, Both }
+pub linear struct Notifications {
+    pub online: bool = true, mention: Target, reaction: Target, pub all: Target, pub menu: Option[Target] = None,
+    task: Option[Pending[JsonDoc]], state: State = State.Idle, destination: StrBuf
+}
+impl Notifications {
+    pub fn new() -> Notifications can(Panic) {
+        return Notifications { mention: key(0usize), reaction: key(1usize), all: key(2usize), task: None, destination: StrBuf.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Notifications { online: _, mention: _, reaction: _, all: _, menu: _, task, state: _, destination } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move destination).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.menu = None; self.state = State.Idle; self.destination.clear();
+    }
+    fn begin(inout self, f: Frame, room: Slice[u8], body: Slice[u8], state: State) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        let task = try launch::[JsonDoc](f, room, body, telegram);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        self.state = state; self.menu = None; return Ok(());
+    }
+    pub fn covers(self, f: Frame, x: f32, y: f32) -> bool {
+        for target in [self.mention, self.reaction, self.all] {
+            if let Some(b) = f.bounds(target) {
+                if x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height { return true; }
+            }
+        }
+        return false;
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc, chat: u32) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        let trigger = match e {
+            Event.PointerDown(id, b, _, _) => {
+                if self.menu != None && id != self.all.id() && id != self.mention.id() && id != self.reaction.id() { self.menu = None; return Ok(true); }
+                if b != 1u32 { return Ok(false); }
+                id
+            },
+            Event.KeyDown(code, mods) => {
+                if code == 65307u32 { if let Some(button) = self.menu { self.menu = None; f.focus(button); f.consume_key(); return Ok(true); } }
+                if code != 65383u32 && !(code == 65479u32 && mods == 1u32) { return Ok(false); }
+                f.focused_id() ?? return Ok(false)
+            },
+            Event.Press(id) => {
+                if !self.online || self.state != State.Idle { return Ok(false); }
+                let room = ws.obj_get_str_slice(chat, "id");
+                if id == self.all.id() && self.menu != None {
+                    let mentions = (ws.obj_get_u64(chat, "unreadMentions") ?? 0u64) > 0u64;
+                    let reactions = (ws.obj_get_u64(chat, "unreadReactions") ?? 0u64) > 0u64;
+                    if mentions { try self.begin(f, room, "{\"action\":\"read-notifications\",\"kind\":\"mention\"}", if reactions { State.Both } else { State.Marking }); }
+                    else if reactions { try self.begin(f, room, "{\"action\":\"read-notifications\",\"kind\":\"reaction\"}", State.Marking); }
+                    self.menu = None; return Ok(true);
+                }
+                if id != self.mention.id() && id != self.reaction.id() { return Ok(false); }
+                try self.begin(f, room, if id == self.mention.id() { "{\"action\":\"unread-notifications\",\"kind\":\"mention\"}" } else { "{\"action\":\"unread-notifications\",\"kind\":\"reaction\"}" }, State.Finding);
+                return Ok(true);
+            },
+            _ => return Ok(false)
+        };
+        if !self.online || self.state != State.Idle || trigger != self.mention.id() && trigger != self.reaction.id() { return Ok(false); }
+        self.menu = Some(if trigger == self.mention.id() { self.mention } else { self.reaction });
+        if let Event.KeyDown(_, _) = e { f.consume_key(); }
+        return Ok(true);
+    }
+    pub fn poll(inout self, f: Frame, room: Slice[u8], inout locate: StrBuf, inout refresh: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let answer = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move old).dispose(); }
+        if let Some(doc) = move answer {
+            defer (move doc).dispose();
+            if self.state == State.Both {
+                try self.begin(f, room, "{\"action\":\"read-notifications\",\"kind\":\"reaction\"}", State.Marking);
+                return Ok(true);
+            }
+            if self.state == State.Finding {
+                if let Some(id) = earliest(doc) {
+                    self.destination.clear(); self.destination.write_u64(id);
+                    locate.clear(); locate.append(self.destination.as_slice());
+                    ensure(!locate.failed() && !self.destination.failed(), UiError.Native);
+                    self.state = State.Jumping; return Ok(true);
+                }
+            }
+        }
+        self.reset(); refresh = true; return Ok(true);
+    }
+    pub fn arrived(inout self, f: Frame, room: Slice[u8], id: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.state != State.Jumping || !self.destination.eq_slice(id) { return Ok(()); }
+        var body = StrBuf.new(); defer (move body).dispose();
+        body.append("{\"action\":\"read-contents\",\"messageIds\":["); body.append(id); body.append("]}");
+        ensure(!body.failed(), UiError.Native);
+        return self.begin(f, room, body.as_slice(), State.Marking);
+    }
+    pub fn draw(self, f: Frame, p: Theme, icons: Icons, ws: JsonDoc, chat: u32, right: f32, bottom: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var y = bottom;
+        var widest = 0.0f32;
+        for reaction in [true, false] {
+            let count = ws.obj_get_u64(chat, if reaction { "unreadReactions" } else { "unreadMentions" }) ?? 0u64;
+            if count == 0u64 { continue; }
+            var digits = StrBuf.new(); defer (move digits).dispose();
+            if count > 999u64 { digits.append("999+"); } else { digits.write_u64(count); }
+            var label = StrBuf.new(); defer (move label).dispose();
+            label.append(if reaction { "Unread reactions: " } else { "Unread replies and mentions: " });
+            label.write_u64(count); label.append(". Go to message");
+            let width = (if reaction { 48.0f32 } else { 35.5f32 }) + (digits.as_slice().len() as f32) * 8.8f32;
+            if width > widest { widest = width; }
+            let button = if reaction { self.reaction } else { self.mention };
+            let style = UiStyle { absolute: Some(Point { x: right - width, y }), width, height: 40.0f32, dir: 1u8, gap: if reaction { 8.0f32 } else { 0.0f32 }, align: 1u8, justify: 1u8, radius: 20.0f32, bg_rgba: p.field, border_rgba: p.line, border_width: 0.6f32, ..default };
+            if self.online && self.state == State.Idle { try f.button_begin(button, label.as_slice(), style); }
+            else { try f.disabled_button_begin(button, label.as_slice(), style); }
+            if reaction { try icons.draw(f, Icon.Heart, 16.0f32); }
+            else { try f.label_styled("@", UiStyle { font_size: 14.0f32, fg_rgba: p.ink, ..default }); }
+            try f.label_styled(digits.as_slice(), UiStyle { font_size: 14.0f32, fg_rgba: p.ink, ..default });
+            try f.end(); y -= 48.0f32;
+        }
+        if self.menu != None && widest > 0.0f32 {
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: right - widest - 8.0f32 - 130.25f32, y: y + 48.0f32 }), width: 130.25f32, height: 46.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.6f32, ..default });
+            try f.button_styled(self.all, "Mark all as read", UiStyle { width: 121.0f32, height: 37.0f32, font_size: 14.0f32, fg_rgba: p.ink, align: 1u8, justify: 1u8, ..default });
+            try f.end();
+        }
+        return Ok(());
+    }
+}
+
+@test
+fn notification_numeric_order() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"messages\":[{\"id\":\"112\"},{\"id\":\"28\"},{\"id\":\"draft\"}]}") else |e| panic("messages");
+    defer (move doc).dispose();
+    assert(earliest(doc) == Some(28u64));
+}

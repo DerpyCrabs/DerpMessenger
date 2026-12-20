@@ -1,0 +1,106 @@
+import mutations.{ Mutation };
+import avatars.{ Avatars };
+import std.codec.json_dom.{JsonDoc};
+import bot_keys.{Keys};
+import voice.{ Voice };
+import attachments.{ Attachments };
+import settings.{ Theme };
+import icons.{ Icon, Icons };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_trim };
+import rune.{ Frame, UiStyle, UiError };
+import rune.text.{ TextEngine };
+import rune.scene.{ Edges, ColorRgba, ShadowSpec, Point, TextRequest, TextStyle, TextWidth, FontWeight };
+
+pub struct Layout { height: f32, field: f32, width: f32, size: f32, pad: f32, gap: f32, line: f32, font: f32 }
+impl Layout {
+    pub fn total(self, banner: bool) -> f32 { return self.height + (if banner { 36.0f32 + self.gap } else { 0.0f32 }); }
+}
+pub fn column(w: f32) -> f32 { return if w > 784.0f32 { 768.0f32 } else { w - 16.0f32 }; }
+pub fn measure(inout engine: TextEngine, text: Slice[u8], w: f32, small: bool, compact: bool, editing: bool, inout keys:Keys, d:JsonDoc, enabled:bool, extra: f32) -> Result[Layout, UiError] can(Alloc, Ffi) {
+    let line = if small { 24.0f32 } else if compact { 20.0f32 } else { 22.0f32 };
+    let size = if small { 38.0f32 } else if compact { 28.0f32 } else { 34.0f32 };
+    let pad = if small || compact { 5.5625f32 } else { 6.5625f32 };
+    let gap = if small { 4.0f32 } else { 6.0f32 };
+    let font = if small { 16.0f32 } else { 14.0f32 };
+    let keyboard=enabled && keys.toggle_target()!=None;
+    if keyboard {try keys.measure(inout engine,d,column(w)-2.0f32*pad);}
+    let extra_rows=if keyboard && !keys.hidden() {keys.height(d)+gap+2.0f32} else {0.0f32};
+    let width = column(w) - 2.0f32 * pad - (if keyboard {gap+size} else {0.0f32}) - (if editing { 2.0f32 * gap + size + 58.8f32 } else { 3.0f32 * (gap + size) });
+    let sz = try engine.measure_size(TextRequest { spans: [], text, scale: 2.0f32, wrap: true, width: TextWidth.Definite(width - 8.0f32),
+            style: TextStyle { size: font, line_height: line, tracking: 0.0f32, weight: FontWeight.Regular, ..default } }) else |err| return Err(UiError.Native);
+    let full = sz.height + size - line;
+    let field = if full < size { size } else if full > 132.0f32 { 132.0f32 } else { full };
+    return Ok(Layout { height: field + 2.0f32 * pad + extra + extra_rows, field, width, size, pad, gap, line, font });
+}
+pub fn draw(f: Frame, icons: Icons, p: Theme, l: Layout, keys:Keys, d:JsonDoc, w: f32, text: Slice[u8], editor: Target, send: Target, readonly: bool, reply: Slice[u8], cancel: Target, editing: bool, thread: bool, emoji: Target, opened: bool, attachments: Attachments, chat: Slice[u8], root: Slice[u8], telegram: bool, voice: Voice, can_record: bool, can_dictate: bool, mutation:Mutation,viewport:f32,inout photos:Avatars) -> Result[(), UiError] can(Alloc, Ffi,Block) {
+    try f.begin_styled(UiStyle { width: w, align: 1u8, ..default });
+    let radius = if l.size == 28.0f32 { 14.0f32 } else { 16.0f32 };
+    let height = l.total(reply.len() > 0usize);
+    try f.begin_styled(UiStyle { width: column(w), height, radius,
+            shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 8.0f32 }, blur: if p.light { 22.0f32 } else { 24.0f32 },
+                spread: if p.light { -12.0f32 } else { -10.0f32 }, inset: false,
+                color: ColorRgba.from_srgb(if p.light { 0x0f172a33u32 } else { 0x0000008cu32 }) }), ..default });
+    try f.begin_styled(UiStyle { width: column(w), height, pad_x: l.pad, pad_y: l.pad, gap: l.gap + 2.0f32,
+            shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 1.0f32 }, blur: if p.light { 2.0f32 } else { 0.0f32 },
+                spread: 0.0f32, inset: !p.light, color: ColorRgba.from_srgb(if p.light { 0x0f172a0fu32 } else { 0xffffff0du32 }) }),
+            radius, bg_rgba: p.panel, border_rgba: p.hairline(),
+            focus_target_border: Some((editor.id(), if p.light { 0x6fa2c9ffu32 } else { 0x77c0ff88u32 })), border_width: 0.5625f32, ..default });
+    let inner = column(w) - 2.0f32 * l.pad;
+    if !thread && !readonly && !voice.active() {try keys.reply(f,p,d,inner);}
+    if editing {
+        try mutation.media.draw(f,icons,p,inner,viewport,cancel,mutation.staged(),mutation.busy(),inout photos);
+        try mutation.files.draw(f,icons,p,inner,chat,"",true,viewport <= 640.0f32);
+    } else if reply.len() > 0usize {
+        try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, gap: 8.0f32, width: inner, height: 34.0f32, padding: Some(Edges { left: 15.0f32, right: 5.0f32, top: 4.0f32, bottom: 4.0f32 }), radius: 10.0f32, bg_rgba: p.field, ..default });
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: -9.0f32, y: 2.0f32 }), width: 2.5f32, height: 22.0f32, bg_rgba: p.accent, radius: 1.5f32, ..default });
+        try f.end();
+        try icons.draw(f, Icon.ReplyAccent, 15.0f32);
+        try f.label_styled(reply, UiStyle { width: if inner > 78.0f32 {inner - 77.0f32} else {1.0f32}, ellipsis: true, clip: true, line_height: 16.875f32, font_size: 12.5f32, fg_rgba: p.ink, ..default });
+        try icons.tool(f, Icon.Close, "Cancel reply", cancel, 26.0f32, 0u32);
+        try f.end();
+    }
+    if voice.active() {
+        try f.retain_multiline_input(editor, text);
+        try voice.draw(f, icons, p, inner, l.size, can_dictate); try f.end(); try f.end(); return f.end();
+    }
+    if !editing && !readonly { try voice.staged(f, icons, p, inner, l.size, attachments, chat, root, can_dictate); try attachments.draw(f, icons, p, inner, chat, root, telegram,viewport <= 640.0f32); }
+    try f.begin_styled(UiStyle { width: inner, dir: 1u8, gap: l.gap, align: if readonly { 1u8 } else { 2u8 }, height: l.field, ..default });
+    if readonly {
+        try icons.draw(f, Icon.Lock, 16.0f32);
+        try f.label_styled("You cannot send messages in this chat", UiStyle { fg_rgba: 0xb5b5c0ffu32, font_size: 13.0f32, ..default });
+    } else {
+        let has_content = !slice_trim(text).is_empty() || attachments.has(chat,root);
+        let recording = !editing && can_record && !has_content && !voice.busy();
+        for icon in [Icon.Attach, Icon.Emoji, Icon.Mic] {
+            if editing && icon == Icon.Attach { continue; }
+            if editing && icon == Icon.Mic {
+                let style = UiStyle { width: 58.8f32, height: l.size, radius: 10.0f32, bg_rgba: p.accent, align: 1u8, justify: 1u8, ..default };
+                if mutation.busy() || (slice_trim(text).is_empty() && !mutation.media.has) { try f.disabled_button_begin(send, "Save", style); } else { try f.hover_button_begin(send, "Save", style, p.accent, p.active); }
+                try f.label_styled("Save", UiStyle { font_size: 13.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if p.light { 0xffffffffu32 } else { 0x101720ffu32 }, ..default }); try f.end(); continue;
+            }
+            if icon == Icon.Emoji {
+                try f.multiline_input(editor, text, if editing {if mutation.media.has {"Edit caption…"} else {"Edit message…"}} else if thread { "Reply in thread…" } else { "Message…" }, UiStyle { width: l.width, height: l.field, radius: 8.0f32,
+                        pad_x: 4.0f32, pad_y: (l.size - l.line) / 2.0f32, bg_rgba: p.panel, fg_rgba: p.ink, font_size: l.font, line_height: l.line,
+                        focus_width: 0.0f32, placeholder_rgba: Some(0x93939fffu32), ..default });
+            }
+            if icon == Icon.Attach { try icons.tool(f, Icon.Attach, "Attach file", attachments.add, l.size, 0u32); } else if icon == Icon.Mic && has_content && !voice.busy() {
+                try icons.tool(f, Icon.Send, "Send", send, l.size, p.accent);
+            } else if icon == Icon.Emoji {
+                if !thread {if let Some(target)=keys.toggle_target() {
+                    try icons.tool(f,Icon.Keyboard,if keys.hidden() {"Show bot keyboard"} else {"Hide bot keyboard"},target,l.size,0u32);
+                }}
+                try icons.tool(f, Icon.Emoji, "Emoji", emoji, l.size, if opened { p.field } else { 0u32 });
+            } else {
+                if recording {
+                    try icons.tool(f, Icon.Mic, if can_dictate { "Record voice message (Ctrl+M)" } else { "Record voice message" }, voice.mic, l.size, p.field);
+                }
+                else { try f.disabled_button_begin(send, "Send", UiStyle { width: l.size, height: l.size, align: 1u8, justify: 1u8, radius: 10.0f32, bg_rgba: p.field, ..default }); try icons.draw(f, Icon.SendMuted, 16.0f32);try f.begin_styled(UiStyle{absolute:Some(Point{x:0.0f32,y:0.0f32}),width:l.size,height:l.size,bg_rgba:(p.panel&0xffffff00u32)|115u32,..default});try f.end(); try f.end(); }
+            }
+        }
+    }
+    try f.end();
+    try f.end();
+    try f.end();
+    return f.end();
+}

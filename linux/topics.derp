@@ -1,0 +1,386 @@
+import api.{ history_get };
+import http_client.{ HttpPool };
+import std.linux.reactor.{ Cancellation };
+import api.{ Failure, request_json, segment };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter, JSON_ARRAY };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ parse_u64, trim_unicode, slice_eq };
+
+fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("forum topic"); }
+fn assign(inout dst: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(value) else |e| return Err(UiError.Native); return Ok(());
+}
+enum Action { List, More, Create, Rename, Close, Pin, Read, Delete }
+struct Row {
+    key: Target, id: u64, start: usize, end: usize, unread: u64, last: u64, closed: bool, pinned: bool, own_topic: bool
+}
+impl Row {
+    fn allows(self, change: Action, manager: bool) -> bool {
+        if !manager && !self.own_topic { return false; }
+        return match change {
+            Action.Close | Action.Delete => self.id != 1u64,
+            Action.Read => self.unread > 0u64,
+            Action.Pin => manager,
+            Action.Rename => true,
+            _ => false
+        };
+    }
+}
+struct Controls {
+    back: Target, all: Target, manage: Target, create: Target, more: Target, scroll: Target,
+    input: Target, submit: Target, edit: Target, save: Target, dismiss: Target, close: Target, pin: Target, read: Target, delete: Target, confirm: Target, dialog: Target, retry: Target
+}
+impl Controls {
+    fn new() -> Controls can(Panic) { return Controls { back: target(0usize), all: target(1usize), manage: target(2usize), create: target(3usize), more: target(4usize), scroll: target(5usize),
+            input: target(6usize), submit: target(7usize), edit: target(8usize), save: target(9usize), dismiss: target(10usize), close: target(11usize), pin: target(12usize), read: target(13usize), delete: target(14usize), confirm: target(15usize), dialog: target(16usize), retry: target(17usize) }; }
+}
+pub linear struct Topics {
+    pub enabled: bool = false, pub managing: bool = false, pub switched: bool = false, pub compact: bool = false, pub active: StrBuf,
+    keys: Controls, chat: StrBuf, rows: Vec[Row], names: StrBuf, cursor: StrBuf, creating: bool = false, deleting: bool = false, manager: bool = false, allowed: bool = false,
+    creation: StrBuf, editing: StrBuf, focus_form: bool = false, scroll_reset: bool = false,
+    job: Option[Pending[JsonDoc]], action: Action = Action.List, error: StrBuf
+}
+impl Topics {
+    pub fn new() -> Topics can(Panic) { return Topics { active: StrBuf.new(), keys: Controls.new(), chat: StrBuf.new(), rows: Vec::[Row].new(), names: StrBuf.new(), cursor: StrBuf.new(), creation: StrBuf.new(), editing: StrBuf.new(), job: None, error: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Topics { enabled: _, managing: _, switched: _, compact: _, active, keys: _, chat, rows, names, cursor, creating: _, deleting: _, manager: _, allowed: _, creation, editing, focus_form: _, scroll_reset: _, job, action: _, error } = move self;
+        if let Some(task) = move job { (move task).dispose(); }
+        (move active).dispose(); (move chat).dispose(); (move rows).dispose(); (move names).dispose(); (move cursor).dispose(); (move creation).dispose(); (move editing).dispose(); (move error).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move task).dispose(); }
+        self.enabled = false; self.managing = false; self.switched = false; self.creating = false; self.deleting = false; self.manager = false; self.allowed = false; self.focus_form = false; self.scroll_reset = true;
+        self.chat.clear(); self.active.clear(); self.rows.clear(); self.names.clear(); self.cursor.clear(); self.creation.clear(); self.editing.clear(); self.error.clear();
+    }
+    fn busy(self) -> bool { return match self.job { Some(_) => true, None => false }; }
+    fn current(self) -> Option[Row] {
+        let id = parse_u64(self.active.as_slice()) ?? return None;
+        for row in self.rows.as_slice() { if row.id == id { return Some(row); } } return None;
+    }
+    fn name(self, row: Row) -> Slice[u8] { return self.names.as_slice()[row.start..row.end]; }
+    pub fn title(self) -> Slice[u8] {
+        if let Some(row) = self.current() { let name = self.name(row); if !name.is_empty() { return name; } }
+        return "All messages";
+    }
+    fn endpoint(self, topic: Slice[u8], cursor: Slice[u8], inout path: StrBuf) can(Alloc) {
+        path.clear(); path.append("chats/"); segment(inout path, self.chat.as_slice()); path.append("/topics");
+        if !topic.is_empty() { path.append("/"); segment(inout path, topic); }
+        if !cursor.is_empty() { path.append("?cursor="); segment(inout path, cursor); }
+    }
+    pub fn history(self, f: Frame, cursor: Slice[u8]) -> Result[Pending[JsonDoc], UiError] can(Alloc, Ffi, Block) {
+        ensure(self.enabled && !self.active.is_empty(), UiError.Invalid);
+        var path = StrBuf.new(); defer (move path).dispose(); self.endpoint(self.active.as_slice(), cursor, inout path); ensure(!path.failed(), UiError.Native);
+        if !cursor.is_empty() {return launch::[JsonDoc](f,path.as_slice(),"",history_get);}
+        return launch::[JsonDoc](f, path.as_slice(), self.chat.as_slice(), topic_history);
+    }
+    fn payload(self, action: Action) -> Result[StrBuf, UiError] can(Alloc) {
+        if action == Action.List || action == Action.More { return Ok(StrBuf.new()); }
+        var j = JsonWriter.new(); j.begin_object();
+        if action == Action.Create { j.field_str("action", "create"); j.field_str("title", trim_unicode(self.creation.as_slice())); }
+        else {
+            let topic = self.current() ?? { (move j).dispose(); return Err(UiError.Invalid); };
+            match action {
+                Action.Rename => { j.field_str("action", "edit"); j.field_str("title", trim_unicode(self.editing.as_slice())); },
+                Action.Close => { j.field_str("action", "edit"); j.field_bool("closed", !topic.closed); },
+                Action.Pin => { j.field_str("action", "pin"); j.field_bool("pinned", !topic.pinned); },
+                Action.Read => { j.field_str("action", "read"); j.field_u64("maxMessageId", topic.last); },
+                Action.Delete => j.field_str("action", "delete"),
+                _ => { (move j).dispose(); return Err(UiError.Invalid); }
+            }
+            j.field_u64("topicId", topic.id);
+        }
+        j.end_object(); return Ok(try (move j).finish() else |e| return Err(UiError.Native));
+    }
+    fn send(inout self, f: Frame, action: Action) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.busy() { return Ok(()); }
+        var path = StrBuf.new(); defer (move path).dispose(); self.endpoint("", if action == Action.More { self.cursor.as_slice() } else { "" }, inout path); ensure(!path.failed(), UiError.Native);
+        let body = try self.payload(action); defer (move body).dispose();
+        let task = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.job, Some(move task)) { (move old).dispose(); }
+        if action == Action.More || action == Action.List { self.creating = false; self.creation.clear(); self.focus_form = false; }
+        self.error.clear(); self.action = action; return Ok(());
+    }
+    pub fn show(inout self, f: Frame, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.reset(); try assign(inout self.chat, chat); self.enabled = true; return self.send(f, Action.List);
+    }
+}
+impl Topics {
+    fn index(self, id: u64) -> Option[usize] {
+        for i in 0usize..self.rows.len() { if self.rows.as_slice()[i].id == id { return Some(i); } } return None;
+    }
+    fn accept(inout self, d: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        let root = d.root(); let list = d.obj_get(root, "topics") ?? root;
+        if list == root || d.kind(list) != JSON_ARRAY { return assign(inout self.error, "The workspace server returned an unexpected response."); }
+        if self.action != Action.More { self.rows.clear(); self.names.clear(); }
+        var next = d.array_first_child(list);
+        while let Some(n) = next {
+            next = d.node_next_sibling(n);
+            let id = d.obj_get_u64(n, "id") ?? continue;
+            let index = self.index(id);
+            let key = if let Some(i) = index { self.rows.as_slice()[i].key } else { Target.fresh(self.rows.len()) ?? return Err(UiError.Native) };
+            let start = self.names.len();
+            try self.names.push_slice(d.obj_get_str_slice(n, "title")) else |e| return Err(UiError.Native);
+            let row = Row { key, id, start, end: self.names.len(), unread: d.obj_get_u64(n, "unreadCount") ?? 0u64, last: d.obj_get_u64(n, "topMessageId") ?? 0u64, closed: d.obj_get_bool(n, "closed") == Some(true), pinned: d.obj_get_bool(n, "pinned") == Some(true), own_topic: d.obj_get_bool(n, "own") == Some(true) };
+            if let Some(i) = index { let _ = self.rows.set(i, row); } else { try self.rows.push(row) else |e| return Err(UiError.Native); }
+        }
+        self.manager = d.obj_get_bool(root, "canManage") == Some(true);
+        self.allowed = d.obj_get_bool(root, "canCreate") == Some(true);
+        if self.current() == None { self.managing = false; self.deleting = false; }
+        return assign(inout self.cursor, d.obj_get_str_slice(root, "cursor"));
+    }
+    fn choose(inout self, id: Option[u64]) -> Result[(), UiError] can(Alloc) {
+        self.active.clear(); if let Some(n) = id { try self.active.push_u64(n) else |e| return Err(UiError.Native); }
+        self.switched = true; return Ok(());
+    }
+    fn finish_edit(inout self) can(Alloc) {
+        self.creating = false; self.managing = false; self.deleting = false; self.creation.clear(); self.editing.clear();
+        if self.action == Action.Delete { self.active.clear(); self.switched = true; }
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let result = match self.job { Some(task) => task.take(), None => None } ?? return Ok(false);
+        var failure = Failure.Transport;
+        if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { failure = task.failure() ?? Failure.Transport; (move task).dispose(); }
+        if let Some(data) = move result {
+            defer (move data).dispose();
+            if self.action == Action.List || self.action == Action.More { try self.accept(data); }
+            else { self.finish_edit(); try self.send(f, Action.List); }
+        } else {
+            self.error.clear();
+            if let Failure.Status(code) = failure { self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")"); }
+            else if failure == Failure.InvalidData { self.error.append("The workspace server returned an unexpected response."); }
+            else { self.error.append("Failed to fetch"); }
+        }
+        return Ok(true);
+    }
+    fn dismiss(inout self) can(Alloc) {
+        self.managing = false; self.deleting = false; self.editing.clear(); self.error.clear();
+    }
+    fn submit(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if self.managing {
+            if self.deleting { return Ok(false); }
+            if trim_unicode(self.editing.as_slice()).is_empty() { f.focus(self.keys.edit); }
+            else { try self.send(f, Action.Rename); }
+        } else if self.creating {
+            if trim_unicode(self.creation.as_slice()).is_empty() { f.focus(self.keys.input); }
+            else { try self.send(f, Action.Create); }
+        } else { return Ok(false); }
+        return Ok(true);
+    }
+    fn press(inout self, f: Frame, id: u64) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let k = self.keys;
+        if self.managing {
+            let topic = self.current() ?? return Ok(false);
+            if id == k.dismiss.id() { self.dismiss(); return Ok(true); }
+            if self.busy() { return Ok(false); }
+            if self.deleting {
+                if id == k.confirm.id() && topic.allows(Action.Delete, self.manager) { try self.send(f, Action.Delete); return Ok(true); }
+                return Ok(false);
+            }
+            if id == k.save.id() { return self.submit(f); }
+            if id == k.delete.id() && topic.allows(Action.Delete, self.manager) { self.deleting = true; self.error.clear(); return Ok(true); }
+            let change = if id == k.pin.id() { Action.Pin } else if id == k.close.id() { Action.Close } else if id == k.read.id() { Action.Read } else { return Ok(false); };
+            if topic.allows(change, self.manager) { try self.send(f, change); }
+            return Ok(true);
+        }
+        if id == k.back.id() { let changed = !self.active.is_empty(); self.reset(); self.switched = changed; return Ok(true); }
+        if id == k.all.id() { try self.choose(None); return Ok(true); }
+        if id == k.more.id() && !self.cursor.is_empty() { try self.send(f, Action.More); return Ok(true); }
+        if id == k.retry.id() && !self.error.is_empty() { try self.send(f, Action.List); return Ok(true); }
+        if id == k.manage.id() {
+            let row = self.current() ?? return Ok(false); if !row.allows(Action.Rename, self.manager) { return Ok(false); }
+            try assign(inout self.editing, self.names.as_slice()[row.start..row.end]);
+            self.error.clear(); self.managing = true; self.deleting = false; return Ok(true);
+        }
+        if id == k.create.id() && self.allowed { self.creating = true; self.focus_form = true; return Ok(true); }
+        if id == k.submit.id() && self.creating { return self.submit(f); }
+        for row in self.rows.as_slice() { if id == row.key.id() { try self.choose(Some(row.id)); return Ok(true); } }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.enabled { return Ok(false); }
+        let input = if self.managing { self.keys.edit } else { self.keys.input };
+        let form = self.managing && !self.deleting || !self.managing && self.creating;
+        match e {
+            Event.Press(id) => return self.press(f, id),
+            Event.Input(edit) => { if form && edit.id == input.id() {
+                    if self.managing { try assign(inout self.editing, edit.value); } else { try assign(inout self.creation, edit.value); } return Ok(true); } },
+            Event.Submit(id) => { if form && id == input.id() { return self.submit(f); } },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 && self.managing { f.consume_key(); self.dismiss(); return Ok(true); }
+                if (code == 65293u32 || code == 65421u32) && form && f.focused_id() == Some(input.id()) { f.consume_key(); return self.submit(f); }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn command(f: Frame, p: Theme, key: Target, title: Slice[u8], width: f32, footer: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let primary=footer && slice_eq(title,"Save");
+    let style = UiStyle { width, height: if footer { 32.0f32 } else { 33.0f32 }, align: 1u8, justify: 1u8, border_rgba: p.line, border_width: if footer { 0.56f32 } else { 0.0f32 }, bg_rgba: if primary {p.ink} else if footer { p.field } else { 0u32 }, radius: 6.0f32, ..default };
+    if disabled { try f.disabled_button_begin(key, title, style); } else { try f.hover_button_begin(key, title, style, p.hover, p.active); }
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if disabled { p.muted } else if primary {p.panel} else { p.ink }, ..default });
+    return f.end();
+}
+fn entry(f: Frame, p: Theme, k: Target, width: f32, mobile: bool, text: Slice[u8], hint: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    let line = if mobile { 19.0f32 } else { 17.0f32 };
+    return f.named_input(k, "Topic name", text, hint, Some(128usize), UiStyle { width, height: line + 17.125f32, pad_x: 12.56f32, pad_y: 8.56f32, border_width: 0.56f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, bg_rgba: p.field, radius: 8.0f32, font_size: if mobile { 16.0f32 } else { 14.0f32 }, line_height: line, fg_rgba: p.ink, placeholder_rgba: Some(p.muted), ..default });
+}
+fn room(f: Frame, p: Theme, icons: Icons, k: Target, icon: Icon, name: Slice[u8], count: u64, selected: bool, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let border = if selected { (p.accent & 0xffffff00u32) | (if p.light { 87u32 } else { 97u32 }) } else { 0u32 };
+    try f.hover_button_begin(k, name, UiStyle { width: w, height: h, pad_x: 9.55f32, gap: 10.0f32, dir: 1u8, align: 1u8, clip: true, radius: 10.0f32, border_width: 0.56f32, border_rgba: border, bg_rgba: if selected { p.active } else { 0u32 }, ..default }, if selected { p.active } else { p.field }, p.active);
+    try icons.draw(f, icon, 14.0f32);
+    try f.label_styled(name, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ellipsis: true, ..default });
+    if count > 0u64 {
+        var number = StrBuf.new(); defer (move number).dispose(); number.write_u64(count);
+        try f.label_styled(number.as_slice(), UiStyle { font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, ..default });
+    }
+    return f.end();
+}
+impl Topics {
+    fn header(inout self, f: Frame, p: Theme, icons: Icons, name: Slice[u8], w: f32, mobile: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.keys;
+        let manage = if let Some(row) = self.current() { row.allows(Action.Rename, self.manager) } else { false };
+        try f.begin_styled(UiStyle { width: w, height: 52.0f32, dir: 1u8, pad_x: 8.0f32, gap: 8.0f32, align: 1u8, ..default });
+        try icons.tool(f, Icon.Left, "All chats", k.back, 36.0f32, 0u32);
+        try f.label_styled(if name.is_empty() { "Topics" } else { name }, UiStyle { font_size: 16.0f32, line_height: 24.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, flex_grow: 1.0f32, ellipsis: true, ..default });
+        if manage { try icons.tool(f, Icon.TopicSettings, "Manage topic", k.manage, 36.0f32, 0u32); }
+        if self.allowed { try icons.tool(f, Icon.Pencil, "Create topic", k.create, 36.0f32, 0u32); }
+        try f.end();
+        if self.creating {
+            try f.begin_styled(UiStyle { width: w, height: if mobile { 52.125f32 } else { 50.125f32 }, dir: 1u8, pad_x: 8.0f32, gap: 8.0f32, align: 1u8, ..default });
+            try entry(f, p, k.input, w - 92.0f32, mobile, self.creation.as_slice(), "Topic name");
+            try command(f, p, k.submit, "Create", 68.0f32, false, self.busy());
+            try f.end();
+            if self.focus_form { self.focus_form = false; f.focus(k.input); }
+        }
+        return Ok(());
+    }
+    pub fn sidebar(inout self, f: Frame, p: Theme, icons: Icons, name: Slice[u8], w: f32, h: f32, mobile: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.enabled || w <= 120.0f32 || h <= 0.0f32 { return Ok(()); }
+        let k = self.keys;
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        if mobile { try self.header(f, p, icons, name, w, mobile); }
+        let header = if !mobile { 0.0f32 } else if self.creating { 104.125f32 } else { 52.0f32 };
+        if h > header {
+            try f.scroll_begin(k.scroll, UiStyle { scroll_fade: p.history_edges(), width: w, height: h - header, overlay_scrollbar: true, ..default });
+            if !mobile { try self.header(f, p, icons, name, w, mobile); }
+            try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, gap: 4.0f32, ..default });
+            let height = if !self.compact { 52.0f32 } else if mobile { 48.0f32 } else { 40.0f32 };
+            try room(f, p, icons, k.all, Icon.ThreadsInk, "All messages", 0u64, self.active.is_empty(), w - 16.0f32, height);
+            let active = parse_u64(self.active.as_slice());
+            for row in self.rows.as_slice() {
+                try room(f, p, icons, row.key, Icon.Hash, self.name(row), row.unread, active == Some(row.id), w - 16.0f32, height);
+            }
+            if !self.cursor.is_empty() { try command(f, p, k.more, "More topics", w - 16.0f32, false, self.busy()); }
+            if !self.error.is_empty() && !self.managing {
+                try f.label_styled(self.error.as_slice(), UiStyle { width: w - 16.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.muted, ..default });
+                if self.action == Action.List { try command(f, p, k.retry, "Retry", w - 16.0f32, false, false); }
+            }
+            try f.end(); try f.scroll_end();
+            if self.scroll_reset { try f.scroll_to(k.scroll, 0.0f32); self.scroll_reset = false; }
+        }
+        return f.end();
+    }
+}
+impl Topics {
+    pub fn panel(self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.managing { return Ok(()); }
+        let row = self.current() ?? return Ok(());
+        let k = self.keys;
+        let mobile = w <= 640.0f32;
+        let outer = if !mobile { 400.0f32 } else if w < 472.0f32 { w - 32.0f32 } else { 440.0f32 };
+        let width = outer - 33.125f32;
+        let limit = h - (if mobile { 53.125f32 } else { 65.125f32 });
+        if width <= 64.0f32 || limit <= 0.0f32 { return Ok(()); }
+        try f.modal_begin("", UiStyle { width: outer, pad_x: 16.5625f32, pad_y: 16.5625f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 16.0f32 }, blur: 48.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000066u32) }), ..default });
+        try f.scroll_begin(k.dialog, UiStyle { width, max_height: Some(limit), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        try f.begin_styled(UiStyle { width, height: 28.0f32, dir: 1u8, align: 1u8, ..default });
+        try f.label_styled(if self.deleting { "Delete topic?" } else { "Manage topic" }, UiStyle { font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, flex_grow: 1.0f32, ..default });
+        try f.hover_button_begin(k.dismiss, "Close", UiStyle { width: 28.0f32, height: 28.0f32, radius: 6.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active);
+        try icons.draw(f, Icon.Close, 20.0f32); try f.end(); try f.end();
+        if self.deleting {
+            try f.label_styled(self.name(row), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        } else {
+            try f.label_styled("Topic name", UiStyle { width, font_size: 14.0f32, line_height: 14.0f32, fg_rgba: p.ink, ..default });
+            try entry(f, p, k.edit, width, mobile, self.editing.as_slice(), "");
+            if row.allows(Action.Close, self.manager) { try command(f, p, k.close, if row.closed { "Reopen topic" } else { "Close topic" }, width, false, self.busy()); }
+            if row.allows(Action.Pin, self.manager) { try command(f, p, k.pin, if row.pinned { "Unpin" } else { "Pin" }, width, false, self.busy()); }
+            if row.allows(Action.Read, self.manager) { try command(f, p, k.read, "Mark as read", width, false, self.busy()); }
+            if row.allows(Action.Delete, self.manager) { try command(f, p, k.delete, "Delete topic", width, false, self.busy()); }
+        }
+        if !self.error.is_empty() { try f.label_styled(self.error.as_slice(), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); }
+        try f.begin_styled(UiStyle { width, dir: 1u8, justify: 2u8, ..default });
+        if self.deleting { try command(f, p, k.confirm, "Delete", 68.0f32, true, self.busy()); }
+        else { try command(f, p, k.save, "Save", 57.0f32, true, self.busy()); }
+        try f.end(); try f.scroll_end(); return f.modal_end();
+    }
+}
+@test
+fn forum_topic_pages() can(Alloc, Ffi, Block, Panic) {
+    var t = Topics.new(); defer (move t).dispose(); t.enabled = true;
+    t.chat.append("one:room/42");
+    let page = try JsonDoc.parse("{\"topics\":[{\"id\":1,\"title\":\"General\"},{\"id\":9,\"title\":\"A\"}],\"cursor\":\"{\\\"id\\\":9}\",\"canCreate\":true,\"canManage\":false}") else |e| panic("list"); defer (move page).dispose();
+    assert(t.accept(page) == Ok(()));
+    assert(t.rows.len() == 2usize && t.allowed && !t.manager && slice_eq(t.title(), "All messages"));
+    let first = t.rows.as_slice()[1usize].key.id();
+    var path = StrBuf.new(); defer (move path).dispose();
+    t.endpoint("", t.cursor.as_slice(), inout path);
+    assert(path.eq_slice("chats/one%3Aroom%2F42/topics?cursor=%7B%22id%22%3A9%7D"));
+    assert(t.choose(Some(9u64)) == Ok(()) && t.switched && slice_eq(t.title(), "A"));
+    t.endpoint(t.active.as_slice(), "17", inout path);
+    assert(path.eq_slice("chats/one%3Aroom%2F42/topics/9?cursor=17"));
+    let next = try JsonDoc.parse("{\"topics\":[{\"id\":9,\"title\":\"Тема\",\"unreadCount\":2},{\"id\":2,\"title\":\"News\"}],\"cursor\":null,\"canCreate\":false,\"canManage\":true}") else |e| panic("more"); defer (move next).dispose();
+    t.action = Action.More;
+    assert(t.accept(next) == Ok(()) && t.rows.len() == 3usize && t.cursor.is_empty());
+    assert(t.rows.as_slice()[1usize].key.id() == first && slice_eq(t.title(), "Тема"));
+    assert(!t.allowed && t.manager && t.rows.as_slice()[1usize].unread == 2u64);
+    t.switched = false; t.managing = true; t.deleting = true; t.action = Action.Delete;
+    t.finish_edit();
+    assert(t.active.is_empty() && t.switched && !t.managing && !t.deleting);
+    t.reset();
+    assert(!t.enabled && !t.switched && t.rows.len() == 0usize && t.chat.is_empty());
+}
+@test
+fn forum_topic_actions() can(Alloc, Ffi, Block, Panic) {
+    var t = Topics.new(); defer (move t).dispose();
+    let data = try JsonDoc.parse("{\"topics\":[{\"id\":1,\"title\":\"General\"},{\"id\":7,\"title\":\"Release\",\"unreadCount\":4,\"topMessageId\":34,\"pinned\":true,\"closed\":true,\"own\":true}]}") else |e| panic("topics"); defer (move data).dispose();
+    assert(t.accept(data) == Ok(()));
+    let general = t.rows.as_slice()[0usize];
+    assert(!general.allows(Action.Close, true) && !general.allows(Action.Delete, true) && !general.allows(Action.Read, true));
+    assert(general.allows(Action.Pin, true) && !general.allows(Action.Rename, false));
+    assert(t.choose(Some(7u64)) == Ok(()));
+    let row = t.current() ?? panic("topic");
+    assert(row.allows(Action.Close, false) && row.allows(Action.Read, false) && row.allows(Action.Rename, false) && row.allows(Action.Delete, false) && !row.allows(Action.Pin, false));
+    t.editing.append(" Release 2 "); t.creation.append("  Тема  ");
+    let actions = [Action.Create, Action.Rename, Action.Close, Action.Read, Action.Pin, Action.Delete];
+    let expected = ["{\"action\":\"create\",\"title\":\"Тема\"}", "{\"action\":\"edit\",\"title\":\"Release 2\",\"topicId\":7}", "{\"action\":\"edit\",\"closed\":false,\"topicId\":7}", "{\"action\":\"read\",\"maxMessageId\":34,\"topicId\":7}", "{\"action\":\"pin\",\"pinned\":false,\"topicId\":7}", "{\"action\":\"delete\",\"topicId\":7}"];
+    for i in 0usize..actions.len() {
+        let body = try t.payload(actions[i]) else |e| panic("body"); defer (move body).dispose(); assert(body.eq_slice(expected[i]));
+    }
+}
+
+fn topic_history(pool: HttpPool, path: Slice[u8], chat: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let history = try history_get(pool,path,"",stop);
+    if history.obj_get(history.root(),"historyFailure")!=None {return Ok(move history);}
+    var endpoint = StrBuf.new(); defer (move endpoint).dispose();
+    endpoint.append("chats/"); segment(inout endpoint,chat); endpoint.append("/drafts");
+    if endpoint.failed() { return Ok(move history); }
+    let drafts = try request_json(pool,endpoint.as_slice(),"",stop) else |err| return Ok(move history);
+    defer (move drafts).dispose();
+    defer (move history).dispose();
+    var body = StrBuf.new(); defer (move body).dispose();
+    body.append("{\"history\":");
+    try history.serialize(history.root(),inout body) else |err| return Err(Failure.Memory);
+    body.append(",\"drafts\":");
+    try drafts.serialize(drafts.root(),inout body) else |err| return Err(Failure.Memory);
+    body.append("}");
+    return Ok(try JsonDoc.parse(body.as_slice()) else |err| return Err(Failure.InvalidData));
+}

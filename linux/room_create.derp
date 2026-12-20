@@ -1,0 +1,278 @@
+import api.{ Failure, local_origin, segment };
+import http_client.{ HttpPool, HttpFailure, Request, Header };
+import icons.{ Icons, Icon };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ ByteRange, ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, slice_eq };
+import std.linux.reactor.{ Cancellation };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("create room target"); }
+fn assign(inout dst: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    dst.clear(); try dst.push_slice(text) else |e| return Err(UiError.Native); return Ok(());
+}
+fn payload(inout body: StrBuf, private_group: bool, name: Slice[u8], members: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    body.append(if private_group { "{\"type\":\"p\",\"name\":" } else { "{\"type\":\"c\",\"name\":" });
+    try json_quote(trim_unicode(name), inout body) else |e| return Err(UiError.Native);
+    body.append(",\"members\":[");
+    var start = 0usize;
+    var comma = false;
+    for end in 0usize..(members.len() + 1usize) {
+        if end != members.len() && members[end] != 44u8 { continue; }
+        let member = trim_unicode(members[start..end]);
+        start = end + 1usize;
+        if member.is_empty() { continue; }
+        if comma { body.append(","); }
+        try json_quote(member, inout body) else |e| return Err(UiError.Native);
+        comma = true;
+    }
+    body.append("]}"); ensure(!body.failed(), UiError.Native);
+    return Ok(());
+}
+
+// Keep the JSON error from the provider so the user can edit and retry the same form.
+fn create(pool: HttpPool, account: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    url.append(origin.as_slice()); url.append("/api/accounts/"); segment(inout url, account); url.append("/rooms");
+    ensure(!url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let req = Request { method: "POST", url: url.as_slice(), body, media: "application/json", extra_headers: Some(headers[..]), timeout_ms: 15000u64, ..default };
+    var cause = HttpFailure.new();
+    let res = try pool.collect(req, stop, inout cause, 10000u64, 1048576usize) else |e| return Err(Failure.Transport);
+    defer (move res).dispose();
+    let ok = res.status >= 200u16 && res.status < 300u16;
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |err| return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) });
+    let valid = if ok { !doc.obj_get_str_slice(doc.root(), "_id").is_empty() } else {
+        doc.obj_get_str_slice(doc.root(), "_id").is_empty() &&
+        (!doc.obj_get_str_slice(doc.root(), "error").is_empty() || !doc.obj_get_str_slice(doc.root(), "message").is_empty())
+    };
+    if !valid { (move doc).dispose(); return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) }); }
+    return Ok(move doc);
+}
+fn rocket(ws: JsonDoc, n: u32) -> bool {
+    return slice_eq(ws.obj_get_str_slice(n, "source"), "Rocket.Chat") && !ws.obj_get_str_slice(n, "id").is_empty();
+}
+fn accounts(ws: JsonDoc) -> Option[u32] {
+    let rows = ws.obj_get(ws.root(), "accounts") ?? return None;
+    return ws.array_first_child(rows);
+}
+
+pub linear struct RoomCreate {
+    pub open: bool = false, pub created: StrBuf,
+    account: StrBuf, submitted: StrBuf, name: StrBuf, members: StrBuf, error: StrBuf,
+    private_group: bool = false, reset: bool = false, menu: u64 = 0u64, task: Option[Pending[JsonDoc]],
+    close: Target, cancel: Target, submit: Target, scroll: Target, account_field: Target, name_field: Target, visibility: Target, users: Target,
+}
+impl RoomCreate {
+    pub fn new() -> RoomCreate can(Panic) {
+        return RoomCreate { created: StrBuf.new(), account: StrBuf.new(), submitted: StrBuf.new(), name: StrBuf.new(), members: StrBuf.new(), error: StrBuf.new(),
+            task: None, close: key(0usize), cancel: key(1usize), submit: key(2usize), scroll: key(3usize), account_field: key(4usize), name_field: key(5usize), visibility: key(6usize), users: key(7usize), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let RoomCreate { open: _, created, account, submitted, name, members, error, private_group: _, reset: _, menu: _, task, close: _, cancel: _, submit: _, scroll: _, account_field: _, name_field: _, visibility: _, users: _ } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move created).dispose(); (move account).dispose(); (move submitted).dispose(); (move name).dispose(); (move members).dispose(); (move error).dispose();
+    }
+    pub fn show(inout self, ws: JsonDoc) -> Result[(), UiError] can(Alloc) { return self.show_for(ws, ""); }
+    pub fn show_for(inout self, ws: JsonDoc, id: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        self.open = false; self.name.clear(); self.members.clear(); self.error.clear(); self.account.clear(); self.menu = 0u64; self.private_group = false;
+        var next = accounts(ws);
+        while let Some(n) = next {
+            let value = ws.obj_get_str_slice(n, "id");
+            if rocket(ws, n) && (id.is_empty() || slice_eq(value, id)) {
+                try assign(inout self.account, value); self.open = true; self.reset = true; break;
+            }
+            next = ws.node_next_sibling(n);
+        }
+        return Ok(());
+    }
+    fn busy(self) -> bool { return match self.task { Some(t) => true, None => false }; }
+    fn enabled(self) -> bool { return !self.busy() && !self.account.is_empty() && !trim_unicode(self.name.as_slice()).is_empty(); }
+    fn send(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if !self.enabled() { return Ok(()); }
+        var body = StrBuf.new(); defer (move body).dispose();
+        try payload(inout body, self.private_group, self.name.as_slice(), self.members.as_slice());
+        try assign(inout self.submitted, self.account.as_slice());
+        self.error.clear();
+        let task = try launch::[JsonDoc](f, self.submitted.as_slice(), body.as_slice(), create);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn accept(inout self, doc: JsonDoc, inout dirty: bool) -> Result[(), UiError] can(Alloc) {
+        let id = doc.obj_get_str_slice(doc.root(), "_id");
+        if id.is_empty() {
+            for field in ["error", "message"] {
+                let reason = doc.obj_get_str_slice(doc.root(), field);
+                if !reason.is_empty() { return assign(inout self.error, reason); }
+            }
+            return assign(inout self.error, "The workspace server returned an unexpected response.");
+        }
+        try assign(inout self.created, self.submitted.as_slice());
+        self.created.append(":"); self.created.append(id); ensure(!self.created.failed(), UiError.Native);
+        self.open = false; self.menu = 0u64; self.error.clear(); dirty = true;
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let reply = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            if let Some(err) = t.failure() {
+                if let Failure.Status(code) = err { self.error.append("Request failed ("); self.error.write_u64(code as u64); self.error.append(")"); }
+                else if err == Failure.InvalidData { self.error.append("The workspace server returned an unexpected response."); }
+            }
+            (move t).dispose();
+        }
+        if let Some(doc) = move reply { defer (move doc).dispose(); try self.accept(doc, inout dirty); }
+        else if self.error.is_empty() { self.error.append("Failed to fetch"); }
+        return Ok(true);
+    }
+    fn dismiss(inout self) { if self.menu != 0u64 { self.menu = 0u64; } else { self.open = false; self.error.clear(); } }
+    fn press(inout self, f: Frame, id: u64, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.cancel.id() || id == self.close.id() { self.dismiss(); return Ok(true); }
+        if id == self.account_field.id() || id == self.visibility.id() { self.menu = id; return Ok(true); }
+        if self.menu == self.visibility.id() {
+            for i in 0usize..2usize {
+                if option_id(self.visibility, i) == id { self.private_group = i == 1usize; self.menu = 0u64; f.focus(self.visibility); return Ok(true); }
+            }
+        }
+        if self.menu == self.account_field.id() {
+            var next = accounts(ws); var i = 0usize;
+            while let Some(n) = next {
+                if rocket(ws, n) {
+                    if option_id(self.account_field, i) == id {
+                        try assign(inout self.account, ws.obj_get_str_slice(n, "id")); self.menu = 0u64; f.focus(self.account_field); return Ok(true);
+                    }
+                    i += 1usize;
+                }
+                next = ws.node_next_sibling(n);
+            }
+        }
+        if id == self.submit.id() { try self.send(f); return Ok(true); }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { self.dismiss(); return Ok(true); },
+            Event.Press(id) => return self.press(f, id, ws),
+            Event.Input(input) => {
+                if input.id == self.name_field.id() { try assign(inout self.name, input.value); return Ok(true); }
+                if input.id == self.users.id() { try assign(inout self.members, input.value); return Ok(true); }
+            },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { f.consume_key(); self.dismiss(); return Ok(true); }
+                let focus = f.focused_id();
+                if (code == 65293u32 || code == 65421u32) && self.menu == 0u64 && (focus == Some(self.name_field.id()) || focus == Some(self.users.id())) {
+                    f.consume_key(); try self.send(f); return Ok(true);
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+
+fn label(f: Frame, p: Theme, s: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(s, UiStyle { font_size: 12.0f32, line_height: 12.0f32, fg_rgba: p.ink, ..default });
+}
+fn action(f: Frame, p: Theme, key: Target, title: Slice[u8], primary: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if disabled { (p.field & 0xffffff00u32) | 115u32 } else if primary { p.ink } else { p.field };
+    let fg = if disabled { (p.ink & 0xffffff00u32) | 115u32 } else if primary { p.canvas } else { p.ink };
+    let style = UiStyle { height: 32.0f32, pad_x: 12.56f32, radius: 6.0f32, border_width: 0.56f32, border_rgba: if primary && !disabled { 0u32 } else { p.line }, bg_rgba: bg, align: 1u8, justify: 1u8, ..default };
+    if disabled { try f.disabled_button_begin(key, title, style); }
+    else { try f.hover_button_begin(key, title, style, if primary { bg } else { p.hover }, bg); }
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, font_weight: if primary { Some(FontWeight.SemiBold) } else { None }, fg_rgba: fg, ..default });
+    return f.end();
+}
+impl RoomCreate {
+    fn account_select(inout self, f: Frame, p: Theme, ws: JsonDoc, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        var bytes = StrBuf.new(); defer (move bytes).dispose();
+        var rows = Vec::[ByteRange].new(); defer (move rows).dispose();
+        var selected: Option[usize] = None;
+        var next = accounts(ws);
+        var first: Option[u32] = None;
+        while let Some(n) = next {
+            if rocket(ws, n) {
+                if first == None { first = Some(n); }
+                if self.account.eq_slice(ws.obj_get_str_slice(n, "id")) { selected = Some(rows.len()); }
+                let start = bytes.len();
+                bytes.append(ws.obj_get_str_slice(n, "name")); bytes.append(" · "); bytes.append(ws.obj_get_str_slice(n, "url"));
+                try rows.push(ByteRange { start, end: bytes.len() }) else |e| return Err(UiError.Native);
+            }
+            next = ws.node_next_sibling(n);
+        }
+        ensure(!bytes.failed(), UiError.Native);
+        if selected == None {
+            if let Some(n) = first { try assign(inout self.account, ws.obj_get_str_slice(n, "id")); selected = Some(0usize); }
+            else { self.account.clear(); }
+        }
+        if rows.len() < 2usize { return Ok(()); }
+        try label(f, p, "Account");
+        return f.select_ranges(self.account_field, "Account", selected, self.menu == self.account_field.id(), bytes.as_slice(), rows.as_slice(), style, None);
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
+        let small = w <= 640.0f32;
+        let outer = if small { w - 16.0f32 } else { 400.0f32 };
+        let height = if small { h - 20.0f32 } else if h > 632.0f32 { 600.0f32 } else { h - 32.0f32 };
+        let width = outer - 33.12f32;
+        let room = height - 125.12f32;
+        if room <= 0.0f32 || width <= 0.0f32 { return Ok(()); }
+        try f.modal_begin("", UiStyle { width: outer, max_height: Some(height), pad_x: 16.56f32, pad_y: 16.56f32, gap: 16.0f32, radius: 12.0f32, bg_rgba: p.panel, border_rgba: p.line, border_width: 0.56f32, clip: true, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 12.0f32 }, blur: 44.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x00000055u32) }), ..default });
+        try f.begin_styled(UiStyle { width, height: 28.0f32, dir: 1u8, align: 1u8, gap: 16.0f32, ..default });
+        try f.label_styled("Create room", UiStyle { flex_grow: 1.0f32, font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.hover_button_begin(self.close, "Close", UiStyle { width: 28.0f32, height: 28.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, ..default }, p.hover, p.hover);
+        try icons.draw(f, Icon.Close, 20.0f32); try f.end(); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(room), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        let font = if small { 16.0f32 } else { 12.0f32 };
+        let input = UiStyle { width, height: 36.0f32, pad_x: 8.56f32, pad_y: (36.0f32 - font) / 2.0f32, border_width: 0.56f32, border_rgba: p.line, bg_rgba: p.field, radius: 6.0f32, font_size: font, line_height: font, fg_rgba: p.ink, placeholder_rgba: Some(if p.light { 0x777780ffu32 } else { 0x93939fffu32 }), ..default };
+        let select = UiStyle { width, height: 36.0f32, pad_x: 12.56f32, border_width: 0.56f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, bg_rgba: p.field, radius: 8.0f32, font_size: font, fg_rgba: p.ink, ..default };
+        try self.account_select(f, p, ws, select);
+        try label(f, p, "Name"); try f.named_input(self.name_field, "Name", self.name.as_slice(), "", None, input);
+        try label(f, p, "Visibility");
+        let choices = ["Public channel", "Private group"];
+        try f.select(self.visibility, "Visibility", Some(if self.private_group { 1usize } else { 0usize }), self.menu == self.visibility.id(), choices[..], select);
+        try label(f, p, "Members"); try f.named_input(self.users, "Members", self.members.as_slice(), "Usernames, separated by commas", None, input);
+        if !self.error.is_empty() {
+            try f.begin_styled(UiStyle { width, pad_y: 2.5f32, ..default });
+            try f.label_styled(self.error.as_slice(), UiStyle { width, font_size: 13.0f32, line_height: 20.15f32, fg_rgba: p.muted, ..default });
+            try f.end();
+        }
+        try f.scroll_end();
+        if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 2u8, gap: 16.0f32, ..default });
+        try action(f, p, self.cancel, "Cancel", false, false);
+        try action(f, p, self.submit, if self.busy() { "Creating…" } else { "Create" }, true, !self.enabled());
+        try f.end(); return f.modal_end();
+    }
+}
+
+@test
+fn room_create_payload() can(Alloc, Panic) {
+    var body = StrBuf.new(); defer (move body).dispose();
+    assert(payload(inout body, false, "  design-ops  ", "alice, bob , ") == Ok(()));
+    assert(body.eq_slice("{\"type\":\"c\",\"name\":\"design-ops\",\"members\":[\"alice\",\"bob\"]}"));
+    body.clear();
+    assert(payload(inout body, true, "  Team \"A\" ", " , , ") == Ok(()));
+    assert(body.eq_slice("{\"type\":\"p\",\"name\":\"Team \\\"A\\\"\",\"members\":[]}"));
+}
+@test
+fn room_create_accounts_and_retry() can(Alloc, Ffi, Block, Panic) {
+    let ws = try JsonDoc.parse("{\"accounts\":[{\"source\":\"Telegram\",\"id\":\"tg\"},{\"source\":\"Rocket.Chat\",\"id\":\"work\"},{\"source\":\"Rocket.Chat\",\"id\":\"home\"}]}") else |e| panic("accounts"); defer (move ws).dispose();
+    var form = RoomCreate.new(); defer (move form).dispose();
+    assert(form.show_for(ws, "tg") == Ok(()) && !form.open);
+    assert(form.show(ws) == Ok(()) && form.open && form.account.eq_slice("work") && !form.enabled());
+    assert(form.show_for(ws, "home") == Ok(()) && form.account.eq_slice("home"));
+    form.name.append("  "); assert(!form.enabled()); form.name.append("design"); assert(form.enabled());
+    var dirty = false;
+    let err = try JsonDoc.parse("{\"error\":\"Room exists\"}") else |e| panic("error"); defer (move err).dispose();
+    assert(form.accept(err, inout dirty) == Ok(()) && form.open && !dirty && form.error.eq_slice("Room exists") && form.name.eq_slice("  design"));
+    form.submitted.append("home");
+    let room = try JsonDoc.parse("{\"_id\":\"ops\"}") else |e| panic("room"); defer (move room).dispose();
+    assert(form.accept(room, inout dirty) == Ok(()) && !form.open && dirty && form.created.eq_slice("home:ops"));
+}

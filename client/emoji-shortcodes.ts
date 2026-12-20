@@ -1,4 +1,4 @@
-const SHORTCODES: Record<string, string> = {
+export const SHORTCODES: Record<string, string> = {
   // Hand gestures & approvals
   "+1": "👍",
   thumbsup: "👍",

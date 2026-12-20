@@ -1,0 +1,268 @@
+import avatars.{ Avatars };
+import messages.{ avatar };
+import room_settings.{ RoomSettings };
+import room_links.{ room_link, provider_name, telegram_user, needs_profile };
+import load.{ launch, Pending };
+import api.{ telegram };
+import std.core.storage.{ replace };
+import chat_alerts.{ ChatAlerts };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("details"); }
+pub enum Destination { Nothing, Changed, Search, Threads, Members, Pinned, Saved, Advanced, Media, Chats, Appearance, Profile, Commands, Folders, Poll, Manage }
+// IDs survive a workspace refresh, JSON node indices do not.
+linear struct Profile {
+    room: StrBuf, account: StrBuf, username: StrBuf,
+    task: Option[Pending[JsonDoc]], copy: bool = false
+}
+impl Profile {
+    fn new() -> Profile {
+        return Profile { room: StrBuf.new(), account: StrBuf.new(), username: StrBuf.new(), task: None, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Profile {room, account, username, task, copy:_} = move self;
+        if let Some(job) = move task { (move job).discard(); }
+        (move room).dispose(); (move account).dispose(); (move username).dispose();
+    }
+    fn matches(self, ws: JsonDoc, chat: u32) -> bool {
+        return !self.room.is_empty() && self.room.eq_slice(ws.obj_get_str_slice(chat,"id")) &&
+            self.account.eq_slice(ws.obj_get_str_slice(chat,"accountId"));
+    }
+    fn apply(self, inout ws: JsonDoc, chat: u32) -> Result[bool, UiError] can(Alloc) {
+        if self.username.is_empty() || !self.matches(ws,chat) || !needs_profile(ws,chat) { return Ok(false); }
+        let name = try ws.add_str(self.username.as_slice()) else |e| return Err(UiError.Native);
+        ensure(try ws.obj_set(chat, "username", name) else |e| return Err(UiError.Native), UiError.Native);
+        return Ok(true);
+    }
+}
+
+pub linear struct Details {
+    pub open: bool = false, pub toggle: Target, pub close: Target, scroll: Target,
+    pub manual: bool = false, undo_mark: bool = false, failed: bool = false, copied: Option[Instant] = None,
+    keys: [Target; 19], alerts: ChatAlerts, request: RoomSettings, profile: Profile
+}
+impl Details {
+    pub fn new() -> Details can(Panic) {
+        var keys = [key(0usize); 19]; for i in 1usize..19usize { keys[i] = key(i); }
+        return Details { keys, toggle: key(20usize), close: key(21usize), scroll: key(22usize), alerts: ChatAlerts.new(), request: RoomSettings.new(), profile: Profile.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Details { open: _, toggle: _, close: _, scroll: _, manual: _, undo_mark: _, failed: _, copied: _, keys: _, alerts, request, profile } = move self;
+        (move profile).dispose();
+        (move alerts).dispose(); (move request).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        (replace(inout self.profile, Profile.new())).dispose();
+        self.open = false; self.manual = false; self.undo_mark = false; self.failed = false; self.copied = None;
+    }
+    pub fn resolve_profile(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if !needs_profile(ws,chat) || self.profile.matches(ws,chat) { return Ok(()); }
+        let id = ws.obj_get_str_slice(chat,"id");
+        if id.is_empty() { return Ok(()); }
+        (replace(inout self.profile, Profile.new())).dispose();
+        self.profile.room.append(id);
+        self.profile.account.append(ws.obj_get_str_slice(chat,"accountId"));
+        ensure(!self.profile.room.failed() && !self.profile.account.failed(),UiError.Native);
+        let job = try launch::[JsonDoc](f,id,"{\"action\":\"profile\"}",telegram);
+        if let Some(old) = replace(inout self.profile.task, Some(move job)) { (move old).discard(); }
+        return Ok(());
+    }
+    pub fn restore_profile(inout self, inout ws: JsonDoc, chat: u32) -> Result[(),UiError] can(Alloc,Block,Ffi) {
+        if self.profile.room.is_empty() { return Ok(()); }
+        if !self.profile.matches(ws,chat) {
+            (replace(inout self.profile, Profile.new())).dispose();
+            self.copied = None;
+        } else {
+            let _ = try self.profile.apply(inout ws,chat);
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout refresh: bool, inout ws: JsonDoc, selected: Option[u32]) -> Result[bool,UiError] can(Alloc, Block, Ffi) {
+        var changed = false;
+        if let Some(answer) = match self.profile.task { Some(job) => job.take(), None => None } {
+            if let Some(job) = replace::[Option[Pending[JsonDoc]]](inout self.profile.task, None) { (move job).dispose(); }
+            let copy = self.profile.copy;
+            self.profile.copy = false;
+            let current = if let Some(chat) = selected { self.profile.matches(ws,chat) } else { false };
+            if let Some(doc) = move answer {
+                defer (move doc).dispose();
+                self.profile.username.append(telegram_user(doc.obj_get_str_slice(doc.root(),"username")));
+                ensure(!self.profile.username.failed(), UiError.Native);
+            } else { self.profile.room.clear(); }
+            if current { if let Some(chat) = selected {
+                changed = try self.profile.apply(inout ws,chat);
+                if copy { try self.copy_link(f,ws,chat); changed = true; }
+            } }
+        }
+        if let Some(end) = self.copied {
+            let now = try monotonic() else |e| return Ok(changed);
+            if now.before(end) { f.arm(now, self.copied); } else { self.copied = None; changed = true; }
+        }
+        if let Some(success) = self.request.poll() {
+            if success { refresh = true; } else if self.undo_mark { self.manual = false; }
+            self.failed = !success; self.undo_mark = false; changed = true;
+        }
+        return Ok(changed);
+    }
+    fn copy_link(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(),UiError] can(Alloc,Ffi) {
+        var body = StrBuf.new(); defer (move body).dispose();
+        var label = StrBuf.new(); defer (move label).dispose();
+        var handle = StrBuf.new(); defer (move handle).dispose();
+        room_link(ws, chat, inout body, inout label, inout handle);
+        ensure(!body.failed(), UiError.Native);
+        if !body.is_empty() {
+            try f.copy(body.as_slice());
+            let now = try monotonic() else |e| return Ok(());
+            self.copied = now.after(Duration.from_ns(1800000000u64)); f.arm(now, self.copied);
+        }
+        return Ok(());
+    }
+    pub fn press(inout self, f: Frame, id: u64, ws: JsonDoc, chat: u32) -> Result[Destination, UiError] can(Alloc, Block, Ffi) {
+        var body = StrBuf.new(); defer (move body).dispose();
+        let patch = self.alerts.command(id, inout body);
+        if patch && body.is_empty() { return Ok(Destination.Advanced); }
+        var n = 19usize;
+        for i in 0usize..19usize { if id == self.keys[i].id() { n = i; break; } }
+        if n == 1usize { return Ok(Destination.Search); }
+        if n >= 3usize && n <= 14usize {
+            let pages = [Destination.Threads, Destination.Members, Destination.Pinned, Destination.Saved, Destination.Media, Destination.Chats, Destination.Appearance, Destination.Profile, Destination.Commands, Destination.Folders, Destination.Poll, Destination.Manage];
+            return Ok(pages[n - 3usize]);
+        }
+        if n == 15usize || n == 18usize {
+            try self.resolve_profile(f,ws,chat);
+            if let Some(job) = self.profile.task { self.profile.copy = true; }
+            else { try self.copy_link(f,ws,chat); }
+            return Ok(Destination.Changed);
+        }
+        let action = if patch { "patch" } else if n == 0usize { "muted" } else if n == 2usize { "unread" } else if n == 16usize { "pinned" } else if n == 17usize { "archived" } else { return Ok(Destination.Nothing); };
+        if !self.request.busy() {
+            ensure(!body.failed(), UiError.Native);
+            try self.request.start(f, ws, chat, action, body.as_slice());
+            self.failed = false;
+            if n == 2usize { self.undo_mark = !self.manual; self.manual = true; }
+        }
+        return Ok(Destination.Changed);
+    }
+    fn tile(self, f: Frame, p: Theme, icons: Icons, n: usize, icon: Icon, label: Slice[u8], w: f32, active: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.hover_button_begin(self.keys[n], label, UiStyle { width: w, height: 57.4f32, radius: 10.0f32, gap: 5.0f32, align: 1u8, justify: 1u8, bg_rgba: if active { p.active } else { p.field }, border_width: 0.55f32, border_rgba: p.line, ..default }, p.hover, p.active);
+        try icons.draw(f, icon, 16.0f32);
+        try f.label_styled(label, UiStyle { font_size: 11.5f32, line_height: 17.25f32, font_weight: Some(FontWeight.Medium), fg_rgba: if active { p.accent } else { p.ink }, max_width: Some(w), ellipsis: true, ..default });
+        return f.end();
+    }
+    fn row(self, f: Frame, p: Theme, icons: Icons, w: f32, n: usize, icon: Icon, label: Slice[u8], tail: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.hover_button_begin(self.keys[n], label, UiStyle { width: w - 9.1f32, height: 36.0f32, pad_x: 8.0f32, dir: 1u8, align: 1u8, gap: 10.0f32, radius: 8.0f32, ..default }, p.field, p.hover);
+        try icons.draw(f, icon, 16.0f32);
+        try f.label_styled(label, UiStyle { font_size: 13.0f32, line_height: 19.5f32, fg_rgba: if icon == Icon.ArchiveDanger { if p.light { 0xb91c1cffu32 } else { 0xf87171ffu32 } } else { p.ink }, ..default });
+        if n < 15usize { try f.spacer(1.0f32); try icons.draw(f, Icon.Right, 14.0f32); }
+        if tail.len() > 0usize { try f.spacer(1.0f32); try f.label_styled(tail, UiStyle { font_size: 11.0f32, fg_rgba: p.muted, ellipsis: true, max_width: Some(w - 148.0f32), ..default }); }
+        return f.end();
+    }
+    fn group(self, f: Frame, p: Theme, w: f32, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, gap: 4.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 18.5f32, pad_x: 8.0f32, ..default });
+        try f.label_styled(title, UiStyle { font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, ..default }); try f.end();
+        return f.begin_styled(UiStyle { width: w, pad_x: 4.55f32, pad_y: 4.55f32, gap: 2.0f32, radius: 12.0f32, bg_rgba: p.card, border_width: 0.55f32, border_rgba: p.line, ..default });
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, width: f32, h: f32, ws: JsonDoc, chat: u32, small: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let w = width - 25.0f32;
+        let name = ws.obj_get_str_slice(chat, "name"); let source = ws.obj_get_str_slice(chat, "source");
+        let tg = slice_eq(source, "Telegram"); let kind = ws.obj_get_str_slice(chat, "type");
+        let muted = ws.obj_get_bool(chat, "muted") == Some(true);
+        var url = StrBuf.new(); defer (move url).dispose();
+        var label = StrBuf.new(); defer (move label).dispose();
+        var handle = StrBuf.new(); defer (move handle).dispose();
+        room_link(ws, chat, inout url, inout label, inout handle);
+        var subtitle = StrBuf.new(); defer (move subtitle).dispose();
+        subtitle.append(source); subtitle.append(" · "); subtitle.append(provider_name(ws, chat));
+        try f.begin_styled(UiStyle { width, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width, height: 48.0f32, shadow: p.header_shadow(), pad_x: 6.0f32, dir: 1u8, align: 1u8, ..default });
+        try f.label_styled("Details", UiStyle { font_size: 15.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32); try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { width, height: h - 48.0f32, pad_x: 12.5f32, pad_y: 12.0f32, gap: 12.0f32, overlay_scrollbar: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: if url.is_empty() { 52.0f32 } else { 75.0f32 }, dir: 1u8, gap: 12.0f32, align: 1u8, pad_x: 4.0f32, ..default });
+        try avatar(inout photos, f, ws.obj_get_str_slice(chat, "avatar"), name, 44.0f32, true, p.light);
+        try f.begin_styled(UiStyle { width: w - 64.0f32, gap: 2.0f32, ..default });
+        try f.label_styled(name, UiStyle { fg_rgba: p.ink, font_size: 15.0f32, line_height: 20.0f32, font_weight: Some(FontWeight.SemiBold), ellipsis: true, max_width: Some(w - 64.0f32), ..default });
+        try f.label_styled(subtitle.as_slice(), UiStyle { fg_rgba: p.muted, font_size: 12.0f32, line_height: 16.0f32, ..default });
+        if !url.is_empty() {
+            try f.begin_styled(UiStyle { height: 2.0f32, ..default }); try f.end();
+            try f.button_begin(self.keys[18usize], "Copy link", UiStyle { height: 23.0f32, dir: 1u8, pad_x: 8.0f32, gap: 5.0f32, align: 1u8, radius: 6.0f32, bg_rgba: p.field, ..default });
+            try icons.draw(f, if self.copied == None { Icon.CopyAccent } else { Icon.Read }, 13.0f32);
+            try f.label_styled(if self.copied == None { label.as_slice() } else { "Link copied" }, UiStyle { font_size: 12.0f32, fg_rgba: p.accent, ellipsis: true, max_width: Some(w - 98.0f32), ..default });
+            try f.end();
+        }
+        try f.end(); try f.end();
+        let tile = (w - 12.0f32) / 3.0f32;
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 6.0f32, ..default });
+        try self.tile(f, p, icons, 0usize, if muted { Icon.BellActive } else { Icon.Sound }, if muted { "Unmute" } else { "Mute" }, tile, muted);
+        try self.tile(f, p, icons, 1usize, Icon.Search, "Search", tile, false);
+        try self.tile(f, p, icons, 2usize, Icon.Unread, "Mark unread", tile, false);
+        try f.end();
+        if self.failed { try f.label_styled("Could not update chat", UiStyle { font_size: 13.0f32, fg_rgba: 0xf87171ffu32, ..default }); }
+        self.alerts.small = small;
+        try self.alerts.draw(f, p, icons, ws, chat, w);
+        try self.group(f, p, w, "CHAT");
+        if !tg {
+            try self.row(f, p, icons, w, 3usize, Icon.Threads, "Threads", "");
+            for value in ["Group","Channel","group","channel","c","p","private","Private","private room","Private room"] {
+                if slice_eq(kind, value) { try self.row(f, p, icons, w, 4usize, Icon.People, "Members", ""); break; }
+            }
+            try self.row(f, p, icons, w, 5usize, Icon.Pin, "Pinned messages", "");
+            try self.row(f, p, icons, w, 6usize, Icon.Bookmark, "Saved messages", "");
+        }
+        try self.row(f, p, icons, w, 7usize, Icon.Media, "Shared media", "");
+        if tg {
+            try self.row(f, p, icons, w, 8usize, Icon.Bookmark, "Saved chats", "");
+            try self.row(f, p, icons, w, 9usize, Icon.Appearance, "Chat appearance", "");
+            if slice_eq(kind, "Direct message") || slice_eq(kind, "Bot") { try self.row(f, p, icons, w, 10usize, Icon.Account, "Profile", ""); }
+            if slice_eq(kind, "Bot") { try self.row(f, p, icons, w, 11usize, Icon.Unread, "Bot commands", ""); }
+        }
+        try f.end(); try f.end();
+        try self.group(f, p, w, "WORKSPACE");
+        try self.row(f, p, icons, w, 12usize, Icon.Folders, "Chat folders", "");
+        if tg {
+            try self.row(f, p, icons, w, 13usize, Icon.Unread, "Create poll", "");
+            if slice_eq(kind, "Group") || slice_eq(kind, "Channel") || slice_eq(kind, "Forum") { try self.row(f, p, icons, w, 14usize, Icon.Settings, "Manage chat", ""); }
+        }
+        try f.end(); try f.end();
+        try self.group(f, p, w, "ACTIONS");
+        if !url.is_empty() {
+            var tail = StrBuf.new(); defer (move tail).dispose();
+            if !handle.is_empty() { tail.append("t.me/"); tail.append(handle.as_slice()); }
+            try self.row(f, p, icons, w, 15usize, if self.copied == None { Icon.Link } else { Icon.Check }, if self.copied == None { "Copy link" } else { "Link copied" }, tail.as_slice());
+        }
+        if tg { try self.row(f, p, icons, w, 16usize, Icon.Pin, if ws.obj_get_bool(chat, "pinned") == Some(true) { "Unpin chat" } else { "Pin chat" }, ""); }
+        let archived = ws.obj_get_bool(chat, "archived") == Some(true);
+        try self.row(f, p, icons, w, 17usize, if archived { Icon.Library } else { Icon.ArchiveDanger }, if archived { "Restore chat" } else { "Archive chat" }, "");
+        try f.end(); try f.end(); try f.scroll_end(); return f.end();
+    }
+}
+
+
+@test
+fn details_telegram_profile() can(Alloc, Block, Ffi, Panic) {
+    var profile = Profile.new(); defer (move profile).dispose();
+    profile.room.append("tg:1"); profile.account.append("tg");
+    profile.username.append(telegram_user(" @@max "));
+    var ws = try JsonDoc.parse("{\"id\":\"tg:1\",\"source\":\"Telegram\",\"type\":\"Direct message\",\"accountId\":\"tg\"}") else |e| panic("chat");
+    defer (move ws).dispose();
+    let chat = ws.root();
+    assert(try profile.apply(inout ws,chat) else |e| panic("apply"));
+    assert(slice_eq(ws.obj_get_str_slice(chat,"username"),"max"));
+    profile.username.append("obsolete");
+    assert(!(try profile.apply(inout ws,chat) else |e| panic("newer")));
+    var other = try JsonDoc.parse("{\"id\":\"tg:1\",\"source\":\"Telegram\",\"type\":\"Bot\",\"accountId\":\"other\"}") else |e| panic("bot");
+    defer (move other).dispose();
+    let bot = other.root();
+    assert(needs_profile(other,bot));
+    assert(!(try profile.apply(inout other,bot) else |e| panic("account")));
+}

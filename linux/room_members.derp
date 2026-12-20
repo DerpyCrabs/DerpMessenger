@@ -1,0 +1,130 @@
+import api.{ Failure, room_members };
+import avatars.{ Avatars };
+import icons.{ Icon, Icons };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ FontWeight };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("members target"); }
+fn display_name(doc: JsonDoc, node: u32) -> Slice[u8] {
+    let name = doc.obj_get_str_slice(node, "name");
+    if name.len() > 0usize { return name; }
+    return doc.obj_get_str_slice(node, "username");
+}
+
+pub linear struct Members {
+    pub open: bool = false, pub close: Target, retry: Target, scroll: Target, reset: bool = false,
+    task: Option[Pending[JsonDoc]], data: JsonDoc, error: StrBuf
+}
+impl Members {
+    pub fn new() -> Members can(Panic) {
+        return Members { close: key(0usize), retry: key(1usize), scroll: key(2usize), task: None, data: JsonDoc.new(), error: StrBuf.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Members { open: _, close: _, retry: _, scroll: _, reset: _, task, data, error } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move data).dispose(); (move error).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Ffi, Block) {
+        self.open = false;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        let old = replace::[JsonDoc](inout self.data, JsonDoc.new()); (move old).dispose();
+        self.error.clear();
+    }
+    pub fn show(inout self, f: Frame, room: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide();
+        let t = try launch::[JsonDoc](f, room, "", room_members);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move t)) { (move old).dispose(); }
+        self.open = true; self.reset = true;
+        return Ok(());
+    }
+    fn accept(inout self, own doc: JsonDoc) can(Alloc) {
+        let old = replace::[JsonDoc](inout self.data, move doc); (move old).dispose();
+        self.error.clear();
+        for k in ["error", "message"] {
+            let msg = self.data.obj_get_str_slice(self.data.root(), k);
+            if msg.len() > 0usize { self.error.append(msg); break; }
+        }
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let result = match self.task { Some(t) => t.take(), None => None };
+        if let Some(reply) = move result {
+            let failure = match self.task { Some(t) => t.failure(), None => None };
+            if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move old).dispose(); }
+            if let Some(doc) = move reply { self.accept(move doc); }
+            else if let Some(Failure.Status(code)) = failure {
+                self.error.append("Request failed ("); let _ = self.error.push_u64(code as u64); self.error.append(")");
+            } else if failure == Some(Failure.InvalidData) { self.error.append("The workspace server returned an unexpected response."); }
+            else { self.error.append("Failed to fetch"); }
+            ensure(!self.error.failed(), UiError.Native);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc, chat: u32) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); self.hide(); return Ok(true); } },
+            Event.Press(id) => {
+                if id == self.close.id() { self.hide(); return Ok(true); }
+                if id == self.retry.id() && !self.error.is_empty() {
+                    try self.show(f, ws.obj_get_str_slice(chat, "id")); return Ok(true);
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+    fn show_error(self, f: Frame, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, pad_x: 4.0f32, pad_y: 8.0f32, ..default });
+        try f.begin_styled(UiStyle { width: w - 8.0f32, dir: 1u8, align: 1u8, gap: 10.0f32, pad_x: 10.0f32, pad_y: 8.0f32, radius: 10.0f32, border_width: 1.0f32, border_rgba: p.line, bg_rgba: p.panel, ..default });
+        try f.label_styled(self.error.as_slice(), UiStyle { width: w - 94.0f32, fg_rgba: p.muted, font_size: 12.5f32, line_height: 18.75f32, ..default });
+        try f.button_styled(self.retry, "Retry", UiStyle { width: 54.0f32, height: 33.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if p.light { 0x0069b51fu32 } else { 0x68b9ff29u32 }, fg_rgba: p.accent, font_size: 12.0f32, font_weight: Some(FontWeight.Medium), ..default });
+        try f.end(); return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: p.panel, clip: true, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 48.0f32, shadow: p.header_shadow(), dir: 1u8, pad_x: 8.0f32, align: 1u8, ..default });
+        try f.label_styled("Members", UiStyle { font_size: 15.0f32, line_height: 22.5f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.spacer(1.0f32);
+        try icons.tool(f, Icon.Close, "Close panel", self.close, 32.0f32, 0u32); try f.end();
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: h - 48.0f32, pad_x: 12.0f32, pad_y: 12.0f32, gap: 4.0f32, overlay_scrollbar: true, ..default });
+        if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        let inner = w - 24.0f32;
+        let list = self.data.obj_get(self.data.root(), "members");
+        if let Some(t) = self.task {
+            try f.begin_styled(UiStyle { width: inner, pad_x: 4.0f32, pad_y: 8.0f32, ..default });
+            try f.label_styled("Loading members…", UiStyle { fg_rgba: p.muted, font_size: 12.5f32, line_height: 18.75f32, ..default }); try f.end();
+        } else if !self.error.is_empty() { try self.show_error(f, p, inner); }
+        else if (if let Some(items) = list { self.data.array_len(items) } else { 0usize }) == 0usize {
+            try f.begin_styled(UiStyle { width: inner, pad_y: 4.0f32, ..default });
+            try f.label_styled("No members", UiStyle { fg_rgba: p.muted, font_size: 13.0f32, line_height: 20.15f32, ..default }); try f.end();
+        } else if let Some(items) = list {
+            var next = self.data.array_first_child(items);
+            while let Some(node) = next {
+                try f.label_styled(display_name(self.data, node), UiStyle { width: inner, fg_rgba: p.ink, font_size: 14.0f32, line_height: 21.0f32, ..default });
+                next = self.data.node_next_sibling(node);
+            }
+        }
+        try f.scroll_end(); return f.end();
+    }
+}
+
+@test
+fn members_names_and_retry() can(Alloc, Panic, Block, Ffi) {
+    var m = Members.new(); defer (move m).dispose();
+    let denied = try JsonDoc.parse("{\"error\":\"Access denied\"}") else |e| panic("error");
+    m.accept(move denied); assert(m.error.eq_slice("Access denied"));
+    let data = try JsonDoc.parse("{\"members\":[{\"name\":\"Анна\",\"username\":\"anna\"},{\"username\":\"mike\"},{\"name\":\"\",\"username\":\"john\"}]}") else |e| panic("names");
+    m.accept(move data); assert(m.error.is_empty());
+    let items = m.data.obj_get(m.data.root(), "members") ?? panic("members");
+    let names = ["Анна", "mike", "john"];
+    for i in 0usize..names.len() { assert(slice_eq(display_name(m.data, m.data.array_get(items, i) ?? panic("row")), names[i])); }
+    m.hide(); assert(!m.open && m.data.obj_get(m.data.root(), "members") == None);
+}

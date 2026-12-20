@@ -1,0 +1,478 @@
+import drafts.{ DraftNotice };
+import clips.{ sticker_mode };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with, parse_u64 };
+import std.core.storage.{ replace };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import rune.{ Frame, UiStyle, UiError, HorizontalWheel };
+import rune.scene.{ FontWeight, Point };
+import avatars.{ Avatars };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import api.{ Failure, segment, telegram_asset_page, telegram };
+import load.{ Pending, launch };
+
+pub enum Tab { Emoji, Stickers, Gifs }
+enum Mode { Mine, Telegram, Packs }
+enum Query { Recent, Favorites, Installed, Local, Search, Packs, Pack, Gifs }
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("asset button"); }
+fn quote(inout out: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    try json_quote(s, inout out) else |e| return Err(UiError.Native); return Ok(());
+}
+fn request(kind: Query, query: Slice[u8], pack: Slice[u8], offset: Option[u64], inout body: StrBuf) -> Result[(), UiError] can(Alloc) {
+    body.append("{\"action\":");
+    match kind {
+        Query.Recent => body.append("\"stickers\",\"source\":\"recent\""),
+        Query.Favorites => body.append("\"stickers\",\"source\":\"favorites\""),
+        Query.Installed => body.append("\"sticker-packs\""),
+        Query.Local => body.append("\"local-stickers\""),
+        Query.Search => body.append("\"stickers\",\"source\":\"search\""),
+        Query.Packs => body.append("\"sticker-packs\""),
+        Query.Pack => { body.append("\"sticker-pack\",\"shortName\":"); try quote(inout body, pack); },
+        Query.Gifs => body.append("\"gifs\"")
+    }
+    if kind != Query.Pack && query.len() > 0usize { body.append(",\"query\":"); try quote(inout body, query); }
+    if kind == Query.Search { if let Some(n) = offset { body.append(",\"offset\":"); body.write_u64(n); } }
+    body.append("}"); ensure(!body.failed(), UiError.Native); return Ok(());
+}
+fn send_payload(inout body: StrBuf, id: Slice[u8], parent: Slice[u8], topic: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    body.append("{\"action\":\"send-sticker\",\"stickerId\":"); try quote(inout body, id);
+    if parent.len() > 0usize { let n = parse_u64(parent) ?? return Err(UiError.Invalid); body.append(",\"messageId\":"); body.write_u64(n); }
+    if topic.len() > 0usize { let n = parse_u64(topic) ?? return Err(UiError.Invalid); body.append(",\"topMessageId\":"); body.write_u64(n); }
+    body.append("}"); ensure(!body.failed(), UiError.Native); return Ok(());
+}
+
+linear struct Page { kind: Query, path: StrBuf, body: StrBuf, job: Option[Pending[JsonDoc]], doc: Option[JsonDoc], until: Option[Instant] }
+impl Page {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Page { kind: _, path, body, job, doc, until: _ } = move self;
+        (move path).dispose(); (move body).dispose();
+        if let Some(p) = move job { (move p).discard(); }
+        if let Some(d) = move doc { (move d).dispose(); }
+    }
+    fn ready(inout self) -> bool can(Alloc, Ffi, Block) {
+        if let Some(job) = self.job {
+            let result = job.take() ?? return false;
+            if let Some(old) = replace::[Option[JsonDoc]](inout self.doc, move result) { (move old).dispose(); }
+            if let Some(done) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move done).dispose(); }
+            if let Ok(now) = monotonic() { self.until = now.after(Duration.from_ns(60000000000u64)); }
+        }
+        return true;
+    }
+}
+linear struct Delivery { job: Pending[JsonDoc], chat: StrBuf, root: StrBuf, reply: StrBuf }
+impl Delivery {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Delivery { job, chat, root, reply } = move self;
+        (move job).dispose(); (move chat).dispose(); (move root).dispose(); (move reply).dispose();
+    }
+}
+struct Part { a: usize, b: usize }
+struct Cell { target: Target, id: Part, name: Part, cover: Part, video: bool, tgs: bool, ready: bool = false }
+struct Section { target: Target, name: Part, first: usize, end: usize, top: f32, height: f32, kind: Query }
+linear struct Catalog { bytes: StrBuf, cells: Vec[Cell], sections: Vec[Section], index: StrBuf, has_index: bool = false, height: f32 = 0.0f32, offset: Option[u64] = None }
+impl Catalog {
+    fn new() -> Catalog { return Catalog { bytes: StrBuf.new(), cells: Vec::[Cell].new(), sections: Vec::[Section].new(), index: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) { let Catalog { bytes, cells, sections, index, has_index: _, height: _, offset: _ } = move self; (move bytes).dispose(); (move cells).dispose(); (move sections).dispose(); (move index).dispose(); }
+    fn clear(inout self) { self.bytes.clear(); self.cells.clear(); self.sections.clear(); self.height = 0.0f32; self.offset = None; self.index.clear(); }
+    fn store(inout self, s: Slice[u8]) -> Part can(Alloc) {
+        let a = self.bytes.len(); self.bytes.append(s); return Part { a, b: self.bytes.len() };
+    }
+    fn get(self, s: Part) -> Slice[u8] { return self.bytes.as_slice()[s.a..s.b]; }
+    fn add(inout self, d: JsonDoc, node: u32, pack: bool) -> Result[(), UiError] can(Alloc) {
+        let id = d.obj_get_str_slice(node, if pack { "shortName" } else { "id" });
+        if id.len() == 0usize { return Ok(()); }
+        let asset = if pack { if let Some(a) = d.obj_get(node, "stickers") { d.array_first_child(a) ?? node } else { node } } else { node };
+        let title = d.obj_get_str_slice(node, "title"); let mime = d.obj_get_str_slice(asset, "mimeType");
+        let name = self.store(if title.len() > 0usize { title } else { d.obj_get_str_slice(node, "emoji") });
+        let key = self.store(id); let cover = if pack { self.store(d.obj_get_str_slice(asset, "id")) } else { key };
+        ensure(!self.bytes.failed(), UiError.Native);
+        let target = Target.fresh(self.cells.len()) ?? return Err(UiError.Native);
+        try self.cells.push(Cell { target, id: key, name, cover, video: slice_starts_with(mime, "video/"), tgs: slice_eq(mime, "application/x-tgsticker"), ..default }) else |e| return Err(UiError.Native); return Ok(());
+    }
+    fn list(inout self, d: JsonDoc, n: u32, key: Slice[u8], pack: bool) -> Result[(), UiError] can(Alloc) {
+        let list = d.obj_get(n, key) ?? return Ok(());
+        var next = d.array_first_child(list); while let Some(node) = next { try self.add(d, node, pack); next = d.node_next_sibling(node); }
+        return Ok(());
+    }
+    fn section(inout self, d: JsonDoc, node: u32, kind: Query, title: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        let first = self.cells.len(); try self.list(d, node, "stickers", false); let end = self.cells.len();
+        if end == first { return Ok(()); }
+        let name = self.store(title); ensure(!self.bytes.failed(), UiError.Native);
+        let height = 28.0f32 + 80.0f32 * (((end - first + 3usize) / 4usize) as f32);
+        let target = Target.fresh(self.sections.len()) ?? return Err(UiError.Native);
+        try self.sections.push(Section { target, name, first, end, top: self.height, height, kind }) else |e| return Err(UiError.Native);
+        self.height += height; return Ok(());
+    }
+    fn parse(inout self, kind: Query, d: JsonDoc) -> Result[bool, UiError] can(Alloc) {
+        let n = d.root(); self.offset = d.obj_get_u64(n, "nextOffset");
+        match kind {
+            Query.Recent => try self.section(d, n, kind, "Recent"),
+            Query.Favorites => try self.section(d, n, kind, "Favorites"),
+            Query.Installed => {
+                self.has_index = d.obj_get(n, "index") != None;
+                if let Some(packs) = d.obj_get(n, "packs") {
+                    var next = d.array_first_child(packs); while let Some(p) = next { try self.section(d, p, kind, d.obj_get_str_slice(p, "title")); next = d.node_next_sibling(p); }
+                }
+            },
+            Query.Packs => try self.list(d, n, "packs", true),
+            // Telegram returns saved GIFs and inline results as sticker documents.
+            Query.Gifs => try self.list(d, n, if d.obj_get(n, "stickers") != None { "stickers" } else { "gifs" }, false),
+            _ => try self.list(d, n, "stickers", false)
+        }
+        if kind == Query.Local {
+            self.has_index = d.obj_get(n, "index") != None;
+            let index = d.obj_get(n, "index") ?? { self.index.append("Local index unavailable"); return Ok(false); };
+            let done = d.obj_get_u64(index, "indexed") ?? 0u64; let total = d.obj_get_u64(index, "total") ?? 0u64;
+            let paused = d.obj_get_str_slice(index, "paused");
+            if paused.len() > 0usize || done < total {
+                if paused.len() > 0usize { self.index.append("Paused · "); self.index.append(paused); } else { self.index.append("Indexing"); }
+                self.index.append(" · "); self.index.write_u64(done); self.index.append(" / "); self.index.write_u64(total); return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+}
+pub linear struct Assets {
+    pub tab: Tab = Tab.Emoji, mode: Mode = Mode.Mine, pub telegram: bool = false, chat: StrBuf, account: StrBuf, query: StrBuf, pack: StrBuf, pack_title: StrBuf,
+    cache: LinearVec[Page], pending: LinearVec[Page], outbox: LinearVec[Delivery], catalog: Catalog,
+    scroll: Target, rail: Target, more: Target, back: Target, modes: [Target; 3], deadline: Option[Instant] = None,
+    requested: Option[f32] = None, offset: f32 = 0.0f32, rail_offset: f32 = 0.0f32, active_cover: Option[Target] = None, error: Option[Failure] = None
+}
+fn set(inout s: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) { s.clear(); try s.push_slice(value) else |e| return Err(UiError.Native); return Ok(()); }
+impl Assets {
+    pub fn new() -> Assets can(Panic) {
+        return Assets { chat: StrBuf.new(), account: StrBuf.new(), query: StrBuf.new(), pack: StrBuf.new(), pack_title: StrBuf.new(),
+            cache: LinearVec::[Page].new(), pending: LinearVec::[Page].new(), outbox: LinearVec::[Delivery].new(), catalog: Catalog.new(),
+            scroll: key(0usize), rail: key(1usize), more: key(2usize), back: key(3usize), modes: [key(4usize), key(5usize), key(6usize)], ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Assets { tab: _, mode: _, telegram: _, chat, account, query, pack, pack_title, cache, pending, outbox, catalog, scroll: _, rail: _, more: _, back: _, modes: _, deadline: _, requested: _, offset: _, rail_offset: _, active_cover: _, error: _ } = move self;
+        (move chat).dispose(); (move account).dispose(); (move query).dispose(); (move pack).dispose(); (move pack_title).dispose();
+        (move cache).dispose(); (move pending).dispose(); (move outbox).dispose(); (move catalog).dispose();
+    }
+    pub fn current(self, chat: Slice[u8]) -> bool { return self.chat.eq_slice(chat); }
+    pub fn open(inout self, f: Frame, chat: Slice[u8], account: Slice[u8], tg: bool, tab: Tab, top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.telegram = tg; try set(inout self.chat, chat); try set(inout self.account, account); self.catalog.has_index = false;
+        try self.select(f, if tg { tab } else { Tab.Emoji }, top); return Ok(());
+    }
+    pub fn select(inout self, f: Frame, tab: Tab, top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.tab = tab; self.mode = Mode.Mine; self.pack.clear(); self.query.clear(); self.reset(top);
+        if self.telegram && tab != Tab.Emoji { try self.load(f, false); } return Ok(());
+    }
+    fn reset(inout self, top: f32) can(Alloc, Ffi, Block) {
+        self.deadline = None; self.pending.clear(); self.catalog.clear(); self.offset = 0.0f32; self.requested = Some(top); self.error = None;
+    }
+    fn feed(self) -> bool { return self.tab == Tab.Stickers && self.query.is_empty(); }
+    fn packs(self) -> bool { return self.tab == Tab.Stickers && !self.query.is_empty() && self.mode == Mode.Packs && self.pack.is_empty(); }
+    fn searching(self) -> bool { return self.tab == Tab.Stickers && !self.query.is_empty() && self.pack.is_empty(); }
+    pub fn change(inout self, f: Frame, query: Slice[u8], top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try set(inout self.query, slice_trim(query)); self.pack.clear();
+        self.reset(if self.query.is_empty() { top } else { 0.0f32 });
+        if self.query.is_empty() { self.mode = if self.catalog.has_index { Mode.Mine } else { Mode.Telegram }; try self.load(f, false); }
+        else if let Ok(now) = monotonic() { self.deadline = now.after(Duration.from_ns(220000000u64)); f.arm(now, self.deadline); }
+        else { try self.load(f, false); }
+        return Ok(());
+    }
+    fn queue(inout self, f: Frame, kind: Query, offset: Option[u64]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var page = Page { kind, path: StrBuf.new(), body: StrBuf.new(), job: None, doc: None, until: None };
+        let chat = kind == Query.Gifs && !self.query.is_empty();
+        page.path.append(if chat { "chats/" } else { "accounts/" }); segment(inout page.path, if chat { self.chat.as_slice() } else { self.account.as_slice() }); page.path.append("/telegram");
+        if page.path.failed() { (move page).dispose(); return Err(UiError.Native); }
+        try request(kind, self.query.as_slice(), self.pack.as_slice(), offset, inout page.body) else |e| { (move page).dispose(); return Err(e); };
+        if let Ok(now) = monotonic() {
+            var i = self.cache.len(); while i > 0usize { i -= 1usize;
+                let hit = self.cache.with::[bool](i, |c: Page| { let until = c.until ?? return false; return now.before(until) && c.path.eq_slice(page.path.as_slice()) && c.body.eq_slice(page.body.as_slice()); }) ?? false;
+                if hit { if let Some(c) = self.cache.remove(i) { (move page).dispose(); try self.pending.push_or_dispose(move c) else |e| return Err(UiError.Native); let wake = f.waker(); wake.signal(); (move wake).dispose(); return Ok(()); } }
+            }
+        }
+        let job = try launch::[JsonDoc](f, page.path.as_slice(), page.body.as_slice(), telegram_asset_page) else |e| { (move page).dispose(); return Err(e); };
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout page.job, Some(move job)) { (move old).dispose(); }
+        try self.pending.push_or_dispose(move page) else |e| return Err(UiError.Native); return Ok(());
+    }
+    fn load(inout self, f: Frame, more: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.deadline = None;
+        if self.feed() { for kind in [Query.Recent, Query.Favorites, Query.Installed] { try self.queue(f, kind, None); } return Ok(()); }
+        let kind = if self.tab == Tab.Gifs { Query.Gifs } else if self.mode == Mode.Mine { Query.Local } else if self.mode == Mode.Telegram { Query.Search } else if self.pack.is_empty() { Query.Packs } else { Query.Pack };
+        let offset = if more { self.catalog.offset } else { None };
+        try self.queue(f, kind, offset); return Ok(());
+    }
+    // Rune's scroll_position exposes the vertical axis. Compute the rail's
+    // horizontal offset from a cover that belongs to the committed layout.
+    fn rail_position(self, f: Frame) -> f32 {
+        let rail = f.bounds(self.rail) ?? return 0.0f32;
+        for i in 0usize..self.catalog.sections.len() {
+            let cover = f.bounds(self.catalog.sections.as_slice()[i].target) ?? continue;
+            return rail.x + (i as f32) * 44.0f32 - cover.x;
+        }
+        return 0.0f32;
+    }
+    pub fn poll(inout self, f: Frame, open: bool, chat: Slice[u8], root: Slice[u8], inout reply: StrBuf, inout thread_reply: StrBuf, inout notice: DraftNotice, inout changed: bool) -> Result[Option[Result[(), Failure]], UiError] can(Alloc, Ffi, Block) {
+        if !open { self.deadline = None; self.pending.clear(); }
+        if open && self.tab != Tab.Emoji && self.requested == None { if let Some(pos) = f.scroll_position(self.scroll) { if pos.offset != self.offset { changed = true; } } if self.rail_position(f) != self.rail_offset { changed = true; } }
+        if let Some(deadline) = self.deadline { let now = try monotonic() else |e| return Err(UiError.Native); if now.before(deadline) { f.arm(now, Some(deadline)); } else { try self.load(f, false); } }
+        // The three feed requests run in parallel. Publish only a contiguous prefix.
+        while self.pending.with_mut::[bool](0usize, |inout page: Page| page.ready()) == Some(true) {
+            let page = self.pending.remove(0usize) ?? break;
+            changed = true;
+            var cache = false;
+            if let Some(doc) = page.doc {
+                if let Some(status) = doc.obj_get_u64(doc.root(), "historyFailure") {
+                    let reason = doc.obj_get_str_slice(doc.root(), "reason");
+                    notice.report(f, status as u16, if reason.is_empty() { "Request failed" } else { reason }, true);
+                    if page.kind == Query.Installed { self.mode = Mode.Telegram; }
+                    (move page).dispose();
+                    continue;
+                }
+                cache = try self.catalog.parse(page.kind, doc) else |e| { (move page).dispose(); return Err(e); };
+                if page.kind == Query.Installed { self.mode = if self.catalog.has_index { Mode.Mine } else { Mode.Telegram }; }
+            } else { self.error = Some(Failure.Transport); if page.kind == Query.Installed { self.mode = Mode.Telegram; } }
+            if cache { if self.cache.len() >= 40usize { if let Some(c) = self.cache.remove(0usize) { (move c).dispose(); } }
+                try self.cache.push_or_dispose(move page) else |e| return Err(UiError.Native); }
+            else { (move page).dispose(); }
+        }
+        for i in 0usize..self.outbox.len() {
+            let done = self.outbox.with::[Option[Option[JsonDoc]]](i, |d: Delivery| d.job.take()) ?? None;
+            if let Some(outcome) = move done {
+                let item = self.outbox.remove(i) ?? { if let Some(d) = move outcome { (move d).dispose(); } return Err(UiError.Native); };
+                defer (move item).dispose();
+                changed = true;
+                if self.outbox.len() > 0usize { let wake = f.waker(); wake.signal(); (move wake).dispose(); }
+                if let Some(data) = move outcome { (move data).dispose(); return Ok(Some(Ok(()))); }
+                self.cache.clear();
+                if item.chat.eq_slice(chat) {
+                    if item.root.is_empty() && reply.is_empty() { try set(inout reply, item.reply.as_slice()); }
+                    else if !item.root.is_empty() && item.root.eq_slice(root) && thread_reply.is_empty() { try set(inout thread_reply, item.reply.as_slice()); }
+                }
+                return Ok(Some(Err(item.job.failure() ?? Failure.Transport)));
+            }
+        }
+        if let Some(err) = self.error { self.error = None; return Ok(Some(Err(err))); }
+        return Ok(None);
+    }
+    pub fn send(inout self, f: Frame, id: u64, root: Slice[u8], inout reply: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.telegram || self.tab == Tab.Emoji || self.packs() { return Ok(false); }
+        for cell in self.catalog.cells.as_slice() {
+            if cell.target.id() != id || !cell.ready { continue; }
+            var body = StrBuf.new(); defer (move body).dispose();
+            try send_payload(inout body, self.catalog.get(cell.id), if root.len() > 0usize { root } else { reply.as_slice() }, "");
+            let chat = try self.chat.clone() else |e| return Err(UiError.Native);
+            let thread = try StrBuf.from_slice(root) else |e| { (move chat).dispose(); return Err(UiError.Native); };
+            let job = try launch::[JsonDoc](f, chat.as_slice(), body.as_slice(), telegram) else |e| { (move chat).dispose(); (move thread).dispose(); return Err(e); };
+            let saved = replace::[StrBuf](inout reply, StrBuf.new());
+            try self.outbox.push_or_dispose(Delivery { job: move job, chat: move chat, root: move thread, reply: move saved }) else |e| return Err(UiError.Native);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+impl Assets {
+    pub fn press(inout self, f: Frame, id: u64) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if id == self.more.id() && self.catalog.offset != None && self.pending.is_empty() { return self.load(f, true); }
+        if self.searching() {
+            let modes = [Mode.Mine, Mode.Telegram, Mode.Packs];
+            for i in 0usize..3usize { if self.modes[i].id() == id && self.mode != modes[i] { self.mode = modes[i]; self.reset(0.0f32); return self.load(f, false); } }
+        }
+        if id == self.back.id() { self.pack.clear(); self.reset(0.0f32); return self.load(f, false); }
+        if self.feed() { for s in self.catalog.sections.as_slice() { if s.target.id() == id { self.requested = Some(s.top); return Ok(()); } } }
+        if self.packs() { for cell in self.catalog.cells.as_slice() { if cell.target.id() == id {
+                    try set(inout self.pack, self.catalog.get(cell.id)); try set(inout self.pack_title, self.catalog.get(cell.name)); self.reset(0.0f32); return self.load(f, false);
+        } } }
+        return Ok(());
+    }
+    pub fn prompt(self) -> Slice[u8] { return if self.tab == Tab.Gifs { "Search GIFs" } else if self.tab == Tab.Emoji { "Search emoji" } else if self.packs() { "Search packs" } else if self.mode == Mode.Mine { "Search my stickers" } else { "Search stickers" }; }
+    pub fn back_button(self, f: Frame, w: f32, p: Theme, icons: Icons) -> Result[bool, UiError] can(Alloc, Ffi) {
+        if self.pack.is_empty() { return Ok(false); }
+        let title = if self.pack_title.is_empty() { "Back to packs" } else { self.pack_title.as_slice() };
+        try f.hover_button_begin(self.back, title, UiStyle { width: w, height: 32.0f32, dir: 1u8, align: 1u8, justify: 1u8, gap: 5.0f32, radius: 8.0f32, ..default }, p.hover, p.active);
+        try icons.draw(f, Icon.ArrowLeft, 16.0f32); try f.label_styled(title, UiStyle { max_width: Some(w - 32.0f32), ellipsis: true, font_size: 13.0f32, fg_rgba: p.muted, ..default }); try f.end(); return Ok(true);
+    }
+    fn mode_buttons(self, f: Frame, w: f32, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) {
+        let labels = ["Mine", "Telegram", "Packs"]; let modes = [Mode.Mine, Mode.Telegram, Mode.Packs];
+        let mine = self.catalog.has_index || self.mode == Mode.Mine;
+        let width = if mine { (w - 6.0f32) / 3.0f32 } else { (w - 3.0f32) / 2.0f32 };
+        try f.begin_styled(UiStyle { width: w, height: 32.0f32, gap: 3.0f32, dir: 1u8, ..default });
+        for i in 0usize..3usize {
+            if !mine && i == 0usize { continue; }
+            let selected = modes[i] == self.mode;
+            try f.hover_button_begin(self.modes[i], labels[i], UiStyle { width, height: 32.0f32, align: 1u8, justify: 1u8, bg_rgba: if selected { p.active } else { 0u32 }, radius: 8.0f32, ..default }, p.hover, p.active);
+            try f.label_styled(labels[i], UiStyle { font_size: 13.0f32, font_weight: if selected { Some(FontWeight.SemiBold) } else { None }, fg_rgba: if selected { p.accent } else { p.muted }, ..default }); try f.end();
+        }
+        return f.end();
+    }
+    fn preview(self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, c: Cell, width: f32, height: f32, visible: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if c.cover.a == c.cover.b {
+            try icons.draw(f, Icon.Sticker, 20.0f32);
+            return Ok(false);
+        }
+        var url = StrBuf.new(); defer (move url).dispose(); url.append("/api/accounts/"); segment(inout url, self.account.as_slice()); url.append("/telegram-media/"); segment(inout url, self.catalog.get(c.cover)); ensure(!url.failed(), UiError.Native);
+        let image = if c.tgs {
+            let side = if width < height { width } else { height };
+            if visible { try photos.video(f, url.as_slice(), sticker_mode(side as u32), None, true) } else { None }
+        } else if c.video { if visible { try photos.picker_clip(f, url.as_slice()) } else { None } } else { try photos.picture(f, url.as_slice(), visible) };
+        if let Some(img) = move image {
+            defer (move img).dispose(); let view = img.view(); let ratio = (view.width as f32) / (view.height as f32); let cover = self.tab == Tab.Gifs;
+            try f.image_handle(img, 0u8, UiStyle { width: if cover || height * ratio > width { width } else { height * ratio }, height: if cover || height * ratio < width { height } else { width / ratio }, image_cover: cover, radius: if cover { 10.0f32 } else { 0.0f32 }, ..default }); return Ok(true);
+        }
+        if c.tgs {
+            if c.name.a != c.name.b { try f.label_styled(self.catalog.get(c.name), UiStyle { font_size: if width > 50.0f32 { 32.0f32 } else { 17.0f32 }, fg_rgba: p.ink, max_width: Some(width), ellipsis: true, ..default }); }
+            else { try icons.draw(f, Icon.Sticker, 20.0f32); }
+            return Ok(true);
+        }
+        try f.begin_styled(UiStyle { width, height, bg_rgba: p.field, radius: 8.0f32, ..default }); try f.end(); return Ok(false);
+    }
+    fn cell(inout self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, index: usize, width: f32, height: f32, visible: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var c = self.catalog.cells.as_slice()[index]; let packs = self.packs(); let gifs = self.tab == Tab.Gifs;
+        let name = if c.name.a != c.name.b { self.catalog.get(c.name) } else if gifs { "gifs" } else { "stickers" };
+        var label = StrBuf.new(); defer (move label).dispose(); if !packs { label.append("Send "); } label.append(name);
+        try f.hover_button_begin(c.target, label.as_slice(), UiStyle { width, height, radius: 10.0f32, align: 1u8, justify: 1u8, gap: 5.0f32, clip: true, bg_rgba: if gifs { p.field } else { 0u32 }, ..default }, p.hover, p.active);
+        let inner = if gifs { width } else { width - 8.0f32 }; let ih = if gifs { height } else if packs { (height - 8.0f32) * 0.68f32 } else { height - 8.0f32 };
+        c.ready = try self.preview(f, p, icons, inout photos, c, inner, ih, visible);
+        if packs { try f.label_styled(name, UiStyle { font_size: 13.0f32, max_width: Some(inner), ellipsis: true, fg_rgba: p.ink, ..default }); }
+        let _ = self.catalog.cells.set(index, c); return f.end();
+    }
+    fn rows(inout self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, w: f32, h: f32, start: usize, end: usize, base: f32) -> Result[f32, UiError] can(Alloc, Ffi, Block) {
+        let feed = self.feed(); let cols = if self.tab == Tab.Gifs { 2usize } else if self.packs() { 3usize } else { 4usize };
+        let width = (w + 5.0f32) / (cols as f32) - 5.0f32;
+        let height = if feed { 80.0f32 } else if self.tab == Tab.Gifs { width / 1.55f32 } else { width };
+        let stride = if feed { height } else { height + 5.0f32 };
+        var i = start; var top = base;
+        while i < end {
+            let visible = top + height >= self.offset && top <= self.offset + h;
+            if visible {
+                try f.begin_styled(UiStyle { absolute: Some(Point { x: 0.0f32, y: top }), width: w, height, dir: 1u8, gap: 5.0f32, ..default });
+                for j in 0usize..cols { if i + j >= end { break; } try self.cell(f, p, icons, inout photos, i + j, width, height, visible); }
+                try f.end(); }
+            i += cols; top += stride;
+        }
+        return Ok(top);
+    }
+    fn covers(self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, w: f32, active: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        try f.begin_styled(UiStyle { width: w, height: 47.6f32, gap: 6.0f32, ..default }); try f.begin_styled(UiStyle { height: 0.6f32, width: w, bg_rgba: p.line, ..default }); try f.end();
+        try f.hscroll_begin(self.rail, UiStyle { horizontal_wheel: HorizontalWheel.VerticalOnly, width: w, height: 41.0f32, dir: 1u8, gap: 3.0f32, overlay_scrollbar: true, ..default });
+        for i in 0usize..self.catalog.sections.len() {
+            let s = self.catalog.sections.as_slice()[i];
+            try f.hover_button_begin(s.target, self.catalog.get(s.name), UiStyle { width: 41.0f32, height: 41.0f32, align: 1u8, justify: 1u8, radius: 10.0f32, bg_rgba: if i == active { p.active } else { 0u32 }, ..default }, p.hover, p.active);
+            if s.kind == Query.Recent { try icons.draw(f, Icon.History, 20.0f32); }
+            else if s.kind == Query.Favorites { try f.label_styled("♡", UiStyle { font_size: 22.0f32, line_height: 25.0f32, fg_rgba: if i == active { p.accent } else { p.muted }, ..default }); }
+            else { let x = (i as f32) * 44.0f32; if x + 41.0f32 >= self.rail_offset && x <= self.rail_offset + w { let _ = try self.preview(f, p, icons, inout photos, self.catalog.cells.as_slice()[s.first], 33.0f32, 33.0f32, true); } }
+            try f.end();
+        }
+        try f.scroll_end(); return f.end();
+    }
+    fn heading(f: Frame, p: Theme, name: Slice[u8], w: f32, y: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: 0.0f32, y }), width: w, height: 28.0f32, pad_x: 5.0f32, justify: 1u8, bg_rgba: p.panel, ..default });
+        try f.label_styled(name, UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.muted, max_width: Some(w - 10.0f32), ellipsis: true, ..default }); return f.end();
+    }
+    pub fn draw(inout self, f: Frame, p: Theme, icons: Icons, inout photos: Avatars, w: f32, height: f32, inout top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let feed = self.feed(); let rail = feed && !self.catalog.sections.is_empty();
+        if self.searching() { try self.mode_buttons(f, w, p); }
+        let room = height - (if rail { 56.6f32 } else if self.searching() { 41.0f32 } else if !self.pack.is_empty() { -4.0f32 } else { 0.0f32 }); let h = if room > 1.0f32 { room } else { 1.0f32 };
+        let busy = !self.pending.is_empty() || self.deadline != None;
+        let mutating = self.requested != None;
+        if let Some(v) = self.requested { self.offset = v; } else if let Some(pos) = f.scroll_position(self.scroll) { self.offset = pos.offset; }
+        self.rail_offset = self.rail_position(f);
+        if self.query.is_empty() && !busy { top = self.offset; }
+        try f.scroll_begin(self.scroll, UiStyle { width: w, height: h, overlay_scrollbar: true, ..default });
+        var active = 0usize;
+        if !self.catalog.cells.is_empty() {
+            var total = self.catalog.height;
+            if feed { let last = self.catalog.sections.as_slice()[self.catalog.sections.len() - 1usize]; if total < h + last.top { total = h + last.top; } }
+            else {
+                let cols = if self.tab == Tab.Gifs { 2usize } else if self.packs() { 3usize } else { 4usize };
+                let width = (w + 5.0f32) / (cols as f32) - 5.0f32;
+                total = (((self.catalog.cells.len() + cols - 1usize) / cols) as f32) * ((if self.tab == Tab.Gifs { width / 1.55f32 } else { width }) + 5.0f32) - 5.0f32;
+                if !self.catalog.index.is_empty() { total += 28.0f32; }
+            }
+            try f.begin_styled(UiStyle { width: w, height: total, ..default });
+            if feed {
+                for i in 0usize..self.catalog.sections.len() {
+                    let s = self.catalog.sections.as_slice()[i]; if s.top <= self.offset + 1.0f32 { active = i; }
+                    if s.top + s.height < self.offset || s.top > self.offset + h { continue; }
+                    let _ = try self.rows(f, p, icons, inout photos, w, h, s.first, s.end, s.top + 28.0f32);
+                    let limit = s.top + s.height - 28.0f32;
+                    let y = if self.offset < s.top { s.top } else if self.offset > limit { limit } else { self.offset };
+                    try Assets.heading(f, p, self.catalog.get(s.name), w, y);
+                }
+            } else {
+                let _ = try self.rows(f, p, icons, inout photos, w, h, 0usize, self.catalog.cells.len(), if self.catalog.index.is_empty() { 0.0f32 } else { 28.0f32 });
+                if !self.catalog.index.is_empty() { try Assets.heading(f, p, self.catalog.index.as_slice(), w, 0.0f32); }
+            }
+            try f.end();
+        } else if !self.catalog.index.is_empty() { try f.label_styled(self.catalog.index.as_slice(), UiStyle { height: 28.0f32, font_size: 12.0f32, fg_rgba: p.muted, ..default }); }
+        if self.catalog.cells.is_empty() || feed && busy {
+            let text = if busy { "Loading…" } else if self.tab == Tab.Gifs { "No GIFs found" } else if self.packs() || !self.pack.is_empty() { "No packs found" } else if self.mode == Mode.Mine { "No my stickers found" } else { "No stickers found" };
+            try f.begin_styled(UiStyle { width: w, height: 68.0f32, align: 1u8, justify: 1u8, ..default }); try f.label_styled(text, UiStyle { font_size: 13.0f32, fg_rgba: p.muted, ..default }); try f.end();
+        }
+        if self.catalog.offset != None && !busy { try f.hover_button_begin(self.more, "More", UiStyle { width: w, height: 32.0f32, radius: 8.0f32, align: 1u8, justify: 1u8, ..default }, p.hover, p.active); try f.label_styled("More", UiStyle { font_size: 13.0f32, fg_rgba: p.muted, ..default }); try f.end(); }
+        try f.scroll_end();
+        if mutating { try f.scroll_to(self.scroll, self.offset); if !busy { self.requested = None; } }
+        if rail {
+            try self.covers(f, p, icons, inout photos, w, active);
+            let current = self.catalog.sections.as_slice()[active].target;
+            if self.active_cover != Some(current) {
+                self.active_cover = Some(current);
+                let x = (active as f32) * 44.0f32;
+                if x < self.rail_offset || x + 41.0f32 > self.rail_offset + w { f.reveal(current); }
+            }
+        }
+        return Ok(());
+    }
+}
+
+@test
+fn gif_page_contract() can(Alloc, Panic) {
+    var catalog = Catalog.new(); defer (move catalog).dispose();
+    for key in ["stickers", "gifs"] {
+        var json = StrBuf.new(); defer (move json).dispose();
+        json.append("{\""); json.append(key);
+        json.append("\":[{\"id\":\"123:456\",\"mimeType\":\"video/mp4\"}]}");
+        let page = try JsonDoc.parse(json.as_slice()) else |err| panic("gif page");
+        defer (move page).dispose();
+        catalog.clear();
+        assert(catalog.parse(Query.Gifs, page) == Ok(true));
+        assert(catalog.cells.len() == 1usize);
+        let cell = catalog.cells.as_slice()[0usize];
+        assert(cell.video && slice_eq(catalog.get(cell.id), "123:456"));
+    }
+}
+
+@test
+fn sticker_page_contract() can(Alloc, Panic) {
+    var catalog = Catalog.new(); defer (move catalog).dispose();
+    let response = try JsonDoc.parse("{\"stickers\":[{\"id\":\"a\",\"mimeType\":\"application/x-tgsticker\"},{\"id\":\"b\"}],\"index\":{\"indexed\":2,\"total\":3},\"packs\":[{\"shortName\":\"launch\",\"title\":\"Launch\",\"stickers\":[{\"id\":\"abc\",\"mimeType\":\"video/webm\"}]},{\"shortName\":\"empty\",\"stickers\":[]}]}") else |e| panic("fixture");
+    defer (move response).dispose();
+    assert(catalog.parse(Query.Recent, response) == Ok(true));
+    assert(catalog.parse(Query.Favorites, response) == Ok(true));
+    assert(catalog.parse(Query.Installed, response) == Ok(true));
+    assert(catalog.has_index && catalog.sections.len() == 3usize && catalog.cells.len() == 5usize);
+    let pack = catalog.sections.as_slice()[2usize];
+    assert(pack.top == 216.0f32 && pack.height == 108.0f32 && pack.first == 4usize && pack.end == 5usize);
+    assert(slice_eq(catalog.get(pack.name), "Launch") && catalog.cells.as_slice()[4usize].video);
+    assert(catalog.cells.as_slice()[0usize].tgs && !catalog.cells.as_slice()[1usize].tgs);
+    assert(catalog.cells.as_slice()[0usize].target != catalog.cells.as_slice()[2usize].target);
+    catalog.clear();
+    assert(catalog.parse(Query.Local, response) == Ok(false));
+    assert(catalog.index.eq_slice("Indexing · 2 / 3") && catalog.cells.len() == 2usize);
+    catalog.clear(); assert(catalog.parse(Query.Packs, response) == Ok(true));
+    let first = catalog.cells.as_slice()[0usize];
+    assert(slice_eq(catalog.get(first.id), "launch") && slice_eq(catalog.get(first.cover), "abc"));
+}
+
+@test
+fn expression_request_contract() can(Alloc, Panic) {
+    var body = StrBuf.new(); defer (move body).dispose();
+    assert(request(Query.Pack, "ignored", "a\"b", None, inout body) == Ok(()));
+    assert(body.eq_slice("{\"action\":\"sticker-pack\",\"shortName\":\"a\\\"b\"}"));
+    body.clear(); assert(request(Query.Search, "hello", "", Some(45u64), inout body) == Ok(()));
+    assert(body.eq_slice("{\"action\":\"stickers\",\"source\":\"search\",\"query\":\"hello\",\"offset\":45}"));
+    body.clear(); assert(request(Query.Gifs, "", "", None, inout body) == Ok(()));
+    assert(body.eq_slice("{\"action\":\"gifs\"}"));
+    body.clear(); assert(send_payload(inout body, "launch.webm", "6", "4") == Ok(()));
+    assert(body.eq_slice("{\"action\":\"send-sticker\",\"stickerId\":\"launch.webm\",\"messageId\":6,\"topMessageId\":4}"));
+    body.clear(); assert(send_payload(inout body, "x", "bad", "") == Err(UiError.Invalid));
+}

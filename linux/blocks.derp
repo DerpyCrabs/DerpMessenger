@@ -1,0 +1,167 @@
+import icons.{ Icon, Icons };
+import avatars.{ Avatars };
+import inline.{ Flow, Spoilers };
+import links.{ boundary };
+import std.core.text.{ slice_eq, slice_trim };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import rune.{ Frame, UiStyle, UiError, TextSpan };
+import rune.text.{ TextEngine };
+import rune.scene.{ TextRequest, TextStyle, TextWidth, FontWeight, CornerRadii };
+import settings.{ Theme };
+
+pub enum Kind { Paragraph, Quote, Pre, Heading, Rule, List, Table }
+pub struct Block { pub kind: Kind, pub start: usize, pub end: usize, pub level: usize = 0usize, pub columns: usize = 0usize, pub align: u8 = 0u8, pub header: bool = false, pub code_offset: usize = 0usize }
+impl Block {
+    fn margin(self) -> f32 { return match self.kind { Kind.Quote => 5.0f32, Kind.Pre => 6.0f32, Kind.Heading => 3.0f32, Kind.Rule => 8.0f32, Kind.List => 2.0f32, _ => 0.0f32 }; }
+    fn inset(self) -> f32 { return match self.kind { Kind.Quote => 22.3f32, Kind.Pre => 21.125f32, _ => 0.0f32 }; }
+    fn size(self) -> f32 { return match self.kind { Kind.Quote => 13.5f32, Kind.Pre => 12.5f32, Kind.Heading => [15.5f32, 14.5f32, 14.0f32, 13.5f32][self.level], Kind.Table => 13.0f32, _ => 14.0f32 }; }
+    fn line(self) -> f32 { return match self.kind { Kind.Quote => 19.575f32, Kind.Pre => 18.125f32, Kind.Heading => self.size() * 1.35f32, Kind.Table => 18.85f32, _ => 20.72f32 }; }
+    fn local(self, all: Slice[TextSpan], p: Theme, inout spans: Vec[TextSpan]) -> Result[(), UiError] can(Alloc) {
+        spans.clear();
+        if self.kind == Kind.Pre && self.end > self.start {
+            try spans.push(TextSpan { start: 0usize, end: self.end - self.start, monospace: true, color: p.ink, ..default }) else |e| return Err(UiError.Native);
+            return Ok(());
+        }
+        for s in all {
+            if s.start >= self.end { break; }
+            if s.end <= self.start { continue; }
+            var part = s;
+            part.start = if s.start > self.start { s.start - self.start } else { 0usize };
+            part.end = (if s.end < self.end { s.end } else { self.end }) - self.start;
+            if self.kind == Kind.Quote && part.color == p.ink { part.color = quote_color(p); }
+            try spans.push(part) else |e| return Err(UiError.Native);
+        }
+        return Ok(());
+    }
+}
+fn quote_color(p: Theme) -> u32 { return if p.light { 0x29292effu32 } else { 0xe8e8ecffu32 }; }
+fn paragraph(text: Slice[u8], start: usize, end: usize, inout blocks: Vec[Block]) -> Result[(), UiError] can(Alloc) {
+    if end <= start || slice_trim(text[start..end]).len() == 0usize { return Ok(()); }
+    let a = if text[start] == 10u8 { start + 1usize } else { start };
+    let b = if end < text.len() && text[end - 1usize] == 10u8 { end - 1usize } else { end };
+    if b > a { try blocks.push(Block { kind: Kind.Paragraph, start: a, end: b, ..default }) else |e| return Err(UiError.Native); }
+    return Ok(());
+}
+pub fn split_blocks(doc: JsonDoc, node: u32, inout blocks: Vec[Block]) -> Result[(), UiError] can(Alloc) {
+    let formats = doc.obj_get(node, "formats") ?? return Ok(());
+    let text = doc.obj_get_str_slice(node, "text");
+    var ranges = Vec::[Block].new(); defer (move ranges).dispose();
+    var it = doc.array_first_child(formats);
+    while let Some(r) = it {
+        it = doc.node_next_sibling(r);
+        let k = doc.obj_get_str_slice(r, "kind");
+        let kind = if slice_eq(k, "blockquote") || slice_eq(k, "expandableBlockquote") { Kind.Quote } else if slice_eq(k, "pre") { Kind.Pre } else { continue; };
+        let offset = doc.obj_get_u64(r, "offset") ?? continue;
+        let length = doc.obj_get_u64(r, "length") ?? continue;
+        if offset >= text.len() as u64 || length == 0u64 || length > 9007199254740991u64 { continue; }
+        let start = boundary(text, offset) ?? continue;
+        let end = boundary(text, offset + length) ?? continue;
+        if end > start { try ranges.push(Block { kind, start, end, ..default }) else |e| return Err(UiError.Native); }
+    }
+    if ranges.len() == 0usize { return Ok(()); }
+    ranges.sort_by(|a, b| a.start < b.start || (a.start == b.start && a.end > b.end));
+    var cursor = 0usize;
+    for b in ranges.as_slice() {
+        if b.start < cursor { continue; }
+        try paragraph(text, cursor, b.start, inout blocks);
+        try blocks.push(b) else |e| return Err(UiError.Native);
+        cursor = b.end;
+    }
+    return paragraph(text, cursor, text.len(), inout blocks);
+}
+pub fn block_width(inout engine: TextEngine, p: Theme, spoilers: Spoilers, node: u32, text: Slice[u8], blocks: Slice[Block], all: Slice[TextSpan], limit: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+    var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    var width = 0.0f32;
+    for b in blocks {
+        if b.kind == Kind.Rule { continue; }
+        if b.kind == Kind.Table { return Ok(limit); }
+        if b.kind == Kind.Pre && b.code_offset > 0usize {
+            let lang = text[b.start - b.level..b.start];
+            let size = try engine.measure_size(TextRequest { text: lang, spans: [], scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: 11.0f32, weight: FontWeight.Regular, line_height: 16.5f32, tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+            if size.width + 84.0f32 > width { width = size.width + 84.0f32; } if width >= limit { return Ok(limit); }
+        }
+        try b.local(all, p, inout spans);
+        if (spoilers.has(node) || has_inline_code(spans.as_slice())) && b.kind != Kind.Pre { var flow = Flow.new(); defer (move flow).dispose(); try flow.layout(inout engine, spoilers, node, b.start, text[b.start..b.end], spans.as_slice(), limit - b.inset(), b.size(), b.line(), false); let w = flow.width + b.inset(); if w > width { width = w; } continue; }
+        let sz = try engine.measure_size(TextRequest { text: text[b.start..b.end], spans: spans.as_slice(), scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: b.size(), weight: FontWeight.Regular, line_height: b.line(), tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+        let w = sz.width + b.inset();
+        if w > limit { return Ok(limit); }
+        if w > width { width = w; }
+    }
+    if width == 0.0f32 && limit >= 64.0f32 { return Ok(64.0f32); }
+    return Ok(width);
+}
+pub fn draw_blocks(icons: Icons, telegram: bool, inout photos: Avatars, inout engine: TextEngine, f: Frame, p: Theme, spoilers: Spoilers, node: u32, text: Slice[u8], blocks: Slice[Block], all: Slice[TextSpan], width: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    try f.begin_styled(UiStyle { width, ..default });
+    var first = true;
+    var prev = 0.0f32;
+    for b in blocks {
+        let gap = if b.margin() > prev { b.margin() } else { prev };
+        if gap > 0.0f32 && (telegram || !first) { try f.begin_styled(UiStyle { height: gap, ..default }); try f.end(); }
+        first = false; prev = b.margin();
+        if b.kind == Kind.Rule { try f.begin_styled(UiStyle { width, height: 0.6f32, bg_rgba: p.line, ..default }); try f.end(); continue; }
+        try b.local(all, p, inout spans);
+        if b.kind == Kind.Table {
+            try table_cell(f, p, b, text, spans.as_slice(), width); continue;
+        }
+        var flow = Flow.new(); defer (move flow).dispose(); let custom = !telegram && b.kind != Kind.Pre && try flow.custom(f, inout photos, text[b.start..b.end], spans.as_slice());
+        let mixed = (custom || spoilers.has(node) || has_inline_code(spans.as_slice())) && b.kind != Kind.Pre; if mixed { try flow.layout(inout engine, spoilers, node, b.start, text[b.start..b.end], spans.as_slice(), width - b.inset(), b.size(), b.line(), false); }
+        let quote = b.kind == Kind.Quote;
+        if quote {
+            try f.begin_styled(UiStyle { width, dir: 1u8, ..default });
+            let size = try engine.measure_size(TextRequest { text: text[b.start..b.end], spans: spans.as_slice(), scale: 2.0f32, wrap: true, width: TextWidth.Definite(width - b.inset()), style: TextStyle { size: b.size(), weight: FontWeight.Regular, line_height: b.line(), tracking: 0.0f32, ..default } }) else |e| return Err(UiError.Native);
+            try f.begin_styled(UiStyle { width: 2.3f32, height: (if mixed { flow.height } else { size.height }) + (if telegram {8.0f32} else {12.0f32}), bg_rgba: if telegram {p.accent} else {(p.ink & 0xffffff00u32) | 71u32}, ..default }); try f.end();
+            try f.begin_styled(UiStyle { width: width - 2.3f32, pad_x: 10.0f32, pad_y: if telegram {4.0f32} else {6.0f32}, bg_rgba: if telegram {(p.accent & 0xffffff00u32) | 20u32} else if p.light {0x0f172a0bu32} else {0x00000029u32}, radii: Some(CornerRadii { top_left: 0.0f32, bottom_left: 0.0f32, top_right: 7.0f32, bottom_right: 7.0f32 }), ..default });
+        } else if b.kind == Kind.Pre && b.code_offset > 0usize {
+            try fence(icons, f, p, b, node, text, spans.as_slice(), width);
+            continue;
+        } else if b.kind == Kind.Pre {
+            try f.begin_styled(UiStyle { width, pad_x: 10.5625f32, pad_y: 8.5625f32, bg_rgba: (p.card & 0xffffff00u32) | 140u32, border_width: 0.5625f32, border_rgba: if p.light { 0x00000013u32 } else { 0xffffff13u32 }, radius: 8.0f32, ..default });
+        }
+        if mixed { try flow.draw(f, p, text[b.start..b.end], spans.as_slice(), b.size(), b.line(), if quote && telegram { quote_color(p) } else { p.ink }); } else { try f.label_spans(text[b.start..b.end], spans.as_slice(), UiStyle { font_size: b.size(), line_height: b.line(), max_width: Some(width - b.inset()), fg_rgba: if quote && telegram { quote_color(p) } else { p.ink }, ..default }); }
+        if quote || b.kind == Kind.Pre { try f.end(); }
+        if quote { try f.end(); }
+    }
+    if telegram && prev > 0.0f32 { try f.begin_styled(UiStyle { height: prev, ..default }); try f.end(); }
+    return f.end();
+}
+
+fn has_inline_code(spans: Slice[TextSpan]) -> bool { for span in spans { if span.monospace { return true; } } return false; }
+fn fence(icons: Icons, f: Frame, p: Theme, b: Block, node: u32, text: Slice[u8], spans: Slice[TextSpan], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { width, bg_rgba: (p.card & 0xffffff00u32) | 140u32, border_rgba: p.line, border_width: 0.5625f32, radius: 8.0f32, clip: true, ..default });
+    try f.begin_styled(UiStyle { width, height: 30.0f32, pad_x: 10.0f32, dir: 1u8, align: 1u8, bg_rgba: (p.ink & 0xffffff00u32) | 10u32, ..default });
+    let lang = [TextSpan { start: 0usize, end: b.level, monospace: true, color: p.muted, ..default }];
+    try f.label_spans(text[b.start - b.level..b.start], lang[..], UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, ellipsis: true, flex_grow: 1.0f32, ..default });
+    let tag = ((node as u64) << 32u64) | 0x40000000u64 | (b.code_offset as u64);
+    let copy = [TextSpan { start: 0usize, end: 4usize, color: p.muted, tag, ..default }];
+    try icons.draw(f, Icon.Copy, 12.0f32);
+    try f.begin_styled(UiStyle { width: 4.0f32, ..default }); try f.end();
+    try f.label_spans("Copy", copy[..], UiStyle { font_size: 11.0f32, line_height: 16.5f32, fg_rgba: p.muted, ..default });
+    try f.end(); try f.begin_styled(UiStyle { width, height: 0.56f32, bg_rgba: p.line, ..default }); try f.end();
+    try f.begin_styled(UiStyle { width, pad_x: 10.56f32, pad_y: 8.56f32, ..default });
+    try f.label_spans(text[b.start..b.end], spans, UiStyle { font_size: 12.5f32, line_height: 18.5f32, max_width: Some(width - 21.125f32), fg_rgba: p.ink, ..default });
+    try f.end(); return f.end();
+}
+fn table_cell(f: Frame, p: Theme, b: Block, text: Slice[u8], spans: Slice[TextSpan], width: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let cell = width / (b.columns as f32);
+    if b.level == 0usize { try f.begin_styled(UiStyle { width, dir: 1u8, bg_rgba: if b.header { p.field } else { 0u32 }, ..default }); }
+    let pad = if cell > 40.0f32 { 10.0f32 } else { cell * 0.1f32 };
+    try f.begin_styled(UiStyle { width: cell, pad_x: pad, pad_y: 6.0f32, align: b.align, border_width: 0.3f32, border_rgba: p.line, clip: true, ..default });
+    if b.end > b.start { try f.label_spans(text[b.start..b.end], spans, UiStyle { font_size: b.size(), line_height: b.line(), max_width: Some(cell - pad * 2.0f32), fg_rgba: p.ink, ..default }); }
+    try f.end(); if b.level + 1usize == b.columns { try f.end(); } return Ok(());
+}
+
+@test
+fn ordered_telegram_blocks() can(Alloc, Panic) {
+    let doc = try JsonDoc.parse("{\"text\":\"🚀\\nFirst\\nSecond\\nEnd\",\"formats\":[{\"kind\":\"pre\",\"offset\":9,\"length\":6},{\"kind\":\"pre\",\"offset\":3,\"length\":1},{\"kind\":\"blockquote\",\"offset\":3,\"length\":5},{\"kind\":\"expandableBlockquote\",\"offset\":5,\"length\":10},{\"kind\":\"pre\",\"offset\":1,\"length\":2}]}") else |e| panic("parse"); defer (move doc).dispose();
+    var blocks = Vec::[Block].new(); defer (move blocks).dispose();
+    try split_blocks(doc, doc.root(), inout blocks) else |e| panic("split");
+    let text = doc.obj_get_str_slice(doc.root(), "text");
+    let a = blocks.as_slice();
+    assert(a.len() == 4usize);
+    assert(a[0usize].kind == Kind.Paragraph && slice_eq(text[a[0usize].start..a[0usize].end], "🚀"));
+    assert(a[1usize].kind == Kind.Quote && slice_eq(text[a[1usize].start..a[1usize].end], "First"));
+    assert(a[2usize].kind == Kind.Pre && slice_eq(text[a[2usize].start..a[2usize].end], "Second"));
+    assert(a[3usize].kind == Kind.Paragraph && slice_eq(text[a[3usize].start..a[3usize].end], "End"));
+}

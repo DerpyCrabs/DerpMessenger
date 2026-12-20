@@ -1,0 +1,325 @@
+import api.{ Failure, request };
+import compress.{ gzip_compress, gzip_decompress };
+import http_client.{ HttpPool };
+import load.{ Pending, launch };
+import rune.{ ImageHandle, Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec, Vec };
+import std.codec.json_dom.{ JsonDoc, JSON_ARRAY, JSON_OBJECT };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_starts_with };
+import std.core.time.{ Instant, Duration };
+import std.linux.reactor.{ Cancellation };
+import std.linux.time.{ monotonic };
+
+// Match client/ui/TgsPlayer.tsx. Run inflation and validation on the HTTP
+// effect's worker, before the document reaches the native renderer.
+const MAX_TGS: usize = 65536usize;
+fn unpack(bytes: Slice[u8]) -> Result[StrBuf, Failure] can(Alloc, Ffi) {
+    ensure(!bytes.is_empty() && bytes.len() <= MAX_TGS, Failure.InvalidData);
+    let json = try gzip_decompress(bytes, 4194304usize) else |e| return Err(Failure.InvalidData);
+    if !valid(json.as_slice()) { (move json).dispose(); return Err(Failure.InvalidData); }
+    return Ok(move json);
+}
+fn valid(json: Slice[u8]) -> bool can(Alloc) {
+    let d = try JsonDoc.parse(json) else |e| return false;
+    defer (move d).dispose();
+    if d.kind(d.root()) != JSON_OBJECT { return false; }
+    // Check every occurrence, even when keys are duplicated or escaped.
+    var field = d.obj_first_child(d.root());
+    while let Some(n) = field {
+        field = d.node_next_sibling(n);
+        if !slice_eq(d.node_key_slice(n), "assets") { continue; }
+        if d.kind(n) != JSON_ARRAY { return false; }
+        var entry = d.array_first_child(n);
+        while let Some(asset) = entry {
+            entry = d.node_next_sibling(asset);
+            if d.kind(asset) != JSON_OBJECT { return false; }
+            var key = d.obj_first_child(asset);
+            while let Some(k) = key {
+                key = d.node_next_sibling(k);
+                let name = d.node_key_slice(k);
+                if (slice_eq(name, "p") || slice_eq(name, "u")) && !d.str_slice(k).is_empty() { return false; }
+            }
+        }
+    }
+    return true;
+}
+fn fetch(pool: HttpPool, url: Slice[u8], payload: Slice[u8], stop: Cancellation) -> Result[StrBuf, Failure] can(Alloc, Ffi, Block) {
+    ensure(slice_starts_with(url, "/api/"), Failure.InvalidData);
+    let res = try request(pool, url[5usize..], "", stop, MAX_TGS);
+    defer (move res).dispose();
+    return unpack(res.body.as_slice());
+}
+
+@extern("C") fn dlopen(name: *u8, flags: i32) -> *mut u8;
+@extern("C") fn dlsym(lib: *mut u8, name: *u8) -> *mut u8;
+@extern("C") fn dlclose(lib: *mut u8) -> i32;
+
+// A portable build may ship the decoder beside the executable. The dynamic
+// loader expands $ORIGIN independently of the current working directory.
+fn open_tlottie() -> *mut u8 can(Ffi) {
+    let lib = dlopen(c_literal("libtlottie.so"), 2i32);
+    if !ptr_is_null(lib) { return lib; }
+    return dlopen(c_literal("$ORIGIN/lib/libtlottie.so"), 2i32);
+}
+
+// Optional Telegram Lottie C API. One renderer per visible URL + target
+// size. Repeated occurrences share a single immutable Rune frame.
+linear struct Animation {
+    lib: *mut u8, instance: *mut u8,
+    release: fn(*mut u8) -> (),
+    render: fn(*mut u8, f32, u32, u32, *mut u32, usize, u32) -> i32,
+    count: u32, interval: u64, width: u32,
+}
+impl Animation {
+    fn open(json: StrBuf) -> Option[Animation] can(Ffi) {
+        let lib = open_tlottie();
+        if ptr_is_null(lib) { return None; }
+        let create = dlsym(lib, c_literal("tlottie_new"));
+        let drop = dlsym(lib, c_literal("tlottie_drop"));
+        let paint = dlsym(lib, c_literal("tlottie_render"));
+        let rate = dlsym(lib, c_literal("tlottie_frame_rate"));
+        let count = dlsym(lib, c_literal("tlottie_frame_count"));
+        if ptr_is_null(create) || ptr_is_null(drop) || ptr_is_null(paint) || ptr_is_null(rate) || ptr_is_null(count) {
+            let _ = dlclose(lib); return None;
+        }
+        let make = trust(Transmute) { transmute::[fn(*u8, usize) -> *mut u8](create) };
+        let release = trust(Transmute) { transmute::[fn(*mut u8) -> ()](drop) };
+        let render = trust(Transmute) { transmute::[fn(*mut u8, f32, u32, u32, *mut u32, usize, u32) -> i32](paint) };
+        let frames = trust(Transmute) { transmute::[fn(*mut u8) -> u32](count) };
+        let fps = trust(Transmute) { transmute::[fn(*mut u8) -> f32](rate) };
+        let instance = make(json.as_ptr(), json.len());
+        if ptr_is_null(instance) { let _ = dlclose(lib); return None; }
+        let dimension = dlsym(lib, c_literal("tlottie_width"));
+        let width = if ptr_is_null(dimension) { 0u32 } else {
+            let read = trust(Transmute) { transmute::[fn(*mut u8) -> u32](dimension) };
+            read(instance)
+        };
+        let frequency = fps(instance); let total = frames(instance);
+        if !(frequency >= 1.0f32 && frequency <= 120.0f32) || total == 0u32 {
+            release(instance); let _ = dlclose(lib); return None;
+        }
+        return Some(Animation { lib, instance, release, render, width, count: total, interval: (1000000000.0f64 / (frequency as f64) + 0.5f64) as u64 });
+    }
+    pub fn dispose(own self) can(Ffi) {
+        let Animation { lib, instance, release, render: _, width: _, count: _, interval: _ } = move self;
+        release(instance);
+        let _ = dlclose(lib);
+    }
+    fn frame(self, side: u32, index: u32) -> Option[ImageHandle] can(Alloc, Ffi) {
+        if side == 0u32 || side > 512u32 || index >= self.count { return None; }
+        let size = side as usize;
+        var pixels = try Vec::[u8].filled(size * size * 4usize, 0u8) else |e| return None;
+        let render = self.render;
+        if render(self.instance, index as f32, side, side, pixels.as_mut_ptr() as *mut u32, size * size, 1u32) != 0i32 {
+            (move pixels).dispose(); return None;
+        }
+        straight(pixels.as_mut_slice());
+        return ImageHandle.new(side, side, size * 4usize, move pixels);
+    }
+}
+// TLottie emits premultiplied RGBA. Rune takes straight RGBA.
+fn straight(pixels: MutSlice[u8]) {
+    var i = 0usize;
+    while i + 3usize < pixels.len() {
+        let a = pixels[i + 3usize] as u32;
+        if a != 0u32 && a != 255u32 {
+            for j in i..(i + 3usize) {
+                let c = ((pixels[j] as u32) * 255u32 + a / 2u32) / a;
+                pixels[j] = if c > 255u32 { 255u8 } else { c as u8 };
+            }
+        }
+        i += 4usize;
+    }
+}
+// The same desktop animation preference used by GTK. GSettings is optional
+// on bare Wayland sessions. Check the schema before opening it, since
+// GSettings treats a missing schema or key as a fatal application error.
+pub fn desktop_motion() -> bool can(Ffi) {
+    // RTLD_NODELETE keeps GLib's registered types valid between reads.
+    let lib = dlopen(c_literal("libgio-2.0.so.0"), 4098i32);
+    if ptr_is_null(lib) { return true; }
+    defer { let _ = dlclose(lib); }
+    let source = dlsym(lib, c_literal("g_settings_schema_source_get_default"));
+    let find = dlsym(lib, c_literal("g_settings_schema_source_lookup"));
+    let has = dlsym(lib, c_literal("g_settings_schema_has_key"));
+    let unref = dlsym(lib, c_literal("g_settings_schema_unref"));
+    let create = dlsym(lib, c_literal("g_settings_new_full"));
+    let read = dlsym(lib, c_literal("g_settings_get_boolean"));
+    let drop = dlsym(lib, c_literal("g_object_unref"));
+    if ptr_is_null(source) || ptr_is_null(find) || ptr_is_null(has) || ptr_is_null(unref) || ptr_is_null(create) || ptr_is_null(read) || ptr_is_null(drop) { return true; }
+    let get_source = trust(Transmute) { transmute::[fn() -> *mut u8](source) };
+    let lookup = trust(Transmute) { transmute::[fn(*mut u8, *u8, i32) -> *mut u8](find) };
+    let contains = trust(Transmute) { transmute::[fn(*mut u8, *u8) -> i32](has) };
+    let release = trust(Transmute) { transmute::[fn(*mut u8) -> ()](unref) };
+    let open = trust(Transmute) { transmute::[fn(*mut u8, *mut u8, *u8) -> *mut u8](create) };
+    let enabled = trust(Transmute) { transmute::[fn(*mut u8, *u8) -> i32](read) };
+    let close = trust(Transmute) { transmute::[fn(*mut u8) -> ()](drop) };
+    let root = get_source(); if ptr_is_null(root) { return true; }
+    let schema = lookup(root, c_literal("org.gnome.desktop.interface"), 1i32);
+    if ptr_is_null(schema) { return true; } defer release(schema);
+    let key = c_literal("enable-animations");
+    if contains(schema, key) == 0i32 { return true; }
+    let settings = open(schema, null_mut::[u8](), null_ptr::[u8]());
+    if ptr_is_null(settings) { return true; } defer close(settings);
+    return enabled(settings, key) != 0i32;
+}
+
+linear struct Entry {
+    url: StrBuf, side: u32, used: u64, pending: Option[Pending[StrBuf]],
+    player: Option[Animation] = None, image: Option[ImageHandle] = None,
+    start: Instant, last: Option[u32] = None
+}
+impl Entry {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Entry { url, side: _, used: _, pending, player, image, start: _, last: _ } = move self;
+        (move url).dispose();
+        if let Some(task) = move pending { (move task).discard(); }
+        if let Some(animation) = move player { (move animation).dispose(); }
+        if let Some(frame) = move image { (move frame).dispose(); }
+    }
+    fn poll(inout self, f: Frame, now: Instant, animate: bool) -> bool can(Alloc, Ffi, Block) {
+        if let Some(job) = self.pending {
+            let result = job.take() ?? return false;
+            if let Some(old) = replace::[Option[Pending[StrBuf]]](inout self.pending, None) { (move old).dispose(); }
+            let json = move result ?? return true; defer (move json).dispose();
+            if let Some(old) = replace::[Option[Animation]](inout self.player, Animation.open(json)) { (move old).dispose(); }
+            self.start = now;
+            if self.player == None { return true; }
+        }
+        let next = if let Some(player) = self.player {
+            let age = (now.since(self.start) ?? Duration.from_ns(0u64)).as_ns();
+            let index = if animate { frame_at(age, player.interval, player.count) } else { self.last ?? 0u32 };
+            if animate && player.count > 1u32 {
+                f.arm(now, now.after(Duration.from_ns(player.interval - age % player.interval)));
+            }
+            if self.last == Some(index) { return false; }
+            self.last = Some(index);
+            player.frame(self.side, index)
+        } else { return false; };
+        if let Some(image) = move next {
+            let patched=if let Some(old)=self.image {f.update_image(old,image)} else {false};
+            if let Some(old) = replace::[Option[ImageHandle]](inout self.image, Some(move image)) { (move old).dispose(); }
+            return !patched;
+        } else {
+            if let Some(old) = replace::[Option[Animation]](inout self.player, None) { (move old).dispose(); }
+        }
+        return true;
+    }
+}
+// Skip missed frames rather than slowing down the loop.
+fn frame_at(age: u64, interval: u64, count: u32) -> u32 {
+    return ((age / interval) % (count as u64)) as u32;
+}
+
+pub linear struct Stickers { items: LinearVec[Entry], active: usize, available: Option[bool] = None, animate: bool = true, next_preference: Option[Instant] = None }
+impl Stickers {
+    pub fn new() -> Stickers { return Stickers { items: LinearVec::[Entry].new(), active: 0usize, ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Stickers { items, active: _, available: _, animate: _, next_preference: _ } = move self;
+        (move items).dispose();
+    }
+    pub fn poll(inout self, f: Frame, epoch: u64) -> bool can(Alloc, Ffi, Block) {
+        if self.items.is_empty() { return false; }
+        let now = try monotonic() else |e| return false;
+        if !now.before(self.next_preference ?? now) {
+            self.animate = desktop_motion();
+            self.next_preference = now.after(Duration.from_ns(1000000000u64));
+        }
+        let animate = self.animate;
+        if !animate { f.arm(now, self.next_preference); }
+        var active = 0usize;
+        var changed = false;
+        var i = self.items.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.items.with::[bool](i, |entry: Entry| entry.used != epoch) == Some(true) {
+                if let Some(old) = self.items.remove(i) { (move old).dispose(); changed = true; }
+                continue;
+            }
+            if self.items.with_mut::[bool](i, |inout entry: Entry| entry.poll(f, now, animate)) == Some(true) { changed = true; }
+            if self.items.with::[bool](i, |entry: Entry| entry.pending != None) == Some(true) { active += 1usize; }
+        }
+        self.active = active;
+        return changed;
+    }
+    pub fn intrinsic_width(self, url: Slice[u8]) -> Option[u32] {
+        for i in 0usize..self.items.len() {
+            let width = self.items.with::[u32](i, |entry: Entry| {
+                if entry.url.eq_slice(url) {
+                    if let Some(player) = entry.player { return player.width; }
+                }
+                return 0u32;
+            }) ?? 0u32;
+            if width > 0u32 { return Some(width); }
+        }
+        return None;
+    }
+    pub fn picture(inout self, f: Frame, url: Slice[u8], epoch: u64, size: u32) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) {
+        if !slice_starts_with(url, "/api/") || size == 0u32 { return Ok(None); }
+        // Avoid downloading a whole picker when the optional decoder is absent.
+        if self.available == None {
+            let lib = open_tlottie();
+            self.available = Some(!ptr_is_null(lib));
+            if !ptr_is_null(lib) { let _ = dlclose(lib); }
+        }
+        if self.available == Some(false) { return Ok(None); }
+        let side = if size > 512u32 { 512u32 } else { size };
+        for i in 0usize..self.items.len() {
+            if self.items.with::[bool](i, |entry: Entry| entry.side == side && entry.url.eq_slice(url)) != Some(true) { continue; }
+            return Ok(self.items.with_mut::[Option[ImageHandle]](i, |inout entry: Entry| {
+                    entry.used = epoch;
+                    if let Some(img) = entry.image { return img.clone(); }
+                    return None;
+                }) ?? None);
+        }
+        // Bound simultaneous downloads independently of GStreamer slots.
+        if self.active >= 4usize { return Ok(None); }
+        let key = try StrBuf.from_slice(url) else |e| return Err(UiError.Native);
+        let task = try launch::[StrBuf](f, url, "", fetch) else |e| { (move key).dispose(); return Ok(None); };
+        try self.items.push_or_dispose(Entry { url: move key, side, used: epoch, pending: Some(move task), start: Instant.at_ns(0u64), ..default }) else |e| return Err(UiError.Native);
+        self.active += 1usize;
+        return Ok(None);
+    }
+}
+@test
+fn tgs_loop() can(Panic) {
+    assert(frame_at(0u64, 10u64, 12u32) == 0u32);
+    assert(frame_at(119u64, 10u64, 12u32) == 11u32);
+    assert(frame_at(120u64, 10u64, 12u32) == 0u32);
+    assert(frame_at(365u64, 10u64, 12u32) == 0u32);
+}
+
+@test
+fn tgs_bounds_and_assets() can(Alloc, Ffi, Panic) {
+    assert(valid("{\"assets\":[{\"id\":\"precomp\",\"layers\":[]}]}"));
+    assert(!valid("{\"assets\":[{\"p\":\"image.png\"}]}"));
+    assert(!valid("{\"assets\":[],\"assets\":[{\"\\u0075\":\"file:\"}]}"));
+    let values = [100u8, 50u8, 0u8, 128u8, 10u8, 31u8, 64u8, 255u8];
+    var data = Vec::[u8].new(); defer (move data).dispose(); assert(data.extend_from_slice(values[..]) == Ok(())); let rgba = data.as_mut_slice(); straight(rgba);
+    assert(rgba[0usize] == 199u8 && rgba[1usize] == 100u8 && rgba[6usize] == 64u8);
+    if let Ok(bad) = unpack("not gzip") { (move bad).dispose(); panic("invalid gzip"); }
+    let too_large = try Vec::[u8].filled(MAX_TGS + 1usize, 0u8) else |e| panic("input");
+    defer (move too_large).dispose();
+    if let Ok(bad) = unpack(too_large.as_slice()) { (move bad).dispose(); panic("size"); }
+}
+
+@test
+fn tgs_frame_rendering() can(Alloc, Ffi, Panic) {
+    let raw = "{\"v\":\"5.7.4\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":64,\"h\":64,\"assets\":[],\"layers\":[{\"ddd\":0,\"ind\":1,\"ty\":1,\"nm\":\"square\",\"sr\":1,\"sw\":20,\"sh\":20,\"sc\":\"#ff8000\",\"ks\":{\"o\":{\"a\":0,\"k\":50},\"r\":{\"a\":0,\"k\":0},\"p\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0,0,0],\"e\":[40,40,0],\"i\":{\"x\":1,\"y\":1},\"o\":{\"x\":0,\"y\":0}},{\"t\":29,\"s\":[40,40,0]}]},\"a\":{\"a\":0,\"k\":[0,0,0]},\"s\":{\"a\":0,\"k\":[100,100,100]}},\"ao\":0,\"ip\":0,\"op\":30,\"st\":0,\"bm\":0}]}";
+    let bytes = try gzip_compress(raw, 3i32) else |e| panic("gzip");
+    defer (move bytes).dispose();
+    let json = try unpack(bytes.as_slice()) else |e| panic("unpack");
+    defer (move json).dispose();
+    let lib = open_tlottie();
+    if ptr_is_null(lib) { return; }
+    defer { let _ = dlclose(lib); }
+    let animation = Animation.open(json) ?? panic("parse"); defer (move animation).dispose();
+    assert(animation.width == 64u32 && animation.count == 30u32 && animation.interval == 33333333u64);
+    let first = animation.frame(64u32, 0u32) ?? panic("render"); defer (move first).dispose();
+    let last = animation.frame(64u32, 29u32) ?? panic("render end"); defer (move last).dispose();
+    let at = (5usize * 64usize + 5usize) * 4usize;
+    assert(first.view().pixels[at] == 255u8 && first.view().pixels[at + 3usize] >= 126u8 && first.view().pixels[at + 3usize] <= 129u8);
+    assert(last.view().pixels[at + 3usize] == 0u8);
+}

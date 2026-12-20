@@ -1,0 +1,474 @@
+import edit_media.{ EditMedia };
+import attachments.{ Attachments, Stage };
+import attachments_io.{ edit_upload, EditReceipt };
+import rune.{ Event };
+import std.codec.json_dom.{JSON_OBJECT};
+import api.{ Failure, message_path, edit_message, delete_message, WriteResult };
+import drafts.{ DraftNotice };
+import load.{ Pending, launch };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_trim };
+import std.core.registration.{ Target };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.alloc.str.{ StrBuf };
+import rune.{ UiStyle, UiError, Frame };
+import rune.text.{ TextEngine };
+import rune.scene.{ FontWeight, Point, ShadowSpec, ColorRgba, TextRequest, TextStyle, TextWidth };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+
+pub struct Policy { pub local: bool = false, pub everyone: bool = false, pub scoped: bool = false }
+pub fn service(doc:JsonDoc,m:u32)->bool {
+    let node=doc.obj_get(m,"service") ?? return false;
+    return doc.kind(node)==JSON_OBJECT || doc.obj_get_bool(m,"service")==Some(true);
+}
+pub fn removed(doc: JsonDoc, m: u32) -> bool {
+    if slice_eq(doc.obj_get_str_slice(m, "kind"), "removed") { return true; }
+    if let Some(raw) = doc.obj_get(m, "raw") { return slice_eq(doc.obj_get_str_slice(raw, "t"), "rm"); }
+    return false;
+}
+pub fn editable(ws: JsonDoc, chat: u32, doc: JsonDoc, m: u32) -> bool {
+    if removed(doc, m) || doc.obj_get_str_slice(m, "delivery").len() > 0usize { return false; }
+    let mine = doc.obj_get_bool(m, "mine") == Some(true);
+    if !slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram") { return mine; }
+    if !mine {
+        let perms = ws.obj_get(chat, "permissions") ?? return false;
+        if ws.obj_get_bool(perms, "canEditMessages") != Some(true) { return false; }
+    }
+    if let Some(explicit) = doc.obj_get_bool(m, "editableContent") { return explicit; }
+    if service(doc,m) { return false; }
+    for key in ["forwardedFrom", "poll", "contact", "story"] { if doc.obj_get(m, key) != None { return false; } }
+    for kind in ["voice", "round-video", "sticker", "story"] { if slice_eq(doc.obj_get_str_slice(m, "kind"), kind) { return false; } }
+    return true;
+}
+pub fn last_editable(ws:JsonDoc,chat:u32,d:JsonDoc,thread:bool)->Option[u32] {
+    let history=d.obj_get(d.root(),"history") ?? d.root();
+    let list=d.obj_get(history,"messages") ?? return None;
+    let tg=slice_eq(ws.obj_get_str_slice(chat,"source"),"Telegram");
+    var next=d.array_first_child(list);
+    var last:Option[u32]=None;
+    while let Some(m)=next {
+        next=d.node_next_sibling(m);
+        if d.obj_get_bool(m,"mine")!=Some(true) || !editable(ws,chat,d,m) {continue;}
+        if !thread && !tg && !d.obj_get_str_slice(m,"parent").is_empty() {continue;}
+        if !d.obj_get_str_slice(m,"text").is_empty() || d.obj_get(m,"media")!=None || !d.obj_get_str_slice(m,"attachment").is_empty() {last=Some(m);}
+    }
+    let item=last ?? return None;
+    let group=d.obj_get_str_slice(item,"groupedId");
+    if group.is_empty() {return last;}
+    var first:Option[u32]=None;
+    next=d.array_first_child(list);
+    while let Some(m)=next {
+        next=d.node_next_sibling(m);
+        if !slice_eq(group,d.obj_get_str_slice(m,"groupedId")) || !slice_eq(d.obj_get_str_slice(m,"chatId"),d.obj_get_str_slice(item,"chatId")) {continue;}
+        if !editable(ws,chat,d,m) || (d.obj_get(m,"media")==None && d.obj_get_str_slice(m,"attachment").is_empty()) {continue;}
+        if first==None {first=Some(m);}
+        if !slice_trim(d.obj_get_str_slice(m,"text")).is_empty() {return Some(m);}
+    }
+    return if first==None {last} else {first};
+}
+
+pub fn policy(ws: JsonDoc, chat: u32, doc: JsonDoc, m: u32) -> Policy {
+    let none = Policy { ..default };
+    if removed(doc, m) || doc.obj_get_str_slice(m, "delivery").len() > 0usize { return none; }
+    let mine = doc.obj_get_bool(m, "mine") == Some(true);
+    if !slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram") { return Policy { everyone: mine, ..default }; }
+    if service(doc,m) { return none; }
+    let rules = ws.obj_get(chat, "deletion") ?? return none;
+    let scope = ws.obj_get(rules, if mine { "own" } else { "incoming" }) ?? return none;
+    return Policy { scoped: true, local: ws.obj_get_bool(scope, "self") == Some(true), everyone: ws.obj_get_bool(scope, "everyone") == Some(true) };
+}
+fn fresh(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("message action"); }
+// A request follows its original chat and thread until the server responds.
+linear struct EditRequest {
+    job: Option[Pending[WriteResult]], transfer: Option[Pending[EditReceipt]]
+}
+impl EditRequest {
+    fn new() -> EditRequest {return EditRequest {job:None,transfer:None};}
+    fn dispose(own self) can(Alloc,Ffi,Block) {
+        let EditRequest {job,transfer}=move self;
+        if let Some(task)=move job {(move task).dispose();}
+        if let Some(task)=move transfer {(move task).dispose();}
+    }
+    fn busy(self) -> bool {
+        if let Some(task)=self.transfer {return true;}
+        if let Some(task)=self.job {return true;}
+        return false;
+    }
+    fn poll(inout self, inout caption:StrBuf, inout reason:StrBuf) -> Option[Result[(), Failure]] can(Alloc, Ffi, Block) {
+        if let Some(task) = self.transfer {
+            let answer = task.take() ?? return None;
+            let failure = task.failure() ?? Failure.Transport;
+            if let Some(done) = replace::[Option[Pending[EditReceipt]]](inout self.transfer,None) { (move done).dispose(); }
+            let receipt = move answer ?? {return Some(Err(failure));};
+            let EditReceipt {saved, failure: error} = move receipt;
+            if !saved.is_empty() {
+                let old = replace::[StrBuf](inout caption,move saved);
+                (move old).dispose();
+            } else { (move saved).dispose(); }
+            if let Some(e) = error {return Some(Err(e));}
+            return Some(Ok(()));
+        }
+        let answer = match self.job { Some(task) => task.take(), None => None } ?? return None;
+        var failure = Failure.Transport;
+        if let Some(task) = replace::[Option[Pending[WriteResult]]](inout self.job, None) { failure = task.failure() ?? Failure.Transport; (move task).dispose(); }
+        if let Some(doc) = move answer {
+            defer (move doc).dispose();
+            if doc.status < 200u16 || doc.status >= 300u16 {
+                reason.append(doc.error.as_slice());
+                return Some(Err(Failure.Status(doc.status)));
+            }
+            return Some(Ok(()));
+        }
+        return Some(Err(failure));
+    }
+}
+fn report_failure(inout notice:DraftNotice, f:Frame, online:bool, failure:Failure, inout reason:StrBuf) can(Alloc,Ffi) {
+    let code=if let Failure.Status(status)=failure {status} else {0u16};
+    if reason.is_empty() {
+        if code==0u16 {reason.append("Failed to fetch");}
+        else {reason.append("Request failed (");reason.write_u64(code as u64);reason.append(")");}
+    }
+    notice.report(f,code,reason.as_slice(),online);
+}
+pub linear struct SavedEdit {
+    room: StrBuf, message: StrBuf, path: StrBuf, text: StrBuf, saved: StrBuf,
+    media: EditMedia, stage: Option[Stage], request: EditRequest
+}
+impl SavedEdit {
+    pub fn busy(self) -> bool {return self.request.busy();}
+    pub fn id(self) -> Slice[u8] {return self.message.as_slice();}
+    pub fn poll(inout self, inout notice:DraftNotice, f:Frame, online:bool) -> Option[Result[(),Failure]] can(Alloc,Ffi,Block) {
+        var reason=StrBuf.new();defer (move reason).dispose();
+        let result=self.request.poll(inout self.saved,inout reason) ?? return None;
+        if let Err(e)=result {report_failure(inout notice,f,online,e,inout reason);}
+        return Some(result);
+    }
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let SavedEdit {room,message,path,text,saved,media,stage,request}=move self;
+        (move request).dispose();
+        (move room).dispose(); (move message).dispose(); (move path).dispose();
+        (move text).dispose(); (move saved).dispose(); (move media).dispose();
+        if let Some(file)=move stage { (move file).dispose(); }
+    }
+}
+pub linear struct Mutation {
+    saved: StrBuf, request: EditRequest,
+    pub media:EditMedia, pub files:Attachments, room:StrBuf,
+    pub editing: bool, pub confirming: bool, pub editor: Target, pub text: StrBuf, pub cancel: Target,
+    local: Target, everyone: Target, attempted_local: bool, pub message: StrBuf, path: StrBuf, rules: Policy, error: Option[u16]
+}
+impl Mutation {
+    pub fn new() -> Mutation can(Panic) {
+        return Mutation { saved: StrBuf.new(), request:EditRequest.new(), media:EditMedia.new(), files:Attachments.for_edit(),room:StrBuf.new(),editing: false, confirming: false, editor: fresh(0usize), text: StrBuf.new(), cancel: fresh(1usize), attempted_local: false, local: fresh(2usize), everyone: fresh(3usize), message: StrBuf.new(), path: StrBuf.new(), rules: Policy { ..default }, error: None };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Mutation { saved, request, media,files,room,editing: _, confirming: _, editor: _, text, cancel: _, local: _, everyone: _, attempted_local: _, message, path, rules: _, error: _ } = move self;
+        (move saved).dispose();
+        (move request).dispose();
+        (move media).dispose(); (move files).dispose(); (move room).dispose();
+        (move message).dispose(); (move path).dispose(); (move text).dispose();
+    }
+    pub fn busy(self) -> bool {return self.request.busy();}
+    pub fn has_edit(self) -> bool {
+        return self.editing || (self.busy() && !self.confirming && !self.message.is_empty());
+    }
+    pub fn clear(inout self) can(Alloc,Ffi,Block) {
+        if !self.room.is_empty() {self.files.discard_edit(self.room.as_slice(),"");}
+        self.saved.clear(); self.room.clear(); self.media.clear();
+        self.editing = false; self.confirming = false; self.error = None; self.message.clear(); self.text.clear(); self.path.clear();
+    }
+    pub fn suspend_edit(inout self) -> Option[SavedEdit] can(Alloc,Ffi,Block) {
+        if !self.has_edit() {return None;}
+        let stage=self.files.take_edit(self.room.as_slice());
+        self.files.discard_edit(self.room.as_slice(),"");
+        self.editing=false; self.error=None;
+        return Some(SavedEdit {
+            room:replace::[StrBuf](inout self.room,StrBuf.new()),
+            message:replace::[StrBuf](inout self.message,StrBuf.new()),
+            path:replace::[StrBuf](inout self.path,StrBuf.new()),
+            text:replace::[StrBuf](inout self.text,StrBuf.new()),
+            saved:replace::[StrBuf](inout self.saved,StrBuf.new()),
+            media:self.media.take(),stage:move stage,
+            request:replace::[EditRequest](inout self.request,EditRequest.new())
+        });
+    }
+    pub fn resume_edit(inout self, own edit:SavedEdit) -> Result[(),UiError] can(Alloc,Ffi,Block) {
+        let SavedEdit {room,message,path,text,saved,media,stage,request}=move edit;
+        self.clear();
+        let a=replace::[StrBuf](inout self.room,move room); (move a).dispose();
+        let b=replace::[StrBuf](inout self.message,move message); (move b).dispose();
+        let c=replace::[StrBuf](inout self.path,move path); (move c).dispose();
+        let d=replace::[StrBuf](inout self.text,move text); (move d).dispose();
+        let e=replace::[StrBuf](inout self.saved,move saved); (move e).dispose();
+        let prior=replace::[EditMedia](inout self.media,move media); (move prior).dispose();
+        let previous=replace::[EditRequest](inout self.request,move request);
+        (move previous).dispose();
+        self.editing=!self.busy();
+        if let Some(file)=move stage {try self.files.restore_edit(move file);}
+        return Ok(());
+    }
+    pub fn begin(inout self, ws: JsonDoc, chat: u32, doc: JsonDoc, m: u32, deleting: bool) -> Result[(), UiError] can(Alloc,Ffi,Block) {
+        if self.busy() { return Ok(()); }
+        let rules = policy(ws, chat, doc, m);
+        if deleting { if !rules.local && !rules.everyone { return Ok(()); } } else if !editable(ws, chat, doc, m) { return Ok(()); }
+        self.clear();
+        self.rules = rules; try self.message.push_slice(doc.obj_get_str_slice(m, "id")) else |e| return Err(UiError.Application);
+        message_path(inout self.path, ws.obj_get_str_slice(chat, "id"), doc.obj_get_str_slice(m, "id"), "");
+        if self.path.failed() { return Err(UiError.Application); }
+        if deleting { self.confirming = true; } else {
+            self.editing = true;
+            self.room.append(ws.obj_get_str_slice(chat,"id"));
+            ensure(!self.room.failed(),UiError.Native);
+            try self.media.begin(ws,chat,doc,m);
+            try self.text.push_slice(doc.obj_get_str_slice(m, "text")) else |e| return Err(UiError.Application);
+        }
+        return Ok(());
+    }
+    pub fn staged(self)->bool {return self.editing && self.files.has(self.room.as_slice(),"");}
+    pub fn extra(self,w:f32,viewport:f32)->f32 {
+        return self.media.height(viewport)+self.files.height(self.room.as_slice(),"",w,true,viewport<=640.0f32);
+    }
+    pub fn preview(self,room:Slice[u8],inout label:StrBuf)->bool can(Alloc) {
+        if let Some(task)=self.request.transfer {
+            if !self.room.eq_slice(room) {return false;}
+            label.append(self.text.as_slice());
+            if label.is_empty() {label.append("Attachment");}
+            return true;
+        }
+        return false;
+    }
+    // Return the composer to the ordinary draft while retaining the edit for retry.
+    pub fn optimistic(self,inout doc:JsonDoc,rollback:bool)->Result[(),UiError] can(Alloc) {
+        if self.message.is_empty() || self.confirming || (!rollback && !self.busy()) {return Ok(());}
+        let history=doc.obj_get(doc.root(),"history") ?? doc.root();
+        let list=doc.obj_get(history,"messages") ?? return Ok(());
+        var next=doc.array_first_child(list);
+        while let Some(m)=next {
+            next=doc.node_next_sibling(m);
+            if !self.message.eq_slice(doc.obj_get_str_slice(m,"id")) {continue;}
+            let room=doc.obj_get_str_slice(m,"chatId");
+            if !room.is_empty() && !self.room.eq_slice(room) {continue;}
+            let key=doc.obj_get(m,"text") ?? break;
+            if rollback && !self.text.eq_slice(doc.obj_get_str_slice(m,"text")) {break;}
+            if rollback && !self.saved.is_empty() {
+                let prior=try JsonDoc.parse(self.saved.as_slice()) else |e| return Err(UiError.Native);
+                defer (move prior).dispose();
+                let _=try doc.set_string(key,prior.obj_get_str_slice(prior.root(),"text")) else |e| return Err(UiError.Native);
+            } else {
+                let _=try doc.set_string(key,if rollback {self.media.original_text()} else {self.text.as_slice()}) else |e| return Err(UiError.Native);
+            }
+            break;
+        }
+        return Ok(());
+    }
+    pub fn media_event(inout self,f:Frame,e:Event)->Result[bool,UiError] can(Alloc,Ffi,Block) {
+        if !self.editing || !self.media.replaceable || self.busy() {return Ok(false);}
+        if let Event.Press(id)=e {
+            let staged=self.staged();
+            if self.media.press(id,staged) {f.focus(self.editor);return Ok(true);}
+            let action=if id==self.media.replace.id() {self.files.add.id()} else {id};
+            return self.files.press(f,action,self.room.as_slice(),"");
+        }
+        return self.files.drag(f,e,self.room.as_slice(),"");
+    }
+    fn caption_changed(self,text:Slice[u8],mentions:Slice[u8],caption:Slice[u8])->bool {
+        if !self.saved.is_empty() {return !self.saved.eq_slice(caption);}
+        return !slice_eq(self.media.original_text(),text) || !slice_eq(self.media.original_mentions(),mentions);
+    }
+    pub fn caption_saved(self)->bool {return !self.saved.is_empty();}
+    fn upload(inout self,f:Frame,mentions:Slice[u8],caption:Slice[u8])->Result[(),UiError] can(Alloc,Ffi,Block) {
+        let text=if mentions.is_empty() {slice_trim(self.text.as_slice())} else {self.text.as_slice()};
+        let other=!self.message.eq_slice(self.media.selected());
+        let patch=other && self.caption_changed(text,mentions,caption);
+        var path=StrBuf.new();defer (move path).dispose();
+        message_path(inout path,self.room.as_slice(),self.media.selected(),"");
+        var spec=StrBuf.new();defer (move spec).dispose();
+        try self.files.edit_spec(inout spec,self.room.as_slice(),"",
+            if other {self.media.text()} else {text},
+            if other {self.media.mentions()} else {mentions},
+            if patch {self.path.as_slice()} else {""},if patch {caption} else {""});
+        ensure(!spec.failed() && !path.failed(),UiError.Native);
+        let job=try launch::[EditReceipt](f,path.as_slice(),spec.as_slice(),edit_upload);
+        if let Some(old)=replace::[Option[Pending[EditReceipt]]](inout self.request.transfer,Some(move job)) {(move old).dispose();}
+        self.editing=false; self.error=None;
+        return Ok(());
+    }
+    pub fn press(inout self, f: Frame, id: u64, mentions: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if self.busy() { return Ok(()); }
+        if id == self.cancel.id() { self.clear(); return Ok(()); }
+        var body = StrBuf.new(); defer (move body).dispose();
+        var path = StrBuf.new(); defer (move path).dispose();
+        path.append(self.path.as_slice());
+        if self.confirming {
+            self.attempted_local = id == self.local.id();
+            if self.attempted_local && self.rules.local { path.append("?scope=self"); }
+            else if id != self.everyone.id() || !self.rules.everyone { return Ok(()); }
+        } else if self.editing {
+            let text = if mentions.is_empty() { slice_trim(self.text.as_slice()) } else { self.text.as_slice() };
+            if text.is_empty() && !self.media.has {return Ok(());}
+            body.append("{\"text\":"); try json_quote(text, inout body) else |e| return Err(UiError.Application);
+            if !mentions.is_empty() {body.append(",\"mentions\":");body.append(mentions);}
+            body.append("}");
+            if self.staged() {
+                ensure(!body.failed(),UiError.Native);
+                return self.upload(f,mentions,body.as_slice());
+            }
+        } else { return Ok(()); }
+        if path.failed() || body.failed() { return Err(UiError.Application); }
+        self.error = None;
+        let task = try launch::[WriteResult](f, path.as_slice(), body.as_slice(), if self.confirming { delete_message } else { edit_message });
+        self.editing=false;
+        if let Some(old) = replace::[Option[Pending[WriteResult]]](inout self.request.job, Some(move task)) { (move old).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self, inout notice:DraftNotice, f:Frame, online:bool) -> Option[Result[(), Failure]] can(Alloc, Ffi, Block) {
+        if !self.busy() {return None;}
+        var reason=StrBuf.new();defer (move reason).dispose();
+        let result=self.request.poll(inout self.saved,inout reason) ?? return None;
+        self.editing=!self.confirming && !self.message.is_empty();
+        if let Err(failure)=result {
+            if !self.confirming {report_failure(inout notice,f,online,failure,inout reason);}
+            self.error=Some(if let Failure.Status(code)=failure {code} else {0u16});
+        }
+        return Some(result);
+    }
+    pub fn retry_target(self) -> Target { return if self.attempted_local { self.local } else { self.everyone }; }
+    pub fn dialog(self, f: Frame, icons: Icons, p: Theme, width: f32, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        let confirm = Confirmation { cancel:self.cancel, local:self.local, everyone:self.everyone, rules:self.rules, error:self.error, busy:self.busy(), disconnect:false };
+        return confirm.dialog(f, icons, p, width, inout engine);
+    }
+}
+
+pub struct Confirmation {
+    pub cancel: Target, pub local: Target, pub everyone: Target, pub rules: Policy,
+    pub error: Option[u16], pub busy: bool, pub disconnect: bool
+}
+impl Confirmation {
+    pub fn dialog(self, f: Frame, icons: Icons, p: Theme, width: f32, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        let stacked = self.rules.local && self.rules.everyone;
+        let subtitle = if self.disconnect { "This account will be signed out and removed from your workspace." } else if stacked { "Choose whether to remove this message just for you or for everyone in this chat." } else { "This message will be permanently removed and cannot be undone." };
+        let w = if width > 404.0f32 { 372.0f32 } else { width - 32.0f32 };
+        let inner = w - 41.2f32;
+        let tw = inner - 54.0f32;
+        let shape = try engine.measure_size(TextRequest { spans: [], text: subtitle, scale: 2.0f32, wrap: true, width: TextWidth.Definite(tw), style: TextStyle { size: 13.0f32, line_height: 18.85f32, tracking: 0.0f32, weight: FontWeight.Regular, ..default } }) else |e| return Err(UiError.Native);
+        let head = 24.8f32 + shape.height;
+        let h = head + 59.2f32 + (if stacked { 132.0f32 } else { 38.0f32 }) + (if self.error != None { 52.7f32 } else { 0.0f32 });
+        try f.modal_begin("", UiStyle { width: w, height: h, pad_x: 20.6f32, pad_y: 20.6f32, gap: 18.0f32, bg_rgba: p.panel, radius: 16.0f32, border_rgba: p.line, border_width: 0.6f32, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 24.0f32 }, blur: 60.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x0000007au32) }), ..default });
+        try f.begin_styled(UiStyle { width: inner, height: head, dir: 1u8, gap: 14.0f32, ..default });
+        try f.begin_styled(UiStyle { width: 40.0f32, height: 40.0f32, align: 1u8, justify: 1u8, radius: 12.0f32, bg_rgba: 0xef444424u32, border_rgba: 0xef444438u32, border_width: 0.6f32, ..default });
+        try icons.draw(f, if self.disconnect { Icon.Shield } else { Icon.Trash }, 19.0f32); try f.end();
+        try f.begin_styled(UiStyle { width: tw, gap: 4.0f32, ..default });
+        try f.label_styled(if self.disconnect { "Disconnect account?" } else { "Delete message?" }, UiStyle { font_size: 16.0f32, line_height: 20.8f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        try f.label_styled(subtitle, UiStyle { font_size: 13.0f32, line_height: 18.85f32, width: tw, fg_rgba: p.muted, ..default });
+        try f.end(); try f.end();
+        if let Some(code) = self.error {
+            var label = StrBuf.new(); defer (move label).dispose();
+            label.append("Request failed");
+            if code != 0u16 { label.append(" ("); label.write_u64(code as u64); label.append(")"); }
+            try f.begin_styled(UiStyle { width: inner, height: 34.7f32, pad_x: 10.6f32, justify: 1u8, radius: 10.0f32, bg_rgba: 0xef44441fu32, border_rgba: 0xef444447u32, border_width: 0.6f32, ..default });
+            try f.label_styled(label.as_slice(), UiStyle { font_size: 12.5f32, line_height: 17.5f32, fg_rgba: if p.light { 0xb91c1cffu32 } else { 0xfca5a5ffu32 }, ..default });
+            try f.end();
+        }
+        try f.begin_styled(UiStyle { width: inner, dir: if stacked { 0u8 } else { 1u8 }, gap: 8.0f32, ..default });
+        for j in 0usize..3usize {
+            let i = if stacked { 2usize - j } else { j };
+            if (i == 1usize && !self.rules.local) || (i == 2usize && !self.rules.everyone) { continue; }
+            if stacked && i == 0usize { try f.begin_styled(UiStyle { width: inner, height: 40.0f32, justify: 2u8, ..default }); }
+            let key = if i == 0usize { self.cancel } else if i == 1usize { self.local } else { self.everyone };
+            let soft = i == 1usize && stacked;
+            let name = if i == 0usize { "Cancel" } else if self.disconnect { if self.busy { "Disconnecting…" } else { "Disconnect" } } else if self.busy && !soft { "Deleting…" } else if i == 1usize { "Delete for me" } else if self.rules.scoped { "Delete for everyone" } else { "Delete" };
+            let bg = if i == 0usize { p.field } else if soft { 0xef44441fu32 } else { 0xe5484dffu32 };
+            let style = UiStyle { width: if stacked { inner } else { (inner - 8.0f32) / 2.0f32 }, height: 38.0f32, radius: 10.0f32, align: 1u8, justify: 1u8, bg_rgba: bg, border_width: 0.6f32, border_rgba: if soft { 0xef444447u32 } else if i == 0usize { p.line } else { 0u32 }, ..default };
+            if self.busy { try f.disabled_button_begin(key, name, style); } else { try f.hover_button_begin(key, name, style, if i == 0usize { p.hover } else if soft { 0xef444438u32 } else { 0xdc3b42ffu32 }, bg); }
+            try f.label_styled(name, UiStyle { font_size: 13.5f32, line_height: 20.25f32, font_weight: Some(FontWeight.Medium), fg_rgba: if i == 0usize { p.ink } else if soft { if p.light { 0xb91c1cffu32 } else { 0xf87171ffu32 } } else { 0xffffffffu32 }, ..default });
+            try f.end(); if stacked && i == 0usize { try f.end(); }
+        }
+        try f.end(); return f.end();
+    }
+}
+@test
+fn message_permissions() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Telegram\",\"permissions\":{\"canEditMessages\":true},\"deletion\":{\"own\":{\"self\":true,\"everyone\":true},\"incoming\":{\"self\":true}}}") else |e| panic("chat");
+    defer (move ws).dispose();
+    let doc = try JsonDoc.parse("[{\"mine\":true},{\"mine\":false},{\"mine\":true,\"forwardedFrom\":{}},{\"mine\":true,\"kind\":\"voice\"},{\"mine\":true,\"kind\":\"removed\"},{\"mine\":true,\"delivery\":\"failed\"},{\"editableContent\":true,\"kind\":\"voice\"}]") else |e| panic("doc");
+    defer (move doc).dispose();
+    let can_edit = [true, true, false, false, false, false, true];
+    for i in 0usize..can_edit.len() {
+        let m = doc.array_get(doc.root(), i) ?? panic("row");
+        assert(editable(ws, ws.root(), doc, m) == can_edit[i]);
+        let scope = policy(ws, ws.root(), doc, m);
+        assert(scope.local == (i != 4usize && i != 5usize));
+        assert(scope.everyone == (i == 0usize || i == 2usize || i == 3usize));
+    }
+}
+@test
+fn mutation_routes() can(Alloc, Panic) {
+    var path = StrBuf.new(); defer (move path).dispose();
+    message_path(inout path, "tg:1", "4/5", "");
+    assert(path.eq_slice("chats/tg%3A1/messages/4%2F5"));
+    path.clear();
+    message_path(inout path, "rc:2", "msg", "pin");
+    assert(path.eq_slice("chats/rc%3A2/messages/msg/pin"));
+}
+
+@test
+fn service_message_shapes() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("[{\"service\":{\"text\":\"Joined\"}},{\"service\":true},{\"service\":null},{\"service\":false},{}]") else |e| panic("service");
+    defer (move d).dispose();
+    var next=d.array_first_child(d.root());
+    for expected in [true,true,false,false,false] {
+        let node=next ?? panic("missing message");
+        assert(service(d,node)==expected);
+        next=d.node_next_sibling(node);
+    }
+}
+
+@test
+fn edit_previous_album_and_thread() can(Alloc,Panic) {
+    let ws=try JsonDoc.parse("{\"source\":\"Telegram\"}") else |e| panic("chat");
+    defer (move ws).dispose();
+    let d=try JsonDoc.parse("{\"messages\":[{\"id\":\"1\",\"groupedId\":\"a\",\"mine\":true,\"attachment\":\"photo\",\"text\":\"Caption\"},{\"id\":\"2\",\"groupedId\":\"a\",\"mine\":true,\"attachment\":\"photo\"},{\"id\":\"3\",\"mine\":true,\"kind\":\"voice\",\"attachment\":\"audio\"}]}") else |e| panic("history");
+    defer (move d).dispose();
+    let owner=last_editable(ws,ws.root(),d,false) ?? panic("album");
+    assert(slice_eq(d.obj_get_str_slice(owner,"id"),"1"));
+    let rc=try JsonDoc.parse("{\"source\":\"Rocket.Chat\"}") else |e| panic("chat");
+    defer (move rc).dispose();
+    let thread=try JsonDoc.parse("{\"messages\":[{\"id\":\"reply\",\"mine\":true,\"parent\":\"root\",\"text\":\"thread only\"}]}") else |e| panic("thread");
+    defer (move thread).dispose();
+    assert(last_editable(rc,rc.root(),thread,false)==None);
+    assert(last_editable(rc,rc.root(),thread,true)!=None);
+}
+
+@test
+fn album_caption_retry_uses_last_commit() can(Alloc,Ffi,Block,Panic) {
+    var edit=Mutation.new(); defer (move edit).dispose();
+    let a="{\"text\":\"A\"}";
+    let b="{\"text\":\"\"}";
+    assert(!edit.caption_changed("","",b));
+    assert(edit.caption_changed("A","",a));
+    edit.saved.append(a);
+    assert(!edit.caption_changed("A","",a));
+    assert(edit.caption_changed("","",b));
+    assert(edit.caption_changed("A","[]","{\"text\":\"A\",\"mentions\":[]}"));
+    edit.clear();
+    assert(!edit.caption_saved() && !edit.caption_changed("","",b));
+}
+
+@test
+fn album_caption_rollback_preserves_newer_updates() can(Alloc,Ffi,Block,Panic) {
+    var edit=Mutation.new(); defer (move edit).dispose();
+    edit.message.append("42");
+    edit.room.append("tg:6");
+    edit.text.append("second");
+    edit.saved.append("{\"text\":\"first\"}");
+    var doc=try JsonDoc.parse("{\"messages\":[{\"id\":\"42\",\"chatId\":\"tg:6\",\"text\":\"second\"}]}") else |e| panic("history");
+    defer (move doc).dispose();
+    let msg=doc.array_first_child(doc.obj_get(doc.root(),"messages") ?? panic("list")) ?? panic("row");
+    try edit.optimistic(inout doc,true) else |e| panic("rollback");
+    assert(slice_eq(doc.obj_get_str_slice(msg,"text"),"first"));
+    let key=doc.obj_get(msg,"text") ?? panic("field");
+    assert(doc.set_string(key,"third")==Ok(true));
+    try edit.optimistic(inout doc,true) else |e| panic("concurrent");
+    assert(slice_eq(doc.obj_get_str_slice(msg,"text"),"third"));
+}

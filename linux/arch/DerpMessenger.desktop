@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DerpMessenger
+Exec=/usr/bin/derp-messenger
+Icon=derp-messenger
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=DerpMessenger

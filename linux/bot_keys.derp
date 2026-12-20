@@ -1,0 +1,257 @@
+import rune.{ Frame, UiError, UiStyle };
+import rune.scene.{ Edges, FontWeight, TextRequest, TextStyle, TextWidth };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+
+pub struct Button { pub message: u32, pub node: u32, pub row: usize, pub col: usize }
+struct Key { button: Button, target: Target, enabled: bool }
+struct Row { message: u32, start: usize, end: usize, height: f32 = 30.0f32 }
+
+fn supported(kind: Slice[u8]) -> bool {
+    for name in ["callback", "text", "url", "copy", "switch-inline", "url-auth"] {
+        if slice_eq(name, kind) { return true; }
+    }
+    return false;
+}
+fn latest(d: JsonDoc) -> Option[u32] {
+    let history = d.obj_get(d.root(), "history") ?? d.root();
+    let messages = d.obj_get(history, "messages") ?? return None;
+    var candidate: Option[u32] = None;
+    var next = d.array_first_child(messages);
+    while let Some(m) = next {
+        next = d.node_next_sibling(m);
+        let keyboard = d.obj_get(m, "botKeyboard") ?? continue;
+        if slice_eq(d.obj_get_str_slice(keyboard, "kind"), "reply") {
+            candidate = if d.obj_get_bool(keyboard, "hidden") == Some(true) { None } else { Some(m) };
+        }
+    }
+    return candidate;
+}
+pub linear struct Keys {
+    buttons: Vec[Key], rows: Vec[Row], reply_message: Option[u32] = None, reply_id: StrBuf, chat: StrBuf,
+    collapsed: bool = false, control: Target
+}
+impl Keys {
+    pub fn new() -> Keys can(Panic) {
+        return Keys { buttons: Vec::[Key].new(), rows: Vec::[Row].new(), reply_id: StrBuf.new(), chat: StrBuf.new(), control: Target.fresh(0usize) ?? panic("bot keyboard"), ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Keys { buttons, rows, reply_message: _, reply_id, chat, collapsed: _, control: _ } = move self;
+        (move buttons).dispose(); (move rows).dispose(); (move reply_id).dispose(); (move chat).dispose();
+    }
+    fn add(inout self, d: JsonDoc, m: u32, keyboard: u32) -> Result[(), UiError] can(Alloc) {
+        let list = d.obj_get(keyboard, "rows") ?? return Ok(());
+        var next = d.array_first_child(list); var row = 0usize;
+        while let Some(r) = next {
+            let start = self.buttons.len();
+            var value = d.array_first_child(r);
+            while let Some(node) = value {
+                let button = Button { message: m, node, row, col: self.buttons.len() - start };
+                let target = Target.fresh(self.buttons.len() + 1usize) ?? return Err(UiError.Native);
+                let enabled = supported(d.obj_get_str_slice(node, "kind"));
+                try self.buttons.push(Key { button, target, enabled }) else |e| return Err(UiError.Native);
+                value = d.node_next_sibling(node);
+            }
+            if self.buttons.len() > start {
+                try self.rows.push(Row { message: m, start, end: self.buttons.len(), ..default }) else |e| return Err(UiError.Native);
+            }
+            next = d.node_next_sibling(r); row += 1usize;
+        }
+        return Ok(());
+    }
+    pub fn reset(inout self, d: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        self.buttons.clear(); self.rows.clear(); self.reply_message = latest(d);
+        if let Some(m) = self.reply_message {
+            let id = d.obj_get_str_slice(m, "id"); let chat = d.obj_get_str_slice(m, "chatId");
+            if !self.reply_id.eq_slice(id) || !self.chat.eq_slice(chat) {
+                self.collapsed = false; self.reply_id.clear(); self.chat.clear();
+                try self.reply_id.push_slice(id) else |e| return Err(UiError.Native);
+                try self.chat.push_slice(chat) else |e| return Err(UiError.Native);
+            }
+        } else { self.collapsed = false; self.reply_id.clear(); self.chat.clear(); }
+        let history = d.obj_get(d.root(), "history") ?? d.root();
+        let messages = d.obj_get(history, "messages") ?? return Ok(());
+        var next = d.array_first_child(messages);
+        while let Some(m) = next {
+            next = d.node_next_sibling(m);
+            let keyboard = d.obj_get(m, "botKeyboard") ?? continue;
+            if d.obj_get_bool(keyboard, "hidden") == Some(true) { continue; }
+            if self.reply_message == Some(m) || slice_eq(d.obj_get_str_slice(keyboard, "kind"), "inline") { try self.add(d, m, keyboard); }
+        }
+        return Ok(());
+    }
+    pub fn toggle_target(self) -> Option[Target] { return if self.reply_message != None { Some(self.control) } else { None }; }
+    pub fn hidden(self) -> bool { return self.collapsed; }
+    pub fn toggle(inout self, id: u64) -> bool {
+        if self.reply_message == None || self.control.id() != id { return false; }
+        self.collapsed = !self.collapsed; return true;
+    }
+    pub fn hide_reply(inout self, d: JsonDoc, m: u32) {
+        if self.reply_message != Some(m) { return; }
+        let keyboard = d.obj_get(m, "botKeyboard") ?? return;
+        if d.obj_get_bool(keyboard, "singleUse") == Some(true) { self.collapsed = true; }
+    }
+    pub fn pressed(self, id: u64) -> Option[Button] {
+        for key in self.buttons.as_slice() {
+            if key.target.id() == id && key.enabled {
+                if self.collapsed && Some(key.button.message) == self.reply_message { return None; }
+                return Some(key.button);
+            }
+        }
+        return None;
+    }
+}
+fn spacing(count: usize) -> f32 { return if count == 0usize { 0.0f32 } else { ((count - 1usize) as f32) * 4.0f32 }; }
+fn column(width: f32, count: usize) -> f32 { return if count == 0usize || width <= spacing(count) { 0.0f32 } else { (width - spacing(count)) / (count as f32) }; }
+fn alpha(color: u32, opacity: u32) -> u32 { return (color & 0xffffff00u32) | opacity; }
+fn fade(color: u32, enabled: bool) -> u32 { return if enabled { color } else { alpha(color, ((color & 255u32) * 45u32 + 50u32) / 100u32) }; }
+fn request(text: Slice[u8], reply: bool, width: TextWidth) -> TextRequest {
+    return TextRequest { text, spans: [], scale: 2.0f32, wrap: reply, width, style: TextStyle {
+            size: if reply { 14.0f32 } else { 12.5f32 }, line_height: if reply { 21.0f32 } else { 18.5f32 },
+            weight: if reply { FontWeight.Regular } else { FontWeight.SemiBold }, tracking: 0.0f32, ..default } };
+}
+impl Keys {
+    pub fn width(self, inout engine: TextEngine, d: JsonDoc, m: u32, limit: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+        if self.reply_message == Some(m) || limit <= 0.0f32 { return Ok(0.0f32); }
+        var width = 0.0f32;
+        for row in self.rows.as_slice() {
+            if row.message != m { continue; }
+            let n = row.end - row.start;
+            for k in self.buttons.as_slice()[row.start..row.end] {
+                let text = d.obj_get_str_slice(k.button.node, "text");
+                let size = try engine.measure_size(request(text, false, TextWidth.MaxContent)) else |e| return Err(UiError.Native);
+                let full = (size.width + 21.125f32) * (n as f32) + spacing(n);
+                if full >= limit { return Ok(limit); }
+                if full > width { width = full; }
+            }
+        }
+        return Ok(width);
+    }
+    pub fn measure(inout self, inout engine: TextEngine, d: JsonDoc, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let m = self.reply_message ?? return Ok(());
+        if self.collapsed { return Ok(()); }
+        for i in 0usize..self.rows.len() {
+            var row = self.rows.as_slice()[i]; if row.message != m { continue; }
+            let width = column(w, row.end - row.start) - 16.0f32;
+            row.height = 30.0f32;
+            if width > 0.0f32 {
+                for k in self.buttons.as_slice()[row.start..row.end] {
+                    let text = d.obj_get_str_slice(k.button.node, "text");
+                    let size = try engine.measure_size(request(text, true, TextWidth.Definite(width))) else |e| return Err(UiError.Native);
+                    if size.height + 8.0f32 > row.height { row.height = size.height + 8.0f32; }
+                }
+            }
+            let _ = self.rows.set(i, row);
+        }
+        return Ok(());
+    }
+    pub fn height(self, d: JsonDoc) -> f32 {
+        if self.collapsed { return 0.0f32; }
+        let m = self.reply_message ?? return 0.0f32;
+        var count = 0usize; var height = 0.0f32;
+        for row in self.rows.as_slice() { if row.message == m { count += 1usize; height += row.height; } }
+        return if count == 0usize { 0.0f32 } else { height + 16.0f32 + spacing(count) };
+    }
+}
+fn draw_key(f: Frame, p: Theme, key: Key, title: Slice[u8], w: f32, reply: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if reply { p.field } else { alpha(p.accent, if p.light { 31u32 } else { 41u32 }) };
+    let hover = if reply { p.hover } else { alpha(p.accent, if p.light { 46u32 } else { 61u32 }) };
+    let style = UiStyle { width: w, align: 1u8, justify: 1u8, dir: 1u8, clip: true,
+        radius: if reply { 6.0f32 } else { 8.0f32 }, border_width: if reply { 0.0f32 } else { 0.5625f32 },
+        border_rgba: fade(alpha(p.accent, 56u32), key.enabled), bg_rgba: fade(bg, key.enabled), ..default };
+    if key.enabled { try f.hover_button_begin(key.target, title, style, hover, hover); }
+    else { try f.disabled_button_begin(key.target, title, style); }
+    // Keep a minimum height while allowing every key in the row to stretch to the longest label.
+    if !reply { try f.begin_styled(UiStyle { height: 30.0f32, ..default }); try f.end(); }
+    let available = w - (if reply { 16.0f32 } else { 21.125f32 });
+    try f.label_styled(title, UiStyle { max_width: Some(if available > 0.0f32 { available } else { w }),
+            font_size: if reply { 14.0f32 } else { 12.5f32 }, line_height: if reply { 21.0f32 } else { 18.5f32 },
+            font_weight: Some(if reply { FontWeight.Regular } else { FontWeight.SemiBold }),
+            fg_rgba: fade(if reply { p.ink } else { p.accent }, key.enabled), ..default });
+    return f.end();
+}
+impl Keys {
+    fn draw(self, f: Frame, p: Theme, d: JsonDoc, m: u32, w: f32, reply: bool, top: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var started = false;
+        for row in self.rows.as_slice() {
+            if row.message != m { continue; }
+            let width = column(w, row.end - row.start); if width <= 0.0f32 { continue; }
+            if !started {
+                started = true;
+                let padding = Edges { left: 0.0f32, right: 0.0f32, top, bottom: if reply { 8.0f32 } else { 0.0f32 } };
+                try f.begin_styled(UiStyle { width: w, padding: Some(padding), gap: 4.0f32, ..default });
+            }
+            try f.begin_styled(UiStyle { width: w, height: if reply { row.height } else { 0.0f32 }, dir: 1u8, align: 3u8, gap: 4.0f32, ..default });
+            for key in self.buttons.as_slice()[row.start..row.end] {
+                try draw_key(f, p, key, d.obj_get_str_slice(key.button.node, "text"), width, reply);
+            }
+            try f.end();
+        }
+        if started { try f.end(); }
+        return Ok(());
+    }
+    pub fn inline(self, f: Frame, p: Theme, d: JsonDoc, m: u32, w: f32, gap:f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.reply_message == Some(m) { return Ok(()); }
+        return self.draw(f, p, d, m, w, false, 6.0f32-gap);
+    }
+    pub fn reply(self, f: Frame, p: Theme, d: JsonDoc, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let m = self.reply_message ?? return Ok(());
+        if self.collapsed { return Ok(()); }
+        return self.draw(f, p, d, m, w, true, 8.0f32);
+    }
+}
+@test
+fn bot_keys_mapping() can(Alloc, Ffi, Panic) {
+    var keys = Keys.new(); defer (move keys).dispose();
+    let data = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"1\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":true,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}},{\"id\":\"3\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":true,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}},{\"id\":\"6\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"inline\",\"rows\":[[{\"text\":\"Search\",\"kind\":\"switch-inline\"},{\"text\":\"Open\",\"kind\":\"web-app\"},{\"text\":\"Action\",\"kind\":\"callback\"}],[{\"text\":\"Copy\",\"kind\":\"copy\"},{\"text\":\"Mini\",\"kind\":\"simple-web-app\"},{\"text\":\"Unsupported\",\"kind\":\"request-contact\"}]]}}]}}") else |e| panic("history"); defer (move data).dispose();
+    assert(keys.reset(data) == Ok(()));
+    assert(keys.buttons.len() == 9usize && keys.rows.len() == 4usize);
+    let list = keys.buttons.as_slice();
+    let button = keys.pressed(list[5usize].target.id()) ?? panic("inline");
+    assert(button.message == list[3usize].button.message && button.node == list[5usize].button.node);
+    assert(button.row == 0usize && button.col == 2usize && slice_eq(data.obj_get_str_slice(button.node, "text"), "Action"));
+    assert(keys.pressed(list[4usize].target.id()) == None);
+    assert(keys.pressed(list[7usize].target.id()) == None);
+    assert(keys.pressed(list[8usize].target.id()) == None);
+    assert(keys.pressed(list[6usize].target.id()) == Some(list[6usize].button));
+    assert(keys.height(data) == 80.0f32 && column(208.0f32, 3usize) == 200.0f32 / 3.0f32);
+    let first = keys.pressed(list[0usize].target.id()) ?? panic("reply");
+    assert(slice_eq(data.obj_get_str_slice(first.message, "id"), "3"));
+    let reply_target = list[0usize].target.id(); let inline_target = list[5usize].target.id();
+    let toggle = keys.toggle_target() ?? panic("toggle");
+    assert(!keys.toggle(inline_target) && !keys.hidden());
+    keys.hide_reply(data, button.message); assert(!keys.hidden());
+    keys.hide_reply(data, first.message); assert(keys.hidden() && keys.height(data) == 0.0f32);
+    assert(keys.pressed(reply_target) == None && keys.pressed(inline_target) == Some(button));
+    let refreshed = try JsonDoc.parse("{\"messages\":[{\"id\":\"3\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":true,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}},{\"id\":\"6\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"inline\",\"rows\":[[{\"text\":\"Search\",\"kind\":\"switch-inline\"},{\"text\":\"Open\",\"kind\":\"web-app\"},{\"text\":\"Action\",\"kind\":\"callback\"}],[{\"text\":\"Copy\",\"kind\":\"copy\"},{\"text\":\"Mini\",\"kind\":\"simple-web-app\"},{\"text\":\"Unsupported\",\"kind\":\"request-contact\"}]]}}]}") else |e| panic("page"); defer (move refreshed).dispose();
+    assert(keys.reset(refreshed) == Ok(()) && keys.hidden());
+    assert(keys.pressed(inline_target) == None && keys.toggle(toggle.id()) && !keys.hidden());
+    assert(keys.height(refreshed) == 80.0f32);
+    assert(keys.toggle(toggle.id()));
+    let updated = try JsonDoc.parse("{\"messages\":[{\"id\":\"5\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":false,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}}]}") else |e| panic("new reply"); defer (move updated).dispose();
+    assert(keys.reset(updated) == Ok(()) && !keys.hidden());
+    keys.hide_reply(updated, keys.reply_message ?? panic("new reply"));
+    assert(!keys.hidden());
+    let removed = try JsonDoc.parse("{\"messages\":[{\"id\":\"3\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":true,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}},{\"id\":\"4\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"hidden\":true,\"rows\":[]}},{\"id\":\"6\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"inline\",\"rows\":[[{\"text\":\"Search\",\"kind\":\"switch-inline\"},{\"text\":\"Open\",\"kind\":\"web-app\"},{\"text\":\"Action\",\"kind\":\"callback\"}],[{\"text\":\"Copy\",\"kind\":\"copy\"},{\"text\":\"Mini\",\"kind\":\"simple-web-app\"},{\"text\":\"Unsupported\",\"kind\":\"request-contact\"}]]}}]}") else |e| panic("removed"); defer (move removed).dispose();
+    assert(keys.reset(removed) == Ok(()) && keys.toggle_target() == None && keys.height(removed) == 0.0f32);
+    assert(!keys.toggle(toggle.id()) && keys.buttons.len() == 6usize);
+    for kind in ["url", "url-auth", "callback", "text", "copy", "switch-inline"] { assert(supported(kind)); }
+}
+@test
+fn bot_keys_measurement() can(Alloc, Ffi, Panic) {
+    var engine = try TextEngine.new() else |e| panic("fonts"); defer (move engine).dispose();
+    var keys = Keys.new(); defer (move keys).dispose();
+    let data = try JsonDoc.parse("{\"messages\":[{\"id\":\"3\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"reply\",\"singleUse\":true,\"rows\":[[{\"text\":\"Flight mode\",\"kind\":\"text\"},{\"text\":\"Launch confirmation and weather for tomorrow\",\"kind\":\"text\"}],[{\"text\":\"Start\",\"kind\":\"text\"}]]}},{\"id\":\"6\",\"chatId\":\"tg:4\",\"botKeyboard\":{\"kind\":\"inline\",\"rows\":[[{\"text\":\"Search\",\"kind\":\"switch-inline\"},{\"text\":\"Open\",\"kind\":\"web-app\"},{\"text\":\"Action\",\"kind\":\"callback\"}],[{\"text\":\"Copy\",\"kind\":\"copy\"},{\"text\":\"Mini\",\"kind\":\"simple-web-app\"},{\"text\":\"Unsupported\",\"kind\":\"request-contact\"}]]}}]}") else |e| panic("data"); defer (move data).dispose();
+    assert(keys.reset(data) == Ok(()));
+    let m = keys.buttons.as_slice()[3usize].button.message;
+    assert(keys.width(inout engine, data, m, 48.0f32) == Ok(48.0f32));
+    let natural = try keys.width(inout engine, data, m, 800.0f32) else |e| panic("natural");
+    assert(natural > 100.0f32 && natural < 800.0f32);
+    assert(keys.measure(inout engine, data, 160.0f32) == Ok(()) && keys.height(data) > 80.0f32);
+    assert(keys.measure(inout engine, data, 768.0f32) == Ok(()) && keys.height(data) == 80.0f32);
+}

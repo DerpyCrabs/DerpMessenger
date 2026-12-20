@@ -1,0 +1,394 @@
+import api.{ Failure, local_origin, segment };
+import http_client.{ HttpPool, HttpFailure, Request, Header };
+import icons.{ Icons };
+import image.{ ImageView };
+import links.{ open_link };
+import load.{ Pending, launch };
+import rune.{ Event, Frame, UiError, UiStyle };
+import rune.scene.{ FontWeight };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ trim_unicode, slice_eq };
+import std.core.time.{ Instant, Duration };
+import std.linux.reactor.{ Cancellation };
+import std.linux.time.{ monotonic };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("login target"); }
+fn clear(inout s: StrBuf) {
+    let bytes = s.as_mut_slice();
+    for i in 0usize..bytes.len() { bytes[i] = 0u8; }
+    s.clear();
+}
+fn set(inout s: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    clear(inout s); try s.push_slice(text) else |e| return Err(UiError.Native); return Ok(());
+}
+
+// Load only for QR sign-in. The login URL stays in memory and is never opened externally.
+@extern("C") fn dlopen(name: *u8, flags: i32) -> *mut u8;
+@extern("C") fn dlsym(lib: *mut u8, name: *u8) -> *mut u8;
+@extern("C") fn dlclose(lib: *mut u8) -> i32;
+@repr(C)
+struct Symbol { version: i32, width: i32, data: *mut u8 }
+fn qr_pixels(text: Slice[u8]) -> Option[Vec[u8]] can(Alloc, Ffi) {
+    if text.is_empty() || text.len() > 2331usize { return None; }
+    let lib = dlopen(c_literal("libqrencode.so.4"), 2i32);
+    if ptr_is_null(lib) { return None; }
+    defer { let _ = dlclose(lib); }
+    let enc = dlsym(lib, c_literal("QRcode_encodeData"));
+    let destroy = dlsym(lib, c_literal("QRcode_free"));
+    if ptr_is_null(enc) || ptr_is_null(destroy) { return None; }
+    let encode = trust(Transmute) { transmute::[fn(i32, *u8, i32, i32) -> *mut Symbol](enc) };
+    let release = trust(Transmute) { transmute::[fn(*mut Symbol) -> ()](destroy) };
+    let symbol = trust(RawPtr) { encode(text.len() as i32, raw_ptr(text[0]), 0i32, 1i32) };
+    if ptr_is_null(symbol) { return None; }
+    defer release(symbol);
+    let code = trust(RawPtr) { *symbol };
+    if code.width < 21i32 || code.width > 177i32 || ptr_is_null(code.data) { return None; }
+    let side = code.width as usize;
+    let bits = trust(RawPtr) { slice_from_raw(code.data as *u8, side * side) };
+    var image = try Vec::[u8].filled(230400usize, 255u8) else |e| return None;
+    let pixels = image.as_mut_slice();
+    // Node qrcode defaults to error correction M. The web client uses a three-module margin.
+    for y in 0usize..240usize {
+        let row = y * (side + 6usize) / 240usize;
+        if row < 3usize || row >= side + 3usize { continue; }
+        for x in 0usize..240usize {
+            let col = x * (side + 6usize) / 240usize;
+            if col < 3usize || col >= side + 3usize { continue; }
+            if (bits[(row - 3usize) * side + col - 3usize] & 1u8) != 0u8 {
+                let offset = (240usize * y + x) * 4usize;
+                pixels[offset] = 0u8; pixels[offset + 1usize] = 0u8; pixels[offset + 2usize] = 0u8;
+            }
+        }
+    }
+    return Some(move image);
+}
+
+enum Step { Phone, Code, Password, Qr, Signup }
+fn post(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    url.append(origin.as_slice()); url.append(path); ensure(!url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let request = Request { method: "POST", url: url.as_slice(), body, media: "application/json", extra_headers: Some(headers[..]), timeout_ms: 30000u64, ..default };
+    var cause = HttpFailure.new();
+    let res = try pool.collect(request, stop, inout cause, 10000u64, 1048576usize) else |e| return Err(Failure.Transport);
+    defer (move res).dispose();
+    let ok = res.status >= 200u16 && res.status < 300u16;
+    let doc = try JsonDoc.parse(res.body.as_slice()) else |err| return Err(if ok { Failure.InvalidData } else { Failure.Status(res.status) });
+    if !ok && doc.obj_get_str_slice(doc.root(), "error").is_empty() && doc.obj_get_str_slice(doc.root(), "message").is_empty() {
+        (move doc).dispose(); return Err(Failure.Status(res.status));
+    }
+    return Ok(move doc);
+}
+struct Keys {
+    back: Target, submit: Target, phone: Target, qr: Target, oauth: Target, url: Target, user: Target, password: Target, number: Target, code: Target, two_step: Target
+}
+pub linear struct Login {
+    pub open: bool = false, pub telegram: bool = false, pub done: bool = false,
+    oauth: bool = false, step: Step = Step.Phone, keys: Keys, url: StrBuf, user: StrBuf, value: StrBuf, flow: StrBuf, error: StrBuf,
+    qr_url: StrBuf, image: Vec[u8], due: Option[Instant] = None, task: Option[Pending[JsonDoc]]
+}
+impl Login {
+    pub fn new() -> Login can(Panic) {
+        let keys = Keys { back: key(0usize), submit: key(1usize), phone: key(2usize), qr: key(3usize), oauth: key(4usize), url: key(5usize), user: key(6usize), password: key(7usize), number: key(8usize), code: key(9usize), two_step: key(10usize) };
+        return Login { keys, url: StrBuf.new(), user: StrBuf.new(), value: StrBuf.new(), flow: StrBuf.new(), error: StrBuf.new(), qr_url: StrBuf.new(), image: Vec::[u8].new(), task: None, ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Login { open: _, telegram: _, done: _, oauth: _, step: _, keys: _, url, user, value, flow, error, qr_url, image, due: _, task } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move url).dispose(); (move user).dispose(); (move value).dispose(); (move flow).dispose(); (move error).dispose(); (move qr_url).dispose(); (move image).dispose();
+    }
+    fn clear_qr(inout self) {
+        self.due = None; clear(inout self.qr_url); let pixels = self.image.as_mut_slice();
+        for i in 0usize..pixels.len() { pixels[i] = 0u8; } self.image.clear();
+    }
+    fn reset(inout self) can(Alloc, Block, Ffi) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.clear_qr(); self.step = Step.Phone; self.error.clear(); clear(inout self.flow); clear(inout self.value);
+    }
+    pub fn hide(inout self) can(Alloc, Block, Ffi) {
+        self.open = false; self.reset(); self.url.clear(); clear(inout self.user);
+    }
+    pub fn show(inout self, f: Frame, config: JsonDoc, telegram: bool, url: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        self.hide(); self.done = false; self.telegram = telegram;
+        self.oauth = config.obj_get_bool(config.root(), "rocketOAuth") == Some(true);
+        if telegram && config.obj_get_bool(config.root(), "telegramConfigured") != Some(true) { return Ok(()); }
+        if !telegram { try set(inout self.url, url); }
+        self.open = true; return Ok(());
+    }
+    fn busy(self) -> bool { return match self.task { Some(t) => true, None => false }; }
+    fn input(self) -> Target {
+        if !self.telegram { return self.keys.password; }
+        return match self.step { Step.Code => self.keys.code, Step.Password => self.keys.two_step, _ => self.keys.number };
+    }
+}
+
+fn quote(inout out: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    try json_quote(s, inout out) else |e| return Err(UiError.Native); return Ok(());
+}
+impl Login {
+    fn payload(self, inout path: StrBuf, inout out: StrBuf) -> Result[(), UiError] can(Alloc) {
+        if !self.telegram {
+            path.append("/api/accounts/rocket/login");
+            let url = trim_unicode(self.url.as_slice());
+            out.append("{");
+            if !url.is_empty() { out.append("\"url\":"); try quote(inout out, url); out.append(","); }
+            out.append("\"username\":"); try quote(inout out, trim_unicode(self.user.as_slice()));
+            out.append(",\"password\":"); try quote(inout out, self.value.as_slice()); out.append("}");
+        } else {
+            path.append("/api/accounts/telegram/auth");
+            if !self.flow.is_empty() { path.append("/"); segment(inout path, self.flow.as_slice()); }
+            if self.step == Step.Qr { out.append(if self.flow.is_empty() { "{\"method\":\"qr\"}" } else { "{\"qr\":true}" }); }
+            else {
+                out.append(match self.step { Step.Code => "{\"code\":", Step.Password => "{\"password\":", _ => "{\"phone\":" });
+                try quote(inout out, self.value.as_slice()); out.append("}");
+            }
+        }
+        ensure(!path.failed() && !out.failed(), UiError.Native); return Ok(());
+    }
+    fn send(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.busy() || self.step == Step.Signup { return Ok(()); }
+        if !self.telegram && self.user.is_empty() { f.focus(self.keys.user); return Ok(()); }
+        if self.step != Step.Qr && self.value.is_empty() { f.focus(self.input()); return Ok(()); }
+        var path = StrBuf.new(); defer (move path).dispose();
+        var body = StrBuf.new(); defer (move body).dispose(); defer clear(inout body);
+        try self.payload(inout path, inout body);
+        self.error.clear(); self.due = None;
+        let t = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), post);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move t)) { (move old).dispose(); }
+        return Ok(());
+    }
+    fn failed(inout self, reason: Slice[u8]) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        if self.step == Step.Qr { self.reset(); }
+        return set(inout self.error, reason);
+    }
+    fn accept(inout self, d: JsonDoc, inout dirty: bool) -> Result[(), UiError] can(Alloc, Block, Ffi) {
+        for field in ["error", "message"] {
+            let reason = d.obj_get_str_slice(d.root(), field);
+            if !reason.is_empty() { return self.failed(reason); }
+        }
+        let state = d.obj_get_str_slice(d.root(), "state");
+        if (!self.telegram && !d.obj_get_str_slice(d.root(), "id").is_empty()) || (self.telegram && slice_eq(state, "authorized")) {
+            self.hide(); self.done = true; dirty = true; return Ok(());
+        }
+        let invalid = "The workspace server returned an unexpected response.";
+        if !self.telegram { return self.failed(invalid); }
+        let id = d.obj_get_str_slice(d.root(), "flowId");
+        if !id.is_empty() { try set(inout self.flow, id); }
+        let next = if slice_eq(state, "code") { Step.Code } else if slice_eq(state, "password") { Step.Password }
+        else if slice_eq(state, "qr") { Step.Qr } else if slice_eq(state, "phone") { Step.Phone }
+        else if slice_eq(state, "sign-up-required") { Step.Signup } else { return self.failed(invalid); };
+        if next == Step.Phone { clear(inout self.flow); }
+        else if self.flow.is_empty() && next != Step.Signup { return self.failed(invalid); }
+        if next != self.step { clear(inout self.value); }
+        self.step = next;
+        if next != Step.Qr { self.clear_qr(); return Ok(()); }
+        let url = d.obj_get_str_slice(d.root(), "url");
+        if !url.is_empty() && !self.qr_url.eq_slice(url) {
+            let pixels = qr_pixels(url) ?? return self.failed("Unable to prepare QR code.");
+            (move replace::[Vec[u8]](inout self.image, move pixels)).dispose();
+            try set(inout self.qr_url, url);
+        }
+        let now = try monotonic() else |e| return Err(UiError.Native);
+        self.due = now.after(Duration.from_ns(2000000000u64));
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        if !self.open { return Ok(false); }
+        if let Some(due) = self.due {
+            let now = try monotonic() else |e| return Err(UiError.Native);
+            if now.before(due) { f.arm(now, self.due); return Ok(false); }
+            try self.send(f); return Ok(false);
+        }
+        let reply = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        var failure = Failure.Transport;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            failure = t.failure() ?? Failure.Transport;
+            (move t).dispose();
+        }
+        if let Some(d) = move reply {
+            defer (move d).dispose(); try self.accept(d, inout dirty);
+            if let Some(end) = self.due { let now = try monotonic() else |e| return Err(UiError.Native); f.arm(now, Some(end)); }
+        } else if let Failure.Status(code) = failure {
+            try self.failed("Request failed ("); self.error.write_u64(code as u64); self.error.append(")");
+        } else { try self.failed(if failure == Failure.InvalidData { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+        return Ok(true);
+    }
+}
+
+impl Login {
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        if !self.open { return Ok(false); }
+        let k = self.keys;
+        match e {
+            Event.Press(id) => {
+                if id == k.back.id() { self.hide(); return Ok(true); }
+                if id == k.submit.id() { try self.send(f); return Ok(true); }
+                if self.telegram && id == k.phone.id() { self.reset(); return Ok(true); }
+                if self.telegram && id == k.qr.id() {
+                    if self.step != Step.Qr { self.reset(); self.step = Step.Qr; try self.send(f); }
+                    return Ok(true);
+                }
+                if !self.telegram && self.oauth && id == k.oauth.id() {
+                    var href = try local_origin() else |err| return Err(UiError.Native); defer (move href).dispose();
+                    href.append("/api/login"); ensure(!href.failed(), UiError.Native);
+                    open_link(href.as_slice()); return Ok(true);
+                }
+            },
+            Event.Input(edit) => {
+                if !self.telegram && edit.id == k.url.id() { try set(inout self.url, edit.value); return Ok(true); }
+                if !self.telegram && edit.id == k.user.id() { try set(inout self.user, edit.value); return Ok(true); }
+                if self.step != Step.Qr && self.step != Step.Signup && edit.id == self.input().id() { try set(inout self.value, edit.value); return Ok(true); }
+            },
+            Event.KeyDown(code, _) => {
+                let focus = f.focused_id();
+                if (code == 65293u32 || code == 65421u32) && self.step != Step.Qr && self.step != Step.Signup &&
+                (focus == Some(self.input().id()) || (!self.telegram && (focus == Some(k.url.id()) || focus == Some(k.user.id())))) {
+                    f.consume_key(); try self.send(f); return Ok(true);
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn text(f: Frame, w: f32, title: Slice[u8], color: u32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(title, UiStyle { width: w, font_size: 14.0f32, line_height: h, fg_rgba: color, ..default });
+}
+fn notice(f:Frame,p:Theme,w:f32,title:Slice[u8])->Result[(),UiError] can(Alloc,Ffi){
+    return f.label_styled(title,UiStyle{width:w,font_size:13.0f32,line_height:20.15f32,fg_rgba:p.muted,..default});
+}
+fn field(f: Frame, p: Theme, w: f32, key: Target, title: Slice[u8], value: Slice[u8], url: bool, secret: bool, standalone: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try text(f, w, title, p.ink, 14.0f32);
+    let h = if standalone { 40.0f32 } else if url { 31.125f32 } else { 34.125f32 };
+    let line = if url { 14.0f32 } else { 17.0f32 };
+    let style = UiStyle { width: w, height: h, pad_x: 12.56f32, pad_y: (h - line) * 0.5f32, border_width: 0.56f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, bg_rgba: p.field, radius: 8.0f32, font_size: 14.0f32, line_height: line, fg_rgba: p.ink, placeholder_rgba: Some(if p.light { 0x777780ffu32 } else { 0x93939fffu32 }), ..default };
+    if secret { return f.password_input(key, title, value, false, style); }
+    return f.named_input(key, title, value, if url { "https://chat.example.com" } else { "" }, None, style);
+}
+fn submit(f: Frame, p: Theme, target: Target, title: Slice[u8], primary: bool, disabled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if disabled { (p.field & 0xffffff00u32) | 115u32 } else if primary { p.ink } else { p.field };
+    let fg = if disabled { (p.ink & 0xffffff00u32) | 115u32 } else if primary { p.canvas } else { p.ink };
+    let style = UiStyle { height: 32.0f32, pad_x: 12.56f32, radius: 6.0f32, border_width: 0.56f32, border_rgba: if primary && !disabled { 0u32 } else { p.line }, bg_rgba: bg, align: 1u8, justify: 1u8, ..default };
+    if disabled { try f.disabled_button_begin(target, title, style); }
+    else { try f.hover_button_begin(target, title, style, if primary { bg } else { p.hover }, bg); }
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: fg, ..default });
+    return f.end();
+}
+fn method(f: Frame, p: Theme, key: Target, title: Slice[u8], selected: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if selected { p.field } else { 0u32 };
+    try f.hover_button_begin(key, title, UiStyle { flex_grow: 1.0f32, height: 33.0f32, align: 1u8, justify: 1u8, radius: 4.0f32, bg_rgba: bg, ..default }, if selected { bg } else { p.hover }, bg);
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if selected { p.ink } else { p.muted }, ..default });
+    return f.end();
+}
+
+impl Login {
+    fn picture(self, f: Frame, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let size = if w < 240.0f32 { w } else { 240.0f32 };
+        try f.begin_styled(UiStyle { width: w, align: 1u8, ..default });
+        let style = UiStyle { width: size, height: size, align: 1u8, justify: 1u8, radius: 6.0f32, clip: true, ..default };
+        if self.image.is_empty() {
+            try f.begin_styled(style);
+            try f.label_styled("Preparing QR code…", UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.muted, ..default }); try f.end();
+        } else {
+            try f.image(ImageView { width: 240u32, height: 240u32, stride: 960usize, pixels: self.image.as_slice() }, style);
+        }
+        return f.end();
+    }
+    pub fn form(inout self, f: Frame, p: Theme, icons: Icons, w: f32, standalone: bool, ws: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = self.keys;
+        try f.begin_styled(UiStyle { width: w, gap: 16.0f32, ..default });
+        if standalone {
+            try f.label_styled(if self.telegram { "Telegram" } else { "Rocket.Chat" }, UiStyle { width: w, height: 36.0f32, font_size: 20.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        }
+        if !self.telegram {
+            if self.oauth {
+                try f.button_begin(k.oauth, "Sign in through Rocket.Chat", UiStyle { width: w, ..default });
+                try text(f, w, "Sign in through Rocket.Chat", p.accent, 21.0f32); try f.end();
+            }
+            try field(f, p, w, k.url, "Server URL", self.url.as_slice(), true, false, standalone);
+            try field(f, p, w, k.user, "Username", self.user.as_slice(), false, false, standalone);
+            try field(f, p, w, k.password, "Password", self.value.as_slice(), false, true, standalone);
+        } else {
+            if self.step == Step.Phone || self.step == Step.Qr {
+                try f.begin_styled(UiStyle { width: w, dir: 1u8, gap: 4.0f32, pad_x: 4.0f32, pad_y: 4.0f32, bg_rgba: p.canvas, radius: 6.0f32, ..default });
+                try method(f, p, k.phone, "Phone", self.step == Step.Phone); try method(f, p, k.qr, "QR code", self.step == Step.Qr); try f.end();
+            }
+            if !self.error.is_empty() { try notice(f,p,w,self.error.as_slice()); }
+            if self.step == Step.Qr { try self.picture(f, p, w); }
+            else if self.step == Step.Signup { try notice(f,p,w,"This phone number needs an existing Telegram account."); }
+            else {
+                let name = match self.step { Step.Code => "Verification code", Step.Password => "Two-step verification password", _ => "Phone number" };
+                try field(f, p, w, self.input(), name, self.value.as_slice(), false, self.step == Step.Password, standalone);
+            }
+        }
+        let can_submit = self.step != Step.Qr && self.step != Step.Signup;
+        if standalone || can_submit {
+            try f.begin_styled(UiStyle { width: w, dir: 1u8, align: 1u8, justify: 2u8, gap: 16.0f32, ..default });
+            if standalone { try submit(f, p, k.back, "Back", false, false); }
+            if can_submit { try submit(f, p, k.submit, if self.busy() { "Connecting…" } else if self.telegram { "Continue" } else { "Sign in" }, true, self.busy()); }
+            try f.end();
+        }
+        try f.end();
+        if !self.telegram && !self.error.is_empty() {
+            try f.begin_styled(UiStyle{width:w,pad_y:2.5f32,..default});
+            try notice(f,p,w,self.error.as_slice());
+            try f.end();
+        }
+        return Ok(());
+    }
+}
+
+fn check_body(login: Login, path: Slice[u8], expected: Slice[u8]) can(Alloc, Panic) {
+    var route = StrBuf.new(); defer (move route).dispose(); var data = StrBuf.new(); defer (move data).dispose();
+    assert(login.payload(inout route, inout data) == Ok(()));
+    assert(route.eq_slice(path) && data.eq_slice(expected));
+}
+fn step_result(inout login: Login, result: Slice[u8]) -> bool can(Alloc, Block, Ffi, Panic) {
+    let d = try JsonDoc.parse(result) else |e| panic("test input"); defer (move d).dispose();
+    var dirty = false; assert(login.accept(d, inout dirty) == Ok(())); return dirty;
+}
+@test
+fn login_rocket() can(Alloc, Block, Ffi, Panic) {
+    var l = Login.new(); defer (move l).dispose();
+    l.open = true; l.user.append(" demo "); l.value.append("  \"x\" ");
+    check_body(l, "/api/accounts/rocket/login", "{\"username\":\"demo\",\"password\":\"  \\\"x\\\" \"}");
+    l.url.append(" https://chat.example.invalid ");
+    check_body(l, "/api/accounts/rocket/login", "{\"url\":\"https://chat.example.invalid\",\"username\":\"demo\",\"password\":\"  \\\"x\\\" \"}");
+    assert(!step_result(inout l, "{\"error\":\"Rejected\"}") && l.open && l.error.eq_slice("Rejected"));
+    assert(step_result(inout l, "{\"id\":\"demo\"}") && !l.open && l.done && l.value.is_empty());
+}
+@test
+fn login_telegram_flow() can(Alloc, Block, Ffi, Panic) {
+    var l = Login.new(); defer (move l).dispose();
+    l.open = true; l.telegram = true; l.value.append("+000");
+    check_body(l, "/api/accounts/telegram/auth", "{\"phone\":\"+000\"}");
+    assert(!step_result(inout l, "{\"flowId\":\"a:b\",\"state\":\"code\"}") && l.value.is_empty());
+    l.value.append("01234");
+    check_body(l, "/api/accounts/telegram/auth/a%3Ab", "{\"code\":\"01234\"}");
+    assert(!step_result(inout l, "{\"error\":\"Retry\"}") && l.step == Step.Code && l.error.eq_slice("Retry"));
+    assert(!step_result(inout l, "{\"state\":\"password\"}") && l.value.is_empty());
+    l.value.append(" demo ");
+    check_body(l, "/api/accounts/telegram/auth/a%3Ab", "{\"password\":\" demo \"}");
+    assert(step_result(inout l, "{\"state\":\"authorized\"}") && !l.open && l.done && l.flow.is_empty() && l.value.is_empty());
+}
+@test
+fn login_qr() can(Alloc, Block, Ffi, Panic) {
+    var l = Login.new(); defer (move l).dispose();
+    l.open = true; l.telegram = true; l.step = Step.Qr;
+    check_body(l, "/api/accounts/telegram/auth", "{\"method\":\"qr\"}");
+    assert(!step_result(inout l, "{\"flowId\":\"abc\",\"state\":\"qr\"}") && l.image.is_empty() && l.due != None);
+    check_body(l, "/api/accounts/telegram/auth/abc", "{\"qr\":true}");
+    assert(!step_result(inout l, "{\"state\":\"qr\",\"url\":\"example.invalid\"}"));
+    assert(l.step == Step.Qr && l.image.len() == 230400usize && l.due != None);
+    assert(l.image.as_slice()[0usize] == 255u8 && l.image.as_slice()[(240usize * 28usize + 28usize) * 4usize] == 0u8);
+    assert(!step_result(inout l, "{\"state\":\"password\"}") && l.image.is_empty() && l.due == None);
+    l.reset(); l.step = Step.Qr;
+    assert(!step_result(inout l, "{\"error\":\"Expired\"}") && l.step == Step.Phone && l.flow.is_empty() && l.error.eq_slice("Expired"));
+    assert(!step_result(inout l, "{\"state\":\"sign-up-required\"}") && l.step == Step.Signup);
+}

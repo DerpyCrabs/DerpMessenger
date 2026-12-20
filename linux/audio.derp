@@ -1,0 +1,484 @@
+import audio_queue.{ Queue };
+import audio_stream.{ Stream, Status };
+import std.linux.time.{ monotonic };
+import std.core.time.{ Instant, Duration };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, parse_u64, slice_starts_with };
+import std.core.registration.{ Target };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc };
+import rune.{ Frame, Event, UiStyle, UiError };
+import rune.scene.{ FontWeight, Point, Edges, ColorRgba, ShadowSpec };
+import rune.motion.{ sample, Easing };
+import api.{ request_json, segment, public_url };
+import load.{ Pending, launch };
+import files.{ attachment, Downloads };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+import replies.{ Replies, Row };
+
+fn voice(d: JsonDoc, node: u32) -> bool { return slice_eq(d.obj_get_str_slice(node, "kind"), "voice"); }
+fn duration(d: JsonDoc, node: u32) -> u64 {
+    let media = d.obj_get(node, "media") ?? return 0u64; let n = d.obj_get_f64(media, "duration") ?? return 0u64;
+    if n > 0.0 && n < 1000000000.0 { return (n * 1000.0) as u64; } return 0u64;
+}
+fn clock(inout text: StrBuf, ms: u64, padded: bool) can(Alloc) {
+    let secs = ms / 1000u64; let mins = secs / 60u64; let hours = mins / 60u64;
+    if hours != 0u64 { if padded && hours < 10u64 { text.append("0"); } text.write_u64(hours); text.append(":"); }
+    if (hours > 0u64 || padded) && mins % 60u64 < 10u64 { text.append("0"); }
+    text.write_u64(mins % 60u64); text.append(":"); if secs % 60u64 < 10u64 { text.append("0"); } text.write_u64(secs % 60u64);
+}
+pub fn elapsed(inout text: StrBuf, at: u64, total: u64, padded: bool) can(Alloc) {
+    clock(inout text, at + (if padded { 500u64 } else { 0u64 }), padded); text.append(" / "); clock(inout text, total + 500u64, padded);
+}
+fn bars(d: JsonDoc, node: u32) -> [f32; 48] {
+    var peaks = [0.0f32; 48]; var max = 1.0f32;
+    if let Some(media) = d.obj_get(node, "media") {
+        if let Some(w) = d.obj_get(media, "waveform") {
+            let len = d.array_len(w); var next = d.array_first_child(w); var pos = 0usize;
+            while let Some(sample_node) = next {
+                let value = d.as_f64(sample_node) ?? 0.0; let v = if value > 31.0 { 31.0f32 } else if value > 0.0 { value as f32 } else { 0.0f32 };
+                if v > max { max = v; }
+                if len < 48usize {
+                    for i in 0usize..48usize { if (i * len) / 48usize == pos { peaks[i] = v; } }
+                } else {
+                    let i = ((pos + 1usize) * 48usize - 1usize) / len;
+                    if i < 48usize && peaks[i] < v { peaks[i] = v; }
+                }
+                pos += 1usize; next = d.node_next_sibling(sample_node);
+            }
+        }
+    }
+    for i in 0usize..48usize { peaks[i] = 3.0f32 + peaks[i] * 23.0f32 / max; }
+    return peaks;
+}
+
+struct Span { start: usize = 0usize, end: usize = 0usize }
+fn put(inout text: StrBuf, value: Slice[u8]) -> Span can(Alloc) { let start = text.len(); text.append(value); return Span { start, end: text.len() }; }
+fn get(text: StrBuf, r: Span) -> Slice[u8] { return text.as_slice()[r.start..r.end]; }
+enum Transcript { Idle, Loading, Ready, Failed }
+struct Note { chat: Span, id: Span, body: Span, state: Transcript = Transcript.Idle, expanded: bool = false, heard: bool = false, sending: bool = false }
+linear struct Update { index: usize, receipt: bool, job: Pending[JsonDoc] }
+impl Update { pub fn dispose(own self) can(Alloc, Ffi, Block) { let Update { index: _, receipt: _, job } = move self; (move job).dispose(); } }
+linear struct Notes { items: Vec[Note], text: StrBuf, requests: LinearVec[Update] }
+impl Notes {
+    fn new() -> Notes { return Notes { items: Vec::[Note].new(), text: StrBuf.new(), requests: LinearVec::[Update].new() }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Notes { items, text, requests } = move self; (move items).dispose(); (move text).dispose(); (move requests).dispose(); }
+    fn find(self, chat: Slice[u8], id: Slice[u8]) -> Option[usize] {
+        for i in 0usize..self.items.len() { let n = self.items.as_slice()[i]; if slice_eq(get(self.text, n.id), id) && slice_eq(get(self.text, n.chat), chat) { return Some(i); } } return None;
+    }
+    fn lookup(self, d: JsonDoc, node: u32) -> Option[Note] {
+        let i = self.find(d.obj_get_str_slice(node, "chatId"), d.obj_get_str_slice(node, "id")) ?? return None;
+        return Some(self.items.as_slice()[i]);
+    }
+    fn ensure_note(inout self, chat: Slice[u8], id: Slice[u8]) -> Option[usize] can(Alloc) {
+        if let Some(i) = self.find(chat, id) { return Some(i); }
+        let index = self.items.len(); let c = put(inout self.text, chat); let m = put(inout self.text, id);
+        try self.items.push(Note { chat: c, id: m, body: Span { ..default }, ..default }) else |e| return None; return Some(index);
+    }
+    fn update(inout self, f: Frame, chat: Slice[u8], id: Slice[u8], receipt: bool, existing: Option[Slice[u8]]) can(Alloc, Ffi, Block) {
+        let index = self.ensure_note(chat, id) ?? return; var n = self.items.as_slice()[index];
+        var path = StrBuf.new(); defer (move path).dispose(); path.append("chats/"); segment(inout path, chat);
+        var body = StrBuf.new(); defer (move body).dispose();
+        if receipt {
+            if n.heard || n.sending { return; }
+            let number = parse_u64(id) ?? return;
+            path.append("/telegram"); body.append("{\"action\":\"read-contents\",\"messageIds\":["); body.write_u64(number); body.append("]}");
+            n.sending = true;
+        } else {
+            if n.state == Transcript.Loading { return; }
+            if n.state == Transcript.Idle {
+                if let Some(v) = existing { n.body = put(inout self.text, v); n.state = Transcript.Ready; n.expanded = true; }
+            }
+            if n.state == Transcript.Ready { n.expanded = !n.expanded; let _ = self.items.set(index, n); return; }
+            path.append("/messages/"); segment(inout path, id); path.append("/transcribe"); body.append("{}");
+            n.state = Transcript.Loading; n.expanded = true;
+        }
+        if path.failed() || body.failed() { return; }
+        let job = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json) else |err| return;
+        try self.requests.push_or_dispose(Update { index, receipt, job: move job }) else |err| return;
+        let _ = self.items.set(index, n);
+    }
+    fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
+        var changed = false; var i = self.requests.len();
+        while i > 0usize { i -= 1usize;
+            let ready = self.requests.with::[Option[Option[JsonDoc]]](i, |u: Update| u.job.take()) ?? None;
+            if let Some(result) = move ready {
+                if let Some(u) = self.requests.remove(i) {
+                    defer (move u).dispose();
+                    var n = self.items.as_slice()[u.index];
+                    n.sending = if u.receipt { false } else { n.sending };
+                    if let Some(d) = move result {
+                        defer (move d).dispose();
+                        if u.receipt { n.heard = true; } else { n.state = Transcript.Ready; n.body = put(inout self.text, d.obj_get_str_slice(d.root(), "text")); }
+                    } else if !u.receipt { n.state = Transcript.Failed; }
+                    let _ = self.items.set(u.index, n); changed = true;
+                } else if let Some(d) = move result { (move d).dispose(); }
+            }
+        }
+        return changed;
+    }
+}
+
+fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("audio control"); }
+pub struct SoundTargets { play: Target, bar: Target, mute: Target }
+impl SoundTargets {
+    pub fn new() -> Option[SoundTargets] {
+        let play = try Target.fresh(0usize);
+        let bar = try Target.fresh(1usize);
+        let mute = try Target.fresh(2usize);
+        return Some(SoundTargets { play, bar, mute });
+    }
+}
+pub linear struct Audio {
+    rich: Stream, rich_src: StrBuf, rich_drag: bool = false,
+    shared: Stream, shared_id: StrBuf, shared_drag: bool = false, shared_play: Target, shared_bar: Target, shared_mute: Target,
+    speed_hover: bool = false,
+    queue: Queue, notes: Notes, speech: Stream, music: Stream, chat: StrBuf, id: StrBuf, url: StrBuf, label: StrBuf, song: StrBuf,
+    unread: bool = false, ended: Option[Instant] = None, slide: f32 = 0.0f32, drag: Option[Target] = None, drag_voice: bool = false,
+    toggle: Target, speed: Target, close: Target, bar: Target,
+}
+impl Audio {
+    pub fn new() -> Audio can(Panic) { return Audio { rich: Stream.new(), rich_src: StrBuf.new(), shared: Stream.new(), shared_id: StrBuf.new(), shared_play: target(4usize), shared_bar: target(5usize), shared_mute: target(6usize), queue: Queue.new(), notes: Notes.new(), speech: Stream.new(), music: Stream.new(), chat: StrBuf.new(), id: StrBuf.new(), url: StrBuf.new(), label: StrBuf.new(), song: StrBuf.new(), toggle: target(0usize), speed: target(1usize), close: target(2usize), bar: target(3usize), ..default }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Audio { rich, rich_src, rich_drag: _, shared, shared_id, shared_drag: _, shared_play: _, shared_bar: _, shared_mute: _, speed_hover: _, queue, notes, speech, music, chat, id, url, label, song, unread: _, ended: _, slide: _, drag: _, drag_voice: _, toggle: _, speed: _, close: _, bar: _ } = move self;
+        (move rich).dispose(); (move rich_src).dispose();
+        (move shared).dispose(); (move shared_id).dispose(); (move queue).dispose(); (move notes).dispose(); (move speech).dispose(); (move music).dispose(); (move chat).dispose(); (move id).dispose(); (move url).dispose(); (move label).dispose(); (move song).dispose();
+    }
+    fn active(self, d: JsonDoc, node: u32) -> bool { return self.speech.status != Status.Idle && self.id.eq_slice(d.obj_get_str_slice(node, "id")) && self.chat.eq_slice(d.obj_get_str_slice(node, "chatId")); }
+    fn play(inout self, f: Frame, d: JsonDoc, node: u32) can(Alloc, Ffi, Block) {
+        self.chat.clear(); self.chat.append(d.obj_get_str_slice(node, "chatId")); self.id.clear(); self.id.append(d.obj_get_str_slice(node, "id")); self.url.clear(); self.url.append(attachment(d, node));
+        self.unread = d.obj_get_bool(node, "mediaUnread") == Some(true); self.ended = None; self.slide = 0.0f32;
+        self.speech.start(f, self.url.as_slice(), duration(d, node));
+    }
+    fn pause(inout self, f: Frame) can(Alloc, Ffi, Block) {
+        if self.queue.waiting() { self.queue.cancel(); self.speech.stop(); return; }
+        self.ended = None; self.slide = 0.0f32;
+        if self.speech.status == Status.Failed { self.speech.start(f, self.url.as_slice(), self.speech.duration); } else {
+            self.speech.toggle();
+            if self.speech.status == Status.Playing && self.unread { self.notes.update(f, self.chat.as_slice(), self.id.as_slice(), true, None); }
+        }
+    }
+    fn seek(inout self, f: Frame, target: Target, x: f32, speaking: bool) can(Ffi) {
+        let b = f.bounds(target) ?? return; if b.width <= 0.0f32 { return; }
+        let ratio = if x <= b.x { 0.0f32 } else if x >= b.x + b.width { 1.0f32 } else { (x - b.x) / b.width };
+        if speaking { if self.queue.waiting() { return; } self.ended = None; self.slide = 0.0f32; self.speech.seek((ratio * (self.speech.duration as f32)) as u64); } else { self.music.seek((ratio * (self.music.duration as f32)) as u64); }
+    }
+    pub fn event(inout self, f: Frame, e: Event, main: Replies, d: JsonDoc, thread: Replies, td: JsonDoc, open: bool, ws: JsonDoc, chat: Option[u32], inout downloads: Downloads) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let tg=if let Some(c)=chat{slice_eq(ws.obj_get_str_slice(c,"source"),"Telegram")}else{false};
+        match e {
+            Event.Press(id) => {
+                if id == self.toggle.id() { self.pause(f); }
+                else if id == self.close.id() { self.queue.cancel(); self.speech.stop(); self.ended = None; self.slide = 0.0f32; }
+                else if id == self.speed.id() { self.speech.speed(); }
+                else if let Some(row) = main.audio_row(id) { try self.press(f, d, row, id, ws, chat, inout downloads); }
+                else if open { if let Some(row) = thread.audio_row(id) { try self.press(f, td, row, id, ws, chat, inout downloads); } else { return Ok(false); } }
+                else { return Ok(false); }
+            },
+            Event.PointerDown(id, b, x, _) => {
+                if b != 0u32 { return Ok(false); }
+                if id == self.bar.id() { self.drag = Some(self.bar); self.drag_voice = true; }
+                else if let Some(row) = main.audio_row(id) { if !self.grab(d, row, id, tg) { return Ok(false); } }
+                else if open { if let Some(row) = thread.audio_row(id) { if !self.grab(td, row, id, tg) { return Ok(false); } } else { return Ok(false); } }
+                else { return Ok(false); }
+                if let Some(t) = self.drag { self.seek(f, t, x, self.drag_voice); }
+            },
+            Event.Hover(id, x, _) => { if let Some(t) = self.drag { self.seek(f, t, x, self.drag_voice); } else { let hot = id == self.speed.id(); if hot == self.speed_hover { return Ok(false); } self.speed_hover = hot; } },
+            Event.PointerLeave => { if !self.speed_hover { return Ok(false); } self.speed_hover = false; },
+            Event.PointerUp(_, _, _, _) => { if self.drag == None { return Ok(false); } self.drag = None; },
+            Event.PointerCancel => { if self.drag == None { return Ok(false); } self.drag = None; },
+            _ => return Ok(false)
+        }
+        let wake = f.waker(); wake.signal(); (move wake).dispose(); return Ok(true);
+    }
+    fn grab(inout self, d: JsonDoc, row: Row, id: u64, tg:bool) -> bool {
+        let seek = row.audio_seek ?? return false;
+        if id != seek.id() { return false; }
+        let v = tg && voice(d, row.node);
+        if v && !self.active(d, row.node) || !v && !self.song.eq_slice(attachment(d, row.node)) { return false; }
+        self.drag_voice = v; self.drag = Some(seek); return true;
+    }
+    fn press(inout self, f: Frame, d: JsonDoc, row: Row, id: u64, ws: JsonDoc, chat: Option[u32], inout downloads: Downloads) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let m = row.node;
+        if d.obj_get(m, "delivery") != None { return Ok(()); }
+        let url = attachment(d, m);
+        let tg=if let Some(c)=chat{slice_eq(ws.obj_get_str_slice(c,"source"),"Telegram")}else{false};
+        if id == row.photo.id() {
+            if tg && voice(d, m) {
+                if self.active(d, m) { self.pause(f); } else {
+                    self.queue.reset(d, d.obj_get_str_slice(m, "chatId")); self.label.clear(); if let Some(c) = chat { self.label.append(ws.obj_get_str_slice(c, "name")); } self.play(f, d, m);
+                }
+            } else if self.song.eq_slice(url) && self.music.status != Status.Failed && self.music.status != Status.Idle { self.music.toggle(); }
+            else { if !self.song.eq_slice(url) { self.music.silent = false; } self.song.clear(); self.song.append(url); self.music.start(f, url, 0u64); }
+        } else if id == row.download.id() {
+            if tg && voice(d, m) { self.notes.update(f, d.obj_get_str_slice(m, "chatId"), d.obj_get_str_slice(m, "id"), false, if let Some(tr) = d.obj_get(m, "transcription") { d.obj_get_str(tr, "text") } else { None }); }
+            else { try downloads.start(f, d, m); }
+        } else if id == row.audio_mute.id() {
+            if self.song.eq_slice(url) { self.music.mute(!self.music.silent); }
+        }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
+        let prev = self.speech.status;
+        let sound = self.speech.poll(f); let shared = self.shared.poll(f); let rich = self.rich.poll(f);
+        let music = self.music.poll(f) || shared || rich; let notes = self.notes.poll();
+        if (self.speech.status == Status.Playing || self.speech.status == Status.Ended) && self.unread && prev == Status.Loading {
+            self.notes.update(f, self.chat.as_slice(), self.id.as_slice(), true, None);
+        }
+        if self.speech.status == Status.Ended {
+            if prev != Status.Ended { self.queue.begin(f, self.chat.as_slice(), self.id.as_slice()); }
+            if let Some(next) = self.queue.poll(self.id.as_slice()) { defer (move next).dispose(); self.play(f, next, next.root()); return true; }
+            if self.queue.waiting() { return sound || notes || music; }
+            if let Ok(now) = monotonic() {
+                let end = self.ended ?? now; self.ended = Some(end);
+                if let Some(age) = now.since(end) {
+                    if age.as_ms() >= 5250u64 { self.speech.stop(); self.slide = 0.0f32; self.ended = None; return true; }
+                    if age.as_ms() >= 5000u64 { self.slide = sample(Easing.CubicBezier(0.42, 0.0, 1.0, 1.0), ((age.as_ms() - 5000u64) as f64) / 250.0).value as f32; f.arm(now, now.after(Duration.from_ns(16000000u64))); return true; }
+                    f.arm(now, end.after(Duration.from_ns(5000000000u64)));
+                }
+            }
+        }
+        return sound || music || notes;
+    }
+    pub fn height(self) -> f32 { return if self.speech.status == Status.Idle { 0.0f32 } else { 42.0f32 * (1.0f32 - self.slide) }; }
+}
+fn toggle_icon(status: Status, accent: bool) -> Icon {
+    return match status {
+        Status.Playing => if accent { Icon.PauseAccent } else { Icon.PauseDark },
+        Status.Failed => if accent { Icon.RetryAccent } else { Icon.RetryDark },
+        Status.Loading => Icon.Loader,
+        _ => if accent { Icon.PlayAccent } else { Icon.PlayDark }
+    };
+}
+pub fn range(f: Frame, bar: Target, w: f32, h: f32, y: f32, thickness: f32, progress: f32, p: u32, bg: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.button_begin(bar, "Seek", UiStyle { absolute: Some(Point { x: 0.0f32, y }), width: w, height: h, justify: 2u8, ..default });
+    try f.begin_styled(UiStyle { width: w, height: thickness, bg_rgba: bg, ..default });
+    if progress > 0.0f32 { try f.begin_styled(UiStyle { width: w * progress, height: thickness, bg_rgba: p, ..default }); try f.end(); }
+    try f.end(); return f.end();
+}
+impl Audio {
+    pub fn header(self, f: Frame, icons: Icons, p: Theme, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.height() <= 0.0f32 { return Ok(()); }
+        let state = if self.queue.waiting() { Status.Loading } else { self.speech.status }; let rate = self.speech.rate;
+        let button = UiStyle { width: 30.0f32, height: 30.0f32, radius: 6.0f32, align: 1u8, justify: 1u8, ..default };
+        try f.begin_styled(UiStyle { width: w, height: self.height(), clip: true, justify: 2u8, ..default });
+        try f.begin_styled(UiStyle { width: w, height: 42.0f32, dir: 1u8, gap: 8.0f32, align: 1u8, padding: Some(Edges { left: 12.0f32, right: 12.0f32, top: 0.0f32, bottom: 2.0f32 }), bg_rgba: p.panel, ..default });
+        try f.hover_button_begin(self.toggle, if state == Status.Playing { "Pause voice memo" } else if state == Status.Failed { "Retry voice memo" } else { "Resume voice memo" }, button, p.hover, p.active);
+        try icons.draw(f, toggle_icon(state, true), 18.0f32); try f.end();
+        let speed_width = if rate == 1.5 { 44.0f32 } else { 36.0f32 };
+        let width = if w > 108.0f32 + speed_width { w - 108.0f32 - speed_width } else { 1.0f32 };
+        try f.begin_styled(UiStyle { width, height: 30.0f32, dir: 1u8, gap: 12.0f32, align: 1u8, ..default });
+        var text = StrBuf.new(); defer (move text).dispose(); elapsed(inout text, self.speech.at, self.speech.duration, false);
+        let max = width - 12.0f32 - (text.len() as f32) * 6.5f32;
+        if max > 0.0f32 { try f.label_styled(if state == Status.Failed { "Unable to play · retry" } else { self.label.as_slice() }, UiStyle { max_width: Some(max), ellipsis: true, font_size: 13.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: p.ink, ..default }); }
+        try f.label_styled(text.as_slice(), UiStyle { font_size: 12.0f32, fg_rgba: p.muted, ..default }); try f.end();
+        var speed = button; speed.width = speed_width;
+        try f.hover_button_begin(self.speed, "Voice memo speed", speed, p.hover, p.active);
+        try f.label_styled(if rate == 1.0 { "1×" } else if rate == 1.5 { "1.5×" } else { "2×" }, UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: if self.speed_hover { p.accent } else { p.muted }, ..default }); try f.end();
+        try f.hover_button_begin(self.close, "Close voice memo player", button, p.hover, p.active); try icons.draw(f, Icon.Close, 18.0f32); try f.end();
+        try f.end(); try range(f, self.bar, w, 8.0f32, self.height() - 8.0f32, 2.0f32, self.speech.progress(), p.accent, p.line);
+        return f.end();
+    }
+    pub fn transcript(self, d: JsonDoc, node: u32) -> bool {
+        if let Some(n) = self.notes.lookup(d, node) { if n.state != Transcript.Idle { return n.expanded; } }
+        return d.obj_get(node, "transcription") != None;
+    }
+    pub fn draw(self, f: Frame, p: Theme, icons: Icons, d: JsonDoc, r: Row, width: f32, telegram: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        let m = r.node; let seek = r.audio_seek ?? return Ok(());
+        if !telegram || !voice(d, m) { return self.draw_music(f, icons, d, r, seek, width); }
+        let active = self.active(d, m);
+        let status = if active { if self.queue.waiting() { Status.Loading } else { self.speech.status } } else { Status.Idle };
+        let unread = d.obj_get_bool(m, "mediaUnread"); let note = self.notes.lookup(d, m);
+        let heard = if let Some(n) = note { n.heard } else { false };
+        let progress = if active { self.speech.progress() } else if heard || unread == Some(false) { 1.0f32 } else { 0.0f32 };
+        let track = if width > 88.0f32 { width - 88.0f32 } else { 1.0f32 };
+        let disabled = d.obj_get(m, "delivery") != None;
+        let play = UiStyle { width: 36.0f32, height: 36.0f32, radius: 18.0f32, align: 1u8, justify: 1u8, bg_rgba: p.accent, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 2.0f32 }, blur: 8.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb((p.accent & 0xffffff00u32) | 82u32) }), ..default };
+        try f.begin_styled(UiStyle { width, pad_x: 2.0f32, ..default });
+        try f.begin_styled(UiStyle { width: width - 4.0f32, height: 43.0f32, dir: 1u8, gap: 10.0f32, align: 1u8, ..default });
+        if disabled { try f.disabled_button_begin(r.photo, "Play voice message", play); } else { try f.button_begin(r.photo, if status == Status.Playing { "Pause voice message" } else if status == Status.Failed { "Retry voice message" } else { "Play voice message" }, play); }
+        try icons.draw(f, toggle_icon(status, false), 16.0f32); try f.end();
+        try f.begin_styled(UiStyle { width: track, height: 43.0f32, gap: 2.0f32, ..default });
+        let wave = UiStyle { width: track, height: 26.0f32, ..default };
+        if active && (status == Status.Playing || status == Status.Paused || status == Status.Ended) { try f.button_begin(seek, "Seek voice message", wave); } else { try f.begin_styled(wave); }
+        let peaks = bars(d, m); let stride = track / 48.0f32;
+        for i in 0usize..48usize {
+            let h = peaks[i] * 22.0f32 / 32.0f32 + 1.5f32;
+            let x = (i as f32) * stride + stride * 0.28f32;
+            try f.begin_styled(UiStyle { absolute: Some(Point { x, y: 22.7f32 - h }), width: stride * 0.44f32, height: h, radius: 0.85f32, bg_rgba: if x < progress * track { p.accent } else { (p.accent & 0xffffff00u32) | 82u32 }, ..default }); try f.end();
+        }
+        try f.end();
+        try f.begin_styled(UiStyle { width: track, height: 15.0f32, dir: 1u8, gap: 6.0f32, align: 1u8, ..default });
+        var text = StrBuf.new(); defer (move text).dispose();
+        if status == Status.Failed { text.append("Unable to play"); } else if status == Status.Playing || status == Status.Loading || status == Status.Paused && self.speech.at > 0u64 { elapsed(inout text, self.speech.at, self.speech.duration, false); } else { clock(inout text, (if active { self.speech.duration } else { duration(d, m) }) + 500u64, false); }
+        try f.label_styled(text.as_slice(), UiStyle { font_size: 11.5f32, line_height: 15.0f32, fg_rgba: p.muted, ..default });
+        if !heard && unread == Some(true) { try f.begin_styled(UiStyle { width: 6.0f32, height: 6.0f32, radius: 3.0f32, bg_rgba: p.accent, ..default }); try f.end(); }
+        try f.end(); try f.end();
+        let expanded = self.transcript(d, m);
+        let hydrated = d.obj_get(m, "transcription");
+        var state = if hydrated != None { Transcript.Ready } else { Transcript.Idle };
+        if let Some(n) = note { if n.state != Transcript.Idle { state = n.state; } }
+        let selected = expanded && state == Transcript.Ready;
+        let tr = UiStyle { width: 28.0f32, height: 22.0f32, radius: 6.0f32, bg_rgba: if selected { p.accent } else { (p.accent & 0xffffff00u32) | 41u32 }, align: 1u8, justify: 1u8, ..default };
+        try f.begin_styled(UiStyle { width: 28.0f32, height: 43.0f32, pad_y: 2.0f32, ..default });
+        if disabled || state == Transcript.Loading { try f.disabled_button_begin(r.download, "Transcribe voice message", tr); } else {
+            try f.hover_button_begin(r.download, if selected { "Hide transcript" } else if state == Transcript.Ready { "Show transcript" } else if state == Transcript.Failed { "Retry transcription" } else { "Transcribe voice message" }, tr, if selected { p.accent } else { (p.accent & 0xffffff00u32) | 66u32 }, p.active); }
+        if state == Transcript.Loading { try icons.draw(f, Icon.Loader, 16.0f32); } else { try f.label_styled("→A", UiStyle { font_size: 11.0f32, font_weight: Some(FontWeight.SemiBold), line_height: 13.0f32, fg_rgba: if selected { if p.light { 0xffffffffu32 } else { 0x141416ffu32 } } else { p.accent }, ..default }); }
+        try f.end();
+        try f.end(); try f.end();
+        if expanded {
+            let body = if let Some(n) = note { if n.state == Transcript.Ready { get(self.notes.text, n.body) } else if let Some(t) = hydrated { d.obj_get_str_slice(t, "text") } else { "" } } else if let Some(t) = hydrated { d.obj_get_str_slice(t, "text") } else { "" };
+            let muted = state == Transcript.Loading || state == Transcript.Ready && body.len() == 0usize;
+            try f.begin_styled(UiStyle { height: 7.56f32, ..default }); try f.end();
+            try f.begin_styled(UiStyle { width: width - 4.0f32, height: 1.0f32, bg_rgba: (p.muted & 0xffffff00u32) | 56u32, ..default }); try f.end();
+            try f.begin_styled(UiStyle { height: 6.0f32, ..default }); try f.end();
+            try f.label_styled(if state == Transcript.Loading { "Transcribing…" } else if state == Transcript.Failed { "Unable to transcribe" } else if body.len() == 0usize { "No speech detected" } else { body }, UiStyle { font_size: 14.0f32, max_width: Some(width - 4.0f32), line_height: 19.88f32, italic: muted, fg_rgba: if state == Transcript.Failed { 0xd9534fff } else if muted { p.muted } else { p.ink }, ..default });
+        }
+        return f.end();
+    }
+    fn draw_music(self, f: Frame, icons: Icons, d: JsonDoc, r: Row, seek: Target, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return music_player(f, icons, self.music, self.song.eq_slice(attachment(d, r.node)), r.photo, seek, r.audio_mute, Some(r.download), w, 43.0f32);
+    }
+    pub fn rich_player(self, f: Frame, icons: Icons, p: Theme, w: f32, src: Slice[u8], buttons: SoundTargets) -> Result[(), UiError] can(Alloc, Ffi) {
+        let width = if w > 300.0f32 { 300.0f32 } else { w };
+        return music_player(f, icons, self.rich, self.rich_src.eq_slice(src), buttons.play, buttons.bar, buttons.mute, None, width, 43.0f32);
+    }
+    pub fn rich_stop(inout self) can(Alloc, Ffi, Block) {
+        self.rich.stop(); self.rich_src.clear(); self.rich_drag = false;
+    }
+    pub fn rich_event(inout self, f: Frame, e: Event, src: Slice[u8], buttons: SoundTargets) -> bool can(Alloc, Ffi, Block) {
+        if src.len() <= 5usize || (!slice_starts_with(src, "/api/") && !public_url(src)) { return false; }
+        let active = self.rich_src.eq_slice(src);
+        if let Event.Press(id) = e {
+            if id == buttons.play.id() {
+                if active && self.rich.status != Status.Failed && self.rich.status != Status.Idle {
+                    self.rich.toggle();
+                } else {
+                    if !active {
+                        self.rich_stop(); self.rich_src.append(src);
+                        if self.rich_src.failed() { return false; }
+                        self.rich.mute(false);
+                    }
+                    self.rich.start(f, src, 0u64);
+                }
+                return true;
+            }
+            if id == buttons.mute.id() {
+                if active { self.rich.mute(!self.rich.silent); }
+                return true;
+            }
+        }
+        if !active { return false; }
+        return seek_event(f, e, buttons.bar, inout self.rich, inout self.rich_drag);
+    }
+    pub fn shared_player(self, f: Frame, icons: Icons, w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        return music_player(f, icons, self.shared, true, self.shared_play, self.shared_bar, self.shared_mute, None, w, 36.0f32);
+    }
+    pub fn shared_active(self, d: JsonDoc, node: u32) -> bool {
+        return self.shared.status != Status.Idle && self.shared_id.eq_slice(d.obj_get_str_slice(node, "id"));
+    }
+    pub fn shared_stop(inout self) can(Alloc, Ffi, Block) {
+        self.shared.stop(); self.shared_id.clear(); self.shared_drag = false;
+    }
+    pub fn shared_toggle(inout self, f: Frame, d: JsonDoc, node: u32) can(Alloc, Ffi, Block) {
+        let closing = self.shared_active(d, node);
+        self.shared_stop();
+        if closing { return; }
+        self.shared_id.append(d.obj_get_str_slice(node, "id"));
+        self.shared.mute(false);
+        self.shared.start(f, attachment(d, node), duration(d, node));
+    }
+    pub fn shared_event(inout self, f: Frame, e: Event) -> bool can(Alloc, Ffi, Block) {
+        if self.shared.status == Status.Idle { return false; }
+        if let Event.Press(id) = e {
+            if id == self.shared_play.id() { self.shared.toggle(); return true; }
+            if id == self.shared_mute.id() { self.shared.mute(!self.shared.silent); return true; }
+        }
+        return seek_event(f, e, self.shared_bar, inout self.shared, inout self.shared_drag);
+    }
+}
+fn seek_event(f: Frame, e: Event, bar: Target, inout stream: Stream, inout drag: bool) -> bool can(Ffi) {
+    let x = match e {
+        Event.Press(id) => return id == bar.id(),
+        Event.PointerDown(id, b, pos, _) => {
+            if id != bar.id() || b != 0u32 { return false; }
+            drag = true; pos
+        },
+        Event.Hover(_, pos, _) => { if !drag { return false; } pos },
+        Event.PointerUp(_, _, _, _) => { let dragging = drag; drag = false; return dragging; },
+        Event.PointerCancel => { drag = false; return false; },
+        _ => return false
+    };
+    let b = f.bounds(bar) ?? return false;
+    if b.width <= 0.0f32 { return false; }
+    let ratio = if x <= b.x { 0.0f32 } else if x >= b.x + b.width { 1.0f32 } else { (x - b.x) / b.width };
+    stream.seek((ratio * (stream.duration as f32)) as u64);
+    return true;
+}
+// DerpBird clips the single-line timestamp between the controls.
+pub fn media_timestamp(f: Frame, text: Slice[u8], available: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    if available <= 0.0f32 { return Ok(()); }
+    let width = if available < 140.0f32 { available } else { 140.0f32 };
+    try f.begin_styled(UiStyle { width, height: 16.0f32, clip: true, ..default });
+    try f.label_styled(text, UiStyle { absolute: Some(Point { x: 0.0f32, y: 0.0f32 }), width: 160.0f32, font_size: 12.0f32, line_height: 16.0f32, fg_rgba: 0xffffffffu32, ..default });
+    return f.end();
+}
+fn music_player(f: Frame, icons: Icons, stream: Stream, active: bool, toggle: Target, seek: Target, mute: Target, download: Option[Target], w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let status = if active { stream.status } else { Status.Idle };
+    let playing = status == Status.Playing;
+    let button = UiStyle { width: 32.0f32, height: h - 9.0f32, align: 1u8, justify: 1u8, ..default };
+    try f.begin_styled(UiStyle { width: w, height: if download == None { h } else { h + 5.0f32 }, ..default });
+    try f.begin_styled(UiStyle { width: w, height: h, bg_rgba: 0x252525ffu32, ..default });
+    try range(f, seek, w, 5.0f32, 0.0f32, 5.0f32, if active { stream.progress() } else { 0.0f32 }, 0xbba1ffffu32, 0x151515ffu32);
+    try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+    try f.begin_styled(UiStyle { width: w, height: h - 5.0f32, pad_x: 4.0f32, gap: 4.0f32, align: 1u8, dir: 1u8, ..default });
+    try f.button_begin(toggle, if playing { "Pause" } else { "Play" }, button); try icons.draw(f, if playing { Icon.Pause } else if status == Status.Loading { Icon.Loader } else { Icon.Play }, 23.0f32); try f.end();
+    var stamp = StrBuf.new(); defer (move stamp).dispose();
+    if status == Status.Failed { stamp.append("Unable to play"); } else { elapsed(inout stamp, if active { stream.at } else { 0u64 }, if active { stream.duration } else { 0u64 }, true); }
+    let show_save = download != None && active && status != Status.Idle && status != Status.Failed;
+    try media_timestamp(f, stamp.as_slice(), w - (if show_save { 120.0f32 } else { 84.0f32 }));
+    try f.spacer(1.0f32);
+    let muted = !active || stream.silent;
+    try f.button_begin(mute, if muted { "Unmute" } else { "Mute" }, button); try icons.draw(f, if muted { Icon.Muted } else { Icon.SoundOn }, 23.0f32); try f.end();
+    if let Some(save) = download { if active && status != Status.Idle && status != Status.Failed { try f.button_begin(save, "Download", button); try icons.draw(f, Icon.Download, 22.0f32); try f.end(); } }
+    try f.end(); try f.end(); return f.end();
+}
+@test
+fn rich_audio_scoped_controls() can(Alloc, Block, Ffi, Panic) {
+    let first = SoundTargets.new() ?? panic("audio targets");
+    let second = SoundTargets.new() ?? panic("audio targets");
+    assert(first.play.id() != second.play.id() && first.mute.id() != second.mute.id());
+    assert(first.bar.id() != second.bar.id() && first.play.id() != first.bar.id());
+    var audio = Audio.new(); defer (move audio).dispose();
+    audio.rich_src.append("/api/accounts/tg/telegram-media/launch.ogg?fileId=rich-0");
+    audio.rich_drag = true;
+    audio.rich.status = Status.Failed;
+    audio.shared_id.append("123"); audio.shared_drag = true; audio.shared.status = Status.Failed;
+    audio.rich_stop();
+    assert(audio.rich_src.is_empty() && !audio.rich_drag && audio.rich.status == Status.Idle);
+    assert(audio.shared_id.eq_slice("123") && audio.shared_drag && audio.shared.status == Status.Failed);
+}
+@test
+fn voice_duration_and_waveform() can(Alloc, Panic) {
+    var text = StrBuf.new(); defer (move text).dispose();
+    elapsed(inout text, 59883u64, 3651000u64, false); assert(text.eq_slice("0:59 / 1:00:51"));
+    text.clear(); elapsed(inout text, 0u64, 7650u64, true); assert(text.eq_slice("00:00 / 00:08"));
+    text.clear(); elapsed(inout text, 59500u64, 3651000u64, true); assert(text.eq_slice("01:00 / 01:00:51"));
+    let d = try JsonDoc.parse("{\"media\":{\"waveform\":[-1,31,44],\"duration\":7.5}}") else |err| panic("waveform");
+    defer (move d).dispose();
+    let b = bars(d, d.root()); assert(b[0usize] == 3.0f32 && b[15usize] == 3.0f32 && b[16usize] == 26.0f32 && b[47usize] == 26.0f32);
+    assert(duration(d, d.root()) == 7500u64);
+}
+@test
+fn transcript_is_scoped_to_chat() can(Alloc, Ffi, Block, Panic) {
+    var notes = Notes.new(); defer (move notes).dispose();
+    let i = notes.ensure_note("tg:one", "12") ?? panic("note"); let j = notes.ensure_note("tg:two", "12") ?? panic("note");
+    assert(i != j && notes.find("tg:one", "12") == Some(i) && notes.find("tg:two", "12") == Some(j));
+}
+
+impl Audio {
+    pub fn played_round(inout self,f:Frame,d:JsonDoc,node:u32) can(Alloc,Ffi,Block) {
+        self.notes.update(f,d.obj_get_str_slice(node,"chatId"),d.obj_get_str_slice(node,"id"),true,None);
+    }
+}

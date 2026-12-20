@@ -1,0 +1,206 @@
+import notice.{ banner };
+import api.{ Failure, request_json, local_origin };
+import commands.{ path_for };
+import bot_consent.{ Consent };
+import icons.{ Icon, Icons };
+import links.{ explicit_http_end as url_end, open_link };
+import load.{ launch, Pending };
+import rune.{ Frame, UiError, UiStyle };
+import rune.scene.{ Point, TextRequest, TextStyle, TextWidth, FontWeight };
+import rune.text.{ TextEngine };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_trim, slice_starts_with, ascii_to_lower, parse_u64 };
+
+enum Action { Start, Callback, Auth, Accept }
+fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("bot action"); }
+fn command(kind: Slice[u8], message: u64, row: usize, col: usize) -> Result[StrBuf, UiError] can(Alloc) {
+    var j = JsonWriter.new(); j.begin_object(); j.field_str("action", kind); j.field_u64("messageId", message);
+    j.field_usize("row", row); j.field_usize("column", col); j.end_object();
+    let data = try (move j).finish() else |e| return Err(UiError.Native);
+    return Ok(move data);
+}
+fn host(url: Slice[u8]) -> Option[Slice[u8]] {
+    if url_end(url, 0usize) != Some(url.len()) { return None; }
+    let start = if url[4usize] == 58u8 { 7usize } else { 8usize };
+    var i = start;
+    let bracket = url[i] == 91u8;
+    if bracket {
+        while i < url.len() && url[i] != 93u8 { i += 1usize; }
+        if i >= url.len() || i == start + 1usize { return None; }
+        i += 1usize;
+    } else {
+        while i < url.len() && url[i] != 58u8 && url[i] != 47u8 && url[i] != 63u8 && url[i] != 35u8 {
+            if url[i] == 37u8 || url[i] == 91u8 || url[i] == 93u8 || url[i] == 94u8 || url[i] == 124u8 { return None; }
+            i += 1usize;
+        }
+    }
+    if i == start { return None; }
+    let name = url[start..i];
+    if i < url.len() && url[i] == 58u8 {
+        i += 1usize; let port = i;
+        while i < url.len() && url[i] >= 48u8 && url[i] <= 57u8 { i += 1usize; }
+        if (parse_u64(url[port..i]) ?? return None) > 65535u64 { return None; }
+    }
+    if i < url.len() && url[i] != 47u8 && url[i] != 63u8 && url[i] != 35u8 { return None; }
+    return Some(name);
+}
+fn link(raw: Slice[u8], inout url: StrBuf, inout notice: StrBuf) can(Alloc, Ffi) {
+    let value = slice_trim(raw);
+    if value.is_empty() { return; }
+    var candidate = StrBuf.new(); defer (move candidate).dispose();
+    if slice_starts_with(value, "//") { candidate.append("http:"); }
+    else if slice_starts_with(value, "/") {
+        let origin = try local_origin() else |e| return;
+        candidate.append(origin.as_slice()); (move origin).dispose();
+    }
+    candidate.append(value);
+    if candidate.failed() { return; }
+    let name = host(candidate.as_slice()) ?? return;
+    if notice.is_empty() { for b in name { let _ = notice.push_byte(ascii_to_lower(b)); } }
+    url.append(candidate.as_slice());
+}
+
+pub linear struct Bot {
+    pub consent: Consent, pub start: Target, pub reload: bool = false,
+    action: Action, task: Option[Pending[JsonDoc]], dismiss: Target, follow: Target,
+    message: u64 = 0u64, row: usize = 0usize, col: usize = 0usize,
+    notice: StrBuf, url: StrBuf, fallback: StrBuf
+}
+impl Bot {
+    pub fn new() -> Bot can(Panic) {
+        return Bot { consent: Consent.new(), start: key(0usize), dismiss: key(1usize), follow: key(2usize), action: Action.Start, task: None,
+            notice: StrBuf.new(), url: StrBuf.new(), fallback: StrBuf.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Bot { consent, start: _, reload: _, action: _, task, dismiss: _, follow: _, message: _, row: _, col: _, notice, url, fallback } = move self;
+        (move consent).dispose(); (move notice).dispose(); (move url).dispose(); (move fallback).dispose();
+        if let Some(t) = move task { (move t).dispose(); }
+    }
+    pub fn inform(inout self,text:Slice[u8],url:Slice[u8]) can(Alloc) {
+        self.clear();self.notice.append(text);self.url.append(url);
+    }
+    fn clear(inout self) { self.notice.clear(); self.url.clear(); }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.reload = false; self.clear(); self.fallback.clear(); self.consent.hide();
+    }
+    fn send(inout self, f: Frame, chat: Slice[u8], action: Action, data: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let path = try path_for(chat); defer (move path).dispose();
+        let task = try launch::[JsonDoc](f, path.as_slice(), data, request_json);
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move t).dispose(); }
+        self.action = action; self.clear(); return Ok(());
+    }
+    pub fn accept(inout self, f: Frame, chat: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let data = replace::[StrBuf](inout self.consent.body, StrBuf.new()); defer (move data).dispose();
+        if !self.consent.open || data.is_empty() || chat.is_empty() { return Ok(()); }
+        if let Some(t) = self.task { return Ok(()); }
+        return self.send(f, chat, Action.Accept, data.as_slice());
+    }
+    pub fn button(inout self, f: Frame, chat: Slice[u8], d: JsonDoc, node: u32, message: u64, row: usize, col: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let kind = d.obj_get_str_slice(node, "kind");
+        if slice_eq(kind, "copy") {
+            let copy = d.obj_get_str_slice(node, "copyText");
+            try f.copy(if copy.is_empty() { d.obj_get_str_slice(node, "text") } else { copy });
+            self.clear(); self.notice.append("Copied");
+        } else if slice_eq(kind, "url") {
+            self.clear(); link(d.obj_get_str_slice(node, "url"), inout self.url, inout self.notice);
+        } else if slice_eq(kind, "callback") || slice_eq(kind, "url-auth") {
+            if let Some(t) = self.task { return Ok(()); }
+            let data = try command(kind, message, row, col); defer (move data).dispose();
+            self.message = message; self.row = row; self.col = col;
+            self.fallback.clear(); self.fallback.append(d.obj_get_str_slice(node, "url"));
+            ensure(!self.fallback.failed(), UiError.Native);
+            try self.send(f, chat, if slice_eq(kind, "callback") { Action.Callback } else { Action.Auth }, data.as_slice());
+        }
+        ensure(!self.notice.failed() && !self.url.failed(), UiError.Native);
+        return Ok(());
+    }
+    pub fn press(inout self, f: Frame, id: u64, chat: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if id == self.dismiss.id() { self.clear(); return Ok(true); }
+        if id == self.follow.id() && !self.url.is_empty() { open_link(self.url.as_slice()); return Ok(true); }
+        if id == self.start.id() {
+            if let Some(t) = self.task { return Ok(true); }
+            if !chat.is_empty() { try self.send(f, chat, Action.Start, "{\"action\":\"start\"}"); }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    fn reply(inout self, own data: JsonDoc) can(Alloc, Ffi) {
+        self.clear();
+        let root = data.root();
+        if self.action == Action.Auth && slice_eq(data.obj_get_str_slice(root, "kind"), "request") && !data.obj_get_str_slice(root, "domain").is_empty() {
+            self.consent.show(move data, self.message, self.row, self.col);
+            return;
+        }
+        defer (move data).dispose();
+        if self.action == Action.Start { self.reload = true; return; }
+        if self.action == Action.Accept { self.consent.hide(); }
+        let url = data.obj_get_str_slice(root, "url");
+        let text = data.obj_get_str_slice(root, "message");
+        if self.action == Action.Callback {
+            self.notice.append(text);
+            if text.is_empty() && !url.is_empty() { self.notice.append("Open link"); }
+        }
+        if self.action == Action.Auth && url.is_empty() && slice_eq(data.obj_get_str_slice(root, "kind"), "default") {
+            link(self.fallback.as_slice(), inout self.url, inout self.notice);
+        } else { link(url, inout self.url, inout self.notice); }
+        if self.notice.is_empty() && self.action == Action.Auth { self.notice.append(text); }
+    }
+    pub fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
+        let reply = match self.task { Some(t) => t.take(), None => None } ?? return false;
+        var failure = Failure.Transport;
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) {
+            failure = t.failure() ?? Failure.Transport;
+            (move t).dispose();
+        }
+        if let Some(data) = move reply { self.reply(move data); }
+        else {
+            self.clear();
+            if let Failure.Status(code) = failure {
+                self.notice.append("Request failed ("); self.notice.write_u64(code as u64); self.notice.append(")");
+            } else if failure == Failure.InvalidData { self.notice.append("The workspace server returned an unexpected response."); }
+            else { self.notice.append("Failed to fetch"); }
+        }
+        self.fallback.clear();
+        return true;
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, inout engine: TextEngine) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.consent.panel(f, p, w, h);
+        return banner(f,p,icons,w,h,inout engine,self.notice.as_slice(),if self.url.is_empty() { None } else { Some(self.follow) },self.dismiss);
+    }
+}
+
+@test
+fn bot_command_body() can(Alloc, Panic) {
+    let data = try command("callback", 23u64, 1usize, 2usize) else |e| panic("command");
+    defer (move data).dispose();
+    assert(data.eq_slice("{\"action\":\"callback\",\"messageId\":23,\"row\":1,\"column\":2}"));
+}
+
+@test
+fn bot_notice_policy() can(Alloc, Ffi, Block, Panic) {
+    var bot = Bot.new(); defer (move bot).dispose();
+    bot.action = Action.Callback;
+    let callback = try JsonDoc.parse("{\"message\":\"Hello\",\"url\":\"https://demo.invalid/open\"}") else |e| panic("callback");
+    bot.reply(move callback);
+    assert(bot.notice.eq_slice("Hello") && bot.url.eq_slice("https://demo.invalid/open"));
+    let unsafe = try JsonDoc.parse("{\"message\":\"No link\",\"url\":\"https://me@demo.invalid/open\"}") else |e| panic("callback");
+    bot.reply(move unsafe); assert(bot.notice.eq_slice("No link") && bot.url.is_empty());
+    assert(host("file:///example") == None && host("https://:443/path") == None && host("https://demo.invalid:123456/path") == None);
+    bot.action = Action.Auth;
+    bot.fallback.append("https://Example.invalid:443/path");
+    let fallback = try JsonDoc.parse("{\"kind\":\"default\"}") else |e| panic("default");
+    bot.reply(move fallback);
+    assert(bot.notice.eq_slice("example.invalid") && !bot.url.is_empty());
+    let ask = try JsonDoc.parse("{\"kind\":\"request\",\"domain\":\"demo.invalid\"}") else |e| panic("consent");
+    bot.reply(move ask); assert(bot.consent.open && bot.notice.is_empty() && bot.url.is_empty());
+    bot.action = Action.Accept;
+    let accepted = try JsonDoc.parse("{\"kind\":\"accepted\",\"url\":\"https://demo.invalid\"}") else |e| panic("accepted");
+    bot.reply(move accepted); assert(!bot.consent.open && bot.notice.eq_slice("demo.invalid"));
+    bot.action = Action.Start; bot.reply(JsonDoc.new()); assert(bot.reload);
+    bot.reset(); assert(!bot.reload && !bot.consent.open && bot.url.is_empty() && bot.notice.is_empty());
+}

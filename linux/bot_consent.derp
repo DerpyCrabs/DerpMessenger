@@ -1,0 +1,174 @@
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ ByteRange, ColorRgba, FontWeight, Point, ShadowSpec };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq };
+
+fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("bot consent target"); }
+pub linear struct Consent {
+    pub open: bool = false, pub body: StrBuf, answer: JsonDoc,
+    message: u64 = 0u64, row: usize = 0usize, col: usize = 0usize,
+    allow: bool = false, share: bool = false, menu: bool = false, selected: usize = 0usize, reset: bool = false,
+    write: Target, phone: Target, code: Target, cancel: Target, authorize: Target, scroll: Target
+}
+impl Consent {
+    pub fn new() -> Consent can(Panic) {
+        return Consent { body: StrBuf.new(), answer: JsonDoc.new(), write: key(0usize), phone: key(1usize), code: key(2usize), cancel: key(3usize), authorize: key(4usize), scroll: key(5usize), ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Consent { open: _, body, answer, message: _, row: _, col: _, allow: _, share: _, menu: _, selected: _, reset: _, write: _, phone: _, code: _, cancel: _, authorize: _, scroll: _ } = move self;
+        (move body).dispose(); (move answer).dispose();
+    }
+    pub fn hide(inout self) can(Alloc) {
+        self.open = false; self.body.clear(); self.allow = false; self.share = false; self.menu = false; self.selected = 0usize;
+        let old = replace::[JsonDoc](inout self.answer, JsonDoc.new()); (move old).dispose();
+    }
+    pub fn show(inout self, own answer: JsonDoc, message: u64, row: usize, col: usize) can(Alloc) {
+        self.hide();
+        if !slice_eq(answer.obj_get_str_slice(answer.root(), "kind"), "request") || answer.obj_get_str_slice(answer.root(), "domain").is_empty() {
+            (move answer).dispose(); return;
+        }
+        let old = replace::[JsonDoc](inout self.answer, move answer); (move old).dispose();
+        self.message = message; self.row = row; self.col = col; self.open = true; self.reset = true;
+    }
+    fn requested(self, name: Slice[u8]) -> bool {
+        return self.answer.obj_get_bool(self.answer.root(), name) == Some(true);
+    }
+    fn count(self) -> usize {
+        return self.answer.array_len(self.answer.obj_get(self.answer.root(), "matchCodes") ?? return 0usize);
+    }
+    fn option(self, i: usize) -> Slice[u8] {
+        if i == 0usize { return "Choose the matching code"; }
+        let list = self.answer.obj_get(self.answer.root(), "matchCodes") ?? return "";
+        return self.answer.str_slice(self.answer.array_get(list, i - 1usize) ?? return "");
+    }
+    fn submit(inout self) -> Result[bool, UiError] can(Alloc) {
+        self.body.clear();
+        if !self.open || (self.count() > 0usize && (self.selected == 0usize || self.option(self.selected).is_empty())) { return Ok(false); }
+        var j = JsonWriter.new();
+        j.begin_object();
+        j.field_str("action", "url-auth-accept"); j.field_u64("messageId", self.message);
+        j.field_usize("row", self.row); j.field_usize("column", self.col);
+        j.field_bool("writeAllowed", self.requested("requestWriteAccess") && self.allow);
+        j.field_bool("sharePhoneNumber", self.requested("requestPhoneNumber") && self.share);
+        if self.count() > 0usize { j.field_str("matchCode", self.option(self.selected)); }
+        j.end_object();
+        try (move j).finish_into(inout self.body) else |e| return Err(UiError.Native);
+        return Ok(true);
+    }
+    pub fn event(inout self, f: Frame, e: Event) -> Result[bool, UiError] can(Alloc, Ffi) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.Dismiss(_) => { if self.menu { self.menu = false; f.focus(self.code); } else { self.hide(); } return Ok(true); },
+            Event.KeyDown(code, _) => {
+                if code == 65307u32 { f.consume_key(); if self.menu { self.menu = false; f.focus(self.code); } else { self.hide(); } return Ok(true); }
+            },
+            Event.Press(id) => {
+                if self.menu {
+                    for i in 0usize..(self.count() + 1usize) {
+                        if id == option_id(self.code, i) { self.selected = i; self.menu = false; f.focus(self.code); return Ok(true); }
+                    }
+                }
+                if id == self.code.id() && self.count() > 0usize { self.menu = !self.menu; return Ok(true); }
+                self.menu = false;
+                if id == self.cancel.id() { self.hide(); }
+                else if id == self.write.id() && self.requested("requestWriteAccess") { self.allow = !self.allow; }
+                else if id == self.phone.id() && self.requested("requestPhoneNumber") { self.share = !self.share; }
+                else if id == self.authorize.id() { if !(try self.submit()) { self.menu = true; f.focus(self.code); } }
+                else { return Ok(false); }
+                return Ok(true);
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn label(f: Frame, p: Theme, w: f32, title: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(title, UiStyle { width: w, font_size: 14.0f32, line_height: 14.0f32, fg_rgba: p.ink, ..default });
+}
+fn check(f: Frame, p: Theme, w: f32, id: Target, title: Slice[u8], on: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.toggle_begin(id, title, on, UiStyle { width: w, gap: 16.0f32, ..default });
+    try f.begin_styled(UiStyle { width: w + 8.0f32, height: 19.0f32, align: 1u8, justify: 1u8, ..default });
+    try f.begin_styled(UiStyle { width: 13.0f32, height: 13.0f32, align: 1u8, justify: 1u8, radius: 2.0f32, border_rgba: 0x7b7b7dffu32, border_width: if on { 0.0f32 } else { 1.0f32 }, bg_rgba: if on { 0x0075ffffu32 } else if p.light { 0xffffffffu32 } else { 0x161618ffu32 }, ..default });
+    if on { try f.label_styled("✓", UiStyle { font_size: 12.0f32, line_height: 13.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: 0xffffffffu32, ..default }); }
+    try f.end(); try f.end();
+    try label(f, p, w, title);
+    return f.end();
+}
+fn action(f: Frame, p: Theme, id: Target, title: Slice[u8], primary: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let bg = if primary { p.ink } else { p.field };
+    let style = UiStyle { height: 32.0f32, width: if primary { 90.0f32 } else { 71.03f32 }, radius: 6.0f32, border_width: 0.56f32, border_rgba: if primary { 0u32 } else { p.line }, bg_rgba: bg, align: 1u8, justify: 1u8, ..default };
+    try f.hover_button_begin(id, title, style, if primary { bg } else { p.hover }, bg);
+    try f.label_styled(title, UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: if primary { p.canvas } else { p.ink }, ..default });
+    return f.end();
+}
+impl Consent {
+    pub fn panel(inout self, f: Frame, p: Theme, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        if !self.open { return Ok(()); }
+        let small = w <= 640.0f32;
+        let outer = if !small { 400.0f32 } else if w < 472.0f32 { w - 32.0f32 } else { 440.0f32 };
+        let width = outer - 33.125f32;
+        let limit = h - (if small { 53.125f32 } else { 65.125f32 });
+        if width <= 24.0f32 || limit <= 0.0f32 { return Ok(()); }
+        try f.modal_backdrop(0x0000008fu32,4.0f32);
+        try f.modal_begin("", UiStyle { width: outer, pad_x: 16.5625f32, pad_y: 16.5625f32, radius: 16.0f32, border_rgba: p.line, border_width: 0.56f32, bg_rgba: p.panel, shadow: Some(ShadowSpec { offset: Point { x: 0.0f32, y: 24.0f32 }, blur: 60.0f32, spread: 0.0f32, inset: false, color: ColorRgba.from_srgb(0x0000007au32) }), ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(limit), gap: 16.0f32, overlay_scrollbar: true, ..default });
+        var text = StrBuf.new(); defer (move text).dispose();
+        text.append("Authorize "); text.append(self.answer.obj_get_str_slice(self.answer.root(), "domain"));
+        ensure(!text.failed(), UiError.Native);
+        try f.label_styled(text.as_slice(), UiStyle { width, font_size: 16.0f32, line_height: 28.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.ink, ..default });
+        text.clear(); text.append("Sign in with Telegram through "); text.append(self.answer.obj_get_str_slice(self.answer.root(), "botTitle"));
+        ensure(!text.failed(), UiError.Native);
+        try f.label_styled(text.as_slice(), UiStyle { width, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        if self.requested("requestWriteAccess") { try check(f, p, width, self.write, "Allow this bot to message me", self.allow); }
+        if self.requested("requestPhoneNumber") { try check(f, p, width, self.phone, "Share my phone number", self.share); }
+        if self.count() > 0usize {
+            try label(f, p, width, "Verification code");
+            text.clear();
+            var labels = Vec::[ByteRange].new(); defer (move labels).dispose();
+            for i in 0usize..(self.count() + 1usize) {
+                let start = text.len(); text.append(self.option(i));
+                try labels.push(ByteRange { start, end: text.len() }) else |e| return Err(UiError.Native);
+            }
+            ensure(!text.failed(), UiError.Native);
+            let style = UiStyle { width, height: if small { 36.125f32 } else { 34.125f32 }, font_size: if small { 16.0f32 } else { 14.0f32 }, fg_rgba: p.ink, bg_rgba: p.field, radius: 8.0f32, border_rgba: if p.light { 0x777780ffu32 } else { 0xffffff33u32 }, border_width: 0.56f32, pad_x: 12.56f32, align: 1u8, ..default };
+            try f.select_ranges(self.code, "Verification code", Some(self.selected), self.menu, text.as_slice(), labels.as_slice(), style, None);
+        }
+        try f.begin_styled(UiStyle { width, dir: 1u8, align: 1u8, justify: 2u8, gap: 16.0f32, ..default });
+        try action(f, p, self.cancel, "Cancel", false);
+        try action(f, p, self.authorize, "Authorize", true);
+        try f.end(); try f.scroll_end();
+        if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        return f.modal_end();
+    }
+}
+
+@test
+fn consent_required_code_and_permissions() can(Alloc, Panic) {
+    var c = Consent.new(); defer (move c).dispose();
+    let doc = try JsonDoc.parse("{\"kind\":\"request\",\"domain\":\"test.invalid\",\"requestWriteAccess\":true,\"requestPhoneNumber\":true,\"matchCodes\":[\"42\",\"07\"]}") else |e| panic("request");
+    c.show(move doc, 21u64, 1usize, 2usize);
+    assert(c.open && !c.allow && !c.share && c.count() == 2usize);
+    assert(c.submit() == Ok(false) && c.body.is_empty());
+    c.selected = 2usize; c.share = true;
+    assert(c.submit() == Ok(true));
+    assert(c.body.eq_slice("{\"action\":\"url-auth-accept\",\"messageId\":21,\"row\":1,\"column\":2,\"writeAllowed\":false,\"sharePhoneNumber\":true,\"matchCode\":\"07\"}"));
+    c.hide();
+    assert(!c.open && c.selected == 0usize && !c.share && c.body.is_empty() && c.submit() == Ok(false));
+}
+@test
+fn consent_unrequested_and_invalid() can(Alloc, Panic) {
+    var c = Consent.new(); defer (move c).dispose();
+    let doc = try JsonDoc.parse("{\"kind\":\"request\",\"domain\":\"test.invalid\",\"requestWriteAccess\":true}") else |e| panic("request");
+    c.show(move doc, 9u64, 0usize, 0usize);
+    c.share = true; c.allow = true;
+    assert(c.submit() == Ok(true));
+    assert(c.body.eq_slice("{\"action\":\"url-auth-accept\",\"messageId\":9,\"row\":0,\"column\":0,\"writeAllowed\":true,\"sharePhoneNumber\":false}"));
+    let invalid = try JsonDoc.parse("{\"kind\":\"request\"}") else |e| panic("invalid request");
+    c.show(move invalid, 8u64, 1usize, 0usize);
+    assert(!c.open && !c.allow && !c.share && c.body.is_empty());
+}

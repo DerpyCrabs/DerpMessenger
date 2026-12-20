@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+node emoji.mjs
+../../DerpL/bin/derp build . --release -o target/messenger
+exec ./target/messenger "$@"

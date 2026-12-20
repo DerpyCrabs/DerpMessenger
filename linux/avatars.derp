@@ -1,0 +1,202 @@
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import rocket_dm.{ Names };
+import rocket_emoji.{ RocketEmoji };
+import clips.{ Clips, Mode };
+import api.{ request, Failure, public_url, public_media };
+import load.{ Pending, launch };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ LinearVec };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_contains, slice_starts_with };
+import std.linux.reactor.{ Cancellation };
+import http_client.{ HttpPool };
+import rune.{ Frame, ImageHandle, UiError, UiStyle };
+import image.{ Image, decode_display, probe_dimensions, resize_rgba_cover };
+
+fn fetch_media(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[ImageHandle, Failure] can(Alloc, Block, Ffi) {
+    let res = try request(pool, url[5usize..], "", stop, 25165824usize);
+    defer (move res).dispose();
+    return decode_media(res.body.as_slice());
+}
+
+fn fetch_public(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[ImageHandle, Failure] can(Alloc, Block, Ffi) {
+    let res = try public_media(pool,url,stop,25165824usize);
+    defer (move res).dispose();
+    return decode_media(res.body.as_slice());
+}
+
+fn decode_media(data: Slice[u8]) -> Result[ImageHandle, Failure] can(Alloc, Block, Ffi) {
+    let _ = try probe_dimensions(data, 24576000u64, 25165824usize) else |e| return Err(Failure.InvalidData);
+    let src = try decode_display(data) else |e| return Err(Failure.InvalidData);
+    let (width, height, pixels) = (move src).into_parts();
+    return Ok(ImageHandle.new(width, height, (width as usize) * 4usize, move pixels) ?? return Err(Failure.Memory));
+}
+
+fn fetch(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[ImageHandle, Failure] can(Alloc, Block, Ffi) {
+    let res = try request(pool, url[5usize..], "", stop, 8388608usize);
+    defer (move res).dispose();
+    let data = res.body.as_slice();
+    let _ = try probe_dimensions(data, 16777216u64, 8388608usize) else |e| return Err(Failure.InvalidData);
+    let src = try decode_display(data) else |e| return Err(Failure.InvalidData);
+    defer (move src).dispose();
+    let thumb = try resize_rgba_cover(src, 80u32, 80u32) else |e| return Err(Failure.InvalidData);
+    let (width, height, pixels) = (move thumb).into_parts();
+    let handle = ImageHandle.new(width, height, 320usize, move pixels) ?? return Err(Failure.Memory);
+    return Ok(move handle);
+}
+
+linear struct Photo { shimmer: Option[Instant] = None, used: u64 = 0u64, url: StrBuf, task: Option[Pending[ImageHandle]], image: Option[ImageHandle] }
+impl Photo {
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Photo { shimmer: _, used: _, url, task, image } = move self;
+        (move url).dispose();
+        if let Some(p) = move task { (move p).dispose(); }
+        if let Some(img) = move image { (move img).dispose(); }
+    }
+}
+
+pub linear struct Avatars { pub names: Names, pub emoji: RocketEmoji, pub clips: Clips, entries: LinearVec[Photo], loading: usize, media: LinearVec[Photo], active: usize, frame: u64, animating: bool, layout: bool }
+impl Avatars {
+    pub fn new() -> Avatars { return Avatars { names:Names.new(), emoji:RocketEmoji.new(), clips: Clips.new(), entries: LinearVec::[Photo].new(), loading: 0usize, media: LinearVec::[Photo].new(), active: 0usize, frame: 1u64, animating: false, layout: false }; }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let Avatars { names, emoji, clips, entries, loading: _, media, active: _, frame: _, animating: _, layout: _ } = move self; (move names).dispose(); (move emoji).dispose(); (move clips).dispose(); (move media).dispose();
+        (move entries).dispose();
+    }
+    pub fn after_layout(inout self, f: Frame) can(Alloc, Ffi) {
+        if !self.layout { self.layout = true; let wake = f.waker(); wake.signal(); (move wake).dispose(); }
+    }
+    pub fn poll(inout self, f: Frame) -> bool can(Alloc, Block, Ffi) {
+        let emoji=self.emoji.poll(); let updated = collect(inout self.media, inout self.active) || self.clips.poll(f, self.frame);
+        let layout = self.layout; self.layout = false; return collect(inout self.entries, inout self.loading) || updated || layout || emoji || self.animating;
+    }
+    pub fn begin_frame(inout self) can(Alloc, Block, Ffi) {
+        var bytes = 0usize;
+        var i = self.media.len();
+        while i > 0usize {
+            i -= 1usize;
+            let many = self.media.len() > 48usize; let epoch = self.frame; let discard = self.media.with::[bool](i, |entry: Photo| {
+                    return entry.used < epoch && (bytes > 67108864usize || many);
+                }) ?? false;
+            if discard {
+                if let Some(item) = self.media.remove(i) {
+                    if let Some(job) = item.task { self.active -= 1usize; }
+                    (move item).dispose();
+                }
+            } else {
+                bytes += self.media.with::[usize](i, |entry: Photo| { if let Some(img) = entry.image { return img.view().pixels.len(); } return 0usize; }) ?? 0usize;
+            }
+        }
+        self.frame += 1u64;
+        self.animating = false;
+    }
+    pub fn video_preview(inout self, f: Frame, url: Slice[u8], mode: Mode) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) {
+        return self.clips.picture(f, url, self.frame, mode, None, true, true, false);
+    }
+    pub fn video(inout self, f: Frame, url: Slice[u8], mode: Mode, seek: Option[f32], silent: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) { return self.clips.picture(f, url, self.frame, mode, seek, silent, false, false); }
+    pub fn picker_clip(inout self, f: Frame, url: Slice[u8]) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) {
+        return self.clips.picture(f, url, self.frame, Mode.Animation, None, true, false, true);
+    }
+    pub fn clip(inout self, f: Frame, url: Slice[u8], visible: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Ffi, Block) { if !visible || url.len() < 6usize { return Ok(None); } return self.clips.picture(f, url, self.frame, Mode.Animation, None, true, false, false); }
+    // Only animate pending photos in the timeline, never a failed request.
+    pub fn photo_elapsed(inout self, f: Frame, url: Slice[u8]) -> Option[u64] can(Ffi) {
+        if f.motion_reduced() { return None; }
+        let now = try monotonic() else |e| return None;
+        for i in 0usize..self.media.len() {
+            let start = self.media.with_mut::[Option[Instant]](i, |inout entry: Photo| {
+                if !entry.url.eq_slice(url) { return None; }
+                if let Some(task) = entry.task {
+                    if entry.shimmer == None { entry.shimmer = Some(now); }
+                    return entry.shimmer;
+                }
+                return None;
+            }) ?? None;
+            if let Some(t) = start {
+                self.animating = true;
+                f.arm(now, now.after(Duration.from_ns(16000000u64)));
+                return Some((now.since(t) ?? Duration.from_ns(0u64)).as_ms());
+            }
+        }
+        return None;
+    }
+    pub fn picture(inout self, f: Frame, url: Slice[u8], visible: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Block, Ffi) {
+        return self.cached_picture(f, url, visible, false);
+    }
+    pub fn linked_picture(inout self, f: Frame, url: Slice[u8], visible: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Block, Ffi) {
+        if slice_starts_with(url, "/api/") { return self.picture(f, url, visible); }
+        return self.public_picture(f, url, visible);
+    }
+    pub fn public_picture(inout self, f: Frame, url: Slice[u8], visible: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Block, Ffi) {
+        if !public_url(url) { return Ok(None); }
+        return self.cached_picture(f, url, visible, true);
+    }
+    pub fn picture_width(self, url: Slice[u8]) -> Option[u32] {
+        for i in 0usize..self.media.len() {
+            let width = self.media.with::[u32](i, |entry: Photo| {
+                if entry.url.eq_slice(url) {
+                    if let Some(img) = entry.image { return img.view().width; }
+                }
+                return 0u32;
+            }) ?? 0u32;
+            if width > 0u32 { return Some(width); }
+        }
+        return None;
+    }
+    fn cached_picture(inout self, f: Frame, url: Slice[u8], visible: bool, external: bool) -> Result[Option[ImageHandle], UiError] can(Alloc, Block, Ffi) {
+        let frame = self.frame;
+        for i in 0usize..self.media.len() {
+            if self.media.with::[bool](i, |entry: Photo| entry.url.eq_slice(url)) != Some(true) { continue; }
+            if visible { let _ = self.media.with_mut::[()](i, |inout entry: Photo| { entry.used = frame; }); }
+            return Ok(self.media.with::[Option[ImageHandle]](i, |entry: Photo| { if let Some(img) = entry.image { return img.clone(); } return None; }) ?? None);
+        }
+        if !visible || self.active >= 3usize { return Ok(None); }
+        let key = try StrBuf.from_slice(url) else |e| return Err(UiError.Native);
+        let job = try launch::[ImageHandle](f, url, "", if external { fetch_public } else { fetch_media }) else |e| { (move key).dispose(); return Ok(None); };
+        try self.media.push_or_dispose(Photo { shimmer: None, used: frame, url: move key, task: Some(move job), image: None }) else |e| return Err(UiError.Native);
+        self.active += 1usize;
+        return Ok(None);
+    }
+    pub fn draw(inout self, f: Frame, url: Slice[u8], size: f32) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
+        if !slice_starts_with(url, "/api/accounts/") ||
+        !(slice_contains(url, "/telegram-media/avatar") || slice_contains(url, "/rocket-avatar")) { return Ok(false); }
+        for i in 0usize..self.entries.len() {
+            let result = self.entries.with::[Option[Result[bool, UiError]]](i, |entry: Photo| {
+                    if !entry.url.eq_slice(url) { return None; }
+                    if let Some(handle) = entry.image {
+                        if let Err(e) = f.image_handle(handle, 0u8, UiStyle { width: size, height: size, radius: size / 2.0f32, ..default }) { return Some(Err(e)); }
+                        return Some(Ok(true));
+                    }
+                    return Some(Ok(false));
+                }) ?? None;
+            if let Some(rendered) = result { return rendered; }
+        }
+        if self.loading >= 4usize { return Ok(false); }
+        if self.entries.len() >= 256usize {
+            for i in 0usize..self.entries.len() {
+                if self.entries.with::[bool](i, |entry| { return match entry.task { Some(_) => false, None => true }; }) == Some(true) {
+                    if let Some(old) = self.entries.remove(i) { (move old).dispose(); }
+                    break;
+                }
+            }
+        }
+        let key = try StrBuf.from_slice(url) else |err| return Err(UiError.Application);
+        let task = try launch::[ImageHandle](f, url, "", fetch) else |e| { (move key).dispose(); return Ok(false); };
+        try self.entries.push_or_dispose(Photo { shimmer: None, used: 0u64, url: move key, task: Some(move task), image: None }) else |e| return Err(UiError.Application);
+        self.loading += 1usize;
+        return Ok(false);
+    }
+}
+
+fn collect(inout entries: LinearVec[Photo], inout loading: usize) -> bool can(Alloc, Block, Ffi) {
+    var changed = false;
+    for i in 0usize..entries.len() {
+        if entries.with_mut::[bool](i, |inout entry: Photo| {
+                let ready = match entry.task { Some(job) => job.take(), None => None };
+                let data = move ready ?? return false;
+                if let Some(old) = replace::[Option[ImageHandle]](inout entry.image, move data) { (move old).dispose(); }
+                if let Some(job) = replace::[Option[Pending[ImageHandle]]](inout entry.task, None) { (move job).dispose(); }
+                return true;
+            }) == Some(true) { loading -= 1usize; changed = true; }
+    }
+    return changed;
+}

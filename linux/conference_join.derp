@@ -1,0 +1,186 @@
+import api.{ Failure, local_origin, request_json, segment };
+import http_client.{ Header, HttpFailure, HttpPool, Request };
+import links.{ explicit_http_end as url_end };
+import load.{ launch, Pending };
+import rune.{ Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq_ascii_ci, slice_trim, slice_starts_with };
+import std.linux.reactor.{ Cancellation };
+import std.protocol.url.{ parse_url };
+
+// The link passed to the desktop must pass the same checks as its display label.
+pub fn host(url: Slice[u8]) -> Slice[u8] {
+    if url_end(url, 0usize) != Some(url.len()) { return ""; }
+    let parts = parse_url(url) ?? return "";
+    let authority = parts.authority(url);
+    if parts.host_len == 0usize || authority.is_empty() { return ""; }
+    let ipv6 = authority[0usize] == 91u8;
+    var colons = 0usize;
+    for c in parts.host(url) {
+        if c == 37u8 || c == 91u8 || c == 93u8 || c == 94u8 || c == 124u8 { return ""; }
+        if ipv6 {
+            if c == 58u8 { colons += 1usize; }
+            else if c != 46u8 && !(c >= 48u8 && c <= 57u8) && !(c >= 65u8 && c <= 70u8) && !(c >= 97u8 && c <= 102u8) { return ""; }
+        }
+    }
+    if ipv6 && colons < 2usize { return ""; }
+    if parts.has_port && ((parts.port == 443u16 && slice_eq_ascii_ci(parts.scheme(url), "https")) || (parts.port == 80u16 && slice_eq_ascii_ci(parts.scheme(url), "http"))) {
+        return authority[..parts.host_len + (if ipv6 { 2usize } else { 0usize })];
+    }
+    return authority;
+}
+
+fn route(chat: Slice[u8], call: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc) {
+    var path = StrBuf.new(); path.append("chats/"); segment(inout path, chat); path.append("/video-conference/"); segment(inout path, call);
+    if path.failed() { (move path).dispose(); return Err(UiError.Native); }
+    return Ok(move path);
+}
+
+fn choose(inout url: StrBuf, candidate: Slice[u8], fallback: Slice[u8]) can(Alloc, Ffi) {
+    let value = slice_trim(candidate);
+    if slice_starts_with(value, "/") {
+        var resolved = StrBuf.new(); defer (move resolved).dispose();
+        if slice_starts_with(value, "//") { resolved.append("http:"); }
+        else if let Ok(origin) = local_origin() { resolved.append(origin.as_slice()); (move origin).dispose(); }
+        resolved.append(value);
+        if !resolved.failed() && !host(resolved.as_slice()).is_empty() { url.append(resolved.as_slice()); return; }
+    }
+    if !host(value).is_empty() { url.append(value); }
+    else if !host(slice_trim(fallback)).is_empty() { url.append(slice_trim(fallback)); }
+}
+
+linear struct Outcome { url: StrBuf, error: StrBuf }
+impl Outcome {
+    pub fn dispose(own self) can(Alloc) {
+        let Outcome { url, error } = move self; (move url).dispose(); (move error).dispose();
+    }
+}
+
+fn describe(inout error: StrBuf, failure: Failure) can(Alloc) {
+    if let Failure.Status(code) = failure {
+        error.append("Request failed ("); error.write_u64(code as u64); error.append(")");
+    } else if failure == Failure.InvalidData { error.append("The workspace server returned an unexpected response."); }
+    else { error.append("Failed to fetch"); }
+}
+
+// Preserve the POST error for reporting if both fallback routes fail.
+fn joined(pool: HttpPool, path: Slice[u8], stop: Cancellation, inout error: StrBuf) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
+    let origin = try local_origin(); defer (move origin).dispose();
+    var url = StrBuf.new(); defer (move url).dispose();
+    url.append(origin.as_slice()); url.append("/api/"); url.append(path); url.append("/join");
+    ensure(!url.failed(), Failure.Memory);
+    let headers = [Header { name: "Origin", value: origin.as_slice() }];
+    let request = Request { method: "POST", url: url.as_slice(), body: "{}", media: "application/json", extra_headers: Some(headers[..]), timeout_ms: 15000u64, ..default };
+    var cause = HttpFailure.new();
+    let result = try pool.collect(request, stop, inout cause, 10000u64, 33554432usize) else |e| return Err(Failure.Transport);
+    defer (move result).dispose();
+    if result.status < 200u16 || result.status >= 300u16 {
+        if let Ok(doc) = JsonDoc.parse(result.body.as_slice()) {
+            for field in ["error", "message"] {
+                error.append(doc.obj_get_str_slice(doc.root(), field));
+                if !error.is_empty() { break; }
+            }
+            (move doc).dispose();
+        } else if result.body.len() < 400usize { error.append(result.body.as_slice()); }
+        return Err(Failure.Status(result.status));
+    }
+    if result.body.len() == 0usize { return Ok(JsonDoc.new()); }
+    let data = try JsonDoc.parse(result.body.as_slice()) else |e| return Err(Failure.InvalidData);
+    return Ok(move data);
+}
+fn complete(inout result: Outcome) can(Alloc) {
+    if !result.url.is_empty() { result.error.clear(); }
+    else if result.error.is_empty() { result.error.append("Video conference link unavailable"); }
+}
+
+fn fetch(pool: HttpPool, path: Slice[u8], fallback: Slice[u8], stop: Cancellation) -> Result[Outcome, Failure] can(Alloc, Ffi, Block) {
+    var result = Outcome { url: StrBuf.new(), error: StrBuf.new() }; errdefer (move result).dispose();
+    match joined(pool, path, stop, inout result.error) {
+        Ok(data) => {
+            choose(inout result.url, data.obj_get_str_slice(data.root(), "url"), fallback);
+            (move data).dispose();
+        },
+        Err(failure) => {
+            if result.error.is_empty() { describe(inout result.error, failure); }
+            choose(inout result.url, "", fallback);
+        }
+    }
+    if result.url.is_empty() {
+        if let Ok(info) = request_json(pool, path, "", stop) {
+            choose(inout result.url, info.obj_get_str_slice(info.root(), "url"), "");
+            (move info).dispose();
+        }
+    }
+    complete(inout result);
+    ensure(!result.url.failed() && !result.error.failed(), Failure.Memory);
+    return Ok(move result);
+}
+
+pub linear struct Join {
+    task: Option[Pending[Outcome]], pub url: StrBuf, pub error: StrBuf
+}
+impl Join {
+    pub fn new() -> Join { return Join { task: None, url: StrBuf.new(), error: StrBuf.new() }; }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Join { task, url, error } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move url).dispose(); (move error).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[Outcome]]](inout self.task, None) { (move t).dispose(); }
+        self.url.clear(); self.error.clear();
+    }
+    pub fn start(inout self, f: Frame, chat: Slice[u8], call: Slice[u8], fallback: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.reset();
+        if chat.is_empty() || call.is_empty() { return Ok(()); }
+        let path = try route(chat, call); defer (move path).dispose();
+        let task = try launch::[Outcome](f, path.as_slice(), fallback, fetch);
+        if let Some(t) = replace::[Option[Pending[Outcome]]](inout self.task, Some(move task)) { (move t).dispose(); }
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let reply = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+        let failure = match self.task { Some(t) => t.failure(), None => None };
+        self.reset();
+        if let Some(result) = move reply {
+            let Outcome { url, error } = move result;
+            let old = replace::[StrBuf](inout self.url, move url); (move old).dispose();
+            let previous = replace::[StrBuf](inout self.error, move error); (move previous).dispose();
+        } else { describe(inout self.error, failure ?? Failure.Transport); }
+        ensure(!self.error.failed(), UiError.Native);
+        return Ok(true);
+    }
+}
+
+@test
+fn conference_link_validation() can(Alloc, Panic) {
+    let path = try route("r:test/foo", "call?#") else |e| panic("route");
+    defer (move path).dispose();
+    assert(path.eq_slice("chats/r%3Atest%2Ffoo/video-conference/call%3F%23"));
+    assert(slice_eq_ascii_ci(host("https://meet.invalid:8443/path?room=x"), "meet.invalid:8443"));
+    assert(slice_eq_ascii_ci(host("http://[::1]:8080/room"), "[::1]:8080"));
+    assert(slice_eq_ascii_ci(host("https://meeting.invalid:443/#room"), "meeting.invalid"));
+    for s in ["", "javascript:alert(1)", "ftp://invalid", "https://u:pass@meet.invalid", "https://meet.invalid:99999", "https://meet.invalid/a b", "https://:443/test", "http://[zz::]/"] {
+        assert(host(s).is_empty());
+    }
+}
+@test
+fn conference_join_fallbacks() can(Alloc, Ffi, Block, Panic) {
+    var result = Outcome { url: StrBuf.new(), error: StrBuf.new() }; defer (move result).dispose();
+    choose(inout result.url, "https://first.invalid", "https://second.invalid");
+    assert(result.url.eq_slice("https://first.invalid")); result.url.clear();
+    result.error.append("Request denied");
+    choose(inout result.url, "file:///invalid", "https://second.invalid");
+    complete(inout result);
+    assert(result.error.is_empty() && result.url.eq_slice("https://second.invalid"));
+    result.url.clear(); result.error.append("Join failed");
+    choose(inout result.url, "", "javascript:invalid"); complete(inout result);
+    assert(result.url.is_empty() && result.error.eq_slice("Join failed"));
+    choose(inout result.url, "https://info.invalid/room", ""); complete(inout result);
+    assert(result.error.is_empty() && result.url.eq_slice("https://info.invalid/room"));
+    result.url.clear(); complete(inout result); assert(result.error.eq_slice("Video conference link unavailable"));
+    var join = Join.new(); defer (move join).dispose();
+    join.url.append("https://previous.invalid"); join.reset(); assert(join.url.is_empty() && join.error.is_empty());
+}

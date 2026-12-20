@@ -1,0 +1,261 @@
+import std.alloc.str.{ StrBuf };
+import icons.{ Icons, Icon };
+import settings.{ Theme };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ FontWeight, Point };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ slice_eq };
+
+// The row shows mentions, reactions, threads and an unread mark separately.
+pub fn count(doc: JsonDoc, node: u32) -> u64 {
+    return doc.obj_get_u64(node, "unread") ?? 0u64;
+}
+fn threads(doc: JsonDoc, node: u32) -> u64 {
+    let list = doc.obj_get(node, "unreadThreads") ?? return 0u64;
+    return doc.array_len(list) as u64;
+}
+pub fn unread(doc: JsonDoc, node: u32) -> bool {
+    return count(doc, node) > 0u64 || doc.obj_get_bool(node, "unreadMark") == Some(true)
+    || (doc.obj_get_u64(node, "unreadMentions") ?? 0u64) > 0u64
+    || (doc.obj_get_u64(node, "unreadReactions") ?? 0u64) > 0u64
+    || threads(doc, node) > 0u64;
+}
+fn room_mentions(doc: JsonDoc, node: u32) -> u64 {
+    // Older snapshots only supply unreadMentions. An explicit zero takes precedence.
+    let key = if doc.obj_get(node, "userMentions") == None { "unreadMentions" } else { "userMentions" };
+    let direct = doc.obj_get_u64(node, key) ?? 0u64;
+    if doc.obj_get_bool(node, "muteGroupMentions") == Some(true) { return direct; }
+    return saturating_add(direct, doc.obj_get_u64(node, "groupMentions") ?? 0u64);
+}
+pub struct SectionBadge { pub total: u64 = 0u64, pub important: bool = false }
+impl SectionBadge {
+    pub fn add(inout self, doc: JsonDoc, node: u32) {
+        if doc.obj_get_bool(node, "archived") == Some(true) { return; }
+        let room = slice_eq(doc.obj_get_str_slice(node, "source"), "Rocket.Chat")
+        && !slice_eq(doc.obj_get_str_slice(node, "type"), "Direct message");
+        let attention = if room { saturating_add(room_mentions(doc, node), threads(doc, node)) } else { 0u64 };
+        let has = unread(doc, node);
+        let priority = doc.obj_get_bool(node, "muted") != Some(true) && if room { attention > 0u64 } else { has };
+        // sectionBadge uses all unread chats only when there are no important ones.
+        if priority && !self.important { self.total = 0u64; self.important = true; }
+        if priority != self.important || (!priority && !has) { return; }
+        var value = if priority && room { attention } else { count(doc, node) };
+        if value == 0u64 { value = threads(doc, node); }
+        self.total = saturating_add(self.total, if value > 0u64 { value } else { 1u64 });
+    }
+}
+
+@test
+fn unread_row_indicators() can(Alloc, Panic) {
+    for data in ["{\"unreadMark\":true}", "{\"unreadMentions\":3}", "{\"unreadReactions\":1}", "{\"unreadThreads\":[\"t\"]}"] {
+        let d = try JsonDoc.parse(data) else |err| panic("row"); defer (move d).dispose();
+        assert(unread(d, d.root()) && count(d, d.root()) == 0u64);
+    }
+    let d = try JsonDoc.parse("{\"unread\":109,\"muted\":true,\"archived\":true}") else |err| panic("archive"); defer (move d).dispose();
+    assert(unread(d, d.root()) && count(d, d.root()) == 109u64);
+    var b = SectionBadge { ..default }; b.add(d, d.root()); assert(!b.important && b.total == 0u64);
+}
+@test
+fn unread_rocket_room_priorities() can(Alloc, Panic) {
+    var b = SectionBadge { ..default };
+    for data in ["{\"source\":\"Rocket.Chat\",\"type\":\"Private room\",\"unread\":4,\"unreadMark\":true}",
+        "{\"source\":\"Rocket.Chat\",\"type\":\"Channel\",\"unread\":2,\"userMentions\":0,\"groupMentions\":2,\"unreadMentions\":2,\"muteGroupMentions\":true}"] {
+        let d = try JsonDoc.parse(data) else |e| panic("room"); defer (move d).dispose(); b.add(d, d.root());
+    }
+    assert(b.total == 6u64 && !b.important);
+    for data in ["{\"source\":\"Rocket.Chat\",\"type\":\"Channel\",\"unread\":43,\"userMentions\":2,\"groupMentions\":3,\"unreadThreads\":[\"t\"]}",
+        "{\"source\":\"Rocket.Chat\",\"type\":\"Private room\",\"unreadMentions\":2}",
+        "{\"source\":\"Rocket.Chat\",\"type\":\"Direct message\",\"unreadMark\":true}",
+        "{\"source\":\"Rocket.Chat\",\"type\":\"Direct message\",\"unread\":4,\"unreadThreads\":[\"t1\",\"t2\"]}",
+        "{\"source\":\"Rocket.Chat\",\"type\":\"Direct message\",\"muted\":true,\"unread\":70}"] {
+        let d = try JsonDoc.parse(data) else |e| panic("priority"); defer (move d).dispose(); b.add(d, d.root());
+    }
+    assert(b.important && b.total == 13u64);
+}
+@test
+fn unread_telegram_priority_order() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[{\"source\":\"Telegram\",\"unread\":98,\"muted\":true},{\"source\":\"Telegram\",\"unreadReactions\":4},{\"source\":\"Telegram\",\"unreadThreads\":[\"a\",\"b\"]},{\"source\":\"Telegram\",\"unread\":10,\"archived\":true}]") else |e| panic("telegram");
+    defer (move d).dispose();
+    var a = SectionBadge { ..default }; var b = SectionBadge { ..default };
+    for i in 0usize..4usize {
+        a.add(d, d.array_get(d.root(), i) ?? panic("row"));
+        b.add(d, d.array_get(d.root(), 3usize - i) ?? panic("row"));
+        if i == 0usize { assert(!a.important && a.total == 98u64); }
+    }
+    assert(a.important && b.important && a.total == 3u64 && b.total == 3u64);
+}
+
+@test
+fn unread_room_attention_without_row_count() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"source\":\"Rocket.Chat\",\"userMentions\":3,\"groupMentions\":2,\"muteGroupMentions\":true}") else |e| panic("mentions");
+    defer (move d).dispose();
+    assert(!unread(d, d.root()));
+    var badge = SectionBadge { ..default };
+    badge.add(d, d.root());
+    assert(badge.important && badge.total == 3u64);
+    let room = try JsonDoc.parse("{\"source\":\"Rocket.Chat\",\"type\":\"Private room\",\"unreadThreads\":[\"t1\",\"t2\"],\"unread\":7}") else |e| panic("threads");
+    defer (move room).dispose();
+    badge.add(room, room.root());
+    assert(badge.important && badge.total == 5u64);
+}
+
+pub struct Indicators {
+    messages: u64, mark: bool, muted: bool, mention: u64, reaction: u64, replies: u64
+}
+
+// Inter at 11px with tabular-nums, as used for both counters in the sidebar.
+fn digits_width(value: u64, advance: f32) -> f32 {
+    var n = value;
+    var width = advance;
+    while n >= 10u64 { width += advance; n = n / 10u64; }
+    return width;
+}
+fn counter(f: Frame, n: u64, fg: u32, weight: FontWeight) -> Result[(), UiError] can(Alloc, Ffi) {
+    var label = StrBuf.new(); defer (move label).dispose();
+    try label.push_u64(n) else |err| return Err(UiError.Application);
+    return f.label_styled(label.as_slice(), UiStyle { font_size: 11.0f32, font_weight: Some(weight), fg_rgba: fg, ..default });
+}
+fn detail(inout out: StrBuf, text: Slice[u8]) can(Alloc) {
+    if text.is_empty() { return; }
+    if !out.is_empty() { out.append(". "); }
+    out.append(text);
+}
+fn quantity(inout out: StrBuf, n: u64, single: Slice[u8], plural: Slice[u8]) can(Alloc) {
+    if n == 0u64 { return; }
+    if !out.is_empty() { out.append(". "); }
+    out.write_u64(n);
+    out.append(if n == 1u64 { single } else { plural });
+}
+impl Indicators {
+    pub fn from(doc: JsonDoc, node: u32) -> Indicators {
+        return Indicators {
+            messages: count(doc, node), mark: doc.obj_get_bool(node, "unreadMark") == Some(true),
+            muted: doc.obj_get_bool(node, "muted") == Some(true),
+            mention: doc.obj_get_u64(node, "unreadMentions") ?? 0u64,
+            reaction: doc.obj_get_u64(node, "unreadReactions") ?? 0u64,
+            replies: threads(doc, node)
+        };
+    }
+    pub fn describe(self, pinned: bool, summary: Slice[u8], inout out: StrBuf) can(Alloc) {
+        quantity(inout out,self.messages," unread message"," unread messages");
+        if self.mark && self.messages==0u64 { detail(inout out,"Unread"); }
+        quantity(inout out,self.mention," unread reply or mention"," unread replies and mentions");
+        quantity(inout out,self.reaction," unread reaction"," unread reactions");
+        quantity(inout out,self.replies," unread thread"," unread threads");
+        if self.muted { detail(inout out,"Muted"); }
+        if pinned { detail(inout out,"Pinned"); }
+        detail(inout out,summary);
+    }
+    fn main_width(self) -> f32 {
+        if self.messages == 0u64 { return if self.mark { 8.0f32 } else { 0.0f32 }; }
+        if self.messages < 10u64 { return 20.0f32; }
+        return 12.0f32 + digits_width(self.messages, 7.111328125f32);
+    }
+    fn thread_width(self) -> f32 {
+        if self.replies == 0u64 { return 0.0f32; }
+        if self.replies == 1u64 { return 22.0f32; }
+        return 25.0f32 + digits_width(self.replies, 7.11669921875f32);
+    }
+    pub fn width(self) -> f32 {
+        var width = self.main_width();
+        for size in [if self.mention > 0u64 { 18.0f32 } else { 0.0f32 }, if self.reaction > 0u64 { 18.0f32 } else { 0.0f32 }, self.thread_width()] {
+            if size > 0.0f32 {
+                if width > 0.0f32 { width += 4.0f32; }
+                width += size;
+            }
+        }
+        return width;
+    }
+    pub fn draw(self, f: Frame, p: Theme, icons: Icons) -> Result[(), UiError] can(Alloc, Ffi) {
+        let width = self.width();
+        if width == 0.0f32 { return Ok(()); }
+        try f.begin_styled(UiStyle { width: width, height: 20.0f32, dir: 1u8, gap: 4.0f32, align: 1u8, ..default });
+        try self.primary(f,p);
+        try self.attention(f,p,icons);
+        return f.end();
+    }
+    pub fn has_attention(self) -> bool {
+        return self.mention > 0u64 || self.reaction > 0u64 || self.replies > 0u64;
+    }
+    pub fn overlay(self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let count_width = self.main_width();
+        if count_width > 0.0f32 {
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: w - count_width, y: 0.0f32 }), width: count_width, ..default });
+            try self.primary(f,p);
+            try f.end();
+        }
+        if self.has_attention() {
+            let height = if self.replies > 0u64 { 20.0f32 } else { 18.0f32 };
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: 0.0f32, y: h - height }), height, dir: 1u8, align: 1u8, ..default });
+            try self.attention(f,p,icons);
+            try f.end();
+        }
+        return Ok(());
+    }
+    fn primary(self, f: Frame, p: Theme) -> Result[(), UiError] can(Alloc, Ffi) {
+        if self.messages > 0u64 {
+            let bg = if !self.muted { p.accent } else if p.light { 0xe7e7ebffu32 } else { 0x3a3a41ffu32 };
+            let fg = if self.muted { p.muted } else if p.light { 0xffffffffu32 } else { 0x101720ffu32 };
+            try f.begin_styled(UiStyle { width: self.main_width(), height: 20.0f32, radius: 10.0f32, bg_rgba: bg, align: 1u8, justify: 1u8, ..default });
+            try counter(f, self.messages, fg, FontWeight.Bold);
+            try f.end();
+        } else if self.mark {
+            try f.begin_styled(UiStyle { width: 8.0f32, height: 8.0f32, radius: 4.0f32, bg_rgba: p.ink, ..default }); try f.end();
+        }
+        return Ok(());
+    }
+    fn attention(self, f: Frame, p: Theme, icons: Icons) -> Result[(), UiError] can(Alloc, Ffi) {
+        let soft = if p.light { 0x0069b51fu32 } else { 0x68b9ff29u32 };
+        if self.mention > 0u64 {
+            try f.begin_styled(UiStyle { width: 18.0f32, height: 18.0f32, radius: 9.0f32, bg_rgba: soft, align: 1u8, justify: 1u8, ..default });
+            try f.label_styled("@", UiStyle { font_size: 11.0f32, font_weight: Some(FontWeight.SemiBold), fg_rgba: p.accent, ..default });
+            try f.end();
+        }
+        if self.reaction > 0u64 {
+            try f.begin_styled(UiStyle { width: 18.0f32, height: 18.0f32, radius: 9.0f32, bg_rgba: 0xf466842eu32, align: 1u8, justify: 1u8, ..default });
+            try icons.draw(f, Icon.Reaction, 10.0f32);
+            try f.end();
+        }
+        if self.replies > 0u64 {
+            try f.begin_styled(UiStyle { width: self.thread_width(), height: 20.0f32, radius: 10.0f32, dir: 1u8, gap: 3.0f32, bg_rgba: soft, align: 1u8, justify: 1u8, ..default });
+            try icons.draw(f, Icon.ThreadsAccent, 10.0f32);
+            if self.replies > 1u64 { try counter(f, self.replies, p.accent, FontWeight.SemiBold); }
+            try f.end();
+        }
+        return Ok(());
+    }
+}
+
+@test
+fn unread_indicator_widths() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("[{},{\"unreadMark\":true},{\"unreadMark\":true,\"unread\":9},{\"unreadThreads\":[\"t\"]},{\"unread\":125,\"muted\":true,\"unreadMentions\":3,\"unreadReactions\":1,\"unreadThreads\":[\"t\",\"u\"]}]") else |e| panic("indicators");
+    defer (move d).dispose();
+    let widths = [0.0f32, 8.0f32, 20.0f32, 22.0f32, 113.45f32];
+    for i in 0usize..widths.len() {
+        let row = Indicators.from(d, d.array_get(d.root(), i) ?? panic("row"));
+        let delta = row.width() - widths[i];
+        assert(delta > -0.01f32 && delta < 0.01f32);
+    }
+}
+
+pub fn important_count(doc: JsonDoc, node: u32) -> u64 {
+    if doc.obj_get_bool(node,"muted") == Some(true) {return 0u64;}
+    var total = count(doc,node);
+    if slice_eq(doc.obj_get_str_slice(node,"source"),"Rocket.Chat") {
+        let kind = doc.obj_get_str_slice(node,"type");
+        if kind.len() > 0usize && !slice_eq(kind,"Direct message") {return saturating_add(room_mentions(doc,node),threads(doc,node));}
+        total = saturating_add(total,threads(doc,node));
+    }
+    return if total == 0u64 && doc.obj_get_bool(node,"unreadMark") == Some(true) {1u64} else {total};
+}
+
+@test
+fn accessible_room_summary() can(Alloc,Panic) {
+    var b=Indicators { messages:2u64, mark:true, muted:true, mention:1u64, reaction:3u64, replies:1u64 };
+    var out=StrBuf.new();defer (move out).dispose();
+    b.describe(true,"Revised layout",inout out);
+    assert(out.eq_slice("2 unread messages. 1 unread reply or mention. 3 unread reactions. 1 unread thread. Muted. Pinned. Revised layout"));
+    out.clear();b.messages=0u64;b.mention=0u64;b.reaction=0u64;b.replies=0u64;b.muted=false;
+    b.describe(false,"",inout out);
+    assert(out.eq_slice("Unread"));
+}

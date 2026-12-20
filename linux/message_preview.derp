@@ -1,0 +1,239 @@
+import markdown.{ prefix };
+import api.{ public_url };
+import files.{ attachment };
+import mutations.{ removed };
+import shared_rows.{ duration };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc };
+import std.core.text.{ parse_u64, slice_eq, slice_eq_ascii_ci, slice_contains, slice_starts_with, trim_unicode };
+
+// Only adjacent Telegram parts form an album. The first element determines
+// the thumbnail search order even when the reply points to a later part.
+pub fn album_part(d: JsonDoc, first: u32, part: u32) -> bool {
+    let group=d.obj_get_str_slice(first,"groupedId");
+    return !group.is_empty() && slice_eq(group,d.obj_get_str_slice(part,"groupedId")) &&
+        slice_eq(d.obj_get_str_slice(first,"chatId"),d.obj_get_str_slice(part,"chatId")) &&
+        !removed(d,first) && !removed(d,part) && !attachment(d,first).is_empty() && !attachment(d,part).is_empty();
+}
+
+fn thumb(d: JsonDoc, m: u32) -> Slice[u8] {
+    if removed(d,m) {return "";}
+    let kind=d.obj_get_str_slice(m,"kind");
+    let file=d.obj_get_str_slice(m,"fileName");
+    let url=d.obj_get_str_slice(m,"attachment");
+    if !attachment(d,m).is_empty() || public_url(url) {
+        if slice_eq_ascii_ci(kind,"sticker") {
+            let media=d.obj_get(m,"media") ?? 0xffffffffu32;
+            let name=if file.is_empty() {d.obj_get_str_slice(media,"name")} else {file};
+            let mime=d.obj_get_str_slice(media,"mimeType");
+            if !slice_contains(mime,"tgsticker") && !slice_starts_with(mime,"video/") &&
+                !(name.len()>=4usize && slice_eq_ascii_ci(name[name.len()-4usize..],".tgs")) {return url;}
+        } else {
+            if slice_eq_ascii_ci(kind,"photo") || slice_eq_ascii_ci(kind,"image") {return url;}
+            let raw=d.obj_get(m,"raw") ?? 0xffffffffu32;
+            let name=if file.is_empty() {d.obj_get_str_slice(d.obj_get(raw,"file") ?? 0xffffffffu32,"name")} else {file};
+            for ext in [".jpg",".jpeg",".png",".gif",".webp",".avif"] {
+                if name.len()>=ext.len() && slice_eq_ascii_ci(name[name.len()-ext.len()..],ext) {return url;}
+            }
+        }
+    }
+    let link=d.obj_get(m,"linkPreview") ?? return "";
+    let poster=d.obj_get_str_slice(link,"poster");
+    return if slice_starts_with(poster,"/api/") || public_url(poster) {poster} else {""};
+}
+
+pub fn quote_thumb(d: JsonDoc, first: u32) -> Slice[u8] {
+    var node=first;
+    loop {
+        let url=thumb(d,node);
+        if !url.is_empty() {return url;}
+        let next=d.node_next_sibling(node) ?? return "";
+        if !album_part(d,first,next) {return "";}
+        node=next;
+    }
+}
+
+fn one_line(inout out: StrBuf, text: Slice[u8]) can(Alloc) {
+    var at=0usize;
+    var start=0usize;
+    var space=false;
+    while at<text.len() {
+        let i=at;
+        at+=1usize;
+        while at<text.len() && (text[at]&192u8)==128u8 {at+=1usize;}
+        let scalar=text[i..at];
+        if trim_unicode(scalar).is_empty() || (scalar.len()==3usize && scalar[0usize]==239u8 && scalar[1usize]==187u8 && scalar[2usize]==191u8) {
+            if start<i {out.append(text[start..i]);}
+            start=at;
+            space=!out.is_empty();
+        } else if space {out.append(" ");space=false;}
+    }
+    if start<text.len() {out.append(text[start..]);}
+}
+
+fn kind_of(d: JsonDoc, m: u32) -> Slice[u8] {
+    if let Some(media)=d.obj_get(m,"media") {
+        let kind=d.obj_get_str_slice(media,"kind");
+        if !kind.is_empty() {return kind;}
+    }
+    return d.obj_get_str_slice(m,"kind");
+}
+
+fn rich_text(d: JsonDoc, n: u32, depth: usize, inout text: StrBuf) can(Alloc) {
+    if depth>64usize {return;}
+    let kind=d.obj_get_str_slice(n,"kind");
+    let value=d.obj_get_str_slice(n,"text");
+    if !value.is_empty() {text.append(value);}
+    else if slice_eq(kind,"customEmoji") {text.append(d.obj_get_str_slice(n,"alt"));}
+    else if slice_eq(kind,"math") {text.append(d.obj_get_str_slice(n,"source"));}
+    else if let Some(list)=d.obj_get(n,"children") {
+        var next=d.array_first_child(list);
+        while let Some(c)=next {rich_text(d,c,depth+1usize,inout text);next=d.node_next_sibling(c);}
+    } else if let Some(c)=d.obj_get(n,"child") {rich_text(d,c,depth+1usize,inout text);}
+}
+
+pub fn summarize(d: JsonDoc, m: u32, album: Option[u32], inout label: StrBuf) can(Alloc) {
+    if removed(d,m) {label.append("Message removed");return;}
+    let text=d.obj_get_str_slice(m,"text");
+    one_line(inout label,text[prefix(text,true)..]);
+    if !label.is_empty() {return;}
+    let kind=kind_of(d,m);
+    let file=d.obj_get_str_slice(m,"fileName");
+    if let Some(raw)=d.obj_get(m,"raw") {
+        if let Some(items)=d.obj_get(raw,"attachments") {
+            var next=d.array_first_child(items);
+            while let Some(item)=next {
+                next=d.node_next_sibling(item);
+                for key in ["text","description","title"] {
+                    let value=d.obj_get_str_slice(item,key);
+                    if slice_eq(key,"title") && slice_eq(value,file) {
+                        var visual=false;
+                        for k in ["photo","image","video","round-video","round","voice","animation","sticker"] {
+                            if slice_eq_ascii_ci(kind,k) {visual=true;break;}
+                        }
+                        if visual {continue;}
+                    }
+                    one_line(inout label,value);
+                    if !label.is_empty() {return;}
+                }
+            }
+        }
+    }
+    var count=0usize;
+    var same=true;
+    if let Some(first)=album {
+        var next=Some(first);
+        while let Some(node)=next {
+            if node!=first && !album_part(d,first,node) {break;}
+            one_line(inout label,d.obj_get_str_slice(node,"text"));
+            if !label.is_empty() {return;}
+            count+=1usize;
+            if !slice_eq_ascii_ci(kind,kind_of(d,node)) {same=false;}
+            next=d.node_next_sibling(node);
+        }
+    }
+    if let Some(service)=d.obj_get(m,"service") {
+        let title=trim_unicode(d.obj_get_str_slice(service,"text"));
+        if !title.is_empty() {label.append(title);return;}
+    }
+    if let Some(poll)=d.obj_get(m,"poll") {
+        let q=d.obj_get_str_slice(poll,"question");
+        if !q.is_empty() {label.append(if d.obj_get_bool(poll,"quiz")==Some(true) {"Quiz: "} else {"Poll: "});label.append(q);return;}
+    }
+    if let Some(story)=d.obj_get(m,"story") {
+        let caption=trim_unicode(d.obj_get_str_slice(story,"caption"));
+        let who=d.obj_get_str_slice(story,"authorName");
+        if !caption.is_empty() {label.append("Story: ");label.append(caption);}
+        else if d.obj_get_bool(story,"expired")==Some(true) {label.append("Expired story");}
+        else {label.append("Story");if !who.is_empty() {label.append(" · ");label.append(who);}}
+        return;
+    }
+    if let Some(c)=d.obj_get(m,"contact") {
+        label.append("Contact");
+        var sep=": ";
+        for key in ["firstName","lastName"] {
+            let part=trim_unicode(d.obj_get_str_slice(c,key));
+            if !part.is_empty() {label.append(sep); label.append(part);sep=" ";}
+        }
+        return;
+    }
+    if count>1usize {
+        let unit=if slice_eq_ascii_ci(kind,"photo") || slice_eq_ascii_ci(kind,"image") {" photos"}
+            else if slice_eq_ascii_ci(kind,"video") {" videos"} else if slice_eq_ascii_ci(kind,"file") {" files"} else {""};
+        if same && !unit.is_empty() {label.write_u64(count as u64);label.append(unit);}
+        else {label.append("Album (");label.write_u64(count as u64);label.append(")");}
+        return;
+    }
+    let media=d.obj_get(m,"media") ?? 0xffffffffu32;
+    let title=d.obj_get_str_slice(media,"name");
+    let name=if title.is_empty() {file} else {title};
+    if slice_eq_ascii_ci(kind,"photo") || slice_eq_ascii_ci(kind,"image") {label.append("Photo");return;}
+    if slice_eq_ascii_ci(kind,"sticker") {label.append("Sticker");return;}
+    if slice_eq_ascii_ci(kind,"animation") {label.append("GIF");return;}
+    if slice_eq_ascii_ci(kind,"file") || slice_eq_ascii_ci(kind,"document") {label.append(if name.is_empty() {"File"} else {name});return;}
+    if slice_eq_ascii_ci(kind,"video") {label.append("Video");}
+    else if slice_eq_ascii_ci(kind,"round-video") || slice_eq_ascii_ci(kind,"round") {label.append("Video message");}
+    else if slice_eq_ascii_ci(kind,"voice") {label.append("Voice message");}
+    else if slice_eq_ascii_ci(kind,"audio") {label.append(if name.is_empty() {"Audio"} else {name});}
+    if !label.is_empty() {
+        if let Some(sec)=d.obj_get_f64(media,"duration") {
+            if sec>=0.0 && sec<1000000000.0 {label.append(" · ");duration(inout label,sec);}
+        }
+        return;
+    }
+    if let Some(link)=d.obj_get(m,"linkPreview") {
+        for key in ["title","siteName","url"] {
+            let value=d.obj_get_str_slice(link,key);
+            if !value.is_empty() {label.append(value);return;}
+        }
+        label.append("Link");return;
+    }
+    if let Some(doc)=d.obj_get(m,"richMessage") {
+        if let Some(list)=d.obj_get(doc,"blocks") {
+            var next=d.array_first_child(list);
+            var buf=StrBuf.new();defer (move buf).dispose();
+            while let Some(b)=next {
+                for key in ["text","title","caption"] {
+                    let n=d.obj_get(b,key) ?? continue;
+                    if slice_eq(key,"caption") {if let Some(inner)=d.obj_get(n,"text") {rich_text(d,inner,0usize,inout buf);}}
+                    if buf.is_empty() {rich_text(d,n,0usize,inout buf);}
+                    one_line(inout label,buf.as_slice());
+                    if !label.is_empty() {return;}
+                    buf.clear();
+                }
+                next=d.node_next_sibling(b);
+            }
+        }
+    }
+    if d.obj_get(m,"attachment")!=None {label.append(if file.is_empty() {"Attachment"} else {file});}
+}
+
+pub fn synthetic(id: Slice[u8]) -> bool {
+    return id.len() == 0usize || slice_starts_with(id, "outbox:") || slice_starts_with(id, "upload:");
+}
+
+fn numeric_id(id: Slice[u8]) -> Option[u64] {
+    let n = parse_u64(id) ?? return None;
+    return if n > 0u64 && n <= 9007199254740991u64 { Some(n) } else { None };
+}
+
+// A timeline can arrive behind the room snapshot. Equal ids still need
+// reconciliation for edits, removals and delivery receipts.
+pub fn updates_room(ws: JsonDoc, chat: u32, d: JsonDoc, m: u32) -> bool {
+    let current = ws.obj_get(chat, "lastMessage") ?? return true;
+    let last = ws.obj_get_str_slice(current, "id");
+    let id = d.obj_get_str_slice(m, "id");
+    if synthetic(last) || !ws.obj_get_str_slice(current, "delivery").is_empty() || slice_eq(last,id) { return true; }
+    if let Some(a) = numeric_id(id) {
+        if let Some(b) = numeric_id(last) { return a > b; }
+    }
+    return (d.obj_get_i64(m,"timestamp") ?? 0i64) > (ws.obj_get_i64(current,"timestamp") ?? 0i64);
+}
+
+pub fn room_summary(d: JsonDoc, m: u32, inout label: StrBuf) can(Alloc) {
+    summarize(d,m,None,inout label);
+    for key in ["text", "fileName", "kind"] {
+        if !label.is_empty() { return; }
+        label.append(d.obj_get_str_slice(m,key));
+    }
+}

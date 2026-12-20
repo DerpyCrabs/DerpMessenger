@@ -1,0 +1,772 @@
+import rocket_date.{Picker as DatePicker, segments, key_edit, inline_field, segment_at, civil};
+import rune.date_fields.{DateFields, Edit as DateEdit};
+import rune.{option_id};
+import rune.scene.{ByteRange};
+import conference.{ Call, width as conference_width, draw as conference_draw };
+import conference_join.{ Join, host };
+import conference_people.{ people };
+import avatars.{ Avatars };
+import icons.{ Icons, Icon };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec, LinearVec };
+import std.codec.json_dom.{ JsonDoc, json_quote, JSON_STR, JSON_INT, JSON_ARRAY, JSON_OBJECT };
+import std.core.text.{ slice_eq };
+import std.core.registration.{ Target };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import rune.{ Frame, UiStyle, UiError, Event, TextSpan };
+import rune.text.{ TextEngine };
+import rune.scene.{ FontWeight, TextRequest, TextStyle, TextWidth };
+import settings.{ Theme };
+import links.{ explicit_http_end as url_end, open_link };
+
+pub struct Control { pub message: u32, pub block: u32, pub element: u32, pub input: bool }
+struct Block { message: u32, node: u32, start: usize, end: usize, call: Option[Call] }
+enum Kind { Label, Button, Picker, Text, Date, Radio, Check, Select, Multi }
+struct Field { control: Control, kind: Kind, target: Target, first: usize, last: usize, start: usize, split: usize, end: usize, stored: bool, date: Option[DateFields] = None }
+struct Choice { target: Target, node: Option[u32], number: i64 = 0i64 }
+fn kind(d: JsonDoc, node: u32) -> Slice[u8] { return d.obj_get_str_slice(node, "type"); }
+fn is(d: JsonDoc, node: u32, name: Slice[u8]) -> bool { return slice_eq(kind(d, node), name); }
+fn txt(d: JsonDoc, node: u32) -> Slice[u8] { return if d.kind(node) == JSON_STR { d.str_slice(node) } else { d.obj_get_str_slice(node, "text") }; }
+fn prop(d: JsonDoc, node: u32, key: Slice[u8]) -> Slice[u8] { return txt(d, d.obj_get(node, key) ?? return ""); }
+fn label(d: JsonDoc, n: u32) -> Slice[u8] {
+    for key in ["text", "placeholder", "label", "actionId"] { let name = prop(d, n, key); if !name.is_empty() { return name; } }
+    return "Choose an option";
+}
+fn first(d: JsonDoc, n: u32, key: Slice[u8]) -> Option[u32] { return d.array_first_child(d.obj_get(n, key) ?? return None); }
+fn includes(d: JsonDoc, a: u32, key: Slice[u8]) -> bool {
+    var next = d.array_first_child(a); while let Some(n) = next { if d.kind(n) == JSON_STR && slice_eq(d.str_slice(n), key) { return true; } next = d.node_next_sibling(n); }
+    return false;
+}
+fn visible(d: JsonDoc, b: u32) -> bool {
+    let obj = d.obj_get(b, "when") ?? return true;
+    var next = d.obj_first_child(obj); while let Some(n) = next {
+        if !slice_eq(d.node_key_slice(n), "engine") || !includes(d, n, "rocket.chat") { return false; }
+        next = d.node_next_sibling(n);
+    }
+    return true;
+}
+fn valid_id(id: Slice[u8]) -> bool { return !id.is_empty() && id.len() <= 1024usize; }
+fn valid_app(id: Slice[u8]) -> bool {
+    if !valid_id(id) || slice_eq(id, "videoconf-core") || slice_eq(id, "media-call-core") { return false; }
+    for c in id { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return false; } }
+    return true;
+}
+fn classify(d: JsonDoc, n: u32) -> Kind {
+    let t = kind(d, n);
+    if slice_eq(t, "button") || slice_eq(t, "icon_button") {
+        let url = d.obj_get_str_slice(n, "url");
+        if !url.is_empty() && url_end(url, 0usize) != Some(url.len()) { return Kind.Label; }
+        return Kind.Button;
+    }
+    if slice_eq(t, "plain_text_input") { return Kind.Text; }
+    if slice_eq(t, "datepicker") || slice_eq(t, "time_picker") { return Kind.Date; }
+    if slice_eq(t, "radio_button") { return Kind.Radio; }
+    if slice_eq(t, "checkbox") || slice_eq(t, "toggle_switch") { return Kind.Check; }
+    if slice_eq(t, "multi_static_select") { return Kind.Multi; }
+    if slice_eq(t, "static_select") || slice_eq(t, "overflow") || slice_eq(t, "linear_scale") { return Kind.Select; }
+    for picker in ["users_select", "channels_select", "conversations_select", "multi_users_select", "multi_channels_select", "multi_conversations_select"] { if slice_eq(t, picker) { return Kind.Picker; } }
+    return Kind.Label;
+}
+fn quote(s: Slice[u8], inout out: StrBuf) -> Result[(), UiError] can(Alloc) { try json_quote(s, inout out) else |e| return Err(UiError.Native); return Ok(()); }
+fn copy(inout out: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) { out.clear(); try out.push_slice(s) else |e| return Err(UiError.Native); return Ok(()); }
+fn initial(d: JsonDoc, n: u32, inout out: StrBuf) -> Result[(), UiError] can(Alloc) {
+    for k in ["initialValue", "initialTime", "initialDate", "initialOption", "initialOptions"] {
+        let item = d.obj_get(n, k) ?? continue;
+        if d.kind(item) == JSON_STR { return quote(d.str_slice(item), inout out); }
+        if d.kind(item) == JSON_INT { out.append("\""); out.write_i64(d.as_i64(item) ?? 0i64); out.append("\""); return Ok(()); }
+        if d.kind(item) == JSON_ARRAY {
+            out.append("["); var next = d.array_first_child(item);
+            while let Some(v) = next { if out.len() > 1usize { out.append(","); }
+                try quote(if d.kind(v) == JSON_STR { d.str_slice(v) } else { d.obj_get_str_slice(v, "value") }, inout out); next = d.node_next_sibling(v); }
+            out.append("]"); return Ok(());
+        }
+        if let Some(value) = d.obj_get_str(item, "value") { return quote(value, inout out); }
+    }
+    return Ok(());
+}
+pub linear struct Kit {
+    pub calendar:DatePicker,
+    tab_back: Option[bool] = None,
+    hover: u64 = 0u64, pub activated: Option[Control] = None, pub value: StrBuf,
+    blocks: Vec[Block], fields: Vec[Field], options: Vec[Choice], values: LinearVec[JsonDoc], ids: StrBuf, view: StrBuf,
+    expanded: Option[usize] = None, due: Option[Instant] = None, pending: Option[usize] = None, pressed: u64 = 0u64
+}
+impl Kit {
+    pub fn new() -> Kit can(Panic) { return Kit { calendar:DatePicker.new(), value: StrBuf.new(), blocks: Vec::[Block].new(), fields: Vec::[Field].new(), options: Vec::[Choice].new(), values: LinearVec::[JsonDoc].new(), ids: StrBuf.new(), view: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Kit { calendar, tab_back: _, hover: _, activated: _, value, blocks, fields, options, values, ids, view, expanded: _, due: _, pending: _, pressed: _ } = move self;
+        (move calendar).dispose(); (move value).dispose(); (move blocks).dispose(); (move fields).dispose(); (move options).dispose(); (move values).dispose(); (move ids).dispose(); (move view).dispose();
+    }
+    pub fn clear(inout self) can(Alloc) {
+        self.calendar.reset(); self.tab_back = None;
+        self.activated = None; self.value.clear(); self.hover = 0u64; self.blocks.clear(); self.fields.clear(); self.options.clear(); self.values.clear(); self.ids.clear(); self.view.clear(); self.pressed = 0u64; self.expanded = None; self.due = None; self.pending = None;
+    }
+    pub fn has(self, m: u32) -> bool { for b in self.blocks.as_slice() { if b.message == m { return true; } } return false; }
+    fn group(self, a: Field) -> Slice[u8] { return self.ids.as_slice()[a.start..a.split]; }
+    fn action(self, a: Field) -> Slice[u8] { return self.ids.as_slice()[a.split..a.end]; }
+}
+fn field_json(values: LinearVec[JsonDoc], i: usize, inout body: StrBuf) -> Result[(), UiError] can(Alloc) {
+    return values.with::[Result[(), UiError]](i, |v: JsonDoc| {
+            try v.serialize(v.root(), inout body) else |e| return Err(UiError.Native); return Ok(());
+        }) ?? Err(UiError.Native);
+}
+impl Kit {
+    pub fn state(self, d: JsonDoc, inout body: StrBuf) -> Result[(), UiError] can(Alloc) {
+        body.append("{"); let fields = self.fields.as_slice(); var comma = false;
+        for i in 0usize..fields.len() {
+            let a = fields[i]; if !a.stored { continue; }
+            let key = self.group(a); var done = false;
+            for x in fields[..i] { if x.stored && slice_eq(self.group(x), key) { done = true; break; } }
+            if done { continue; }
+            if comma { body.append(","); } comma = true;
+            try quote(key, inout body); body.append(":{");
+            for j in i..fields.len() {
+                let b = fields[j]; if !b.stored || !slice_eq(key, self.group(b)) { continue; }
+                if j != i { body.append(","); } try quote(self.action(b), inout body); body.append(":"); try field_json(self.values, j, inout body);
+            }
+            body.append("}");
+        }
+        body.append("}"); ensure(!body.failed(), UiError.Native); return Ok(());
+    }
+}
+impl Kit {
+    fn choices(inout self, d: JsonDoc, node: u32) -> Result[(), UiError] can(Alloc) {
+        var next = first(d, node, "options"); while let Some(n) = next {
+            next = d.node_next_sibling(n);
+            let name = d.obj_get(n, "text") ?? continue;
+            if d.obj_get_str(name, "text") == None || d.obj_get_str(n, "value") == None { continue; }
+            let target = Target.fresh(self.options.len()) ?? return Err(UiError.Native);
+            try self.options.push(Choice { target, node: Some(n), ..default }) else |e| return Err(UiError.Native);
+        }
+        return Ok(());
+    }
+    fn add(inout self, d: JsonDoc, c: Control, modal: bool, prior: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        let e = c.element;
+        let app = d.obj_get_str(e, "appId") ?? (if modal { d.obj_get_str(c.message, "appId") ?? "core" } else { "core" });
+        let group = d.obj_get_str(e, "blockId") ?? (if modal { d.obj_get_str(c.block, "blockId") ?? "default" } else { "" });
+        let action = d.obj_get_str_slice(e, "actionId");
+        let k = if valid_app(app) && valid_id(group) && valid_id(action) { classify(d, e) } else { Kind.Label };
+        let start = self.ids.len(); self.ids.append(group); let split = self.ids.len(); self.ids.append(action); ensure(!self.ids.failed(), UiError.Native);
+        let begin = self.options.len();
+        if k == Kind.Radio || k == Kind.Check || k == Kind.Select || k == Kind.Multi {
+            if is(d, e, "linear_scale") {
+                var n = d.obj_get_i64(e, "minValue") ?? 0i64; let high = d.obj_get_i64(e, "maxValue") ?? 10i64;
+                while n <= high && self.options.len() - begin < 100usize {
+                    let target = Target.fresh(self.options.len()) ?? return Err(UiError.Native);
+                    try self.options.push(Choice { target, node: None, number: n }) else |err| return Err(UiError.Native);
+                    if n == high { break; } n += 1i64;
+                }
+            } else {
+                try self.choices(d, e);
+                var next = first(d, e, "optionGroups"); while let Some(g) = next { try self.choices(d, g); next = d.node_next_sibling(g); }
+            }
+        }
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        if c.input && k != Kind.Label {
+            if let Some(record) = prior.obj_get(prior.root(), group) {
+                if let Some(v) = prior.obj_get(record, action) { try prior.serialize(v, inout buf) else |err| return Err(UiError.Native); }
+            }
+        }
+        if buf.is_empty() { try initial(d, e, inout buf); }
+        let stored = c.input && k != Kind.Label && !buf.is_empty();
+        if buf.is_empty() { buf.append(if k == Kind.Check || k == Kind.Multi || k == Kind.Picker { "[]" } else { "\"\"" }); }
+        let target = Target.fresh(self.fields.len()) ?? return Err(UiError.Native);
+        let v = try JsonDoc.parse(buf.as_slice()) else |err| return Err(UiError.Native);
+        let date = if k == Kind.Date { Some(segments(v.str_slice(v.root()),is(d,e,"time_picker"))) } else { None };
+        try self.values.push_or_dispose(move v) else |err| return Err(UiError.Native);
+        try self.fields.push(Field { control: c, kind: k, date, target, first: begin, last: self.options.len(), start, split, end: self.ids.len(), stored }) else |err| return Err(UiError.Native);
+        return Ok(());
+    }
+    fn block(inout self, d: JsonDoc, m: u32, b: u32, modal: bool, prior: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        let start = self.fields.len();
+        if is(d, b, "input") {
+            if !modal { return Ok(()); }
+            let element = d.obj_get(b, "element") ?? return Ok(());
+            try self.add(d, Control { message: m, block: b, element, input: true }, modal, prior);
+        } else if is(d, b, "actions") {
+            var next = first(d, b, "elements"); while let Some(element) = next {
+                if d.kind(element) == JSON_OBJECT { try self.add(d, Control { message: m, block: b, element, input: false }, modal, prior); }
+                next = d.node_next_sibling(element);
+            }
+            if self.fields.len() == start { return Ok(()); }
+        } else if is(d, b, "section") || is(d, b, "callout") {
+            if let Some(element) = d.obj_get(b, "accessory") { try self.add(d, Control { message: m, block: b, element, input: false }, modal, prior); }
+        } else {
+            var match_type = false;
+            for k in ["divider", "image", "context", "info_card", "preview", "video_conf"] { if is(d, b, k) { match_type = true; break; } }
+            if !match_type { return Ok(()); }
+        }
+        let call = if is(d,b,"video_conf") { Some(try Call.new()) } else { None };
+        try self.blocks.push(Block { message: m, node: b, call, start, end: self.fields.len() }) else |err| return Err(UiError.Native);
+        return Ok(());
+    }
+    fn collect(inout self, d: JsonDoc, m: u32, source: u32, modal: bool, prior: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        var next = first(d, source, "blocks"); while let Some(b) = next {
+            next = d.node_next_sibling(b);
+            if is(d, b, "conditional") {
+                if !visible(d, b) { continue; }
+                var inner = first(d, b, "render"); while let Some(n) = inner { try self.block(d, m, n, modal, prior); inner = d.node_next_sibling(n); }
+            } else { try self.block(d, m, b, modal, prior); }
+        }
+        return Ok(());
+    }
+    pub fn reset(inout self, d: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        self.clear(); let prior = JsonDoc.new(); defer (move prior).dispose();
+        let history = d.obj_get(d.root(), "history") ?? d.root();
+        var next = first(d, history, "messages"); while let Some(m) = next {
+            next = d.node_next_sibling(m);
+            if let Some(raw) = d.obj_get(m, "raw") { try self.collect(d, m, raw, false, prior); }
+        }
+        return Ok(());
+    }
+    pub fn surface(inout self, d: JsonDoc, view: u32) -> Result[(), UiError] can(Alloc) {
+        let id = d.obj_get_str_slice(view, "id");
+        var saved = StrBuf.new(); defer (move saved).dispose();
+        if !self.view.is_empty() && self.view.eq_slice(id) { try self.state(d, inout saved); }
+        let prior = if saved.is_empty() { JsonDoc.new() } else { try JsonDoc.parse(saved.as_slice()) else |e| return Err(UiError.Native) };
+        defer (move prior).dispose();
+        self.clear(); try copy(inout self.view, id);
+        return self.collect(d, view, view, true, prior);
+    }
+}
+fn dispatch(d: JsonDoc, c: Control, key: Slice[u8]) -> bool {
+    return includes(d, d.obj_get(c.element, "dispatchActionConfig") ?? return false, key);
+}
+fn option(d: JsonDoc, x: Choice, name: bool, inout out: StrBuf) can(Alloc) {
+    if let Some(n) = x.node { out.append(if name { prop(d, n, "text") } else { d.obj_get_str_slice(n, "value") }); }
+    else { out.write_i64(x.number); }
+}
+impl Kit {
+    fn selected(self, i: usize, key: Slice[u8]) -> bool {
+        return self.values.with::[bool](i, |v: JsonDoc| { let n = v.root(); if v.kind(n) == JSON_ARRAY { return includes(v, n, key); } return slice_eq(v.str_slice(n), key); }) ?? false;
+    }
+    fn save(inout self, i: usize, json: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        let v = try JsonDoc.parse(json) else |err| return Err(UiError.Native);
+        var a = self.fields.as_slice()[i];
+        if let Some(fields) = a.date { a.date = Some(segments(v.str_slice(v.root()),fields.time)); }
+        match self.values.replace(i, move v) { Ok(old) => { (move old).dispose(); }, Err(bad) => { (move bad).dispose(); return Err(UiError.Native); } }
+        a.stored = a.control.input; let _ = self.fields.set(i, a); return Ok(());
+    }
+    fn current(inout self, i: usize) -> Result[(), UiError] can(Alloc) {
+        self.value.clear();
+        return field_json(self.values, i, inout self.value);
+    }
+    fn emit(inout self, d: JsonDoc, i: usize) -> Result[(), UiError] can(Alloc) {
+        let c = self.fields.as_slice()[i].control;
+        try self.current(i);
+        if !c.input || dispatch(d, c, "on_item_selected") || dispatch(d, c, "on_character_entered") { self.activated = Some(c); }
+        return Ok(());
+    }
+    pub fn picked(inout self, d: JsonDoc, c: Control, json: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+        self.activated = None;
+        for i in 0usize..self.fields.len() {
+            let a = self.fields.as_slice()[i];
+            if a.control.element == c.element && a.control.message == c.message {
+                try self.save(i, json); return self.emit(d, i);
+            }
+        }
+        return Ok(());
+    }
+    fn choose(inout self, d: JsonDoc, i: usize, j: usize) -> Result[(), UiError] can(Alloc) {
+        let a = self.fields.as_slice()[i]; let opts = self.options.as_slice();
+        var key = StrBuf.new(); defer (move key).dispose(); var json = StrBuf.new(); defer (move json).dispose();
+        option(d, opts[j], false, inout key);
+        if a.kind == Kind.Check {
+            // The form stores the toggled list in selection order, while block actions send just the clicked value.
+            json.append("[");
+            let changed = self.values.with::[Result[bool, UiError]](i, |v: JsonDoc| {
+                    var found = false;
+                    var next = v.array_first_child(v.root()); while let Some(n) = next {
+                        next = v.node_next_sibling(n); let x = v.str_slice(n);
+                        if slice_eq(x, key.as_slice()) { found = true; continue; }
+                        if json.len() > 1usize { json.append(","); } try quote(x, inout json);
+                    }
+                    return Ok(found);
+                }) ?? Err(UiError.Native);
+            let removed = try changed; if !removed { if json.len() > 1usize { json.append(","); } try quote(key.as_slice(), inout json); }
+            json.append("]");
+        } else if a.kind == Kind.Multi {
+            var s = StrBuf.new(); defer (move s).dispose(); json.append("[");
+            for k in a.first..a.last {
+                s.clear(); option(d, opts[k], false, inout s);
+                if self.selected(i, s.as_slice()) != (k == j) { if json.len() > 1usize { json.append(","); } try quote(s.as_slice(), inout json); }
+            }
+            json.append("]");
+        } else { try quote(key.as_slice(), inout json); }
+        if a.kind != Kind.Multi { self.expanded = None; }
+        try self.save(i, json.as_slice()); try self.emit(d, i);
+        if a.kind == Kind.Check { self.value.clear(); try quote(key.as_slice(), inout self.value); }
+        return Ok(());
+    }
+    fn press(inout self, d: JsonDoc, id: u64) -> Result[bool, UiError] can(Alloc) {
+        for i in 0usize..self.fields.len() {
+            let a = self.fields.as_slice()[i];
+            if a.target.id() == id {
+                if a.kind == Kind.Select || a.kind == Kind.Multi {
+                    self.expanded = if self.expanded == Some(i) { None } else { Some(i) }; return Ok(true);
+                }
+                if a.kind == Kind.Button || a.kind == Kind.Picker {
+                    self.expanded = None; self.value.clear();
+                    if a.kind == Kind.Button { try quote(d.obj_get_str_slice(a.control.element, "value"), inout self.value); }
+                    else { try self.current(i); }
+                    self.activated = Some(a.control); return Ok(true);
+                }
+            }
+            for j in a.first..a.last { if self.options.as_slice()[j].target.id() == id { try self.choose(d, i, j); return Ok(true); } }
+        }
+        return Ok(false);
+    }
+    pub fn event(inout self, f: Frame, e: Event, d: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        self.activated = None;
+        if self.blocks.is_empty() { return Ok(false); }
+        if let Some(i)=self.calendar.field {
+            let changed=try self.calendar.event(f,e);
+            if self.calendar.accepted {
+                var json=StrBuf.new();defer (move json).dispose();try quote(self.calendar.value.as_slice(),inout json);
+                try self.save(i,json.as_slice());try self.emit(d,i);self.calendar.reset();
+            }
+            if self.calendar.field==None {f.focus(self.fields.as_slice()[i].target);return Ok(true);}
+            return Ok(changed);
+        }
+        // Rune moves focus after dispatching Tab. Resolve the incoming
+        // segment against the actual focused control, including skipped fields.
+        if let Some(back) = self.tab_back {
+            self.tab_back = None;
+            if let Some(id) = f.focused_id() {
+                for i in 0usize..self.fields.len() {
+                    var a = self.fields.as_slice()[i];
+                    if a.target.id() != id { continue; }
+                    if let Some(old) = a.date {
+                        var parts = old;
+                        let _ = parts.select(if back { 2usize } else { 0usize });
+                        a.date = Some(parts); let _ = self.fields.set(i,a);
+                        if let Event.Poll = e { return Ok(true); }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Event.KeyDown(code,mods) = e {
+            if (mods & 14u32) == 0u32 {
+                if code == 65289u32 || code == 65056u32 {
+                    self.tab_back = Some(code == 65056u32 || (mods & 1u32) != 0u32);
+                }
+                for i in 0usize..self.fields.len() {
+                    var a = self.fields.as_slice()[i];
+                    if f.focused_id() != Some(a.target.id()) { continue; }
+                    var parts = a.date ?? return Ok(false);
+                    let edit = try key_edit(inout parts,code,(mods & 1u32) != 0u32);
+                    if edit == DateEdit.Ignored { return Ok(false); }
+                    self.tab_back = None;
+                    f.consume_key();
+                    if edit == DateEdit.Changed {
+                        var value = StrBuf.new(); defer (move value).dispose();
+                        civil(parts,inout value);
+                        var json = StrBuf.new(); defer (move json).dispose();
+                        try quote(value.as_slice(),inout json);
+                        try self.save(i,json.as_slice());
+                        try self.emit(d,i);
+                        a = self.fields.as_slice()[i];
+                    }
+                    a.date = Some(parts); let _ = self.fields.set(i,a);
+                    return Ok(true);
+                }
+            }
+        }
+        match e {
+            Event.Press(id) => {
+                if let Some(i)=self.expanded {
+                    let a=self.fields.as_slice()[i];
+                    for j in a.first..a.last {
+                        if id==option_id(a.target,j-a.first) {
+                            try self.choose(d,i,j);f.focus(a.target);return Ok(true);
+                        }
+                    }
+                }
+                for i in 0usize..self.fields.len() {
+                    let a=self.fields.as_slice()[i];
+                    if a.target.id()==id && a.kind==Kind.Date {
+                        if self.pressed == id { self.pressed = 0u64; f.focus(a.target); return Ok(true); }
+                        var value=StrBuf.new();defer (move value).dispose();
+                        let _=self.values.with::[bool](i,|v:JsonDoc| {value.append(v.str_slice(v.root()));return true;});
+                        try self.calendar.show(i,is(d,a.control.element,"time_picker"),value.as_slice());
+                        f.focus(self.calendar.editor());return Ok(true);
+                    }
+                }
+                return self.press(d, id);
+            },
+            Event.Dismiss(id) => {
+                if let Some(i)=self.expanded {let a=self.fields.as_slice()[i];if id==a.target.id(){self.expanded=None;f.focus(a.target);return Ok(true);}}
+            },
+            Event.PointerDown(id, button, x, _) => {
+                let tag = f.pointer_span(); self.pressed = 0u64;
+                if button == 0u32 {
+                    for i in 0usize..self.fields.len() {
+                        var a = self.fields.as_slice()[i];
+                        if a.target.id() != id || a.kind != Kind.Date { continue; }
+                        let r = f.bounds(a.target) ?? return Ok(false);
+                        if x >= r.x + r.width - 35.0f32 { break; }
+                        var parts = a.date ?? return Ok(false);
+                        let _ = parts.select(segment_at(parts,x-r.x,if r.height > 40.0f32 {16.0f32} else {14.0f32}));
+                        a.date = Some(parts); let _ = self.fields.set(i,a);
+                        self.pressed = id; f.focus(a.target); return Ok(true);
+                    }
+                }
+                if button == 0u32 && (tag & 0xe0000000u64) == 0x20000000u64 { self.pressed = tag; return Ok(true); }
+            },
+            Event.PointerCancel => { self.pressed = 0u64; },
+            Event.PointerUp(_, button, _, _) => {
+                let tag = self.pressed;
+                for a in self.fields.as_slice() { if a.kind == Kind.Date && tag == a.target.id() { return Ok(false); } }
+                self.pressed = 0u64;
+                if tag != 0u64 && button == 0u32 && tag == f.pointer_span() {
+                    let node = (tag >> 32u64) as u32;
+                    let raw = txt(d, node); let start = (tag & 0x1fffffffu64) as usize;
+                    if let Some(end) = url_end(raw, start) { open_link(raw[start..end]); }
+                    return Ok(true);
+                }
+            },
+            Event.Input(edit) => {
+                for i in 0usize..self.fields.len() {
+                    let a = self.fields.as_slice()[i];
+                    if a.target.id() != edit.id { continue; }
+                    var json = StrBuf.new(); defer (move json).dispose(); try quote(edit.value, inout json);
+                    try self.save(i, json.as_slice());
+                    if a.kind == Kind.Text && dispatch(d, a.control, "on_character_entered") {
+                        let now = try monotonic() else |err| return Err(UiError.Native);
+                        self.pending = Some(i); self.due = now.after(Duration.from_ns(700000000u64)); f.arm(now, self.due);
+                    }
+                    return Ok(true);
+                }
+            },
+            Event.Submit(id) => {
+                for i in 0usize..self.fields.len() {
+                    if self.fields.as_slice()[i].target.id() == id { self.pending = None; self.due = None; try self.emit(d, i); return Ok(true); }
+                }
+            },
+            Event.Poll => {
+                let due = self.due ?? return Ok(false); let now = try monotonic() else |err| return Err(UiError.Native);
+                if now.before(due) { f.arm(now, self.due); return Ok(false); }
+                self.due = None; let i = self.pending ?? return Ok(false); self.pending = None; try self.emit(d, i); return Ok(true);
+            },
+            Event.KeyDown(code, _) => { if code == 65307u32 && self.expanded != None { f.consume_key(); self.expanded = None; return Ok(true); } },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+fn note(f: Frame, p: Theme, s: Slice[u8], w: f32, bold: bool, small: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    if s.is_empty() { return Ok(()); }
+    return f.label_styled(s, UiStyle { max_width: Some(w), font_size: if small { 11.2f32 } else { 14.0f32 }, line_height: if small { 16.8f32 } else { 21.0f32 }, font_weight: if bold { Some(FontWeight.Bold) } else { None }, fg_rgba: p.ink, ..default });
+}
+fn key_button(f: Frame, p: Theme, a: Target, name: Slice[u8], w: f32, selected: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(a, name, UiStyle { height: 29.0f32, pad_x: 8.0f32, max_width: Some(w), radius: 8.0f32, align: 1u8, justify: 1u8, bg_rgba: if selected { p.active } else { 0u32 }, ..default }, p.hover, p.active);
+    try note(f, p, name, if w > 16.0f32 { w - 16.0f32 } else { w }, false, false);
+    return f.end();
+}
+impl Kit {
+    fn field_ui(self, f: Frame, p: Theme, icons:Icons, d: JsonDoc, i: usize, w: f32, inout engine:TextEngine, small:bool, inout photos: Avatars, onscreen: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let a = self.fields.as_slice()[i]; let el = a.control.element;
+        let name = label(d, el);
+        if is(d, el, "image") { return picture(f,p,d,el,w,false,inout photos,onscreen); }
+        if a.kind == Kind.Label { return note(f,p,name,w,false,false); }
+        if a.kind == Kind.Button { return key_button(f, p, a.target, name, w, false); }
+        if a.kind == Kind.Text || a.kind == Kind.Date {
+            let multi = d.obj_get_bool(el, "multiline") == Some(true);
+            let placeholder = prop(d, el, "placeholder");
+            let preferred=if a.kind==Kind.Date {if small {227.0f32}else{202.0f32}}else if small {243.0f32}else{219.0f32};
+            let width=if w<preferred || multi {w}else{preferred};
+            let style = UiStyle { width, height: if multi { 59.125f32 } else if small {41.125f32} else { 38.125f32 }, pad_x: 12.56f32, pad_y: 8.56f32, border_width: 0.56f32, border_rgba: p.line, bg_rgba: p.field, radius: 8.0f32, font_size: if small {16.0f32}else{14.0f32}, line_height: if small {24.0f32}else{21.0f32}, fg_rgba: p.ink, ..default };
+            if let Some(parts) = a.date { return inline_field(parts,f,p,icons,a.target,name,style); }
+            return self.values.with::[Result[(), UiError]](i, |v: JsonDoc| {
+                    let s = v.str_slice(v.root());
+                    if multi { return f.multiline_input(a.target, s, placeholder, style); }
+                    return f.named_input(a.target, name, s, placeholder, None, style);
+                }) ?? Err(UiError.Native);
+        }
+        var text = StrBuf.new(); defer (move text).dispose();
+        if a.kind == Kind.Picker {
+            let _ = self.values.with::[bool](i, |v: JsonDoc| {
+                    if v.kind(v.root()) == JSON_STR { text.append(v.str_slice(v.root())); }
+                    else { var next = v.array_first_child(v.root()); while let Some(n) = next { if !text.is_empty() { text.append(","); } text.append(v.str_slice(n)); next = v.node_next_sibling(n); } }
+                    return true;
+                });
+            return key_button(f, p, a.target, if text.is_empty() { name } else { text.as_slice() }, w, false);
+        }
+        var s = StrBuf.new(); defer (move s).dispose(); let opts = self.options.as_slice();
+        if a.kind == Kind.Select {
+            var labels=Vec::[ByteRange].new();defer (move labels).dispose();
+            var selected:Option[usize]=None;
+            var longest=try measure(inout engine,name,false,[]);
+            for j in a.first..a.last {
+                s.clear();option(d,opts[j],false,inout s);
+                if self.selected(i,s.as_slice()) {selected=Some(j-a.first);}
+                let start=text.len();option(d,opts[j],true,inout text);
+                let extent=try measure(inout engine,text.as_slice()[start..],false,[]);
+                if extent>longest {longest=extent;}
+                try labels.push(ByteRange{start,end:text.len()}) else |e| return Err(UiError.Native);
+            }
+            ensure(!text.failed(),UiError.Native);
+            if small {longest=longest*16.0f32/14.0f32;}
+            let field=UiStyle{width:if longest+38.0f32<w {longest+38.0f32}else{w},height:if small {29.0f32}else{26.0f32},pad_x:8.0f32,border_width:0.56f32,border_rgba:p.line,bg_rgba:p.field,radius:8.0f32,font_size:if small {16.0f32}else{14.0f32},fg_rgba:p.ink,..default};
+            return f.select_ranges(a.target,if name.is_empty() {"Select"}else{name},selected,self.expanded==Some(i) && labels.len()>0usize,text.as_slice(),labels.as_slice(),field,None);
+        }
+        let check = a.kind == Kind.Radio || a.kind == Kind.Check;
+        try f.begin_styled(UiStyle { max_width: Some(w), dir: if check { 1u8 } else { 0u8 }, flex_wrap: check, gap: if check { 5.0f32 } else { 1.0f32 }, ..default });
+        for j in a.first..a.last {
+            let opt = opts[j]; s.clear(); option(d, opt, false, inout s); let checked = self.selected(i, s.as_slice());
+            text.clear(); option(d, opt, true, inout text);
+            if check {
+                try f.hover_button_begin(opt.target, text.as_slice(), UiStyle { dir: 1u8, align: 1u8, max_width: Some(w), gap: 3.0f32, ..default }, p.hover, p.active);
+                try f.begin_styled(UiStyle { width: 1.0f32, ..default }); try f.end();
+                let r = if a.kind == Kind.Radio { 6.5f32 } else { 2.0f32 };
+                try f.begin_styled(UiStyle { width: 13.0f32, height: 13.0f32, radius: r, border_width: 1.0f32, border_rgba: if checked { p.accent } else { p.muted }, bg_rgba: if checked { p.accent } else { p.field }, align: 1u8, justify: 1u8, ..default });
+                if checked {
+                    if a.kind == Kind.Radio { try f.begin_styled(UiStyle { width: 6.0f32, height: 6.0f32, radius: 3.0f32, bg_rgba: p.panel, ..default }); try f.end(); }
+                    else { try f.label_styled("✓", UiStyle { font_size: 11.0f32, line_height: 11.0f32, fg_rgba: 0xffffffffu32, ..default }); }
+                }
+                try f.end(); try note(f, p, text.as_slice(), if w > 20.0f32 { w - 20.0f32 } else { w }, false, false); try f.end();
+            } else { try key_button(f, p, opt.target, text.as_slice(), w, checked); }
+        }
+        return f.end();
+    }
+}
+fn measure(inout engine: TextEngine, text: Slice[u8], bold: bool, spans: Slice[TextSpan]) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if text.is_empty() { return Ok(0.0f32); }
+    let size = try engine.measure_size(TextRequest { text, spans, scale: 2.0f32, wrap: false, width: TextWidth.MaxContent, style: TextStyle { size: 14.0f32, line_height: 21.0f32, tracking: 0.0f32, weight: if bold { FontWeight.Bold } else { FontWeight.Regular }, ..default } }) else |e| return Err(UiError.Native);
+    return Ok(size.width);
+}
+impl Kit {
+    pub fn width(self, inout engine: TextEngine, d: JsonDoc, m: u32, limit: f32, small: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+        var result = 0.0f32;
+        for row in self.blocks.as_slice() {
+            if row.message != m { continue; } let b = row.node;
+            for k in ["title", "text", "altText"] { let sz = try measure_node(inout engine, d, d.obj_get(b, k) ?? continue, slice_eq(k, "title")); if sz > result { result = sz; } }
+            var next = first(d, b, "fields"); while let Some(n) = next { let sz = try measure_node(inout engine, d, n, false); if sz > result { result = sz; } next = d.node_next_sibling(n); }
+            if is(d, b, "image") || is(d, b, "context") || is(d, b, "preview") || is(d, b, "info_card") { return Ok(limit); }
+            if row.call != None { let cw = try conference_width(inout engine,d,b,small); if cw > result { result = cw; } }
+            var line_width = 0.0f32;
+            for i in row.start..row.end { let a = self.fields.as_slice()[i];
+                if is(d,a.control.element,"image") || (a.kind != Kind.Button && a.kind != Kind.Label && a.kind != Kind.Picker) { return Ok(limit); }
+                if i != row.start { line_width += 4.0f32; }
+                let sz = try measure(inout engine, label(d, a.control.element), false, []); line_width += sz + 16.0f32;
+            }
+            if line_width > result { result = line_width; }
+            if result >= limit { return Ok(limit); }
+        }
+        return Ok(result);
+    }
+    pub fn draw(self, f: Frame, p: Theme, d: JsonDoc, m: u32, w: f32, inout engine: TextEngine, icons:Icons, small:bool, badge:Option[Icon], inout photos: Avatars, onscreen: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if w <= 0.0f32 { return Ok(()); }
+        var figure = false;
+        // The message column already separates the caption from the blocks.
+        var preceding_gap = if d.obj_get_str_slice(m,"text").is_empty() { 0.0f32 } else { 4.0f32 };
+        for row in self.blocks.as_slice() {
+            if row.message != m { continue; } let b = row.node;
+            let image = is(d,b,"image");
+            if image || figure {
+                try f.begin_styled(UiStyle { height: 14.0f32 - preceding_gap, ..default }); try f.end();
+            }
+            preceding_gap = 0.0f32;
+            figure = image;
+            if image {
+                let inset = if w > 80.0f32 { 40.0f32 } else { 0.0f32 };
+                let width = w - inset * 2.0f32;
+                try f.begin_styled(UiStyle { width:w, pad_x:inset, gap:5.0f32, ..default });
+                try picture(f,p,d,b,width,false,inout photos,onscreen);
+                try note(f,p,prop(d,b,"title"),width,false,false);
+                try f.end();
+                continue;
+            }
+            if is(d, b, "divider") { try f.begin_styled(UiStyle { width: w, height: 16.0f32, justify: 1u8, ..default }); try f.begin_styled(UiStyle { width: w, height: 1.0f32, bg_rgba: p.line, ..default }); try f.end(); try f.end(); continue; }
+            let actions = is(d, b, "actions"); let input = is(d, b, "input");
+            try f.begin_styled(UiStyle { width: w, dir: if actions { 1u8 } else { 0u8 }, gap: if row.call != None { 6.0f32 } else { 4.0f32 }, flex_wrap: actions, align: if actions { 1u8 } else { 0u8 }, ..default });
+            if input { try note(f, p, prop(d, b, "label"), w, false, false); }
+            else if let Some(c) = row.call {
+                try conference_draw(c,f,p,d,b,w,icons,badge,self.hover == c.trigger.id() || f.focused_id() == Some(c.trigger.id()));
+            } else if is(d, b, "section") || is(d, b, "callout") {
+                try note(f, p, prop(d, b, "title"), w, true, false);
+                if let Some(n) = d.obj_get(b, "text") { try words(f, p, d, n, w, false, false); }
+                var next = first(d, b, "fields"); while let Some(n) = next { try words(f, p, d, n, w, false, false); next = d.node_next_sibling(n); }
+            } else if is(d, b, "info_card") {
+                var next = first(d, b, "rows"); while let Some(n) = next { try line(f, p, d, n, "elements", w, false, false, inout photos, onscreen); next = d.node_next_sibling(n); }
+            } else if is(d, b, "preview") { try line(f, p, d, b, "title", w, true, false, inout photos, onscreen); try line(f, p, d, b, "description", w, false, false, inout photos, onscreen);
+                if let Some(url) = d.obj_get(b, "externalUrl") { try external(f, p, d, url, "Open preview", w); }
+                if let Some(footer) = d.obj_get(b, "footer") {
+                    if is(d, footer, "context") { try line(f, p, d, footer, "elements", w, false, true, inout photos, onscreen); }
+                    else if let Some(n) = d.obj_get(footer, "text") { try words(f, p, d, n, w, false, false); }
+                }
+            }
+            else if is(d, b, "context") { try line(f, p, d, b, "elements", w, false, true, inout photos, onscreen); }
+            for i in row.start..row.end { try self.field_ui(f, p, icons, d, i, w, inout engine,small, inout photos, onscreen); }
+            if input { try note(f, p, prop(d, b, "hint"), w, false, true); }
+            try f.end();
+        }
+        if figure { try f.begin_styled(UiStyle { height:14.0f32, ..default }); try f.end(); }
+        return Ok(());
+    }
+}
+fn picture(f: Frame, p: Theme, d: JsonDoc, el: u32, w: f32, small: bool, inout photos: Avatars, onscreen: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if let Some(img) = try photos.public_picture(f, d.obj_get_str_slice(el,"imageUrl"), onscreen) {
+        defer (move img).dispose();
+        let size = img.view();
+        let width = if w < size.width as f32 { w } else { size.width as f32 };
+        let height = width * (size.height as f32) / (size.width as f32);
+        return f.image_handle(img,0u8,UiStyle { width, height, ..default });
+    }
+    return note(f,p,prop(d,el,"altText"),w,false,small);
+}
+fn line(f: Frame, p: Theme, d: JsonDoc, n: u32, k: Slice[u8], w: f32, bold: bool, small: bool, inout photos: Avatars, onscreen: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    try f.begin_styled(UiStyle { width: w, dir: 1u8, flex_wrap: true, align: if small { 2u8 } else { 0u8 }, ..default });
+    var space = false;
+    var next = first(d, n, k); while let Some(child) = next {
+        if space { try f.begin_styled(UiStyle { width: 3.0f32, ..default }); try f.end(); }
+        let inline_image = small && is(d,child,"image");
+        space = small && !inline_image;
+        if inline_image {
+            // Inline images sit on the baseline, leaving room below for descenders.
+            try f.begin_styled(UiStyle { max_width: Some(w), ..default });
+            try picture(f,p,d,child,w,true,inout photos,onscreen);
+            try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+            try f.end();
+        }
+        else { try words(f, p, d, child, w, bold, small); }
+        next = d.node_next_sibling(child);
+    }
+    return f.end();
+}
+@test fn kit_form_values_and_refresh() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"id\":\"planning\",\"blocks\":[{\"type\":\"input\",\"blockId\":\"form\",\"element\":{\"type\":\"plain_text_input\",\"actionId\":\"note\",\"initialValue\":\"Ready\"}},{\"type\":\"input\",\"blockId\":\"form\",\"element\":{\"type\":\"checkbox\",\"actionId\":\"tags\",\"options\":[{\"value\":\"blue\",\"text\":{\"text\":\"blue\"}},{\"value\":\"red\",\"text\":{\"text\":\"red\"}}],\"initialOptions\":[{\"value\":\"red\",\"text\":{\"text\":\"red\"}}],\"dispatchActionConfig\":[\"on_item_selected\"]}},{\"type\":\"input\",\"blockId\":\"form\",\"element\":{\"type\":\"users_select\",\"actionId\":\"author\"}},{\"type\":\"input\",\"blockId\":\"form\",\"element\":{\"type\":\"linear_scale\",\"actionId\":\"rank\",\"minValue\":-2,\"maxValue\":0}}]}") else |e| panic("input");
+    defer (move d).dispose(); var kit = Kit.new(); defer (move kit).dispose(); var body = StrBuf.new(); defer (move body).dispose();
+    assert(kit.surface(d, d.root()) == Ok(())); assert(kit.has(d.root()));
+    assert(kit.state(d, inout body) == Ok(())); assert(body.eq_slice("{\"form\":{\"note\":\"Ready\",\"tags\":[\"red\"]}}"));
+    let target = kit.options.as_slice()[0usize].target.id();
+    assert(kit.press(d, target) == Ok(true)); assert(kit.value.eq_slice("\"blue\""));
+    assert(kit.activated != None);
+    let picker = kit.fields.as_slice()[2usize];
+    assert(kit.press(d, picker.target.id()) == Ok(true)); assert(kit.value.eq_slice("[]"));
+    assert(kit.picked(d, picker.control, "\"anna\"") == Ok(())); assert(kit.activated == None);
+    assert(kit.choose(d, 3usize, 2usize) == Ok(()));
+    assert(kit.surface(d, d.root()) == Ok(())); body.clear(); assert(kit.state(d, inout body) == Ok(()));
+    assert(body.eq_slice("{\"form\":{\"note\":\"Ready\",\"tags\":[\"red\",\"blue\"],\"author\":\"anna\",\"rank\":\"-2\"}}"));
+    let other = try JsonDoc.parse("{\"id\":\"next\",\"blocks\":[{\"type\":\"input\",\"blockId\":\"form\",\"element\":{\"type\":\"users_select\",\"actionId\":\"author\"}}]}") else |e| panic("other");
+    defer (move other).dispose(); assert(kit.surface(other, other.root()) == Ok(())); body.clear();
+    assert(kit.state(other, inout body) == Ok(())); assert(body.eq_slice("{}"));
+}
+@test fn kit_message_actions_and_conditionals() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"history\":{\"messages\":[{\"raw\":{\"blocks\":[{\"type\":\"conditional\",\"when\":{\"engine\":[\"rocket.chat\"]},\"render\":[{\"type\":\"actions\",\"elements\":[{\"type\":\"button\",\"blockId\":\"x\",\"actionId\":\"edit\",\"value\":\"a\"},{\"type\":\"button\",\"blockId\":\"x\",\"actionId\":\"hidden\",\"appId\":\"videoconf-core\"}]}]},{\"type\":\"conditional\",\"when\":{\"unsupported\":[]},\"render\":[{\"type\":\"divider\"}]}]}}]}}") else |e| panic("fixture");
+    defer (move d).dispose(); var kit = Kit.new(); defer (move kit).dispose();
+    assert(kit.reset(d) == Ok(())); assert(kit.blocks.len() == 1usize); assert(kit.fields.len() == 2usize);
+    let fields = kit.fields.as_slice(); let button = fields[0usize]; let invalid = fields[1usize];
+    assert(invalid.kind == Kind.Label); assert(kit.has(button.control.message));
+    assert(kit.press(d, button.target.id()) == Ok(true)); assert(kit.value.eq_slice("\"a\"")); assert(kit.activated != None);
+}
+// Rocket UIKit only supports bold, inline code and angle-bracket HTTP links.
+fn markup(raw: Slice[u8], node: u32, ink: u32, accent: u32, inout out: StrBuf, inout spans: Vec[TextSpan]) -> Result[(), UiError] can(Alloc) {
+    var i = 0usize; var plain = 0usize;
+    while i < raw.len() {
+        let marker = raw[i]; i += 1usize;
+        if marker != 42u8 && marker != 96u8 && marker != 60u8 { continue; }
+        let link = marker == 60u8;
+        var end = i; var from = i; var to = i;
+        if link {
+            let url = url_end(raw, i) ?? continue;
+            if url >= raw.len() || i > 0x1fffffffusize { continue; }
+            end = url; to = url;
+            if raw[url] == 124u8 {
+                end += 1usize;
+                while end < raw.len() && raw[end] != 62u8 && raw[end] != 60u8 { end += 1usize; }
+                if end > url + 1usize { from = url + 1usize; to = end; }
+            }
+            if end >= raw.len() || raw[end] != 62u8 { continue; }
+        } else {
+            while end < raw.len() && raw[end] != marker && raw[end] != 10u8 { end += 1usize; }
+            if end == i || end >= raw.len() || raw[end] != marker { continue; }
+            to = end;
+        }
+        out.append(raw[plain..i - 1usize]); let start = out.len(); out.append(raw[from..to]); ensure(!out.failed(), UiError.Native);
+        let tag = if link { ((node as u64) << 32u64) | 0x20000000u64 | (i as u64) } else { 0u64 };
+        try spans.push(TextSpan { start, end: out.len(), color: if link { accent } else { ink }, bold: marker == 42u8, monospace: marker == 96u8, tag, ..default }) else |err| return Err(UiError.Native);
+        i = end + 1usize; plain = i;
+    }
+    out.append(raw[plain..]); ensure(!out.failed(), UiError.Native); return Ok(());
+}
+fn external(f: Frame, p: Theme, d: JsonDoc, node: u32, title: Slice[u8], w: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let url = d.str_slice(node); if url_end(url, 0usize) != Some(url.len()) { return Ok(()); }
+    let spans = [TextSpan { start: 0usize, end: title.len(), color: p.accent, tag: ((node as u64) << 32u64) | 0x20000000u64, ..default }];
+    return f.label_spans(title, spans, UiStyle { max_width: Some(w), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.accent, ..default });
+}
+fn measure_node(inout engine: TextEngine, d: JsonDoc, n: u32, bold: bool) -> Result[f32, UiError] can(Alloc, Ffi) {
+    if !is(d, n, "mrkdwn") || bold { return measure(inout engine, txt(d, n), bold, []); }
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    try markup(txt(d, n), n, 0xffffffffu32, 0xffffffffu32, inout out, inout spans);
+    return measure(inout engine, out.as_slice(), bold, spans.as_slice());
+}
+fn words(f: Frame, p: Theme, d: JsonDoc, n: u32, w: f32, bold: bool, small: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    if !is(d, n, "mrkdwn") { return note(f, p, if is(d, n, "image") { prop(d, n, "altText") } else { txt(d, n) }, w, bold, small); }
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    try markup(txt(d, n), n, p.ink, p.accent, inout out, inout spans);
+    return f.label_spans(out.as_slice(), spans.as_slice(), UiStyle { max_width: Some(w), font_size: if small { 11.2f32 } else { 14.0f32 }, line_height: if small { 16.8f32 } else { 21.0f32 }, font_weight: if bold { Some(FontWeight.Bold) } else { None }, fg_rgba: p.ink, ..default });
+}
+@test fn kit_markup() can(Alloc, Panic) {
+    var out = StrBuf.new(); defer (move out).dispose(); var spans = Vec::[TextSpan].new(); defer (move spans).dispose();
+    let raw = "*Note* `A` <https://example.org|Документ> <https://a@b|invalid> *";
+    assert(markup(raw, 12u32, 1u32, 2u32, inout out, inout spans) == Ok(()));
+    assert(out.eq_slice("Note A Документ <https://a@b|invalid> *"));
+    let items = spans.as_slice(); assert(items.len() == 3usize && items[0usize].bold && items[1usize].monospace);
+    let tag = items[2usize].tag; assert((tag >> 32u64) == 12u64);
+    let offset = (tag & 0x1fffffffu64) as usize;
+    assert(slice_eq(raw[offset..url_end(raw, offset) ?? 0usize], "https://example.org"));
+}
+
+impl Kit {
+    pub fn conference(self,m:u32)->bool {
+        for row in self.blocks.as_slice() { if row.message == m && row.call != None { return true; } }
+        return false;
+    }
+    pub fn point_call(inout self,id:u64)->bool {
+        let old = self.hover; self.hover = 0u64;
+        for row in self.blocks.as_slice() {
+            let c = row.call ?? continue;
+            if id == c.trigger.id() { self.hover = id; break; }
+        }
+        return old != self.hover;
+    }
+    pub fn tooltip(self,f:Frame,p:Theme,d:JsonDoc,timeline:Target,inout photos:Avatars)->Result[(),UiError] can(Alloc,Ffi,Block) {
+        for row in self.blocks.as_slice() {
+            let c = row.call ?? continue;
+            if self.hover == c.trigger.id() || (self.hover == 0u64 && f.focused_id() == Some(c.trigger.id())) {
+                return people(f,p,d,d.obj_get(row.node,"info") ?? continue,c.trigger,c.scroll,timeline,inout photos);
+            }
+        }
+        return Ok(());
+    }
+    pub fn press_call(self,f:Frame,d:JsonDoc,id:u64,chat:Slice[u8],inout join:Join)->Result[bool,UiError] can(Alloc,Ffi,Block) {
+        for row in self.blocks.as_slice() {
+            let c = row.call ?? continue;
+            if id == c.trigger.id() { f.focus(c.trigger); return Ok(true); }
+            if id != c.join.id() && id != c.link.id() { continue; }
+            let url = if let Some(n) = d.obj_get(row.node,"info") { d.obj_get_str_slice(n,"url") } else { "" };
+            if id == c.join.id() { try join.start(f,chat,d.obj_get_str_slice(row.node,"callId"),url); }
+            else if !host(url).is_empty() { open_link(url); }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+}
+
+@test fn kit_schedule_saved_and_restored() can(Alloc,Panic) {
+    let d=try JsonDoc.parse("{\"id\":\"s\",\"blocks\":[{\"type\":\"input\",\"blockId\":\"schedule\",\"element\":{\"type\":\"datepicker\",\"actionId\":\"day\",\"initialDate\":\"2026-10-14\"}},{\"type\":\"input\",\"blockId\":\"schedule\",\"element\":{\"type\":\"time_picker\",\"actionId\":\"clock\",\"initialTime\":\"14:30\"}}]}") else |e| panic("schedule");
+    defer (move d).dispose();
+    var kit=Kit.new();defer (move kit).dispose();
+    var out=StrBuf.new();defer (move out).dispose();
+    assert(kit.surface(d,d.root())==Ok(()));
+    assert(kit.state(d,inout out)==Ok(()));
+    assert(out.eq_slice("{\"schedule\":{\"day\":\"2026-10-14\",\"clock\":\"14:30\"}}"));
+    assert(kit.picked(d,kit.fields.as_slice()[0usize].control,"\"2026-10-19\"")==Ok(()));
+    assert(kit.picked(d,kit.fields.as_slice()[1usize].control,"\"15:45\"")==Ok(()));
+    assert(kit.surface(d,d.root())==Ok(()));
+    out.clear();assert(kit.state(d,inout out)==Ok(()));
+    assert(out.eq_slice("{\"schedule\":{\"day\":\"2026-10-19\",\"clock\":\"15:45\"}}"));
+}

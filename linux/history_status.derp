@@ -1,0 +1,70 @@
+import std.core.registration.{ Target };
+import std.core.time.{ Instant, Duration };
+import std.linux.time.{ monotonic };
+import settings.{ Theme };
+import rune.{ Frame, UiStyle, UiError };
+import api.{ Failure };
+import std.alloc.str.{ StrBuf };
+
+pub struct ReadingPosition { pub target: Target, pub y: f32, pub bottom: bool }
+pub linear struct Pages {
+    pub retry: Target, pub reason: StrBuf, pub newer: bool = false, pub below: bool = false,
+    pub loading: bool = false, due: Option[Instant] = None, pub suppressed: bool = false,
+    pub position: Option[ReadingPosition] = None
+}
+impl Pages {
+    pub fn new(retry: Target) -> Pages { return Pages { retry, reason: StrBuf.new(), ..default }; }
+    pub fn dispose(own self) can(Alloc) {
+        let Pages { retry: _, reason, newer: _, below: _, loading: _, due: _, suppressed: _, position: _ } = move self;
+        (move reason).dispose();
+    }
+    pub fn finish(inout self) {
+        self.loading = false; self.due = None; self.newer = false;
+    }
+    pub fn begin(inout self, f: Frame) can(Ffi) {
+        self.reason.clear(); self.below = false; self.suppressed = false; self.position = None;
+        self.loading = false;
+        let now = try monotonic() else |e| return;
+        self.due = now.after(Duration.from_ns(300000000u64)); f.arm(now, self.due);
+    }
+    pub fn tick(inout self, f: Frame) -> bool can(Ffi) {
+        let due = self.due ?? return false;
+        let now = try monotonic() else |e| return false;
+        if now.before(due) { f.arm(now, self.due); return false; }
+        self.due = None; self.loading = true; return true;
+    }
+    pub fn fail(inout self, failure: Failure, detail: Slice[u8], populated: bool) -> bool can(Alloc) {
+        self.reason.clear();
+        var drop = false;
+        if let Failure.Status(code) = failure {
+            drop = code == 401u16 || code == 403u16 || code == 404u16;
+            if detail.is_empty() {
+                self.reason.append("Request failed ("); self.reason.write_u64(code as u64); self.reason.append(")");
+            }
+        } else if detail.is_empty() {
+            self.reason.append(if failure == Failure.Transport { "Failed to fetch" } else { "The workspace server returned an unexpected response." });
+        }
+        self.reason.append(detail);
+        self.below = self.newer && populated && !drop;
+        return drop;
+    }
+    pub fn alert(self, f: Frame, p: Theme, width: f32, retry: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+        try f.begin_styled(UiStyle { width, dir: 1u8, flex_wrap: true, align: 1u8, gap: 4.0f32, ..default });
+        try f.label_styled(self.reason.as_slice(), UiStyle { max_width: Some(width), font_size: 13.0f32, line_height: 20.15f32, fg_rgba: p.muted, ..default });
+        if retry {
+            try f.hover_button_begin(self.retry, "Retry", UiStyle { pad_x: 12.0f32, pad_y: 6.0f32, radius: 8.0f32, ..default }, p.hover, p.active);
+            try f.label_styled("Retry", UiStyle { font_size: 13.0f32, line_height: 20.15f32, fg_rgba: p.muted, ..default });
+            try f.end();
+        }
+        return f.end();
+    }
+}
+@test
+fn timeline_retry_and_access_loss() can(Alloc, Panic) {
+    var state = Pages.new(Target.fresh(0usize) ?? panic("target")); defer (move state).dispose();
+    state.newer = true;
+    assert(!state.fail(Failure.Status(503u16), "", true) && state.below && state.reason.eq_slice("Request failed (503)"));
+    assert(state.fail(Failure.Status(403u16), "Denied", true) && !state.below && state.reason.eq_slice("Denied"));
+    assert(!state.fail(Failure.Transport, "", false) && !state.below);
+}

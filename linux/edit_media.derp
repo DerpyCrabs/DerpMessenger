@@ -1,0 +1,302 @@
+import std.core.storage.{ replace as std_replace };
+import avatars.{ Avatars };
+import files.{ attachment };
+import icons.{ Icons, Icon };
+import mutations.{ editable };
+import rune.{ Frame, UiError, UiStyle };
+import rune.scene.{ Edges, FontWeight, Point };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JSON_OBJECT, json_quote };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_contains, slice_eq, slice_eq_ascii_ci };
+
+enum Media { Text, Photo, Video, Animation, Audio, File, Other }
+fn medium(d: JsonDoc, m: u32) -> Media {
+    let a = d.obj_get(m, "media");
+    let object = if let Some(n) = a { d.kind(n) == JSON_OBJECT } else { false };
+    if !object && d.obj_get_str_slice(m, "attachment").is_empty() { return Media.Text; }
+    let raw = if let Some(n) = a { d.obj_get_str_slice(n, "kind") } else { "" };
+    let k = if raw.is_empty() { d.obj_get_str_slice(m, "kind") } else { raw };
+    if slice_eq_ascii_ci(k, "photo") || slice_eq_ascii_ci(k, "image") { return Media.Photo; }
+    if slice_eq_ascii_ci(k, "video") { return Media.Video; }
+    if slice_eq_ascii_ci(k, "animation") { return Media.Animation; }
+    if slice_eq_ascii_ci(k, "audio") { return Media.Audio; }
+    if slice_eq_ascii_ci(k, "file") || slice_eq_ascii_ci(k, "document") { return Media.File; }
+    return Media.Other;
+}
+fn filename(d: JsonDoc, m: u32) -> Slice[u8] {
+    let name = d.obj_get_str_slice(m, "fileName");
+    if !name.is_empty() { return name; }
+    return d.obj_get_str_slice(d.obj_get(m, "media") ?? return "", "name");
+}
+fn thumb(inout out: StrBuf, d: JsonDoc, m: u32, kind: Media) can(Alloc) {
+    let url = attachment(d, m); if url.is_empty() { return; }
+    if kind == Media.Photo { out.append(url); }
+    else if (kind == Media.Video || kind == Media.Animation) && !slice_contains(url, "?fileId=") && !slice_contains(url, "&fileId=") {
+        out.append(url); out.append(if slice_contains(url, "?") { "&fileId=thumb" } else { "?fileId=thumb" });
+    }
+}
+fn tags(inout out: StrBuf, d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc) {
+    let formats = d.obj_get(m, "formats") ?? return Ok(());
+    var next = d.array_first_child(formats);
+    let start = out.len();
+    while let Some(n) = next {
+        next = d.node_next_sibling(n);
+        let kind = d.obj_get_str_slice(n, "kind");
+        if !slice_eq(kind, "mentionName") && !slice_eq(kind, "mention") { continue; }
+        let user = d.obj_get_str_slice(n, "userId");
+        if user.is_empty() { continue; }
+        let offset = d.obj_get_u64(n, "offset") ?? continue;
+        let length = d.obj_get_u64(n, "length") ?? continue;
+        if length == 0u64 { continue; }
+        out.append(if out.len() == start { "[" } else { "," });
+        out.append("{\"peerId\":"); try json_quote(user, inout out) else |e| return Err(UiError.Native);
+        out.append(",\"offset\":"); out.write_u64(offset);
+        out.append(",\"length\":"); out.write_u64(length); out.append("}");
+    }
+    if out.len() > start { out.append("]"); }
+    return Ok(());
+}
+// Copy the relevant fields once. A history refresh replaces all JsonDoc node ids.
+struct Part {
+    target: Target, kind: Media, allowed: bool, id: usize, text: usize, refs: usize, name: usize, preview: usize, end: usize
+}
+pub linear struct EditMedia {
+    pub has: bool = false, pub replaceable: bool = false, pub replace: Target, scroll: Target,
+    data: StrBuf, parts: Vec[Part], owner: usize = 0usize, chosen: usize = 0usize
+}
+impl EditMedia {
+    pub fn new() -> EditMedia can(Panic) {
+        return EditMedia { replace: Target.fresh(0usize) ?? panic("replace media"), scroll: Target.fresh(1usize) ?? panic("album scroll"), data: StrBuf.new(), parts: Vec::[Part].new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let EditMedia { has: _, replaceable: _, replace: _, scroll: _, data, parts, owner: _, chosen: _ } = move self;
+        (move data).dispose(); (move parts).dispose();
+    }
+    pub fn take(inout self) -> EditMedia {
+        let empty=EditMedia {replace:self.replace,scroll:self.scroll,data:StrBuf.new(),parts:Vec::[Part].new(),..default};
+        return std_replace::[EditMedia](inout self,move empty);
+    }
+    pub fn clear(inout self) can(Alloc) {
+        self.has = false; self.replaceable = false; self.owner = 0usize; self.chosen = 0usize;
+        self.data.clear(); self.parts.clear();
+    }
+    fn add(inout self, d: JsonDoc, m: u32, telegram: bool, original: bool) -> Result[(), UiError] can(Alloc) {
+        let kind = medium(d, m);
+        let allowed = telegram && kind != Media.Text && kind != Media.Other;
+        if original { self.owner = self.parts.len(); self.chosen = self.owner; self.has = kind != Media.Text; self.replaceable = allowed; }
+        let target = Target.fresh(self.parts.len() + 2usize) ?? return Err(UiError.Native);
+        let id = self.data.len(); self.data.append(d.obj_get_str_slice(m, "id"));
+        let text = self.data.len(); self.data.append(d.obj_get_str_slice(m, "text"));
+        let refs = self.data.len(); try tags(inout self.data, d, m);
+        let name = self.data.len(); self.data.append(filename(d, m));
+        let preview = self.data.len(); thumb(inout self.data, d, m, kind);
+        let end = self.data.len(); ensure(!self.data.failed(), UiError.Native);
+        try self.parts.push(Part { target, kind, allowed, id, text, refs, name, preview, end }) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+
+    pub fn begin(inout self, ws: JsonDoc, chat: u32, doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc) {
+        self.clear();
+        if !editable(ws, chat, doc, m) { return Ok(()); }
+        let telegram = slice_eq(ws.obj_get_str_slice(chat, "source"), "Telegram");
+        let group = doc.obj_get_str_slice(m, "groupedId");
+        let room = doc.obj_get_str_slice(m, "chatId");
+        let h = doc.obj_get(doc.root(), "history") ?? doc.root();
+        if !group.is_empty() && medium(doc, m) != Media.Text {
+            if let Some(list) = doc.obj_get(h, "messages") {
+                var next = doc.array_first_child(list);
+                var found = false;
+                while let Some(n) = next {
+                    next = doc.node_next_sibling(n);
+                    if !slice_eq(group, doc.obj_get_str_slice(n, "groupedId")) || !slice_eq(room, doc.obj_get_str_slice(n, "chatId")) { continue; }
+                    if medium(doc, n) == Media.Text || !editable(ws, chat, doc, n) { continue; }
+                    try self.add(doc, n, telegram, n == m);
+                    if n == m { found = true; }
+                }
+                if found { return Ok(()); }
+                self.clear();
+            }
+        }
+        return self.add(doc, m, telegram, true);
+    }
+    pub fn selected(self) -> Slice[u8] {
+        let p = self.parts.get(self.chosen) ?? return "";
+        return self.data.as_slice()[p.id..p.text];
+    }
+    pub fn text(self) -> Slice[u8] {
+        let p = self.parts.get(self.chosen) ?? return "";
+        return self.data.as_slice()[p.text..p.refs];
+    }
+    pub fn mentions(self) -> Slice[u8] {
+        let p = self.parts.get(self.chosen) ?? return "";
+        return self.data.as_slice()[p.refs..p.name];
+    }
+    pub fn original_text(self) -> Slice[u8] {
+        let p = self.parts.get(self.owner) ?? return "";
+        return self.data.as_slice()[p.text..p.refs];
+    }
+    pub fn original_mentions(self) -> Slice[u8] {
+        let p = self.parts.get(self.owner) ?? return "";
+        return self.data.as_slice()[p.refs..p.name];
+    }
+    pub fn press(inout self, id: u64, hasFiles: bool) -> bool {
+        if hasFiles || self.parts.len() < 2usize { return false; }
+        for i in 0usize..self.parts.len() {
+            let item = self.parts.as_slice()[i];
+            if item.target.id() == id && item.allowed { self.chosen = i; return true; }
+        }
+        return false;
+    }
+    pub fn height(self, w: f32) -> f32 {
+        if self.parts.len() <= 1usize { return 0.0f32; }
+        return if w <= 640.0f32 { 68.0f32 } else { 70.0f32 };
+    }
+    fn title(self, inout out: StrBuf) can(Alloc) {
+        if self.parts.len() > 1usize { out.append("Edit album"); return; }
+        if let Some(item) = self.parts.get(self.owner) {
+            match item.kind {
+                Media.Photo => out.append("Edit photo"),
+                Media.Video => out.append("Edit video"),
+                Media.Animation => out.append("Edit GIF"),
+                Media.Audio => out.append("Edit audio"),
+                Media.File => {
+                    out.append("Edit file");
+                    if item.preview > item.name { out.append(" · "); out.append(self.data.as_slice()[item.name..item.preview]); }
+                },
+                Media.Other => out.append("Edit media"),
+                Media.Text => out.append("Edit message")
+            }
+        } else { out.append("Edit message"); }
+    }
+    fn selected_label(self, inout out: StrBuf, lower: bool) can(Alloc) {
+        let p = self.parts.as_slice()[self.chosen];
+        if p.kind == Media.Photo { out.append(if lower { "photo " } else { "Photo " }); }
+        else if p.kind == Media.Video { out.append(if lower { "video " } else { "Video " }); }
+        else { out.append(if lower { "file " } else { "File " }); }
+        out.write_u64((self.chosen + 1usize) as u64);
+    }
+}
+fn preview(f: Frame, icons: Icons, p: Theme, src: Slice[u8], album: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let size = if album { 56.0f32 } else { 24.0f32 };
+    let radius = if album { 8.0f32 } else { 6.0f32 };
+    if !src.is_empty() {
+        if let Some(img) = try photos.picture(f, src, true) {
+            defer (move img).dispose();
+            return f.image_handle(img, 0u8, UiStyle { width: size, height: size, radius, image_cover: true, border_width: if album { 0.0f32 } else { 0.5625f32 }, border_rgba: p.line, ..default });
+        }
+    }
+    if album { return icons.draw(f, Icon.FileText, 16.0f32); }
+    try f.begin_styled(UiStyle { width: size, height: size, radius, bg_rgba: p.canvas, border_width: 0.5625f32, border_rgba: p.line, ..default });
+    return f.end();
+}
+
+impl EditMedia {
+    fn album(self, f: Frame, icons: Icons, p: Theme, inner: f32, w: f32, hasFiles: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let compact = w <= 560.0f32;
+        let guide = if compact { 90.0f32 } else if hasFiles { 225.0f32 } else { 196.0f32 };
+        let natural = (self.parts.len() as f32) * 64.0f32;
+        let max = if inner > guide + 104.0f32 { inner - guide - 8.0f32 } else { inner - 98.0f32 };
+        let list = if natural > max { max } else { natural };
+        if list <= 0.0f32 { return Ok(()); }
+        try f.begin_styled(UiStyle { width: inner, height: 64.0f32, dir: 1u8, gap: 8.0f32, align: 1u8, ..default });
+        try f.scroll_axis(self.scroll, true, UiStyle { width: list, height: 64.0f32, dir: 1u8, overlay_scrollbar: true, ..default });
+        var label = StrBuf.new(); defer (move label).dispose();
+        for i in 0usize..self.parts.len() {
+            let item = self.parts.as_slice()[i];
+            let selected = self.chosen == i;
+            let name = self.data.as_slice()[item.name..item.preview];
+            let src = self.data.as_slice()[item.preview..item.end];
+            label.clear(); label.append("Select ");
+            if !name.is_empty() { label.append(name); } else { label.append(match item.kind { Media.Photo => "photo", Media.Video => "video", Media.Animation => "animation", Media.Audio => "audio", _ => "file" }); }
+            label.append(" for replacement");
+            try f.begin_styled(UiStyle { width: 64.0f32, height: 64.0f32, align: 1u8, justify: 1u8, ..default });
+            try f.begin_styled(UiStyle { width: 62.0f32, height: 62.0f32, radius: 11.0f32, border_rgba: p.accent, border_width: if selected { 2.0f32 } else { 0.0f32 }, align: 1u8, justify: 1u8, ..default });
+            let style = UiStyle { width: 56.0f32, height: 56.0f32, align: 1u8, justify: 1u8, clip: true, radius: 8.0f32, bg_rgba: p.field, ..default };
+            if hasFiles || !item.allowed { try f.disabled_button_begin(item.target, label.as_slice(), style); }
+            else { try f.toggle_begin(item.target, label.as_slice(), selected, style); }
+            try preview(f, icons, p, src, true, inout photos);
+            try f.begin_styled(UiStyle { absolute: Some(Point { x: 38.0f32, y: 38.0f32 }), width: 16.0f32, height: 16.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if selected { p.accent } else { 0x10141cccu32 }, ..default });
+            label.clear(); label.write_u64((i + 1usize) as u64);
+            try f.label_styled(label.as_slice(), UiStyle { font_size: 10.0f32, line_height: 15.0f32, fg_rgba: if selected && !p.light { p.canvas } else { 0xffffffffu32 }, ..default });
+            try f.end(); try f.end(); try f.end(); try f.end();
+        }
+        try f.scroll_end();
+        let copy = inner - list - 8.0f32;
+        label.clear(); self.selected_label(inout label, false); label.append(" of "); label.write_u64(self.parts.len() as u64);
+        try f.begin_styled(UiStyle { width: copy, gap: 2.0f32, clip: true, ..default });
+        try f.label_styled(label.as_slice(), UiStyle { max_width: Some(copy), font_size: 13.0f32, font_weight: Some(FontWeight.Bold), line_height: 19.5f32, fg_rgba: p.ink, ..default });
+        if !compact { try f.label_styled(if hasFiles { "Remove replacement to change selection" } else { "Select an attachment to replace it" }, UiStyle { max_width: Some(copy), font_size: 12.0f32, line_height: 18.0f32, fg_rgba: p.muted, line_clamp: 2u8, ..default }); }
+        try f.end(); return f.end();
+    }
+
+    pub fn draw(self, f: Frame, icons: Icons, p: Theme, inner: f32, w: f32, cancel: Target, hasFiles: bool, uploading: bool, inout photos: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let album = self.parts.len() > 1usize;
+        let item = self.parts.get(self.owner);
+        let src = if let Some(part) = item { self.data.as_slice()[part.preview..part.end] } else { "" };
+        let thumbnail = !album && !src.is_empty();
+        let show = self.replaceable && !uploading;
+        var label = StrBuf.new(); defer (move label).dispose();
+        self.title(inout label);
+        var action = StrBuf.new(); defer (move action).dispose();
+        action.append(if hasFiles { "Change " } else { "Replace " });
+        if album { self.selected_label(inout action, true); } else { action.append("media"); }
+        let button = if !album { if hasFiles { 121.0f32 } else { 125.0f32 } } else if let Some(selected) = item {
+            let part = self.parts.as_slice()[self.chosen];
+            (if part.kind == Media.Photo { 128.0f32 } else if part.kind == Media.Video { 130.0f32 } else { 116.0f32 }) + (if self.chosen > 8usize { 7.0f32 } else { 0.0f32 }) - (if hasFiles { 4.0f32 } else { 0.0f32 })
+        } else { 0.0f32 };
+        let free = inner - 77.0f32 - (if thumbnail { 32.0f32 } else { 0.0f32 }) - (if show { button + 8.0f32 } else { 0.0f32 });
+        try f.begin_styled(UiStyle { width: inner, height: 34.0f32 + self.height(w), gap: if w <= 640.0f32 { 6.0f32 } else { 8.0f32 }, ..default });
+        try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, gap: 8.0f32, width: inner, height: 34.0f32, padding: Some(Edges { left: 15.0f32, right: 5.0f32, top: 4.0f32, bottom: 4.0f32 }), radius: 10.0f32, bg_rgba: p.field, ..default });
+        try f.begin_styled(UiStyle { absolute: Some(Point { x: -9.0f32, y: 2.0f32 }), width: 2.5f32, height: 22.0f32, bg_rgba: p.accent, radius: 1.5f32, ..default }); try f.end();
+        try icons.draw(f, Icon.EditAccent, 15.0f32);
+        if thumbnail { try preview(f, icons, p, src, false, inout photos); }
+        try f.label_styled(label.as_slice(), UiStyle { width: if free > 1.0f32 { free } else { 1.0f32 }, ellipsis: true, clip: true, line_height: 16.875f32, font_size: 12.5f32, fg_rgba: p.ink, ..default });
+        if show {
+            let rgb = p.accent & 0xffffff00u32;
+            try f.hover_button_begin(self.replace, action.as_slice(), UiStyle { width: button, height: 24.0f32, dir: 1u8, align: 1u8, justify: 1u8, gap: 5.0f32, radius: 7.0f32, border_rgba: rgb | 92u32, border_width: 0.5625f32, bg_rgba: rgb | 36u32, ..default }, rgb | 56u32, p.active);
+            try icons.draw(f, Icon.MediaAccent, 13.0f32);
+            try f.label_styled(action.as_slice(), UiStyle { font_size: 12.0f32, font_weight: Some(FontWeight.Medium), line_height: 12.0f32, fg_rgba: p.accent, ..default });
+            try f.end();
+        }
+        try icons.tool(f, Icon.Close, "Cancel edit", cancel, 26.0f32, 0u32);
+        try f.end();
+        if album { try self.album(f, icons, p, inner, w, hasFiles, inout photos); }
+        return f.end();
+    }
+}
+
+@test
+fn edit_media_caption_owner() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Telegram\"}") else |e| panic("chat");
+    defer (move ws).dispose();
+    let d = try JsonDoc.parse("{\"history\":{\"messages\":[{\"id\":\"1\",\"groupedId\":\"g\",\"mine\":true,\"kind\":\"photo\",\"attachment\":\"/api/accounts/tg/telegram-media/photo\",\"text\":\"Anna\",\"formats\":[{\"kind\":\"mentionName\",\"userId\":\"u:3\",\"offset\":0,\"length\":4}]},{\"id\":\"2\",\"groupedId\":\"g\",\"mine\":true,\"media\":{\"kind\":\"video\"},\"attachment\":\"/api/accounts/tg/telegram-media/clip?t=1\",\"text\":\"Bob\",\"formats\":[{\"kind\":\"mention\",\"userId\":\"u:4\",\"offset\":0,\"length\":3}]},{\"id\":\"3\",\"groupedId\":\"g\",\"mine\":false,\"media\":{\"kind\":\"photo\"}}]}}") else |e| panic("history");
+    defer (move d).dispose();
+    let list = d.obj_get(d.obj_get(d.root(), "history") ?? panic("history"), "messages") ?? panic("messages");
+    let owner = d.array_first_child(list) ?? panic("message");
+    var state = EditMedia.new(); defer (move state).dispose();
+    assert(state.begin(ws, ws.root(), d, owner) == Ok(()));
+    assert(state.has && state.replaceable && state.parts.len() == 2usize);
+    let movie = state.parts.as_slice()[1usize];
+    assert(slice_eq(state.data.as_slice()[movie.preview..movie.end], "/api/accounts/tg/telegram-media/clip?t=1&fileId=thumb"));
+    assert(!state.press(movie.target.id(), true) && slice_eq(state.selected(), "1"));
+    assert(state.press(movie.target.id(), false) && slice_eq(state.selected(), "2"));
+    assert(slice_eq(state.original_text(), "Anna") && slice_eq(state.text(), "Bob"));
+    assert(slice_eq(state.original_mentions(), "[{\"peerId\":\"u:3\",\"offset\":0,\"length\":4}]"));
+    assert(slice_eq(state.mentions(), "[{\"peerId\":\"u:4\",\"offset\":0,\"length\":3}]"));
+    state.clear(); assert(!state.has && state.selected().is_empty() && state.height(410.0f32) == 0.0f32);
+}
+@test
+fn edit_media_file() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Rocket.Chat\"}") else |e| panic("chat");
+    defer (move ws).dispose();
+    let d = try JsonDoc.parse("{\"id\":\"42\",\"mine\":true,\"media\":{\"kind\":\"document\",\"name\":\"plan.pdf\"}}") else |e| panic("file");
+    defer (move d).dispose();
+    var state = EditMedia.new(); defer (move state).dispose();
+    assert(state.begin(ws, ws.root(), d, d.root()) == Ok(()));
+    assert(state.has && !state.replaceable && slice_eq(state.selected(), "42"));
+    var label = StrBuf.new(); defer (move label).dispose();
+    state.title(inout label); assert(label.eq_slice("Edit file · plan.pdf"));
+}

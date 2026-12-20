@@ -1,0 +1,17 @@
+[package]
+name = "derp_messenger"
+version = "0.1.0"
+entry = "main.derp"
+
+[build]
+modular = true
+
+[dependencies]
+dbus = { path = "../../DerpL/libs/dbus" }
+rune = { path = "../../DerpL/libs/rune" }
+http_client = { path = "../../DerpL/libs/http_client" }
+unicode = { path = "../../DerpL/libs/unicode" }
+svg = { path = "../../DerpL/libs/svg" }
+image = { path = "../../DerpL/libs/image" }
+gstreamer = { path = "../../DerpL/libs/gstreamer" }
+compress = { path = "../../DerpL/libs/compress" }

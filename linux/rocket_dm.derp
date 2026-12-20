@@ -1,0 +1,306 @@
+import std.alloc.vec.{ LinearVec };
+import api.{ Failure, request_json, segment };
+import load.{ launch, Pending };
+import rune.{ Frame, UiError };
+import std.alloc.str.{ StrBuf };
+import std.codec.json_dom.{ JsonDoc, json_quote };
+import std.codec.url.{ percent_decode, PercentMode };
+import std.core.storage.{ replace };
+import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_starts_with, trim_unicode };
+
+// The high word identifies raw.mentions metadata, independent of display-name
+// length and markdown escaping. The low word is distinct from URL and code tags.
+const MENTION: u64 = 0x10000000u64;
+pub fn mention_node(tag: u64) -> Option[u32] {
+    if (tag & 0xfffffffeu64) != MENTION { return None; }
+    return Some((tag >> 32u64) as u32);
+}
+pub fn mention_name(d: JsonDoc, tag: u64) -> Slice[u8] {
+    let n = mention_node(tag) ?? return "";
+    return trim_unicode(d.obj_get_str_slice(n, "name"));
+}
+pub fn mention_username(d: JsonDoc, tag: u64) -> Slice[u8] {
+    let n = mention_node(tag) ?? return "";
+    return trim_unicode(d.obj_get_str_slice(n, "username"));
+}
+fn valid_mention(d: JsonDoc,node:u32) -> bool {
+    let id=d.obj_get_str_slice(node,"_id");
+    return !slice_eq(id,"all") && !slice_eq(id,"here") && !slice_eq(d.obj_get_str_slice(node,"type"),"team");
+}
+pub fn mention_tag(d: JsonDoc, m: u32, token: Slice[u8]) -> u64 {
+    if token.len() < 2usize || token[0usize] != '@' { return 0u64; }
+    for special in ["@all", "@here", "@channel"] { if slice_eq_ascii_ci(token, special) { return 0u64; } }
+    let raw = d.obj_get(m, "raw") ?? return 0u64;
+    let list = d.obj_get(raw, "mentions") ?? return 0u64;
+    var at = d.array_first_child(list);
+    var tag = 0u64;
+    while let Some(node) = at {
+        at = d.node_next_sibling(node);
+        if !valid_mention(d,node) {continue;}
+        if slice_eq_ascii_ci(token[1usize..], trim_unicode(d.obj_get_str_slice(node, "username"))) {
+            tag = ((node as u64) << 32u64) | MENTION;
+            if d.obj_get_bool(m,"mine")==Some(true) {tag |= 1u64;}
+        }
+    }
+    return tag;
+}
+
+fn avatar_user(avatar: Slice[u8], inout decoded: StrBuf) -> bool can(Alloc) {
+    for i in 0usize..avatar.len() {
+        if avatar[i] != '?' && avatar[i] != '&' { continue; }
+        if !slice_starts_with(avatar[i + 1usize..], "u=") { continue; }
+        let start = i + 3usize;
+        var end = start;
+        while end < avatar.len() && avatar[end] != '&' { end += 1usize; }
+        if end == start { continue; }
+        try percent_decode(avatar[start..end], PercentMode.Strict, inout decoded) else |err| return false;
+        return true;
+    }
+    return false;
+}
+fn avatar_matches(avatar: Slice[u8], username: Slice[u8]) -> bool can(Alloc) {
+    var decoded = StrBuf.new(); defer (move decoded).dispose();
+    return avatar_user(avatar,inout decoded) && slice_eq_ascii_ci(decoded.as_slice(),username);
+}
+
+// Cached mentions carry a serial instead of a JSON node. A stale hit must
+// never resolve to the next user occupying an evicted slot.
+const KNOWN: u64 = 0x10000002u64;
+pub fn known_mention(tag: u64) -> bool { return (tag & 0xfffffffeu64)==KNOWN; }
+linear struct Person { user: StrBuf, name: StrBuf, serial: u32 }
+impl Person {
+    pub fn dispose(own self) can(Alloc) {
+        let Person { user, name, serial:_ } = move self;
+        (move user).dispose(); (move name).dispose();
+    }
+}
+pub linear struct Names {
+    account: StrBuf, people: LinearVec[Person], serial: u32
+}
+impl Names {
+    pub fn new() -> Names { return Names {account:StrBuf.new(),people:LinearVec::[Person].new(),serial:0u32}; }
+    pub fn dispose(own self) can(Alloc) {
+        let Names {account,people,serial:_} = move self;
+        (move account).dispose(); (move people).dispose();
+    }
+    pub fn select(inout self, account: Slice[u8]) -> Result[(),UiError] can(Alloc) {
+        if self.account.eq_slice(account) {return Ok(());}
+        self.people.clear(); self.account.clear(); self.account.append(account);
+        ensure(!self.account.failed(),UiError.Native);
+        return Ok(());
+    }
+    fn lookup(self, user: Slice[u8]) -> Option[usize] {
+        var i=self.people.len();
+        while i>0usize {
+            i-=1usize;
+            if slice_eq_ascii_ci(self.people.at[i].user.as_slice(),user) { return Some(i); }
+        }
+        return None;
+    }
+    pub fn remember(inout self, username: Slice[u8], display: Slice[u8]) -> Result[(),UiError] can(Alloc) {
+        let user=trim_unicode(username); let name=trim_unicode(display);
+        if user.is_empty() || name.is_empty() || self.account.is_empty() {return Ok(());}
+        var serial=0u32;
+        if let Some(i)=self.lookup(user) {
+            if self.people.at[i].name.eq_slice(name) {return Ok(());}
+            serial=self.people.at[i].serial;
+            if let Some(old)=self.people.remove(i) { (move old).dispose(); }
+        }
+        if self.people.len()>=1000usize {
+            if let Some(old)=self.people.remove(0usize) { (move old).dispose(); }
+        }
+        if serial==0u32 {self.serial+=1u32; serial=self.serial;}
+        var entry=Person {user:StrBuf.new(),name:StrBuf.new(),serial};
+        entry.user.append(user); entry.name.append(name);
+        if entry.user.failed() || entry.name.failed() { (move entry).dispose(); return Err(UiError.Native); }
+        try self.people.push_or_dispose(move entry) else |e| return Err(UiError.Native);
+        return Ok(());
+    }
+    pub fn observe(inout self, d: JsonDoc, m: u32) -> Result[(),UiError] can(Alloc) {
+        let avatar=d.obj_get_str_slice(m,"avatar");
+        if !avatar.is_empty() {
+            var user=StrBuf.new(); defer (move user).dispose();
+            if avatar_user(avatar,inout user) { try self.remember(user.as_slice(),d.obj_get_str_slice(m,"author")); }
+        }
+        let raw=d.obj_get(m,"raw") ?? return Ok(());
+        let list=d.obj_get(raw,"mentions") ?? return Ok(());
+        var next=d.array_first_child(list);
+        while let Some(n)=next {
+            next=d.node_next_sibling(n);
+            if valid_mention(d,n) { try self.remember(d.obj_get_str_slice(n,"username"),d.obj_get_str_slice(n,"name")); }
+        }
+        return Ok(());
+    }
+    pub fn tag(self, token: Slice[u8], outgoing: bool) -> u64 {
+        if token.len()<2usize || token[0usize]!='@' {return 0u64;}
+        let i=self.lookup(token[1usize..]) ?? return 0u64;
+        return ((self.people.at[i].serial as u64)<<32u64) | KNOWN | (if outgoing {1u64} else {0u64});
+    }
+    pub fn resolve(self, tag: u64) -> Option[usize] {
+        if !known_mention(tag) {return None;}
+        for i in 0usize..self.people.len() {
+            if self.people.at[i].serial==(tag>>32u64) as u32 {return Some(i);}
+        }
+        return None;
+    }
+    pub fn visit[cap E](self, i:usize, callback: inout scoped fn(Slice[u8],Slice[u8]) -> Result[(),UiError] can(E)) -> Result[(),UiError] can(E) {
+        ensure(i<self.people.len(),UiError.Invalid);
+        let entry=self.people.at[i];
+        return callback(entry.user.as_slice(),entry.name.as_slice());
+    }
+}
+fn find_dm(ws: JsonDoc, account: Slice[u8], id: Slice[u8], user: Slice[u8], name: Slice[u8]) -> Option[u32] can(Alloc) {
+    let list = ws.obj_get(ws.root(), "chats") ?? return None;
+    var at = ws.array_first_child(list);
+    while let Some(node) = at {
+        at = ws.node_next_sibling(node);
+        if !slice_eq(ws.obj_get_str_slice(node, "accountId"), account) || !slice_eq(ws.obj_get_str_slice(node, "type"), "Direct message") { continue; }
+        if !id.is_empty() {
+            if slice_eq(ws.obj_get_str_slice(node, "id"), id) { return Some(node); }
+            continue;
+        }
+        if !user.is_empty() && avatar_matches(ws.obj_get_str_slice(node, "avatar"), user) { return Some(node); }
+        if !name.is_empty() && slice_eq(ws.obj_get_str_slice(node, "name"), name) { return Some(node); }
+    }
+    return None;
+}
+
+enum Stage { Idle, Local, Create, Refresh }
+pub linear struct RocketDm {
+    pub chat: Option[u32], pub notice: StrBuf, pub appended: bool,
+    stage: Stage, task: Option[Pending[JsonDoc]], account: StrBuf, target: StrBuf,
+}
+impl RocketDm {
+    pub fn new() -> RocketDm {
+        return RocketDm { chat: None, notice: StrBuf.new(), appended: false, stage: Stage.Idle,
+            task: None, account: StrBuf.new(), target: StrBuf.new() };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let RocketDm { chat: _, notice, appended: _, stage: _, task, account, target } = move self;
+        if let Some(t) = move task { (move t).dispose(); }
+        (move notice).dispose(); (move account).dispose(); (move target).dispose();
+    }
+    pub fn reset(inout self) can(Alloc, Ffi, Block) {
+        if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+        self.chat = None; self.appended = false; self.stage = Stage.Idle;
+        self.notice.clear(); self.account.clear(); self.target.clear();
+    }
+    pub fn start(inout self, f: Frame, workspace: JsonDoc, chat: u32, d: JsonDoc, tag: u64) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !slice_eq(workspace.obj_get_str_slice(chat, "source"), "Rocket.Chat") { self.reset(); return Ok(()); }
+        return self.start_user(f, workspace, workspace.obj_get_str_slice(chat, "accountId"), mention_username(d, tag), mention_name(d, tag));
+    }
+    pub fn start_user(inout self, f: Frame, workspace: JsonDoc, account: Slice[u8], username: Slice[u8], name: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.reset();
+        let user = trim_unicode(username);
+        if account.is_empty() || user.is_empty() { return Ok(()); }
+        self.account.append(account); ensure(!self.account.failed(), UiError.Native);
+        var fallback = StrBuf.new(); defer (move fallback).dispose();
+        if name.is_empty() { fallback.append("@"); fallback.append(user); ensure(!fallback.failed(), UiError.Native); }
+        let label = if name.is_empty() { fallback.as_slice() } else { name };
+        if let Some(existing) = find_dm(workspace, account, "", user, label) {
+            self.target.append(workspace.obj_get_str_slice(existing, "id"));
+            ensure(!self.target.failed(), UiError.Native);
+            self.stage = Stage.Local;
+            return Ok(());
+        }
+        return self.request(f, Stage.Create, user);
+    }
+    fn request(inout self, f: Frame, stage: Stage, user: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var path = StrBuf.new(); defer (move path).dispose();
+        var body = StrBuf.new(); defer (move body).dispose();
+        if stage == Stage.Create {
+            path.append("accounts/"); segment(inout path, self.account.as_slice()); path.append("/rocket-dm");
+            body.append("{\"username\":");
+            try json_quote(user, inout body) else |err| return Err(UiError.Native);
+            body.append("}");
+        } else {
+            path.append("workspace?accountId="); segment(inout path, self.account.as_slice());
+        }
+        ensure(!path.failed() && !body.failed(), UiError.Native);
+        let task = try launch::[JsonDoc](f, path.as_slice(), body.as_slice(), request_json);
+        if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, Some(move task)) { (move old).dispose(); }
+        self.stage = stage;
+        return Ok(());
+    }
+    fn locate(inout self, inout ws: JsonDoc, snapshot: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        self.chat = find_dm(ws, self.account.as_slice(), self.target.as_slice(), "", "");
+        if self.chat != None { return Ok(()); }
+        let room = find_dm(snapshot, self.account.as_slice(), self.target.as_slice(), "", "") ?? return Ok(());
+        // Append only the new room. A concurrent refresh may have changed the
+        // selected chat and its node ID must remain usable by the sidebar.
+        let list = ws.obj_get(ws.root(), "chats") ?? return Err(UiError.Invalid);
+        var buf = StrBuf.new(); defer (move buf).dispose();
+        try snapshot.serialize(room, inout buf) else |err| return Err(UiError.Native);
+        let node = try ws.parse_node(buf.as_slice()) else |err| return Err(UiError.Native);
+        ensure(ws.array_push(list, node), UiError.Invalid);
+        self.chat = Some(node); self.appended = true;
+        return Ok(());
+    }
+    pub fn poll(inout self, f: Frame, inout workspace: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        let stage = self.stage;
+        if stage == Stage.Idle { return Ok(false); }
+        if stage == Stage.Local {
+            self.chat = find_dm(workspace, self.account.as_slice(), self.target.as_slice(), "", "");
+        } else {
+            let reply = match self.task { Some(t) => t.take(), None => None } ?? return Ok(false);
+            let failure = match self.task { Some(t) => t.failure(), None => None };
+            if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move t).dispose(); }
+            self.stage = Stage.Idle;
+            if let Some(data) = move reply {
+                defer (move data).dispose();
+                if stage == Stage.Create {
+                    self.target.append(data.obj_get_str_slice(data.root(), "chatId"));
+                    ensure(!self.target.failed(), UiError.Native);
+                    if !self.target.is_empty() { try self.request(f, Stage.Refresh, ""); return Ok(false); }
+                } else { try self.locate(inout workspace, data); }
+            } else {
+                if stage == Stage.Refresh { self.chat = find_dm(workspace, self.account.as_slice(), self.target.as_slice(), "", ""); }
+                if self.chat == None {
+                    if let Some(Failure.Status(code)) = failure {
+                        self.notice.append("Request failed ("); self.notice.write_u64(code as u64); self.notice.append(")");
+                    } else { self.notice.append(if failure == Some(Failure.InvalidData) { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }
+                }
+            }
+        }
+        self.stage = Stage.Idle;
+        if self.chat == None && self.notice.is_empty() { self.notice.append("Direct message room unavailable"); }
+        ensure(!self.notice.failed(), UiError.Native);
+        return Ok(true);
+    }
+}
+
+@test
+fn rocket_dm_metadata() can(Alloc, Panic) {
+    let d = try JsonDoc.parse("{\"raw\":{\"mentions\":[{\"username\":\" Anna \",\"name\":\" Anna Lee \"},{\"username\":\"sam\"},{\"username\":\"group\",\"type\":\"team\"},{\"username\":\"all\"},{\"username\":\"guest\",\"_id\":\"here\"}]}}") else |err| panic("mentions");
+    defer (move d).dispose();
+    let tag = mention_tag(d, d.root(), "@anna");
+    assert(mention_node(tag) != None && slice_eq(mention_name(d, tag), "Anna Lee"));
+    assert(slice_eq(mention_username(d, tag), "Anna"));
+    let sam = mention_tag(d, d.root(), "@SAM");
+    assert(sam != 0u64 && mention_name(d, sam).is_empty() && slice_eq(mention_username(d, sam), "sam"));
+    for token in ["@group", "@ALL", "@guest", "@unknown", "sam"] { assert(mention_tag(d, d.root(), token) == 0u64); }
+    for other in [0u64, 1u64, 0x20000000u64, 0x40000000u64, 0xffffffffu64] { assert(mention_node(other) == None); }
+}
+
+@test
+fn rocket_dm_existing_and_new() can(Alloc, Block, Ffi, Panic) {
+    var ws = try JsonDoc.parse("{\"chats\":[{\"id\":\"a:1\",\"accountId\":\"a\",\"type\":\"Direct message\",\"name\":\"Anna Lee\"},{\"id\":\"rc:1\",\"accountId\":\"rc\",\"type\":\"Channel\",\"name\":\"Anna Lee\"},{\"id\":\"rc:2\",\"accountId\":\"rc\",\"type\":\"Direct message\",\"avatar\":\"/api/accounts/rc/rocket-avatar?v=2&u=S%61M&size=40\",\"name\":\"Sam Chen\"}]}") else |err| panic("workspace");
+    defer (move ws).dispose();
+    let list = ws.obj_get(ws.root(), "chats") ?? panic("chats");
+    let sam = ws.array_get(list, 2usize) ?? panic("room");
+    assert(find_dm(ws, "rc", "", "anna", "Anna Lee") == None);
+    assert(find_dm(ws, "rc", "", "sam", "") == Some(sam));
+    assert(find_dm(ws, "rc", "", "", "Sam Chen") == Some(sam));
+    assert(!avatar_matches("/rocket-avatar?u=bad%2", "bad"));
+    let fresh = try JsonDoc.parse("{\"chats\":[{\"id\":\"rc:3\",\"accountId\":\"rc\",\"type\":\"Direct message\",\"name\":\"Anna Lee\"}]}") else |err| panic("refresh");
+    defer (move fresh).dispose();
+    var dm = RocketDm.new(); defer (move dm).dispose();
+    dm.account.append("rc"); dm.target.append("rc:3");
+    try dm.locate(inout ws, fresh) else |err| panic("locate");
+    assert(dm.appended && ws.array_len(list) == 4usize && dm.chat == find_dm(ws, "rc", "", "anna", "Anna Lee"));
+    dm.appended = false;
+    try dm.locate(inout ws, fresh) else |err| panic("locate");
+    assert(!dm.appended && ws.array_len(list) == 4usize);
+    assert(ws.array_get(list, 2usize) == Some(sam));
+    dm.reset(); assert(dm.chat == None && dm.notice.is_empty() && !dm.appended);
+}

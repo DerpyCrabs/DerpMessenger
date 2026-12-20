@@ -1,0 +1,227 @@
+import avatars.{ Avatars };
+import icons.{ Icons, Icon };
+import load.{ Pending };
+import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.scene.{ FontWeight, ByteRange };
+import settings.{ Theme };
+import std.alloc.str.{ StrBuf };
+import std.alloc.vec.{ Vec };
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+import std.core.time.{ Instant };
+import participants.{ Rows, Row, key, assign, peer, copy, cancel, start, take, debounce, ready };
+import participants.{ minimum, text, header, button, field_style, avatar_row, stamp, paragraph };
+
+pub linear struct AdminLog {
+    pub open: bool = false, room: StrBuf, account: StrBuf, query: StrBuf, error: StrBuf, events: Rows, actors: Rows,
+    back: Target, close: Target, search: Target, filters: Target, kind: Target, author: Target, scroll: Target, more: Target,
+    online: bool = false, adding: bool = false, visible: bool = false, filter: usize = 0usize, actor: usize = 0usize, menu: u64 = 0u64,
+    next: StrBuf, offset: Option[u64] = None, due: Option[Instant] = None, job: Option[Pending[JsonDoc]] = None, admins: Option[Pending[JsonDoc]] = None, reset: bool = false
+}
+impl AdminLog {
+    pub fn new() -> AdminLog can(Panic) {
+        return AdminLog { room: StrBuf.new(), account: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(), events: Rows.new(), actors: Rows.new(),
+            back: key(0usize), close: key(1usize), search: key(2usize), filters: key(3usize), kind: key(4usize), author: key(5usize), scroll: key(6usize), more: key(7usize), next: StrBuf.new(), ..default };
+    }
+    pub fn dispose(own self) can(Alloc, Block, Ffi) {
+        let AdminLog { open: _, room, account, query, error, events, actors, back: _, close: _, search: _, filters: _, kind: _, author: _, scroll: _, more: _, online: _, adding: _, visible: _, filter: _, actor: _, menu: _, next, offset: _, due: _, job, admins, reset: _ } = move self;
+        if let Some(t) = move job { (move t).dispose(); } if let Some(t) = move admins { (move t).dispose(); }
+        (move room).dispose(); (move account).dispose(); (move query).dispose(); (move error).dispose(); (move events).dispose(); (move actors).dispose(); (move next).dispose();
+    }
+    pub fn hide(inout self) can(Alloc, Block, Ffi) {
+        self.open = false; self.visible = false; self.menu = 0u64; self.filter = 0usize; self.actor = 0usize; self.due = None; self.offset = None;
+        cancel(inout self.job); cancel(inout self.admins); self.events.clear(); self.actors.clear(); self.query.clear(); self.error.clear(); self.next.clear();
+    }
+}
+
+fn filter_id(i: usize) -> Slice[u8] { return match i { 1usize => "members", 2usize => "admins", 3usize => "settings", 4usize => "messages", 5usize => "invites", 6usize => "calls", 7usize => "topics", _ => "all" }; }
+fn filter_text(i: usize) -> Slice[u8] { return match i { 1usize => "Members", 2usize => "Administrators", 3usize => "Chat settings", 4usize => "Messages", 5usize => "Invitation links", 6usize => "Video chats", 7usize => "Topics", _ => "All actions" }; }
+impl AdminLog {
+    pub fn show(inout self, f: Frame, room: Slice[u8], account: Slice[u8], online: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.hide(); try assign(inout self.room, room); try assign(inout self.account, account);
+        self.online = online; self.open = true; self.reset = true; return self.refresh(f);
+    }
+    fn refresh(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.online { return Ok(()); }
+        self.offset = None; try self.authors(f); return self.load(f, false);
+    }
+    fn authors(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        var w = JsonWriter.new(); w.begin_object(); w.field_str("action", "members"); w.field_str("filter", "admins"); w.field_str("query", "");
+        if let Some(n) = self.offset { w.field_u64("offset", n); } w.end_object();
+        return start(inout self.admins, f, self.room.as_slice(), move w);
+    }
+    fn payload(self, more: bool) -> JsonWriter can(Alloc) {
+        var w = JsonWriter.new(); w.begin_object(); w.field_str("action", "admin-log"); w.field_str("query", self.query.as_slice()); w.field_str("filter", filter_id(self.filter));
+        if more { w.field_str("beforeId", self.next.as_slice()); }
+        if self.actor > 0usize && self.actor <= self.actors.rows.len() {
+            let row = self.actors.rows.as_slice()[self.actor - 1usize]; w.field_str("actorId", peer(self.actors.docs.at[row.doc], row.node));
+        }
+        w.end_object(); return move w;
+    }
+    fn load(inout self, f: Frame, more: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        if !self.online { return Ok(()); } self.error.clear(); self.due = None; self.adding = more;
+        let w = self.payload(more); return start(inout self.job, f, self.room.as_slice(), move w);
+    }
+    fn loading(self) -> bool { return self.due != None || match self.job { Some(t) => true, None => false }; }
+    pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        if ready(f, inout self.due) { try self.load(f, false); }
+        var changed = false;
+        var ignored = StrBuf.new(); defer (move ignored).dispose();
+        if let Some(answer) = take(inout self.admins, inout ignored) {
+            if let Some(d) = move answer {
+                let next = d.obj_get_u64(d.root(), "nextOffset");
+                try self.actors.add(move d, "people", false); changed = true;
+                if next != None && next != self.offset { self.offset = next; try self.authors(f); }
+            }
+        }
+        let result = take(inout self.job, inout self.error) ?? return Ok(changed);
+        if let Some(doc) = move result {
+            if !self.adding { self.events.clear(); }
+            try assign(inout self.next, doc.obj_get_str_slice(doc.root(), "nextId")) else |e| { (move doc).dispose(); return Err(e); }
+            let actors = try copy(doc) else |e| { (move doc).dispose(); return Err(e); };
+            try self.actors.add(move actors, "events", true) else |e| { (move doc).dispose(); return Err(e); }
+            try self.events.add(move doc, "events", false);
+        }
+        return Ok(true);
+    }
+    fn changed(inout self, f: Frame, delay: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        self.menu = 0u64; self.events.clear(); self.next.clear(); self.reset = true; self.error.clear(); cancel(inout self.job);
+        if delay { self.due = debounce(f); if self.due != None { return Ok(()); } }
+        return self.load(f, false);
+    }
+}
+
+impl AdminLog {
+    pub fn event(inout self, f: Frame, e: Event, ws: JsonDoc) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
+        if !self.open { return Ok(false); }
+        match e {
+            Event.FocusChanged(active) => { if active { try self.refresh(f); return Ok(true); } },
+            Event.Dismiss(_) => { if self.menu != 0u64 { self.menu = 0u64; } else { self.hide(); } return Ok(true); },
+            Event.KeyDown(code, _) => { if code == 65307u32 { f.consume_key(); if self.menu != 0u64 { self.menu = 0u64; } else { self.hide(); } return Ok(true); } },
+            Event.Input(edit) => { if edit.id == self.search.id() && self.online { try assign(inout self.query, edit.value); try self.changed(f, true); return Ok(true); } },
+            Event.Press(id) => {
+                if id == self.back.id() || id == self.close.id() { self.hide(); return Ok(true); }
+                if id == self.filters.id() { self.visible = !self.visible; self.menu = 0u64; return Ok(true); }
+                if id == self.more.id() && !self.loading() && !self.next.is_empty() { try self.load(f, true); return Ok(true); }
+                if id == self.kind.id() || id == self.author.id() { self.menu = id; return Ok(true); }
+                if self.menu == self.kind.id() { for i in 0usize..8usize { if option_id(self.kind, i) == id { self.filter = i; f.focus(self.kind); try self.changed(f, false); return Ok(true); } } }
+                if self.menu == self.author.id() { for i in 0usize..(self.actors.rows.len() + 1usize) { if option_id(self.author, i) == id { self.actor = i; f.focus(self.author); try self.changed(f, false); return Ok(true); } } }
+                for i in 0usize..self.events.rows.len() {
+                    var row = self.events.rows.as_slice()[i];
+                    if row.target.id() == id { row.expanded = !row.expanded; let _ = self.events.rows.set(i, row); return Ok(true); }
+                }
+            },
+            _ => {}
+        }
+        return Ok(false);
+    }
+}
+
+fn choice(inout bytes: StrBuf, inout labels: Vec[ByteRange], name: Slice[u8]) -> Result[(), UiError] can(Alloc) {
+    let start = bytes.len(); try bytes.push_slice(name) else |e| return Err(UiError.Native);
+    try labels.push(ByteRange { start, end: bytes.len() }) else |e| return Err(UiError.Native); return Ok(());
+}
+impl AdminLog {
+    fn controls(self, f: Frame, p: Theme, icons: Icons, w: f32) -> Result[f32, UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: w, dir: 1u8, pad_x: 4.0f32, pad_y: 4.0f32, gap: 4.0f32, align: 1u8, ..default });
+        try f.named_input(self.search, "Search recent actions", self.query.as_slice(), "Search", None, field_style(w - 48.0f32, p));
+        try icons.tool(f, Icon.Appearance, "Filter actions", self.filters, 36.0f32, 0u32); try f.end();
+        if self.visible {
+            try f.begin_styled(UiStyle { width: w, gap: 4.0f32, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+            try text(f, "Action type", p.ink);
+            let kinds = [filter_text(0usize), filter_text(1usize), filter_text(2usize), filter_text(3usize), filter_text(4usize), filter_text(5usize), filter_text(6usize), filter_text(7usize)];
+            try f.select(self.kind, "Action type", Some(self.filter), self.menu == self.kind.id(), kinds[..], field_style(w - 16.0f32, p));
+            try f.begin_styled(UiStyle { height: 0.01f32, ..default }); try f.end();
+            try text(f, "Author", p.ink);
+            var bytes = StrBuf.new(); defer (move bytes).dispose();
+            var labels = Vec::[ByteRange].new(); defer (move labels).dispose();
+            try choice(inout bytes, inout labels, "All authors");
+            for row in self.actors.rows.as_slice() { try choice(inout bytes, inout labels, self.actors.docs.at[row.doc].obj_get_str_slice(row.node, "title")); }
+            try f.select_ranges(self.author, "Author", Some(self.actor), self.menu == self.author.id(), bytes.as_slice(), labels.as_slice(), field_style(w - 16.0f32, p), None);
+            try f.end(); return Ok(196.37f32);
+        }
+        if self.actor > 0usize || self.filter != 0usize {
+            var s = StrBuf.new(); defer (move s).dispose(); s.append(filter_text(self.filter));
+            if self.actor > 0usize && self.actor <= self.actors.rows.len() { let row = self.actors.rows.as_slice()[self.actor - 1usize]; s.append(" · "); s.append(self.actors.docs.at[row.doc].obj_get_str_slice(row.node, "title")); }
+            try f.label_styled(s.as_slice(), UiStyle { font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, max_width: Some(w), ellipsis: true, ..default });
+            return Ok(67.12f32);
+        }
+        return Ok(46.12f32);
+    }
+
+    fn article(self, f: Frame, p: Theme, icons: Icons, w: f32, row: Row, inout avatars: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let d = self.events.docs.at[row.doc]; let node = row.node;
+        let width = w - 16.0f32;
+        try f.begin_styled(UiStyle { width: w, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+        let actor = d.obj_get(node, "actor") ?? node;
+        try avatar_row(f, p, inout avatars, d, actor, self.account.as_slice());
+        try f.begin_styled(UiStyle { height: 5.0f32, ..default }); try f.end();
+        let title = d.obj_get_str_slice(actor, "title");
+        let action = d.obj_get_str_slice(node, "action");
+        try f.begin_styled(UiStyle { width, dir: 1u8, gap: 4.0f32, ..default });
+        try f.label_styled(title, UiStyle { max_width: Some(width * 0.55f32), ellipsis: true, font_weight: Some(FontWeight.Bold), font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+        try f.label_styled(action, UiStyle { flex_grow: 1.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default }); try f.end();
+        var date = StrBuf.new(); defer (move date).dispose();
+        stamp(inout date, (d.obj_get_u64(node, "date") ?? 0u64) as i64); try f.label_styled(date.as_slice(), UiStyle { font_size: 13.0f32, line_height: 20.0f32, fg_rgba: p.muted, ..default });
+        if let Some(details) = d.obj_get(node, "details") {
+            if d.array_len(details) > 0usize {
+                try f.hover_button_begin(row.target, "Details", UiStyle { width, height: 21.0f32, dir: 1u8, align: 1u8, gap: 4.0f32, ..default }, p.hover, p.active);
+                try text(f, if row.expanded { "▼" } else { "▶" }, p.ink); try text(f, "Details", p.ink); try f.end();
+                if row.expanded {
+                    var next = d.array_first_child(details);
+                    while let Some(n) = next {
+                        next = d.node_next_sibling(n);
+                        try f.begin_styled(UiStyle { width, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+                        for name in ["label", "text"] {
+                            try f.label_styled(d.obj_get_str_slice(n, name), UiStyle { width: width - 16.0f32, font_size: 14.0f32, line_height: 21.0f32, fg_rgba: p.ink, ..default });
+                        }
+                        try f.end();
+                    }
+                }
+            }
+        }
+        return f.end();
+    }
+    pub fn panel(inout self, f: Frame, p: Theme, icons: Icons, w: f32, h: f32, ws: JsonDoc, inout avatars: Avatars) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+        let outer = minimum(w - 24.0f32, 560.0f32); let limit = minimum(h * 0.85f32, 680.0f32); let width = outer - 17.12f32;
+        if !self.open || width <= 0.0f32 || limit < 66.0f32 { return Ok(()); }
+        try header(f, p, icons, outer, limit, self.back, self.close, "Recent actions");
+        let short = limit < 316.0f32;
+        var used = 0.0f32;
+        if !short { used = try self.controls(f, p, icons, outer - 1.12f32); }
+        try f.begin_styled(UiStyle { width: outer - 1.12f32, pad_x: 8.0f32, pad_y: 8.0f32, ..default });
+        try f.scroll_begin(self.scroll, UiStyle { width, max_height: Some(limit - 65.12f32 - used), overlay_scrollbar: true, ..default });
+        if short { let _ = try self.controls(f, p, icons, width); }
+        try f.begin_styled(UiStyle { height: 12.0f32, ..default }); try f.end();
+        try paragraph(f, width, "Recent changes, member activity and administrator actions.", p.muted, false);
+        for row in self.events.rows.as_slice() { try self.article(f, p, icons, width, row, inout avatars); }
+        if self.loading() { try text(f, "Loading actions…", p.ink); }
+        else if self.error.is_empty() && self.online && self.events.rows.is_empty() { try text(f, "No recent actions found", p.ink); }
+        try paragraph(f, width, self.error.as_slice(), 0xf87171ffu32, false);
+        if !self.online { try paragraph(f, width, "Connect to Telegram to view recent actions.", p.muted, false); }
+        if !self.next.is_empty() { try button(f, p, self.more, "Earlier actions", self.loading() || !self.online, false, false); }
+        try f.scroll_end(); if self.reset { try f.scroll_to(self.scroll, 0.0f32); self.reset = false; }
+        try f.end(); return f.modal_end();
+    }
+}
+
+@test
+fn management_actions_paging() can(Alloc, Block, Ffi, Panic) {
+    var log = AdminLog.new(); defer (move log).dispose();
+    let page = try JsonDoc.parse("{\"events\":[{\"id\":\"1234\",\"actor\":{\"peer\":{\"id\":\"u:7\"}}},{\"id\":\"1233\",\"actor\":{\"peer\":{\"id\":\"u:7\"}}}]}") else |e| panic("page");
+    defer (move page).dispose();
+    let actors = try copy(page) else |e| panic("actors");
+    assert(log.actors.add(move actors, "events", true) == Ok(()));
+    assert(log.actors.rows.len() == 1usize);
+    for i in 0usize..2usize {
+        let d = try copy(page) else |e| panic("events"); assert(log.events.add(move d, "events", false) == Ok(()));
+        assert(log.events.rows.len() == 2usize);
+    }
+    log.next.append("1233"); log.actor = 1usize; log.filter = 4usize; log.query.append("test");
+    let writer = log.payload(true); let data = try (move writer).finish() else |e| panic("request"); defer (move data).dispose();
+    let d = try JsonDoc.parse(data.as_slice()) else |e| panic("payload"); defer (move d).dispose();
+    assert(slice_eq(d.obj_get_str_slice(d.root(), "actorId"), "u:7") && slice_eq(d.obj_get_str_slice(d.root(), "beforeId"), "1233"));
+    assert(slice_eq(d.obj_get_str_slice(d.root(), "filter"), "messages") && slice_eq(d.obj_get_str_slice(d.root(), "query"), "test"));
+}

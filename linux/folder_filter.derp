@@ -1,0 +1,220 @@
+import std.codec.json_dom.{ JsonDoc, JsonWriter };
+import api.{local_origin};
+import local_config.{config_dir, read_local, persist};
+import std.linux.args.{arg_to_strbuf};
+import std.codec.url.{percent_decode,PercentMode};
+import std.core.text.{ slice_eq, slice_starts_with };
+import std.core.registration.{ Target };
+import std.alloc.vec.{ Vec };
+import std.alloc.str.{ StrBuf };
+import rune.{ Frame, UiStyle, UiError };
+import rune.scene.{ Point, FontWeight };
+import settings.{ Theme };
+import icons.{ Icons, Icon };
+import unread.{ important_count };
+import forward.{ Room };
+
+fn has(ws: JsonDoc, rules: u32, key: Slice[u8], name: Slice[u8]) -> bool {
+    let list = ws.obj_get(rules, key) ?? return false;
+    var at = ws.array_first_child(list);
+    while let Some(node) = at {
+        if slice_eq(ws.str_slice(node), name) { return true; }
+        at = ws.node_next_sibling(node);
+    }
+    return false;
+}
+// Keep precedence in sync with shared/folder-membership.mjs.
+pub fn contains(ws: JsonDoc, folder: u32, chat: u32) -> bool {
+    let exclude = ws.obj_get(folder, "exclude") ?? 0xffffffffu32;
+    let include = ws.obj_get(folder, "include") ?? return false;
+    let id = ws.obj_get_str_slice(chat, "id");
+    if has(ws, exclude, "chats", id) { return false; }
+    if has(ws, include, "chats", id) { return true; }
+    if ws.obj_get_bool(chat, "muted") == Some(true) && has(ws, exclude, "types", "Muted") { return false; }
+    if (ws.obj_get_u64(chat, "unread") ?? 0u64) == 0u64 && ws.obj_get_bool(chat, "unreadMark") != Some(true) && has(ws, exclude, "types", "Read") { return false; }
+    if ws.obj_get_bool(chat, "archived") == Some(true) && has(ws, exclude, "types", "Archived") { return false; }
+    let kind = ws.obj_get_str_slice(chat, "type");
+    let category = if slice_eq(kind, "Bot") || slice_eq(kind, "App") { "Bots" }
+    else if slice_eq(kind, "Channel") { "Channels" }
+    else if slice_starts_with(ws.obj_get_str_slice(chat, "telegramPeer"), "u:") || slice_eq(kind, "Direct message") || slice_eq(kind, "user") || slice_eq(kind, "direct") || slice_eq(kind, "dm") {
+        if ws.obj_get_bool(chat, "isContact") ?? (ws.obj_get_bool(chat, "contact") ?? false) { "Contacts" } else { "Non-contacts" }
+    } else { "Groups" };
+    return has(ws, include, "types", category);
+}
+
+struct Entry { node: Option[u32], target: Target }
+// BrowserHost stores this view per origin. Split archives are temporary
+// section toggles, independent of the persistent single-list archive.
+fn parameter(query:Slice[u8],key:Slice[u8])->Option[Slice[u8]] {
+    var start=0usize;
+    while start<query.len() {
+        var end=start;
+        while end<query.len() && query[end]!='&' && query[end]!='#' {end+=1usize;}
+        let pair=query[start..end];
+        if slice_starts_with(pair,key) {
+            if pair.len()==key.len() {return Some("");}
+            if pair[key.len()]=='=' {return Some(pair[key.len()+1usize..]);}
+        }
+        if end==query.len() || query[end]=='#' {break;}
+        start=end+1usize;
+    }
+    return None;
+}
+fn read_key(query:Slice[u8],key:Slice[u8],fallback:Slice[u8],inout out:StrBuf) can(Alloc) {
+    if let Some(raw)=parameter(query,key) {
+        try percent_decode(raw,PercentMode.Form,inout out) else |e| {out.clear();return;};
+    } else {out.append(fallback);}
+}
+pub linear struct Rail { account:StrBuf, pub archive:bool=false, pub dialogs:bool=false, keys: Vec[Entry], selected: StrBuf, scroll: Target, pub active: Option[u32] = None }
+impl Rail {
+    pub fn new() -> Rail can(Panic) {
+        return Rail { account:StrBuf.new(), keys: Vec::[Entry].new(), selected: StrBuf.new(), scroll: Target.fresh(0usize) ?? panic("rail"), ..default };
+    }
+    pub fn dispose(own self) can(Alloc) {
+        let Rail { account,archive:_,dialogs:_,keys, selected, scroll: _, active: _ } = move self;
+        (move account).dispose(); (move keys).dispose(); (move selected).dispose();
+    }
+    pub fn filter(self)->Slice[u8] {return self.account.as_slice();}
+    pub fn includes_account(self,ws:JsonDoc,node:u32)->bool {
+        return self.account.is_empty() || self.account.eq_slice(ws.obj_get_str_slice(node,"accountId"));
+    }
+    pub fn restore_view(inout self,ws:JsonDoc,inout unread:bool)->Option[u32] can(Alloc,Ffi,Block) {
+        let origin=try local_origin() else |e| return None; defer (move origin).dispose();
+        var dir=StrBuf.new();defer (move dir).dispose();config_dir(inout dir,"views");
+        let doc=read_local(dir.as_slice(),origin.as_slice());defer (move doc).dispose();
+        let arg=try arg_to_strbuf(1usize) else |e| return None;defer (move arg).dispose();
+        let raw=arg.as_slice();
+        let path=if slice_starts_with(raw,origin.as_slice()) {raw[origin.len()..]} else {""};
+        let query=if slice_starts_with(path,"/?") {path[2usize..]} else {""};
+        var explicit=false;
+        for key in ["chat","dialogs","account","folder","archive","unread"] {
+            if parameter(query,key)!=None {explicit=true;break;}
+        }
+        let root=doc.root();
+        read_key(query,"account",if explicit {""} else {doc.obj_get_str_slice(root,"account")},inout self.account);
+        read_key(query,"folder",if explicit {""} else {doc.obj_get_str_slice(root,"folder")},inout self.selected);
+        self.archive=if explicit {slice_eq(parameter(query,"archive") ?? "","1")} else {doc.obj_get_bool(root,"archive")==Some(true)};
+        unread=if explicit {slice_eq(parameter(query,"unread") ?? "","1")} else {doc.obj_get_bool(root,"unreadOnly")==Some(true)};
+        self.dialogs=if explicit {parameter(query,"chat")==None && slice_eq(parameter(query,"dialogs") ?? "","1")}
+            else {doc.obj_get_bool(root,"dialogs")==Some(true)};
+        var id=StrBuf.new();defer (move id).dispose();
+        read_key(query,"chat",doc.obj_get_str_slice(root,"chatId"),inout id);
+        if id.is_empty() || id.failed() {return None;}
+        let list=ws.obj_get(ws.root(),"chats") ?? return None;
+        var it=ws.array_first_child(list);
+        while let Some(node)=it {
+            if id.eq_slice(ws.obj_get_str_slice(node,"id")) {return Some(node);}
+            it=ws.node_next_sibling(node);
+        }
+        return None;
+    }
+    pub fn save_view(self,chat:Slice[u8],unread:bool,dialogs:bool) can(Alloc,Ffi,Block) {
+        let origin=try local_origin() else |e| return;defer (move origin).dispose();
+        var dir=StrBuf.new();defer (move dir).dispose();config_dir(inout dir,"views");
+        var j=JsonWriter.new();j.begin_object();
+        j.field_str("chatId",chat);j.field_str("account",self.account.as_slice());
+        j.field_str("folder",self.selected.as_slice());j.field_bool("archive",self.archive);
+        j.field_bool("unreadOnly",unread);j.field_bool("dialogs",dialogs);j.end_object();
+        let data=try (move j).finish() else |e| return;defer (move data).dispose();
+        let _=persist(dir.as_slice(),origin.as_slice(),data.as_slice());
+    }
+    pub fn visible(self) -> bool { return self.keys.len() > 1usize; }
+    pub fn refresh(inout self, ws: JsonDoc) -> Result[(), UiError] can(Alloc) {
+        if !self.account.is_empty() {
+            if let Some(accounts)=ws.obj_get(ws.root(),"accounts") {
+                var it=ws.array_first_child(accounts);
+                while let Some(node)=it {
+                    if self.account.eq_slice(ws.obj_get_str_slice(node,"id")) {break;}
+                    it=ws.node_next_sibling(node);
+                }
+                if it==None {self.account.clear();}
+            }
+        }
+        self.keys.clear(); self.active = None;
+        if let Some(list) = ws.obj_get(ws.root(), "folders") {
+            var next = ws.array_first_child(list);
+            if next != None { try self.keys.push(Entry { node: None, target: Target.fresh(0usize) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native); }
+            while let Some(node) = next {
+                if self.selected.eq_slice(ws.obj_get_str_slice(node, "id")) { self.active = Some(node); }
+                try self.keys.push(Entry { node: Some(node), target: Target.fresh(self.keys.len()) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native);
+                next = ws.node_next_sibling(node);
+            }
+        }
+        if self.active == None { self.selected.clear(); }
+        return Ok(());
+    }
+    pub fn press(inout self, ws: JsonDoc, f: Frame, id: u64) -> bool can(Alloc) {
+        for entry in self.keys.as_slice() {
+            if entry.target.id() == id {
+                self.archive=false; self.active = entry.node; self.selected.clear();
+                if let Some(n) = self.active { self.selected.append(ws.obj_get_str_slice(n, "id")); }
+                f.reveal(entry.target); return true;
+            }
+        }
+        return false;
+    }
+    pub fn accepts(self, ws: JsonDoc, node: u32) -> bool {
+        if let Some(folder) = self.active { return contains(ws, folder, node); }
+        return ws.obj_get_bool(node, "archived") != Some(true);
+    }
+    pub fn draw(self, f: Frame, ws: JsonDoc, rooms: Slice[Room], p: Theme, icons: Icons, mobile: bool, w: f32, h: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.scroll_axis(self.scroll, mobile, UiStyle { width: if mobile { w } else { 72.0f32 }, height: if mobile { 40.55f32 } else { h }, dir: if mobile { 1u8 } else { 0u8 }, pad_x: if mobile { 8.0f32 } else { 6.0f32 }, pad_y: if mobile { 0.0f32 } else { 6.0f32 }, gap: if mobile { 0.0f32 } else { 4.0f32 }, bg_rgba: p.card, overlay_scrollbar: true, ..default });
+        for entry in self.keys.as_slice() {
+            let on = self.active == entry.node && !self.archive;
+            let name = if let Some(n) = entry.node { ws.obj_get_str_slice(n, "name") } else { "All" };
+            var total = 0u64;
+            for r in rooms {
+                if !self.includes_account(ws,r.node) {continue;}
+                let add = important_count(ws, r.node);
+                if add == 0u64 { continue; }
+                let member = if let Some(folder) = entry.node { contains(ws, folder, r.node) } else { ws.obj_get_bool(r.node, "archived") != Some(true) };
+                if member { total += if add > 99u64 { 100u64 } else { add }; if total > 99u64 { break; } }
+            }
+            let bg = if on && !mobile { p.field } else { 0u32 };
+            try f.hover_button_begin(entry.target, name, UiStyle { width: if mobile { 0.0f32 } else { 59.45f32 }, height: if mobile { 40.0f32 } else { 54.0f32 }, pad_x: if mobile { 8.0f32 } else { 4.0f32 }, dir: 0u8, gap: if mobile { 0.0f32 } else { 4.0f32 }, align: if mobile { 3u8 } else { 1u8 }, justify: 1u8, bg_rgba: bg, radius: if mobile { 0.0f32 } else { 10.0f32 }, ..default }, if on { bg } else { p.hover }, p.active);
+            if mobile { try f.begin_styled(UiStyle { dir: 1u8, height: 38.0f32, pad_y: 1.0f32, gap: 4.0f32, align: 1u8, ..default }); }
+            let symbol = if entry.node == None { if on { Icon.ThreadsInk } else { Icon.Threads } } else if on { Icon.FoldersInk } else { Icon.Folders };
+            try icons.draw(f, symbol, if mobile { 18.0f32 } else { 20.0f32 });
+            try f.label_styled(name, UiStyle { font_size: 11.0f32, line_height: 15.0f32, font_weight: Some(if mobile { FontWeight.Regular } else if on { FontWeight.SemiBold } else { FontWeight.Medium }), max_width: Some(if mobile { 160.0f32 } else { 51.45f32 }), ellipsis: true, fg_rgba: if on { p.ink } else { p.muted }, ..default });
+            if total > 0u64 {
+                var out = StrBuf.new(); defer (move out).dispose();
+                if total > 99u64 { out.append("99+"); } else { out.write_u64(total); }
+                let size = if mobile { 16.0f32 } else { 17.0f32 };
+                let width = size + (out.len() - 1usize) as f32 * 6.0f32;
+                try f.begin_styled(UiStyle { absolute: if mobile { None } else { Some(Point { x: 51.45f32 - width, y: 3.0f32 }) }, width, height: size, align: 1u8, justify: 1u8, bg_rgba: p.accent, radius: 9.0f32, ..default });
+                try f.label_styled(out.as_slice(), UiStyle { font_size: 10.0f32, line_height: size, font_weight: Some(FontWeight.Bold), fg_rgba: if p.light { 0xffffffffu32 } else { 0x101720ffu32 }, ..default }); try f.end();
+            }
+            if mobile {
+                try f.end();
+                try f.begin_styled(UiStyle { height: 2.0f32, radius: 1.0f32, bg_rgba: if on { p.ink } else { 0u32 }, ..default }); try f.end();
+            }
+            if on && !mobile { try f.begin_styled(UiStyle { absolute: Some(Point { x: -10.0f32, y: 12.0f32 }), width: 3.0f32, height: 30.0f32, radius: 1.5f32, bg_rgba: p.accent, ..default }); try f.end(); }
+            try f.end();
+        }
+        return f.scroll_end();
+    }
+}
+
+@test
+fn folder_rule_precedence() can(Alloc, Panic) {
+    let ws = try JsonDoc.parse("{\"include\":{\"chats\":[\"both\",\"forced\"],\"types\":[\"Groups\",\"Contacts\"]},\"exclude\":{\"chats\":[\"both\"],\"types\":[\"Muted\",\"Read\",\"Archived\"]},\"chats\":[{\"id\":\"both\"},{\"id\":\"forced\",\"archived\":true},{\"type\":\"Group\",\"unreadMark\":true},{\"telegramPeer\":\"u:3\",\"contact\":true,\"unread\":2},{\"type\":\"Bot\",\"unread\":3},{\"type\":\"user\",\"contact\":true,\"isContact\":false,\"unread\":1},{\"type\":\"Group\",\"unread\":1,\"muted\":true}]}") else |e| panic("folders");
+    defer (move ws).dispose();
+    let chats = ws.obj_get(ws.root(), "chats") ?? panic("chats");
+    let expected = [false, true, true, true, false, false, false];
+    for i in 0usize..expected.len() { assert(contains(ws, ws.root(), ws.array_get(chats, i) ?? panic("room")) == expected[i]); }
+}
+
+@test fn saved_account_scope() can(Alloc,Panic) {
+    var rail=Rail.new();defer (move rail).dispose();
+    let query="chat=room&account=rc%3A1&account=other#&unread=1";
+    read_key(query,"account","",inout rail.account);
+    assert(slice_eq(rail.filter(),"rc:1") && parameter(query,"unread")==None);
+    let ws=try JsonDoc.parse("{\"accounts\":[{\"id\":\"rc:1\"}],\"accountId\":\"rc:1\"}") else |e| panic("account");
+    defer (move ws).dispose();
+    let other=try JsonDoc.parse("{\"accounts\":[{\"id\":\"rc:2\"}],\"accountId\":\"rc:2\"}") else |e| panic("account");
+    defer (move other).dispose();
+    assert(rail.refresh(ws)==Ok(()) && rail.includes_account(ws,ws.root()));
+    assert(!rail.includes_account(other,other.root()));
+    assert(rail.refresh(other)==Ok(()) && rail.filter().is_empty());
+    assert(rail.includes_account(other,other.root()));
+}
