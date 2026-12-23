@@ -3,7 +3,7 @@ import { sequence, list } from "effectweb";
 import { resolveVideoUrl, safeLink } from "./ui/safe-link";
 export { buildCompatVideoUrl, markCompatVideoUrl, resolveVideoUrl, safeLink } from "./ui/safe-link";
 import { formatMessagePreview } from "../shared/message-preview.mjs";
-import { albumGrid } from "./telegram-media/albums";
+import { albumGrid, fileSubtitle } from "./telegram-media/albums";
 import type { TelegramMedia } from "./telegram-media";
 import "./rocket-blocks.css";
 import { rocketBlocks } from "./rocket-blocks";
@@ -999,23 +999,7 @@ function mergeFormatsAndLinks(
   return merged;
 }
 function fileCard(m: Message, name: string, url?: string) {
-  const sizeBytes =
-    typeof m.media?.size === "number" && m.media.size > 0
-      ? m.media.size
-      : typeof m.raw?.file?.size === "number" && m.raw.file.size > 0
-        ? m.raw.file.size
-        : undefined;
-  const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
-  const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
-  const sizeLabel =
-    sizeBytes !== undefined
-      ? sizeBytes >= 1024 * 1024
-        ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
-        : sizeBytes >= 1024
-          ? `${Math.round(sizeBytes / 1024)} KB`
-          : `${sizeBytes} B`
-      : "";
-  const subLabel = [ext, sizeLabel].filter(Boolean).join(" · ") || "Download";
+  const subLabel = fileSubtitle(m, name);
   const dlHref = url ? url + (url.includes("?") ? "&" : "?") + "download=1" : undefined;
   return (
     <a class="file" href={dlHref} download={url ? name : undefined}>

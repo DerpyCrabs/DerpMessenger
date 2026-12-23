@@ -84,6 +84,25 @@ const ratio = (m: Message, observedSize?: ObservedSize) => {
     ? Math.max(0.67, Math.min(2, dims.width / dims.height))
     : 1;
 };
+export function fileSubtitle(m: Message, name: string) {
+  const sizeBytes =
+    typeof m.media?.size === "number" && m.media.size > 0
+      ? m.media.size
+      : typeof m.raw?.file?.size === "number" && m.raw.file.size > 0
+        ? m.raw.file.size
+        : undefined;
+  const extMatch = /\.([A-Za-z0-9]{1,8})$/.exec(name.trim());
+  const ext = extMatch ? extMatch[1]!.toUpperCase() : "";
+  const sizeLabel =
+    sizeBytes !== undefined
+      ? sizeBytes >= 1024 * 1024
+        ? `${(sizeBytes / (1024 * 1024)).toFixed(sizeBytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
+        : sizeBytes >= 1024
+          ? `${Math.round(sizeBytes / 1024)} KB`
+          : `${sizeBytes} B`
+      : "";
+  return [ext, sizeLabel].filter(Boolean).join(" · ") || "Download";
+}
 export function albumGrid(
   album: Message[],
   isLoaded?: (url?: string) => boolean,
@@ -125,7 +144,15 @@ export function albumGrid(
                   src = local?.startsWith("blob:") ? local : remote,
                   preview = pending ? Boolean(photo(m) || movie(m)) : viewable(m);
                 const content = files
-                  ? [icon(preview ? "images" : "file-text"), <span>{label}</span>]
+                  ? [
+                      <span class="file-icon-badge" aria-hidden="true">
+                        {icon(preview ? "images" : "file-text")}
+                      </span>,
+                      <span class="file-meta">
+                        <span class="file-name">{label}</span>
+                        <span class="file-sub">{fileSubtitle(m, label)}</span>
+                      </span>,
+                    ]
                   : [
                       movie(m) ? (
                         <video
@@ -153,6 +180,7 @@ export function albumGrid(
                       ),
                       !pending && movie(m) && <span class="album-video-icon">{icon("play")}</span>,
                     ];
+                const triggerClass = files ? "album-item-trigger file" : "album-item-trigger";
                 const attrs = {
                   "aria-label": pending ? undefined : "Open " + label,
                   "data-loaded": isLoaded?.(src) ? "true" : undefined,
@@ -165,14 +193,14 @@ export function albumGrid(
                       tabindex={pending ? -1 : undefined}
                       data-action={pending ? undefined : "image"}
                       data-value={m.id}
-                      class={pending ? "album-item-trigger pending" : "album-item-trigger"}
+                      class={pending ? triggerClass + " pending" : triggerClass}
                       {...attrs}
                     >
                       {content}
                     </button>
                   ) : (
                     <a
-                      class="album-item-trigger"
+                      class={triggerClass}
                       {...attrs}
                       href={
                         remote
@@ -189,7 +217,7 @@ export function albumGrid(
                     class="album-item"
                     data-album-item={m.id}
                     data-message={m === album[0] ? undefined : m.id}
-                    style={{ flexGrow: String(ratio(m, observedSize)) }}
+                    style={files ? {} : { flexGrow: String(ratio(m, observedSize)) }}
                   >
                     {open}
                     {pending && m.delivery === "sending" && (

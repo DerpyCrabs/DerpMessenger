@@ -1898,11 +1898,6 @@ describe("EffectWeb workspace", () => {
       "chart.jpg",
     ]);
 
-    const modes = new Map<File, "media" | "file">([
-      [f1, "media"],
-      [f2, "file"],
-      [f3, "file"],
-    ]);
     const Host = (_props: {}) =>
       renderComposer({
         draftKey: "tg:1",
@@ -1916,7 +1911,7 @@ describe("EffectWeb workspace", () => {
         emojiOpen: false,
         emojiView: false,
         stagedFiles: [f1, f2, f3],
-        stagedFileModes: modes,
+        stagedMode: "file",
         supportsMediaToggle: true,
         recordingActive: false,
         mentionsView: false,
@@ -1939,7 +1934,8 @@ describe("EffectWeb workspace", () => {
     expect(summary.hasMediaBtn).toBe(true);
     expect(summary.hasFileBtn).toBe(true);
     expect(summary.hasClear).toBe(true);
-    expect(summary.toggleCount).toBe(2);
+    expect(summary.toggleCount).toBe(0);
+    expect(summary.text).toContain("sunset.png");
     expect(summary.text).toContain("3 attachments");
     expect(summary.text).toContain("Drag to reorder");
     expect(summary.text).toContain("chart.jpg");
@@ -3165,7 +3161,7 @@ describe("EffectWeb workspace", () => {
             emojiOpen: false,
             emojiView: false,
             stagedFiles,
-            stagedFileModes: new Map(stagedFiles.map((f) => [f, "media" as const])),
+            stagedMode: "media",
             supportsMediaToggle: true,
             recordingActive: false,
             mentionsView: false,

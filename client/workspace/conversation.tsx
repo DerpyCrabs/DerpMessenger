@@ -194,7 +194,7 @@ export interface ComposerRenderParams {
   readonly emojiOpen: boolean;
   readonly emojiView: Content;
   readonly stagedFiles: readonly File[];
-  readonly stagedFileModes?: ReadonlyMap<File, StagedSendMode>;
+  readonly stagedMode?: StagedSendMode;
   readonly supportsMediaToggle?: boolean;
   readonly uploadPercent?: number;
   readonly uploadLabel?: string;
@@ -360,14 +360,8 @@ export function renderComposer(p: ComposerRenderParams): Content {
   const hasFiles = p.stagedFiles.length > 0;
   const uploading = p.uploadPercent !== undefined;
   const totalBytes = p.stagedFiles.reduce((sum, f) => sum + (f.size || 0), 0);
-  const mediaCapableFiles = p.stagedFiles.filter(isMediaCapableFile);
-  const effectiveMode = (file: File): StagedSendMode =>
-    p.stagedFileModes?.get(file) ?? (isMediaCapableFile(file) ? "media" : "file");
-  const allMediaAsMedia =
-    mediaCapableFiles.length > 0 && mediaCapableFiles.every((f) => effectiveMode(f) === "media");
-  const allMediaAsFile =
-    mediaCapableFiles.length > 0 && mediaCapableFiles.every((f) => effectiveMode(f) === "file");
-  const showModeToggle = Boolean(p.supportsMediaToggle && mediaCapableFiles.length > 0);
+  const sendAsFile = p.stagedMode === "file";
+  const showModeToggle = p.supportsMediaToggle && p.stagedFiles.some(isMediaCapableFile);
   const showOrder = p.stagedFiles.length > 1;
   const editingHasMedia = Boolean(p.editing && p.editingMedia);
   const canReplaceEditMedia = Boolean(p.editing && p.editingMedia?.replaceable);
@@ -377,7 +371,7 @@ export function renderComposer(p: ComposerRenderParams): Content {
   const recording = !!p.recordingStarted && !p.recordingStopping;
   const singleKindWord =
     p.stagedFiles.length === 1
-      ? isMediaCapableFile(p.stagedFiles[0]!) && effectiveMode(p.stagedFiles[0]!) === "media"
+      ? isMediaCapableFile(p.stagedFiles[0]!) && !sendAsFile
         ? isVideoFile(p.stagedFiles[0]!)
           ? "video"
           : "photo"
@@ -492,10 +486,10 @@ export function renderComposer(p: ComposerRenderParams): Content {
                 <div class="attach-mode-switch" role="group" aria-label="Attachment send mode">
                   <button
                     type="button"
-                    class={"attach-mode-btn" + (allMediaAsMedia ? " active" : "")}
+                    class={"attach-mode-btn" + (!sendAsFile ? " active" : "")}
                     data-action="set-attach-mode"
                     data-value="media"
-                    aria-pressed={String(allMediaAsMedia)}
+                    aria-pressed={String(!sendAsFile)}
                     title="Send images/videos compressed as photo or video"
                   >
                     {icon("images")}
@@ -503,10 +497,10 @@ export function renderComposer(p: ComposerRenderParams): Content {
                   </button>
                   <button
                     type="button"
-                    class={"attach-mode-btn" + (allMediaAsFile ? " active" : "")}
+                    class={"attach-mode-btn" + (sendAsFile ? " active" : "")}
                     data-action="set-attach-mode"
                     data-value="file"
-                    aria-pressed={String(allMediaAsFile)}
+                    aria-pressed={String(sendAsFile)}
                     title="Send without compression as original files"
                   >
                     {icon("file-text")}
@@ -544,8 +538,6 @@ export function renderComposer(p: ComposerRenderParams): Content {
               (file, index) => {
                 const isImg = isImageFile(file);
                 const isVid = isVideoFile(file);
-                const sendMode = effectiveMode(file);
-                const sendAsFile = sendMode === "file";
                 const previewUrl = isImg || isVid ? previewUrlFor(file) : undefined;
                 const sizeText = formatBytes(file.size);
                 const activeFile = Boolean(
@@ -631,14 +623,6 @@ export function renderComposer(p: ComposerRenderParams): Content {
                               String(index),
                               "thumb-btn",
                             )}
-                          {p.supportsMediaToggle &&
-                            tool(
-                              "file-text",
-                              "Send as uncompressed file",
-                              "toggle-file-mode",
-                              String(index),
-                              "thumb-btn",
-                            )}
                           {tool("x", "Remove " + file.name, "unstage", String(index), "thumb-btn")}
                         </div>
                       )}
@@ -700,15 +684,6 @@ export function renderComposer(p: ComposerRenderParams): Content {
                             "crop",
                             "Crop & edit image",
                             "edit-image",
-                            String(index),
-                            "chip-btn",
-                          )}
-                        {(isImg || isVid) &&
-                          p.supportsMediaToggle &&
-                          tool(
-                            "images",
-                            "Send as compressed photo/video",
-                            "toggle-file-mode",
                             String(index),
                             "chip-btn",
                           )}

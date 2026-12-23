@@ -530,9 +530,24 @@
   max-height: none;
   @apply object-cover;
 }
-.live-app .file-album .album-item-trigger {
-  @apply flex items-center gap-2 min-h-10 text-start py-2 pl-3 pr-10;
-  color: var(--pref-text);
+.message-album.file-album {
+  background: transparent;
+  gap: 0;
+}
+.file-album .message-album-row + .message-album-row {
+  border-top: 1px solid var(--hairline-subtle);
+}
+.live-app :is(.timeline, .thread-body) .message .body .file-album .album-item-trigger {
+  width: 100%;
+  margin: 0;
+  padding: 8px 44px 8px 6px;
+  text-align: start;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.live-app .file-album a.album-item-trigger {
+  cursor: pointer;
 }
 .album-video-icon {
   @apply absolute;

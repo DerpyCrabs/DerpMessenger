@@ -440,13 +440,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     { signal },
   );
   signal.addEventListener("abort", revokeAllFilePreviewUrls, { once: true });
-  const files = new Map<string, File[]>();
-  const mediaKinds = new WeakMap<File, RecordingKind | StagedSendMode>();
-  function effectiveFileMode(file: File): StagedSendMode {
-    const kind = mediaKinds.get(file);
-    if (kind === "file") return "file";
-    if (kind === "media" || kind === "voice" || kind === "round-video") return "media";
-    return isMediaCapableFile(file) ? "media" : "file";
+  const files = new Map<string, { items: File[]; mode: StagedSendMode }>();
+  const mediaKinds = new WeakMap<File, RecordingKind>();
+  function setStagedItems(key: string, items: File[]) {
+    if (items.length) files.set(key, { items, mode: files.get(key)?.mode ?? "media" });
+    else files.delete(key);
   }
   function editingMediaFor(
     message: Message | undefined,
@@ -472,7 +470,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     };
   }
   function clearStagedFiles(key: string) {
-    const existing = files.get(key);
+    const existing = files.get(key)?.items;
     if (!existing) return;
     for (const file of existing) revokeFilePreviewUrl(file);
     files.delete(key);
@@ -487,16 +485,16 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       }
       clearStagedFiles(key);
-      files.set(key, [added[0]!]);
+      setStagedItems(key, [added[0]!]);
       draw();
       return;
     }
-    const current = files.get(key) ?? [];
+    const current = files.get(key)?.items ?? [];
     if (current.length + added.length > 10) {
       report(new Error("Choose up to 10 attachments"));
       return;
     }
-    files.set(key, [...current, ...added]);
+    setStagedItems(key, [...current, ...added]);
     for (const file of added) void probeFileMediaDims(file);
     draw();
   }
@@ -838,7 +836,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (capture && (!currentTarget(capture) || files.has(capture.key))) cancelCapture();
     if (
       dictation &&
-      (!currentTarget(dictation) || !files.get(dictation.key)?.includes(dictation.file))
+      (!currentTarget(dictation) || !files.get(dictation.key)?.items.includes(dictation.file))
     )
       cancelDictation();
     const activeEl = document.activeElement;
@@ -2352,7 +2350,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         for (const key of [...files.keys()]) {
           try {
             if (JSON.parse(key)[0] === chat.id) {
-              for (const file of files.get(key) ?? []) revokeFilePreviewUrl(file);
+              for (const file of files.get(key)?.items ?? []) revokeFilePreviewUrl(file);
               files.delete(key);
             }
           } catch {}
@@ -3463,10 +3461,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     activity.status(history.id, topic || undefined, selected()?.type === "Direct message") || "";
   const composer = (scope: ComposerScope = "main") => {
     const key = draftKey(scope);
-    const stagedFiles = files.get(key) ?? [];
-    const stagedFileModes = new Map<File, StagedSendMode>(
-      stagedFiles.map((f) => [f, effectiveFileMode(f)]),
-    );
+    const stagedFiles = files.get(key)?.items ?? [];
     const scopedEditing = composerState(scope).editing;
     const scopedReplying = composerState(scope).replying;
     const scopedEmoji = emoji && emojiScope === scope;
@@ -3500,7 +3495,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       emojiOpen: scopedEmoji,
       emojiView: scopedEmoji ? expressions.view() : false,
       stagedFiles,
-      stagedFileModes,
+      stagedMode: files.get(key)?.mode,
       supportsMediaToggle: selected()?.source === "Telegram",
       uploadPercent: transfer?.key === key ? transfer.percent : undefined,
       uploadLabel: transfer?.key === key ? transfer.label : undefined,
@@ -4649,15 +4644,15 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           {imageEditKey && files.has(imageEditKey) && (
             <ImageEditor
               identity={imageEditKey}
-              data={{ file: files.get(imageEditKey)![imageIndex] }}
+              data={{ file: files.get(imageEditKey)!.items[imageIndex] }}
               actions={{
                 Apply: ({ file }) => {
-                  const list = files.get(imageEditKey) ?? [];
+                  const list = files.get(imageEditKey)?.items ?? [];
                   const prevFile = list[imageIndex];
                   const prevKind = prevFile ? mediaKinds.get(prevFile) : undefined;
                   if (prevKind) mediaKinds.set(file, prevKind);
                   if (prevFile && prevFile !== file) revokeFilePreviewUrl(prevFile);
-                  files.set(
+                  setStagedItems(
                     imageEditKey,
                     list.map((item, index) => (index === imageIndex ? file : item)),
                   );
@@ -5012,7 +5007,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     }
     const scopedReplying = composerState(scope).replying;
     const scopedEditing = composerState(scope).editing;
-    const attachments = isExplicitSend ? undefined : files.get(key),
+    const attachments = isExplicitSend ? undefined : files.get(key)?.items,
       draftText = isExplicitSend ? explicitText : drafts.get(key) || "",
       isRocket = selected()?.source === "Rocket.Chat",
       entities = !isExplicitSend && selected()?.source === "Telegram" ? drafts.mentions(key) : [],
@@ -5138,19 +5133,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     const targetAccountId = snapshot.chats.find((chat) => chat.id === cid)?.accountId;
     const expectedThread = scope === "thread" ? thread : "";
     const savedAttachments = attachments ? [...attachments] : undefined;
-    const savedKinds = new Map<File, RecordingKind | StagedSendMode>();
-    if (savedAttachments) {
-      for (const file of savedAttachments) {
-        const kind = mediaKinds.get(file);
-        if (kind) savedKinds.set(file, kind);
-      }
-    }
-    const restoreFileMeta = (restored: readonly File[]) => {
-      for (const file of restored) {
-        const kind = savedKinds.get(file);
-        if (kind) mediaKinds.set(file, kind);
-      }
-    };
+    const savedMode = files.get(key)?.mode ?? "media";
+    const effectiveFileMode = (file: File): StagedSendMode =>
+      isMediaCapableFile(file) ? savedMode : "file";
 
     if (savedAttachments && !id) {
       // Clear composer synchronously so user can immediately type/send the next message.
@@ -5523,10 +5508,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
             updateChatLastMessageSummary(cid, originalMessage);
           }
           if (!signal.aborted) {
-            const activeEmpty = !(drafts.get(key) || "").trim() && !files.get(key)?.length;
+            const activeEmpty = !(drafts.get(key) || "").trim() && !files.get(key)?.items.length;
             if (savedAttachments?.length) {
-              restoreFileMeta(savedAttachments);
-              files.set(key, savedAttachments);
+              files.set(key, { items: savedAttachments, mode: savedMode });
             }
             if (draftText) drafts.set(key, draftText, entities);
             if (!editState.editing && !editState.replying && activeEmpty) {
@@ -5619,7 +5603,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const data = new FormData();
       data.set("file", file);
       const result = await uploadForm("/api/voice/transcribe", data, controller.signal, () => {});
-      if (dictation !== target || !currentTarget(target) || !files.get(key)?.includes(file)) return;
+      if (dictation !== target || !currentTarget(target) || !files.get(key)?.items.includes(file)) return;
       const text = (result as { text?: string })?.text?.trim();
       if (!text)
         throw new Error("No speech detected. You can listen to the recording or try again.");
@@ -5630,9 +5614,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       const after = end < value.length && /\S/.test(value[end]!) ? " " : "";
       input.setRangeText(before + text + after, start, end, "end");
       drafts.set(key, input.value);
-      const remaining = files.get(key)!.filter((f) => f !== file);
-      if (remaining.length) files.set(key, remaining);
-      else files.delete(key);
+      const remaining = files.get(key)!.items.filter((f) => f !== file);
+      setStagedItems(key, remaining);
       revokeFilePreviewUrl(file);
       if (currentComposerScope() === scope) focus(composerSelector(scope));
     } catch (reason) {
@@ -5706,8 +5689,8 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (target.intent === "text") void dictate(scope, file);
           if (
             target.intent === "send" &&
-            files.get(key)?.[0] === file &&
-            files.get(key)?.length === 1
+            files.get(key)?.items[0] === file &&
+            files.get(key)?.items.length === 1
           ) {
             const form = root.querySelector<HTMLTextAreaElement>(composerSelector(scope))?.form;
             if (form) void submitMessage(form).catch(report);
@@ -6690,7 +6673,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       case "voice-to-text": {
         const scope = scopeFromElement(b);
-        const file = files.get(draftKey(scope))?.[0];
+        const file = files.get(draftKey(scope))?.items[0];
         if (file) await dictate(scope, file);
         break;
       }
@@ -6705,33 +6688,17 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         break;
       }
       case "set-attach-mode": {
-        const mode: StagedSendMode = v === "file" ? "file" : "media";
         const scope = scopeFromElement(b);
         activeComposerScope = scope;
-        const key = draftKey(scope);
-        for (const f of files.get(key) ?? []) {
-          const existing = mediaKinds.get(f);
-          if (existing === "voice" || existing === "round-video") continue;
-          if (isMediaCapableFile(f)) mediaKinds.set(f, mode);
-        }
-        break;
-      }
-      case "toggle-file-mode": {
-        const scope = scopeFromElement(b);
-        activeComposerScope = scope;
-        const key = draftKey(scope);
-        const f = (files.get(key) ?? [])[Number(v)];
-        if (f && isMediaCapableFile(f)) {
-          mediaKinds.set(f, effectiveFileMode(f) === "file" ? "media" : "file");
-        }
+        const batch = files.get(draftKey(scope));
+        if (batch) batch.mode = v === "file" ? "file" : "media";
         break;
       }
       case "clear-files": {
         const scope = scopeFromElement(b);
         activeComposerScope = scope;
         const key = draftKey(scope);
-        for (const file of files.get(key) ?? []) revokeFilePreviewUrl(file);
-        files.delete(key);
+        clearStagedFiles(key);
         break;
       }
       case "unstage": {
@@ -6739,12 +6706,11 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         activeComposerScope = scope;
         const key = draftKey(scope);
         const indexToRemove = Number(v);
-        const current = files.get(key) ?? [];
+        const current = files.get(key)?.items ?? [];
         const removed = current[indexToRemove];
         if (removed) revokeFilePreviewUrl(removed);
         const next = current.filter((_, index) => index !== indexToRemove);
-        if (next.length) files.set(key, next);
-        else files.delete(key);
+        setStagedItems(key, next);
         break;
       }
       case "pin":
@@ -7092,7 +7058,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const message = getMessage(state.editing);
         if (
           message?.groupedId &&
-          !files.get(draftKey(scope))?.length &&
+          !files.get(draftKey(scope))?.items.length &&
           albumForEdit(message, scope).some((part) => part.id === v)
         ) {
           state.mediaId = v;
@@ -8225,7 +8191,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           !e.target.value &&
           !scopedEditing &&
           !scopedReplying &&
-          !files.get(key)?.length
+          !files.get(key)?.items.length
         ) {
           const rows =
             scope === "thread" ? threadRows : topics.active ? topics.rows : history.messages;
@@ -8289,7 +8255,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         const editingHasMedia = Boolean(
           scopedEditing && editingMediaFor(getMessage(scopedEditing), selected()),
         );
-        if (e.target.value.trim() || files.get(draftKey(scope))?.length || editingHasMedia) {
+        if (e.target.value.trim() || files.get(draftKey(scope))?.items.length || editingHasMedia) {
           e.target.form?.requestSubmit();
         }
         return;
@@ -9264,9 +9230,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           const to = Number(target.dataset.attachIndex);
           const scope = scopeFromElement(target);
           const key = draftKey(scope);
-          const list = files.get(key);
+          const list = files.get(key)?.items;
           if (list && Number.isInteger(to) && to !== from) {
-            files.set(key, reorderStagedFiles(list, from, to, side));
+            setStagedItems(key, reorderStagedFiles(list, from, to, side));
             draw();
           }
         }
