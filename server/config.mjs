@@ -30,12 +30,9 @@ export function localLanOrigins(port) {
 }
 
 export function serverConfig(env = process.env) {
-  const sandbox = env.DERP_SANDBOX === "1";
   const dataRoot = env.XDG_DATA_HOME || join(homedir(), ".local/share");
-  const directory = resolve(
-    env.DERP_DATA_DIR || join(dataRoot, "derpmessenger", sandbox ? "sandbox" : "workspace"),
-  );
-  const port = Number(env.DERP_PORT || (sandbox ? 4288 : 4286));
+  const directory = resolve(env.DERP_DATA_DIR || join(dataRoot, "derpmessenger", "workspace"));
+  const port = Number(env.DERP_PORT || 4288);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid DERP_PORT");
   const host = (env.DERP_HOST || "127.0.0.1").trim();
   const wildcard = host === "0.0.0.0" || host === "::";
@@ -77,7 +74,6 @@ export function serverConfig(env = process.env) {
     allowedOrigins: [...allowed],
     allowLanOrigins: wildcard,
     rocketUrl,
-    sandbox,
     socketPath: join(directory, "mcp.sock"),
   };
 }

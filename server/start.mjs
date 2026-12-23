@@ -115,7 +115,6 @@ const program = Effect.scoped(
       host: app.config.host,
       allowedOrigins: app.config.allowedOrigins,
       port: app.config.port,
-      sandbox: app.config.sandbox,
       directory: app.config.directory,
       socketPath: app.config.socketPath,
       logFile: logger.filePath,

@@ -109,7 +109,6 @@ def verify(width, password):
             stderr=subprocess.DEVNULL,
             env={
                 **os.environ,
-                "DERP_SANDBOX": "1",
                 "DERP_PORT": str(backend_port),
                 "DERP_DIST_DIR": str(assets),
                 "ROCKET_URL": ROCKET,

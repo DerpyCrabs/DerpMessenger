@@ -12,7 +12,7 @@
 
 ## Запуск и локальный API
 
-Из корня проекта установите зависимости командой `vp install --frozen-lockfile`. Для локального Rocket.Chat запустите `DERP_SANDBOX=1 vp dev` и откройте http://127.0.0.1:4288/. Команда `vp dev` по умолчанию использует порт 4286 и настроенный корпоративный origin. После `vp build` командой `vp run start` можно запустить собранный UI и тот же HTTP API. [Маршруты](../server/http.mjs) · [Конфигурация](../server/config.mjs) · [Локальный стенд](../local-chat/README.md)
+Из корня проекта установите зависимости командой `vp install --frozen-lockfile`. Служба `derpmessenger.service` и команда `vp dev` используют http://127.0.0.1:4288/ и общий каталог данных. Запускайте только один процесс. После `vp build` командой `vp run start` можно запустить собранный UI и тот же HTTP API. [Маршруты](../server/http.mjs) · [Конфигурация](../server/config.mjs) · [Локальный стенд](../local-chat/README.md)
 
 | Метод и путь | Результат |
 | --- | --- |

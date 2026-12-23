@@ -1,5 +1,5 @@
 [Unit]
-Description=Forward DerpMessenger sandbox HTTPS proxy to local sing-box
+Description=Forward DerpMessenger test HTTPS proxy to local sing-box
 StartLimitIntervalSec=0
 
 [Service]

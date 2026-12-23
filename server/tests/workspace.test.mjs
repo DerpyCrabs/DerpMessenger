@@ -357,10 +357,11 @@ test("mixed folder keeps offline Telegram rooms across restart and drops them on
 });
 
 test("explicit Rocket.Chat URLs work without a configured server and keep sessions separate", async (t) => {
-  const { serverConfig } = await import("../config.mjs");
-  const store = createStore(await fixture(t));
+  const { testServerConfig } = await import("./config.mjs");
+  const directory = await fixture(t);
+  const store = createStore(directory);
   const calls = [];
-  const ws = createWorkspace(store, { ...serverConfig({ DERP_SANDBOX: "1" }),
+  const ws = createWorkspace(store, { ...testServerConfig(directory),
     rocketLogin: async url => {
       calls.push(url);
       return { userId: "same-id", authToken: "test-only" };

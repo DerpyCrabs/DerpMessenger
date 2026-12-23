@@ -7,12 +7,12 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createApplication } from "../application.mjs";
-import { serverConfig } from "../config.mjs";
+import { testServerConfig } from "./config.mjs";
 
 test("MCP folder and settings mutations reach the live workspace and survive a server restart", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "derp-mcp-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const config = serverConfig({ DERP_DATA_DIR: dir, DERP_SANDBOX: "1" });
+  const config = testServerConfig(dir);
   let app = await createApplication(config);
   t.after(() => app.close());
   assert.equal((await stat(config.socketPath)).mode & 0o777, 0o600);
@@ -70,7 +70,7 @@ test("MCP folder and settings mutations reach the live workspace and survive a s
 test("MCP strictly rejects unknown fields, supports granular notifications, atomic folder membership, attachments, and extended chat tools", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "derp-mcp-ext-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const config = serverConfig({ DERP_DATA_DIR: dir, DERP_SANDBOX: "1" });
+  const config = testServerConfig(dir);
   const providerCalls = [];
   const app = await createApplication(config, {
     connect: (account) => ({
@@ -217,7 +217,7 @@ test("MCP strictly rejects unknown fields, supports granular notifications, atom
 test("MCP resolve_link resolves and reads Rocket.Chat and Telegram chat/thread/topic/message links", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "derp-mcp-links-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const config = serverConfig({ DERP_DATA_DIR: dir, DERP_SANDBOX: "1" });
+  const config = testServerConfig(dir);
   const calls = [];
   const app = await createApplication(config, {
     connect: (account) => {

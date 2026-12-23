@@ -8,7 +8,7 @@ import {fileURLToPath} from "node:url";
 import {Client} from "@modelcontextprotocol/sdk/client/index.js";
 import {StdioClientTransport} from "@modelcontextprotocol/sdk/client/stdio.js";
 import {createApplication} from "../application.mjs";
-import {serverConfig} from "../config.mjs";
+import {testServerConfig} from "./config.mjs";
 import {socketApi} from "../mcp.mjs";
 
 test("one workspace and MCP process address real Rocket.Chat and a Telegram test account independently",{
@@ -17,7 +17,7 @@ test("one workspace and MCP process address real Rocket.Chat and a Telegram test
   await using cleanup=new AsyncDisposableStack();
   const directory=await mkdtemp(join(tmpdir(),"derp-mixed-"));
   cleanup.defer(()=>rm(directory,{recursive:true,force:true}));
-  const config=serverConfig({DERP_SANDBOX:"1",ROCKET_URL:"http://127.0.0.1:4287",DERP_DATA_DIR:directory});
+  const config=testServerConfig(directory, { rocketUrl: "http://127.0.0.1:4287" });
   const {openFixture}=await import("../../telegram/dist-server/ui-fixture.mjs");
   const {telegramDirectory,telegramProvider}=await import("../telegram/provider.ts");
   const app=await createApplication(config,{openTelegram:async account=>

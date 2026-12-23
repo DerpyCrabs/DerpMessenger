@@ -8,6 +8,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { preview } from 'vite-plus';
+import { testServerConfig } from '../../server/tests/config.mjs';
 import { createStore } from '../../server/store.mjs';
 import { createWorkspace } from '../../server/workspace.mjs';
 import { apiHandler } from '../../server/http.mjs';
@@ -28,8 +29,8 @@ const accounts = telegramAccounts(
     telegramProvider(await openFixture(telegramDirectory(account, directory), origin), account.id),
 );
 const telegram = { ...accounts, configured: true };
-const origin = 'http://127.0.0.1:' + port;
-const options = { origin, directory, rocketUrl: 'http://127.0.0.1:4287', telegram, sandbox: true };
+const options = { ...testServerConfig(directory, { port, rocketUrl: 'http://127.0.0.1:4287' }), telegram };
+const { origin } = options;
 const ws = createWorkspace(store, options);
 const api = apiHandler(ws, options);
 const design = process.env.DERP_DESIGN_DEMO === '1';

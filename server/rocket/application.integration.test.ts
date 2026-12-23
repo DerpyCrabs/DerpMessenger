@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createApplication } from "../application.mjs";
-import { serverConfig } from "../config.mjs";
+import { testServerConfig } from "../tests/config.mjs";
 import { RocketClient } from "./index.ts";
 
 test(
@@ -52,11 +52,7 @@ test(
     const address = http.address();
     assert.ok(address && typeof address !== "string");
     const origin = "http://127.0.0.1:" + address.port;
-    const app = await createApplication({
-      ...serverConfig({ DERP_DATA_DIR: directory, DERP_SANDBOX: "1", DERP_PORT: String(address.port) }),
-      rocketUrl: url,
-      socketPath: join(directory, "mcp.sock"),
-    });
+    const app = await createApplication(testServerConfig(directory, { port: address.port, rocketUrl: url }));
     cleanup.defer(() => app.close());
     http.on("request", (req, res) => void app.api(req, res, () => res.writeHead(404).end()));
     async function api(path: string, method = "GET", body?: unknown) {
