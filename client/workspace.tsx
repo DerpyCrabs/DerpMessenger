@@ -122,6 +122,7 @@ import {
   isTimelineBehindChatHead,
   messagePreview,
   reconcileChatWithTimelineHead,
+  rocketReceipts,
   observedImageSize,
   rememberMediaDims,
   rememberReactionPeople,
@@ -770,6 +771,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         isNewerMessageRef(lastMessage, chat.lastMessage) ||
         String(lastMessage.id) === String(chat.lastMessage.id)
       ) {
+        Object.assign(chat, rocketReceipts(chat));
         chat.lastMessage = lastMessage;
       }
     }
@@ -2366,28 +2368,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       // Enforce monotonic Telegram readOutboxMaxId and Rocket.Chat read receipts across snapshot
       // refreshes so a stale cached workspace payload can never flip an already-read message (✓✓)
       // back to sent (✓).
-      const prevOutboxRead = new Map<string, number>();
-      const prevRocketReadLastId = new Map<string, string>();
-      for (const prevChat of snapshot.chats) {
-        if (
-          typeof prevChat.readOutboxMaxId === "number" &&
-          Number.isFinite(prevChat.readOutboxMaxId)
-        ) {
-          prevOutboxRead.set(prevChat.id, prevChat.readOutboxMaxId);
-        }
-        if (
-          prevChat.source === "Rocket.Chat" &&
-          prevChat.lastMessage?.id &&
-          prevChat.lastMessage.mine &&
-          !prevChat.lastMessage.delivery &&
-          !isSyntheticMessageId(prevChat.lastMessage.id) &&
-          prevChat.lastMessage.raw?.unread !== true
-        ) {
-          prevRocketReadLastId.set(prevChat.id, String(prevChat.lastMessage.id));
-        }
-      }
+      const prevChatsById = new Map(snapshot.chats.map((chat) => [chat.id, chat]));
       for (const nextChat of next.chats) {
-        const prevMax = prevOutboxRead.get(nextChat.id);
+        const previous = prevChatsById.get(nextChat.id);
+        if (nextChat.source === "Rocket.Chat")
+          Object.assign(nextChat, rocketReceipts(previous ?? nextChat, nextChat));
+        const prevMax = previous?.readOutboxMaxId;
         if (
           prevMax !== undefined &&
           typeof nextChat.readOutboxMaxId === "number" &&
@@ -2395,12 +2381,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         ) {
           nextChat.readOutboxMaxId = prevMax;
         }
-        const prevReadLastId = prevRocketReadLastId.get(nextChat.id);
+        const last = previous?.lastMessage;
         if (
-          prevReadLastId &&
           nextChat.source === "Rocket.Chat" &&
-          nextChat.lastMessage?.id &&
-          String(nextChat.lastMessage.id) === prevReadLastId &&
+          last?.mine && !last.delivery && !isSyntheticMessageId(last.id) &&
+          last.raw?.unread !== true &&
+          nextChat.lastMessage?.id === last.id &&
           nextChat.lastMessage.mine &&
           nextChat.lastMessage.raw?.unread === true
         ) {
@@ -2516,7 +2502,6 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         if (needsResort) sortChatsInPlace(next.chats, next.accounts);
       }
-      const prevChatsById = new Map(snapshot.chats.map((chat) => [chat.id, chat]));
       const sameLastMsg = (a: Chat["lastMessage"], b: Chat["lastMessage"]) =>
         a === b ||
         (Boolean(a) === Boolean(b) &&
@@ -2555,6 +2540,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           Boolean(a.pinned) === Boolean(b.pinned) &&
           Boolean(a.archived) === Boolean(b.archived) &&
           a.readOutboxMaxId === b.readOutboxMaxId &&
+          a.rocketReadThrough?.id === b.rocketReadThrough?.id &&
+          a.rocketReadThrough?.timestamp === b.rocketReadThrough?.timestamp &&
+          a.rocketReadIds === b.rocketReadIds &&
           a.readInboxMaxId === b.readInboxMaxId &&
           sameLastMsg(a.lastMessage, b.lastMessage));
       let chatsChanged = snapshot.chats.length !== next.chats.length;
@@ -3118,6 +3106,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (isExisting) {
         if (chat) {
           if (chat.lastMessage && String(chat.lastMessage.id) === String(incoming.id)) {
+            Object.assign(chat, rocketReceipts(chat));
             chat.lastMessage = {
               ...chat.lastMessage,
               raw:

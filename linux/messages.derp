@@ -182,12 +182,18 @@ fn seen_by_peer(workspace: JsonDoc, chat: u32, id: Slice[u8], timestamp: i64, un
     }
     let rocket = slice_eq(workspace.obj_get_str_slice(chat, "source"), "Rocket.Chat");
     if rocket {
+        let direct = slice_eq(workspace.obj_get_str_slice(chat, "type"), "Direct message");
+        if direct {
+            if let Some(through) = workspace.obj_get(chat, "rocketReadThrough") {
+                if slice_eq(workspace.obj_get_str_slice(through, "id"), id) || (timestamp > 0i64 && timestamp < stamp(workspace, through)) { return true; }
+            }
+        }
         if let Some(last) = workspace.obj_get(chat, "lastMessage") {
             let last_id = workspace.obj_get_str_slice(last, "id");
             if !synthetic(last_id) && workspace.obj_get_str_slice(last, "delivery").len() == 0usize {
                 let seen = if let Some(raw) = workspace.obj_get(last, "raw") { workspace.obj_get_bool(raw, "unread") != Some(true) } else { true };
                 if slice_eq(last_id, id) && seen { return true; }
-                if slice_eq(workspace.obj_get_str_slice(chat, "type"), "Direct message") && timestamp > 0i64 && stamp(workspace, last) >= timestamp && (seen || workspace.obj_get_bool(last, "mine") != Some(true)) { return true; }
+                if direct && timestamp > 0i64 && stamp(workspace, last) > timestamp && (seen || workspace.obj_get_bool(last, "mine") != Some(true)) { return true; }
             }
         }
     }
@@ -1071,6 +1077,16 @@ fn mixed_telegram_album() can(Alloc, Panic) {
         assert(!album_part(d, file, node));
         other = d.node_next_sibling(node);
     }
+}
+
+@test
+fn rocket_receipt_after_send() can(Alloc,Ffi,Block,Panic) {
+    let ws = try JsonDoc.parse("{\"source\":\"Rocket.Chat\",\"type\":\"Direct message\",\"rocketReadThrough\":{\"id\":\"b\",\"timestamp\":2},\"lastMessage\":{\"id\":\"c\",\"timestamp\":3,\"mine\":true,\"raw\":{\"unread\":true}}}") else |e| panic("room");
+    defer (move ws).dispose();
+    assert(seen_by_peer(ws,ws.root(),"a",1i64,Some(true)));
+    assert(seen_by_peer(ws,ws.root(),"b",2i64,Some(true)));
+    assert(!seen_by_peer(ws,ws.root(),"other",2i64,Some(true)));
+    assert(!seen_by_peer(ws,ws.root(),"c",3i64,Some(true)));
 }
 
 @test

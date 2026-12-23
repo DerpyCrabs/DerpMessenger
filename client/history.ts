@@ -68,8 +68,13 @@ export function reconcileMessages(
   let changed = prev.length !== next.length;
   const out = new Array<Message>(next.length);
   for (let i = 0; i < next.length; i++) {
-    const incoming = next[i]!;
+    let incoming = next[i]!;
     const existing = prevById.get(incoming.id);
+    // A history request can finish after a Rocket.Chat receipt for the same message.
+    if (incoming.mine && incoming.raw?.unread === true && existing?.mine &&
+        !existing.delivery && existing.raw && existing.raw.unread !== true) {
+      incoming = { ...incoming, raw: { ...incoming.raw, unread: false } };
+    }
     if (existing && sameMessage(existing, incoming)) {
       out[i] = existing;
     } else {

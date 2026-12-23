@@ -200,6 +200,12 @@ export function createStore(directory) {
       expires_at INTEGER NOT NULL,
       updated INTEGER NOT NULL,
       PRIMARY KEY(account, scope, key));
+    CREATE TABLE IF NOT EXISTS rocket_dm_reads (
+      account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      chat TEXT PRIMARY KEY, message_id TEXT NOT NULL, stamp INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS rocket_message_reads (
+      account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      chat TEXT NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY(chat, message_id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS seen_messages (
       account TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
       chat TEXT NOT NULL,
@@ -281,7 +287,52 @@ export function createStore(directory) {
     };
   };
   const settings = () => sanitizeSettings(rawSettings());
+  // Keep receipts independent of the evictable history and deleted-message caches.
+  const dmRead = db.prepare("SELECT message_id AS id, stamp AS timestamp FROM rocket_dm_reads WHERE chat=?");
+  const advance = db.prepare(`INSERT INTO rocket_dm_reads VALUES (?,?,?,?)
+    ON CONFLICT(chat) DO UPDATE SET message_id=excluded.message_id, stamp=excluded.stamp
+    WHERE excluded.stamp > rocket_dm_reads.stamp`);
+  const rememberRead = db.prepare("INSERT OR IGNORE INTO rocket_message_reads VALUES (?,?,?)");
+  const wasRead = db.prepare("SELECT 1 FROM rocket_message_reads WHERE chat=? AND message_id=?");
+  const confirmed = (m) => m?.id && !m.delivery && m.kind !== "removed" && m.raw?.t !== "rm" &&
+    !/^(outbox|upload):/.test(m.id);
+  const observeReceipt = (account, chat, m, direct) => {
+    if (!confirmed(m)) return;
+    const read = m.mine && m.raw?.unread !== true;
+    if (read) rememberRead.run(account, chat, String(m.id));
+    // Only a main-timeline receipt or a peer reply can advance the DM boundary.
+    if (direct && (!m.parent || m.raw?.tshow) && (read || m.mine === false) && m.timestamp > 0)
+      advance.run(account, chat, String(m.id), m.timestamp);
+  };
+  const applyRead = (chat, m, through) => {
+    if (!m?.mine || m.raw?.unread !== true || !confirmed(m)) return m;
+    const earlier = through && (through.id === m.id || (m.timestamp > 0 && m.timestamp < through.timestamp));
+    if (!earlier && !wasRead.get(chat, String(m.id))) return m;
+    return { ...m, raw: { ...m.raw, unread: false } };
+  };
   return {
+    rememberRocketRooms(account, rooms) {
+      transaction(() => {
+        for (const room of rooms)
+          observeReceipt(account, publicChatId(account, room.id), room.lastMessage, room.type === "Direct message");
+      });
+    },
+    rocketRooms(account, rooms) {
+      return rooms.map((room) => {
+        const chat = publicChatId(account, room.id);
+        const through = room.type === "Direct message" && dmRead.get(chat);
+        const resolved = applyRead(chat, room.lastMessage, through);
+        if (!through && resolved === room.lastMessage) return room;
+        return { ...room, lastMessage: resolved, ...(through ? { rocketReadThrough: { ...through } } : {}) };
+      });
+    },
+    rocketMessages(account, chat, messages, direct = false) {
+      return transaction(() => {
+        for (const m of messages) observeReceipt(account, chat, m, direct);
+        const through = dmRead.get(chat);
+        return messages.map((m) => applyRead(chat, m, through));
+      });
+    },
     accounts: () =>
       db
         .prepare("SELECT id,source,name,url FROM accounts ORDER BY rowid")

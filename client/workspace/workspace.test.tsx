@@ -4586,6 +4586,28 @@ describe("EffectWeb workspace", () => {
       lastMessage: { id: "m-reply", mine: false, timestamp: 3000 },
     };
     expect(isOutgoingMessageRead(staleCachedHead, chatAfterReply)).toBe(true);
+
+    const earlier = { ...staleCachedHead, id: "earlier", timestamp: 1000 };
+    const sent = { ...staleCachedHead, id: "new", timestamp: 4000 };
+    for (const before of [readChat, chatAfterReply]) {
+      const after = reconcileChatWithTimelineHead(before, sent);
+      expect(isOutgoingMessageRead(earlier, after)).toBe(true);
+      expect(isOutgoingMessageRead(staleCachedHead, after)).toBe(true);
+      expect(isOutgoingMessageRead(sent, after)).toBe(false);
+      const another = { ...sent, id: "next", timestamp: 5000 };
+      const latest = reconcileChatWithTimelineHead(after, another);
+      expect(isOutgoingMessageRead(staleCachedHead, latest)).toBe(true);
+      expect(isOutgoingMessageRead(sent, latest)).toBe(false);
+      expect(isOutgoingMessageRead(another, latest)).toBe(false);
+    }
+    const group = reconcileChatWithTimelineHead({ ...readChat, type: "Group" }, sent);
+    expect(isOutgoingMessageRead(earlier, group)).toBe(false);
+    expect(isOutgoingMessageRead(staleCachedHead, group)).toBe(true);
+    expect(isOutgoingMessageRead(sent, group)).toBe(false);
+    const { rocketReceipts } = await import("../messages");
+    const restored = { ...readChat, lastMessage: sent, rocketReadThrough: { id: "reply", timestamp: 3000 } };
+    expect(rocketReceipts(readChat, restored).rocketReadThrough).toEqual(restored.rocketReadThrough);
+    expect(rocketReceipts(restored, readChat).rocketReadThrough).toEqual(restored.rocketReadThrough);
   });
 
   it("scales ordered list marker width for multi-digit lists and avoids false italic on spaced math symbols", async () => {

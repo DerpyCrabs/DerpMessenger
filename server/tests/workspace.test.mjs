@@ -51,6 +51,84 @@ test("folders spanning accounts survive restart and remove only signed-out accou
   assert.deepEqual(store.chatPrefs(b), { muted: true });
   assert.equal(JSON.stringify(store.accounts()).includes("authToken"), false);
 });
+test("Rocket.Chat receipts survive sends, stale history, offline open and restart", async (t) => {
+  const dir = await fixture(t);
+  let store = createStore(dir);
+  store.saveAccount(account("rc"));
+  const outgoing = (id, timestamp) => ({ id, timestamp, mine: true, kind: "text", raw: { unread: true } });
+  const older = outgoing("older", 1000), read = outgoing("read", 2000), sent = outgoing("sent", 3000);
+  let lastMessage = read;
+  let offline = false;
+  const connect = () => ({
+    rooms: async () => [
+      { id: "dm", type: "Direct message", lastMessage },
+      { id: "group", type: "Channel", lastMessage },
+    ],
+    history: async () => {
+      if (offline) throw Object.assign(new Error("offline"), { status: 503 });
+      return { messages: lastMessage === sent ? [older, read, sent] : [older, read] };
+    },
+    send: async () => sent,
+  });
+  let ws = createWorkspace(store, { connect });
+  const chats = ["rc:dm", "rc:group"];
+  await ws.snapshot();
+  for (const id of chats) await ws.chat(id, "history", {});
+  lastMessage = { ...read, raw: undefined };
+  await ws.snapshot();
+  for (const id of chats) await ws.chat(id, "send", { text: "next" });
+  lastMessage = sent;
+  await ws.snapshot();
+  await ws.close();
+  store.close();
+  store = createStore(dir);
+  ws = createWorkspace(store, { connect });
+  t.after(async () => { await ws.close(); store.close(); });
+  const check = (id, page) => assert.deepEqual(page.messages.map(m => m.raw?.unread),
+    [id === "rc:group", false, true]);
+  const snapshot = await ws.snapshot({ cachedOnly: true });
+  assert.deepEqual(snapshot.chats.find(c => c.id === "rc:dm").rocketReadThrough, { id: "read", timestamp: 2000 });
+  for (const id of chats) {
+    check(id, ws.openChat(id).history);
+    check(id, await ws.chat(id, "history", {}));
+    offline = true;
+    check(id, await ws.chat(id, "history", {}));
+    offline = false;
+  }
+  store.removeAccount("rc");
+  store.saveAccount(account("rc"));
+  assert.equal(store.rocketMessages("rc", "rc:dm", [read])[0].raw.unread, true);
+});
+
+test("live Rocket.Chat receipts survive stale events and stay scoped to the chat", async (t) => {
+  const store = createStore(await fixture(t));
+  store.saveAccount(account("rc"));
+  const started = Promise.withResolvers();
+  const ws = createWorkspace(store, { connect: () => ({
+    rooms: async () => [{ id: "dm", type: "Direct message" }, { id: "group", type: "Channel" }],
+    updates: (_, send) => started.resolve(send),
+  }) });
+  await ws.snapshot();
+  const events = [];
+  const off = ws.subscribe(e => { if (e.kind === "message-live") events.push(e.message); });
+  t.after(async () => { off(); await ws.close(); store.close(); });
+  const send = await started.promise;
+  const live = (roomId, message) => send({ type: "message", roomId, liveMessages: [message] });
+  const m = { id: "a", timestamp: 1000, mine: true, raw: { unread: true } };
+  live("group", { ...m, raw: {} });
+  live("group", m);
+  assert.equal(events.at(-1).raw.unread, false);
+  live("dm", m);
+  assert.equal(events.at(-1).raw.unread, true);
+  live("dm", { id: "reply", timestamp: 2000, mine: false });
+  live("dm", { ...m, id: "thread", parent: "root", timestamp: 4000, raw: {} });
+  live("dm", { ...m, id: "queued", delivery: "queued", timestamp: 5000, raw: {} });
+  live("dm", m);
+  assert.equal(events.at(-1).raw.unread, false);
+  live("dm", { ...m, id: "new", timestamp: 2000 });
+  assert.equal(events.at(-1).raw.unread, true);
+});
+
 test("subscribing after initial list starts live updates and unsubscribing releases the stream", async (t) => {
   const store = createStore(await fixture(t));
   t.after(() => store.close());

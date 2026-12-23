@@ -3,6 +3,14 @@ import assert from "node:assert/strict";
 import {Conversation, reconcileMessages} from "../history.ts";
 const response=(messages,cursor=null)=>Response.json({messages,cursor});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+test("a late history page keeps the outgoing Rocket.Chat receipt but applies edits", () => {
+  const seen = { id: "a", mine: true, raw: {} };
+  const stale = { ...seen, text: "edited", raw: { unread: true, pinned: true } };
+  const other = { ...stale, id: "b" };
+  const { messages } = reconcileMessages([seen], [stale, other]);
+  assert.deepEqual(messages[0], { ...stale, raw: { unread: false, pinned: true } });
+  assert.equal(messages[1].raw.unread, true);
+});
 test("a delayed snapshot cannot replace the chat selected afterward",async t=>{
   const requests=[];
   t.mock.method(globalThis,"fetch",url=>new Promise(resolve=>requests.push({url,resolve})));

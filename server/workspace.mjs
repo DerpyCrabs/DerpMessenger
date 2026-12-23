@@ -753,6 +753,7 @@ export function createWorkspace(
             }
             if (rid) {
               const chatId = publicChatId(account.id, rid);
+              const room = (store.cached(account.id, "rooms") ?? []).find((r) => r.id === rid);
               const cachedBeforeDrop =
                 event.type === "message"
                   ? store.cached(account.id, "history:" + rid, JSON.stringify([50, null]))
@@ -777,6 +778,11 @@ export function createWorkspace(
               }
               if (event.type === "message") {
                 if (Array.isArray(event.liveMessages) && event.liveMessages.length) {
+                  if (account.source === "Rocket.Chat") {
+                    event.liveMessages = store.rocketMessages(
+                      account.id, chatId, event.liveMessages, room?.type === "Direct message",
+                    );
+                  }
                   const enrichedLive = [];
                   const toRemember = [];
                   for (const lm of event.liveMessages) {
@@ -838,7 +844,6 @@ export function createWorkspace(
                     );
                   })(),
               );
-              const room = (store.cached(account.id, "rooms") ?? []).find((r) => r.id === rid);
               let rocketThreadRelevant;
               if (rawRocketMsg) {
                 const fullAccount = store.accounts().some((a) => a.id === account.id)
@@ -1161,6 +1166,9 @@ export function createWorkspace(
         pending = (async () => {
           const client = await provider(account.id);
           const rawRooms = await client.rooms();
+          // A newer live preview may hide a receipt for the previous head.
+          if (account.source === "Rocket.Chat" && pendingRooms.get(account.id) === entry && !closed)
+            store.rememberRocketRooms(account.id, rawRooms);
           const previous = store.cached(account.id, "rooms") ?? [];
           const preserved =
             account.source === "Rocket.Chat"
@@ -1206,6 +1214,7 @@ export function createWorkspace(
       return workspace.withPreferences(account, rooms);
     },
     withPreferences(account, rooms) {
+      if (account.source === "Rocket.Chat") rooms = store.rocketRooms(account.id, rooms);
       const prefs=store.chatPrefsForAccount(account.id);
       const now = Date.now();
       return rooms.map((room) => {
@@ -1450,7 +1459,9 @@ export function createWorkspace(
           ? {
               ...cached,
               messages: attachTranscriptions(
-                mergeDeletedIntoMessages(id, acc.source, cached.messages ?? [], {
+                mergeDeletedIntoMessages(id, acc.source, acc.source === "Rocket.Chat"
+                  ? store.rocketMessages(account, id, cached.messages ?? [])
+                  : cached.messages ?? [], {
                   hasRequestCursor: false,
                   hasNextCursor: Boolean(cached.cursor),
                 }),
@@ -1606,6 +1617,10 @@ export function createWorkspace(
           throw error;
         }
         value = { ...cached, offline: true };
+      }
+      if (!closed && revision === clientRevision.get(account) && Array.isArray(value?.messages) &&
+          store.account(account).source === "Rocket.Chat") {
+        value = { ...value, messages: store.rocketMessages(account, id, value.messages) };
       }
       const actionMeta =
         action === "read"

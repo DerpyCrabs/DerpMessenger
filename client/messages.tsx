@@ -711,18 +711,63 @@ export function isNewerMessageRef(
   return (Number(candidate.timestamp) || 0) > (Number(current.timestamp) || 0);
 }
 
+// A newer send replaces lastMessage while cached history can still say unread.
+function rocketReadThrough(chat: Chat): Chat["rocketReadThrough"] {
+  if (chat.source !== "Rocket.Chat" || chat.type !== "Direct message") return;
+  const last = chat.lastMessage;
+  const previous = chat.rocketReadThrough;
+  if (
+    !last?.timestamp ||
+    last.delivery ||
+    isSyntheticMessageId(last.id) ||
+    (last.mine && last.raw?.unread === true) ||
+    (previous && previous.timestamp >= last.timestamp)
+  ) {
+    return previous;
+  }
+  return { id: last.id, timestamp: last.timestamp };
+}
+
+// Keep receipts visible while an older history page or a local send is in flight.
+export function rocketReceipts(chat: Chat, next?: Chat): Pick<Chat, "rocketReadThrough" | "rocketReadIds"> {
+  if (chat.source !== "Rocket.Chat") return {};
+  if (chat.type === "Direct message") {
+    const before = rocketReadThrough(chat);
+    const after = next && rocketReadThrough(next);
+    return { rocketReadThrough: after && (!before || after.timestamp > before.timestamp) ? after : before };
+  }
+  let ids = chat.rocketReadIds;
+  for (const last of [chat.lastMessage, next?.lastMessage]) {
+    if (last?.mine && !last.delivery && !isSyntheticMessageId(last.id) &&
+        last.raw?.unread !== true && !ids?.has(last.id)) {
+      ids = new Set(ids).add(last.id);
+    }
+  }
+  return { rocketReadIds: ids };
+}
+
 /**
  * Single source of truth for outgoing read receipts across both the timeline
  * and the chat-list sidebar.
  */
 export function isOutgoingMessageRead(
   m: Pick<Message, "id" | "delivery" | "raw"> & { timestamp?: number },
-  chat?: Pick<Chat, "source" | "type" | "readOutboxMaxId" | "lastMessage">,
+  chat?: Pick<Chat, "source" | "type" | "readOutboxMaxId" | "lastMessage" | "rocketReadThrough" | "rocketReadIds">,
 ): boolean {
   if (m.delivery || isSyntheticMessageId(m.id)) return false;
   if (chat?.readOutboxMaxId !== undefined) {
     const id = Number(m.id);
     return Number.isFinite(id) && id > 0 && id <= chat.readOutboxMaxId;
+  }
+  const through = chat?.rocketReadThrough;
+  if (chat?.rocketReadIds?.has(m.id)) return true;
+  if (
+    chat?.source === "Rocket.Chat" &&
+    chat.type === "Direct message" &&
+    through &&
+    (through.id === m.id || (m.timestamp && m.timestamp > 0 && m.timestamp < through.timestamp))
+  ) {
+    return true;
   }
   if (
     chat?.source === "Rocket.Chat" &&
@@ -740,7 +785,7 @@ export function isOutgoingMessageRead(
       chat.type === "Direct message" &&
       lmTs > 0 &&
       mTs > 0 &&
-      lmTs >= mTs &&
+      lmTs > mTs &&
       (!lm.mine || lm.raw?.unread !== true)
     ) {
       return true;
@@ -808,6 +853,7 @@ export function reconcileChatWithTimelineHead(chat: Chat, head: Message | undefi
   }
   return {
     ...chat,
+    ...rocketReceipts(chat),
     summary: nextSummary,
     timestamp: Math.max(Number(chat.timestamp) || 0, Number(head.timestamp) || 0) || chat.timestamp,
     lastMessage: {

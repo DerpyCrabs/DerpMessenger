@@ -73,6 +73,8 @@ export type Chat = {
   unreadMark?: boolean;
   readInboxMaxId?: number;
   readOutboxMaxId?: number;
+  rocketReadThrough?: { id: string; timestamp: number };
+  rocketReadIds?: ReadonlySet<string>;
   unreadMentions?: number;
   userMentions?: number;
   groupMentions?: number;
