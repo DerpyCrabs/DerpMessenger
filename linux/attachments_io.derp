@@ -320,7 +320,7 @@ fn multipart(pool: HttpPool, target: Slice[u8], spec: Slice[u8], op: Transfer, s
     let request = Request { method: if op == Transfer.Edit { "PATCH" } else { "POST" }, url: url.as_slice(), media: media_type.as_slice(), extra_headers: Some(headers[..]), timeout_ms: 1800000u64, ..default };
     var cause = HttpFailure.new();
     var body = Encoder.new(op == Transfer.Edit); defer (move body).dispose();
-    var res = try pool.upload(request, stop, inout cause, |inout chunk: StrBuf| { return body.next(inout chunk, spec, media_type.as_slice()[start..]); }) else |e| return Err(Failure.Transport);
+    var res = try pool.upload(request, stop, inout cause, |inout chunk: StrBuf| { return body.next(inout chunk, spec, media_type.as_slice()[start..]); }, None) else |e| return Err(Failure.Transport);
     defer (move res).dispose();
     ensure(res.status >= 200u16 && res.status < 300u16, Failure.Status(res.status));
     var result = StrBuf.new(); defer (move result).dispose();
