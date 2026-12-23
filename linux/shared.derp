@@ -90,7 +90,7 @@ impl Shared {
         return Shared { copied:StrBuf.new(), toggle: key(0usize), bar: SharedBar.new(), data: SharedData.new(), scroll: key(1usize), more: key(2usize), again: key(3usize), clear: key(4usize), empty_clear: key(5usize), items: Vec::[Item].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Shared { tip:_, show_tip:_, tip_due:_, copied,copied_until:_, toggle: _, open: _, bar: _, data, shimmer: _, offset: _, scroll: _, more: _, again: _, clear: _, empty_clear: _, reset: _, items, control:_, animating:_, hovered: _, revision: _ } = move self;
+        let Shared { copied, data, items, .. } = move self;
         (move data).dispose(); (move items).dispose();(move copied).dispose();
     }
     pub fn show(inout self, f: Frame, ws: JsonDoc, chat: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {

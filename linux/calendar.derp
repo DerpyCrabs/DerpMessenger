@@ -11,6 +11,7 @@ import icons.{ Icons };
 
 
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Calendar {
     pub picker: Picker, parts: [DateFields;2], time: bool = false, pressed: u64 = 0u64, back: Option[bool] = None
 }
@@ -47,10 +48,6 @@ impl Calendar {
     pub fn sync(inout self, index: usize, value: Slice[u8]) {
         let fields = segments(value,self.time);
         if self.parts[index].value() != fields.value() { self.parts[index] = fields; }
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Calendar { picker, time:_, parts:_, pressed:_, back:_ } = move self;
-        (move picker).dispose();
     }
     pub fn reset(inout self) can(Alloc) {
         self.picker.reset(); self.parts = [segments("",self.time);2]; self.pressed = 0u64; self.back = None;

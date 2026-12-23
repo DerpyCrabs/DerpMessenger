@@ -38,10 +38,10 @@ fn describe(d: JsonDoc, inout out: StrBuf) can(Alloc, Ffi) {
     if out.is_empty() { out.append("Inherit"); }
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct FolderAlerts { editor: AlertEditor }
 impl FolderAlerts {
     pub fn new() -> FolderAlerts can(Panic) { return FolderAlerts { editor: AlertEditor.new(true) }; }
-    pub fn dispose(own self) can(Alloc) { let FolderAlerts { editor } = move self; (move editor).dispose(); }
     pub fn load(inout self, ws: JsonDoc, folder: Option[u32]) -> Result[(), UiError] can(Alloc) {
         var src = StrBuf.new(); defer (move src).dispose();
         if let Some(node) = folder {

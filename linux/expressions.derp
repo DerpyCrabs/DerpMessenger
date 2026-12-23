@@ -65,7 +65,7 @@ impl Picker {
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         if self.deadline != None { let h = self.history.as_slice()[self.index]; h.save(self.accounts.as_slice()[h.start..h.end]); }
-        let Picker { deadline: _, restore: _, chosen, codes, catalog, offset: _, assets, main: _, thread: _, search: _, clear: _, scroll: _, area: _, active: _, keys, cells, accounts, history, index: _, query, top: _ } = move self;
+        let Picker { chosen, codes, catalog, assets, keys, cells, accounts, history, query, .. } = move self;
         (move chosen).dispose(); (move codes).dispose(); (move catalog).dispose(); (move assets).dispose(); (move keys).dispose(); (move cells).dispose(); (move accounts).dispose(); (move history).dispose(); (move query).dispose();
     }
     fn flush(inout self) can(Alloc, Ffi, Block) {

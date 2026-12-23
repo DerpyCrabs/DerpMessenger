@@ -33,7 +33,7 @@ fn center(ratio: f32, w: f32, h: f32) -> Crop {
 fn scale(n: f32, extent: u32) -> u32 { return max(1.0f32, n * (extent as f32) + 0.5f32) as u32; }
 pub linear struct Preview { pub name: StrBuf, pub encoded: Option[Vec[u8]], pub img: ImageHandle, w: u32, h: u32 }
 impl Preview {
-    pub fn dispose(own self) can(Alloc) { let Preview { name, encoded, img, w: _, h: _ } = move self; (move name).dispose(); (move img).dispose(); if let Some(v) = move encoded { (move v).dispose(); } }
+    pub fn dispose(own self) can(Alloc) { let Preview { name, encoded, img, .. } = move self; (move name).dispose(); (move img).dispose(); if let Some(v) = move encoded { (move v).dispose(); } }
 }
 fn image_view(src: Image) -> ImageView { return ImageView { width: src.width(), height: src.height(), stride: (src.width() as usize) * 4usize, pixels: src.pixels() }; }
 fn transform(src: ImageView, c: Edit) -> Result[Image, Failure] can(Alloc) {
@@ -117,7 +117,7 @@ impl Editor {
         return Editor { tools: Tools.new(), source: StrBuf.new(), job: None, result: None, current: None, past: Vec::[Edit].new(), future: Vec::[Edit].new(), edit: default_edit(), keys, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Editor { open: _, stage: _, index: _, tools, source, job, result, current, past, future, edit: _, keys: _, tool: _, saving: _, failed: _, dirty: _, gesture: _, pending_filters: _ } = move self;
+        let Editor { tools, source, job, result, current, past, future, .. } = move self;
         (move tools).dispose(); (move source).dispose(); (move past).dispose(); (move future).dispose();
         if let Some(p) = move job { (move p).dispose(); } if let Some(v) = move current { (move v).dispose(); } if let Some(v) = move result { (move v).dispose(); }
     }
@@ -273,7 +273,7 @@ impl Editor {
 }
 impl Preview {
     pub fn apply(own self, inout item: Item) can(Alloc) {
-        let Preview { name, encoded, img, w: _, h: _ } = move self;
+        let Preview { name, encoded, img, .. } = move self;
         if let Some(bytes) = encoded { item.meta.size = bytes.len() as i64; }
         let old = replace::[StrBuf](inout item.path, move name); (move old).dispose();
         if let Some(v) = replace::[Option[Vec[u8]]](inout item.encoded, move encoded) { (move v).dispose(); }

@@ -35,24 +35,18 @@ fn sender(d: JsonDoc) -> Slice[u8] {
     if id.is_empty() { return d.obj_get_str_slice(d.root(),"name"); }
     return id;
 }
+@derive(std.core.dispose.Dispose)
 linear struct Person { data: JsonDoc, kind: usize, expires: Instant }
 impl Person {
-    pub fn dispose(own self) can(Alloc) {
-        let Person { data, kind: _, expires: _ } = move self;
-        (move data).dispose();
-    }
     fn matches(self, chat: Slice[u8], thread: Slice[u8]) -> bool {
         return slice_eq(self.data.obj_get_str_slice(self.data.root(),"chatId"),chat)
             && slice_eq(self.data.obj_get_str_slice(self.data.root(),"threadId"),thread);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct People { entries: LinearVec[Person] }
 impl People {
     pub fn new() -> People { return People { entries: LinearVec::[Person].new() }; }
-    pub fn dispose(own self) can(Alloc) {
-        let People { entries } = move self;
-        (move entries).dispose();
-    }
     fn index(self, d: JsonDoc) -> Option[usize] {
         let chat = d.obj_get_str_slice(d.root(),"chatId");
         let thread = d.obj_get_str_slice(d.root(),"threadId");

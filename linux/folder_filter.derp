@@ -65,14 +65,11 @@ fn read_key(query:Slice[u8],key:Slice[u8],fallback:Slice[u8],inout out:StrBuf) c
         try percent_decode(raw,PercentMode.Form,inout out) else |e| {out.clear();return;};
     } else {out.append(fallback);}
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Rail { account:StrBuf, pub archive:bool=false, pub dialogs:bool=false, keys: Vec[Entry], selected: StrBuf, scroll: Target, pub active: Option[u32] = None }
 impl Rail {
     pub fn new() -> Rail can(Panic) {
         return Rail { account:StrBuf.new(), keys: Vec::[Entry].new(), selected: StrBuf.new(), scroll: Target.fresh(0usize) ?? panic("rail"), ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Rail { account,archive:_,dialogs:_,keys, selected, scroll: _, active: _ } = move self;
-        (move account).dispose(); (move keys).dispose(); (move selected).dispose();
     }
     pub fn filter(self)->Slice[u8] {return self.account.as_slice();}
     pub fn includes_account(self,ws:JsonDoc,node:u32)->bool {

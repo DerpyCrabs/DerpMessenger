@@ -19,12 +19,9 @@ import rune.{ Frame, UiError, UiStyle, TextSpan };
 import rune.scene.{ Point, Rect, FontWeight, ColorRgba, ShadowSpec, TextRequest, TextStyle, TextWidth };
 import rune.text.{ TextEngine };
 
+@derive(std.core.dispose.Dispose)
 linear struct Profile { account: StrBuf, user: StrBuf, until: Option[Instant], data: JsonDoc, status: StrBuf }
 impl Profile {
-    pub fn dispose(own self) can(Alloc) {
-        let Profile { account, user, until: _, data, status } = move self;
-        (move account).dispose(); (move user).dispose(); (move data).dispose(); (move status).dispose();
-    }
     fn matches(self, account: Slice[u8], user: Slice[u8]) -> bool {
         return self.account.eq_slice(account) && slice_eq_ascii_ci(self.user.as_slice(), user);
     }
@@ -125,7 +122,7 @@ impl Card {
         self.status.clear(); self.avatar.clear(); self.loaded = false; self.offset = None; self.cache.clear();
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Card { account, user, name, open: _, message: _, outgoing: _, fade: _, anchor: _, panel: _, height: _, job, cache, status, status_end: _, presence: _, loaded: _, avatar, offset: _ } = move self;
+        let Card { account, user, name, job, cache, status, avatar, .. } = move self;
         (move account).dispose(); (move user).dispose(); (move name).dispose(); (move avatar).dispose(); (move cache).dispose(); (move status).dispose();
         if let Some(t) = move job { (move t).dispose(); }
     }

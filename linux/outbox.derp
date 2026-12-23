@@ -33,7 +33,7 @@ pub linear struct Entry {
 }
 impl Entry {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Entry { confirmed, unread: _, timestamp: _, settled: _, quote: _, started: _, uploading: _, chat, thread, text, body, key_start: _, key_end: _, retry: _, cancel: _, request, failed: _, reason, retry_at: _, preview, fraction: _, sending: _, cancelling: _, aborted: _, cancel_error: _, deletion } = move self;
+        let Entry { confirmed, chat, thread, text, body, request, reason, preview, deletion, .. } = move self;
         (move confirmed).dispose(); (move reason).dispose(); (move preview).dispose();
         if let Some(task) = move deletion { (move task).dispose(); }
         (move chat).dispose(); (move thread).dispose();
@@ -401,7 +401,7 @@ linear struct QueuedLine {
 }
 impl QueuedLine {
     pub fn dispose(own self) can(Alloc,Ffi,Block) {
-        let QueuedLine { chat, text, timestamp: _, tg: _, read, dirty: _ } = move self;
+        let QueuedLine { chat, text, read, .. } = move self;
         if let Some(task) = move read { (move task).dispose(); }
         (move chat).dispose(); (move text).dispose();
     }
@@ -468,7 +468,7 @@ pub linear struct Delivery {
 impl Delivery {
     pub fn new() -> Delivery { return Delivery { previews: LinearVec::[QueuedLine].new(), buttons: Vec::[Actions].new(), job: None, failed: false, ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Delivery { previews, buttons, job, failed: _, checking, due: _, active: _ } = move self;
+        let Delivery { previews, buttons, job, checking, .. } = move self;
         if let Some(task) = move checking { (move task).dispose(); }
         (move previews).dispose();
         (move buttons).dispose();

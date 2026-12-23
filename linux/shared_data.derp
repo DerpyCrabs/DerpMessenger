@@ -60,17 +60,10 @@ fn continuation(page: JsonDoc, browse: bool, prior: Slice[u8], inout out: StrBuf
     }
     return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 linear struct Page { chat: StrBuf, kind: usize, at: Instant, data: JsonDoc, cursor: StrBuf }
-impl Page {
-    pub fn dispose(own self) can(Alloc) {
-        let Page { chat, kind: _, at: _, data, cursor } = move self;
-        (move chat).dispose(); (move data).dispose(); (move cursor).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 linear struct Badges { chat: StrBuf, values: [u64; 7], known: [bool; 7] }
-impl Badges {
-    pub fn dispose(own self) can(Alloc) { let Badges { chat, values: _, known: _ } = move self; (move chat).dispose(); }
-}
 pub linear struct SharedData {
     pub data: JsonDoc, pub kind: usize = 0usize, pub query: StrBuf, pub error: StrBuf, pub more: bool = false, pub adding: bool = false,
     pub telegram: bool = false, pub counts: [u64; 7] = [0u64; 7], pub counted: [bool; 7] = [false; 7], pub revision: u64 = 0u64,
@@ -83,7 +76,9 @@ impl SharedData {
         return SharedData { data: JsonDoc.new(), batch: JsonDoc.new(), query: StrBuf.new(), error: StrBuf.new(), chat: StrBuf.new(), cursor: StrBuf.new(), token: StrBuf.new(), job: None, totals: None, pages: LinearVec::[Page].new(), badges: LinearVec::[Badges].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let SharedData { data, kind: _, query, error, more: _, adding: _, telegram: _, counts: _, counted: _, revision: _, chat, cursor, job, totals, due: _, pages, badges, loaded: _, batch, token, steps: _ } = move self;
+        let SharedData {
+            data, query, error, chat, cursor, job, totals, pages, badges, batch, token, ..
+        } = move self;
         if let Some(task) = move job { (move task).dispose(); } if let Some(task) = move totals { (move task).dispose(); }
         (move pages).dispose(); (move badges).dispose(); (move data).dispose(); (move batch).dispose();
         (move query).dispose(); (move error).dispose(); (move chat).dispose(); (move cursor).dispose(); (move token).dispose();

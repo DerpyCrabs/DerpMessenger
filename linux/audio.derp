@@ -60,11 +60,11 @@ fn get(text: StrBuf, r: Span) -> Slice[u8] { return text.as_slice()[r.start..r.e
 enum Transcript { Idle, Loading, Ready, Failed }
 struct Note { chat: Span, id: Span, body: Span, state: Transcript = Transcript.Idle, expanded: bool = false, heard: bool = false, sending: bool = false }
 linear struct Update { index: usize, receipt: bool, job: Pending[JsonDoc] }
-impl Update { pub fn dispose(own self) can(Alloc, Ffi, Block) { let Update { index: _, receipt: _, job } = move self; (move job).dispose(); } }
+impl Update { pub fn dispose(own self) can(Alloc, Ffi, Block) { let Update { job, .. } = move self; (move job).dispose(); } }
+@derive(std.core.dispose.Dispose)
 linear struct Notes { items: Vec[Note], text: StrBuf, requests: LinearVec[Update] }
 impl Notes {
     fn new() -> Notes { return Notes { items: Vec::[Note].new(), text: StrBuf.new(), requests: LinearVec::[Update].new() }; }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Notes { items, text, requests } = move self; (move items).dispose(); (move text).dispose(); (move requests).dispose(); }
     fn find(self, chat: Slice[u8], id: Slice[u8]) -> Option[usize] {
         for i in 0usize..self.items.len() { let n = self.items.as_slice()[i]; if slice_eq(get(self.text, n.id), id) && slice_eq(get(self.text, n.chat), chat) { return Some(i); } } return None;
     }
@@ -131,6 +131,7 @@ impl SoundTargets {
         return Some(SoundTargets { play, bar, mute });
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Audio {
     rich: Stream, rich_src: StrBuf, rich_drag: bool = false,
     shared: Stream, shared_id: StrBuf, shared_drag: bool = false, shared_play: Target, shared_bar: Target, shared_mute: Target,
@@ -141,11 +142,6 @@ pub linear struct Audio {
 }
 impl Audio {
     pub fn new() -> Audio can(Panic) { return Audio { rich: Stream.new(), rich_src: StrBuf.new(), shared: Stream.new(), shared_id: StrBuf.new(), shared_play: target(4usize), shared_bar: target(5usize), shared_mute: target(6usize), queue: Queue.new(), notes: Notes.new(), speech: Stream.new(), music: Stream.new(), chat: StrBuf.new(), id: StrBuf.new(), url: StrBuf.new(), label: StrBuf.new(), song: StrBuf.new(), toggle: target(0usize), speed: target(1usize), close: target(2usize), bar: target(3usize), ..default }; }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Audio { rich, rich_src, rich_drag: _, shared, shared_id, shared_drag: _, shared_play: _, shared_bar: _, shared_mute: _, speed_hover: _, queue, notes, speech, music, chat, id, url, label, song, unread: _, ended: _, slide: _, drag: _, drag_voice: _, toggle: _, speed: _, close: _, bar: _ } = move self;
-        (move rich).dispose(); (move rich_src).dispose();
-        (move shared).dispose(); (move shared_id).dispose(); (move queue).dispose(); (move notes).dispose(); (move speech).dispose(); (move music).dispose(); (move chat).dispose(); (move id).dispose(); (move url).dispose(); (move label).dispose(); (move song).dispose();
-    }
     fn active(self, d: JsonDoc, node: u32) -> bool { return self.speech.status != Status.Idle && self.id.eq_slice(d.obj_get_str_slice(node, "id")) && self.chat.eq_slice(d.obj_get_str_slice(node, "chatId")); }
     fn play(inout self, f: Frame, d: JsonDoc, node: u32) can(Alloc, Ffi, Block) {
         self.chat.clear(); self.chat.append(d.obj_get_str_slice(node, "chatId")); self.id.clear(); self.id.append(d.obj_get_str_slice(node, "id")); self.url.clear(); self.url.append(attachment(d, node));

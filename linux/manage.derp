@@ -52,7 +52,9 @@ impl Manage {
         return Manage { keys, room: StrBuf.new(), title: StrBuf.new(), about: StrBuf.new(), error: StrBuf.new(), doc: JsonDoc.new(), rows: Vec::[Row].new(), cursor: StrBuf.new(), selected: StrBuf.new(), edit: Editor.new(), participants: Participants.new(), log: AdminLog.new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Manage { open: _, keys: _, page: _, step: _, room, title, about, approval: _, error, doc, rows, cursor, selected, edit: _, copied: _, online: _, participants, log, reset: _, task } = move self;
+        let Manage {
+            room, title, about, error, doc, rows, cursor, selected, participants, log, task, ..
+        } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move room).dispose(); (move title).dispose(); (move about).dispose(); (move error).dispose(); (move doc).dispose(); (move rows).dispose(); (move cursor).dispose(); (move selected).dispose(); (move log).dispose(); (move participants).dispose();
     }

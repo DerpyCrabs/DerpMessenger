@@ -43,11 +43,9 @@ impl Item {
         let Item { encoded, path, meta: _, image } = move self; if let Some(bytes) = move encoded { (move bytes).dispose(); } (move path).dispose(); if let Some(img) = move image { (move img).dispose(); }
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Pick { pub chat: StrBuf, pub root: StrBuf, pub files: LinearVec[Item], pub overflow: bool }
 impl Pick {
-    pub fn dispose(own self) can(Alloc, Ffi) {
-        let Pick { chat, root, files, overflow: _ } = move self; (move chat).dispose(); (move root).dispose(); (move files).dispose();
-    }
     pub fn create(id: Slice[u8], thread: Slice[u8]) -> Result[Pick, Failure] can(Alloc) {
         let chat = try StrBuf.from_slice(id) else |e| return Err(Failure.Memory); errdefer (move chat).dispose();
         let root = try StrBuf.from_slice(thread) else |e| return Err(Failure.Memory);
@@ -202,7 +200,7 @@ fn field(inout out: StrBuf, boundary: Slice[u8], name: Slice[u8], value: Slice[u
 linear struct Encoder { file: Option[File], remaining: u64, at: usize, finished: bool, editing: bool }
 impl Encoder {
     fn new(editing: bool) -> Encoder { return Encoder { file: None, at: 0usize, remaining: 0u64, finished: false, editing }; }
-    fn dispose(own self) can(Ffi, Block) { let Encoder { file, remaining: _, at: _, finished: _, editing: _ } = move self; if let Some(fd) = move file { let _ = (move fd).close(); } }
+    fn dispose(own self) can(Ffi, Block) { let Encoder { file, .. } = move self; if let Some(fd) = move file { let _ = (move fd).close(); } }
     fn next(inout self, inout out: StrBuf, spec: Slice[u8], boundary: Slice[u8]) -> Result[bool, HttpClientErr] can(Alloc, Ffi, Block) {
         if self.finished { return Ok(false); }
         if let Some(fd) = self.file {
@@ -276,13 +274,8 @@ pub fn edit_spec(inout spec: StrBuf, item: Item, as_file: bool, text: Slice[u8],
     return Ok(());
 }
 // A failed file transfer cannot roll back an already committed album caption.
+@derive(std.core.dispose.Dispose)
 pub linear struct EditReceipt { pub saved: StrBuf, pub failure: Option[Failure] }
-impl EditReceipt {
-    pub fn dispose(own self) can(Alloc) {
-        let EditReceipt { saved, failure: _ } = move self;
-        (move saved).dispose();
-    }
-}
 pub fn edit_upload(pool: HttpPool, path: Slice[u8], spec: Slice[u8], stop: Cancellation) -> Result[EditReceipt, Failure] can(Alloc, Ffi, Block) {
     var at = 0usize;
     let caption_path = take(spec, inout at) ?? return Err(Failure.InvalidData);

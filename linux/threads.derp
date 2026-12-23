@@ -78,14 +78,9 @@ fn combine(chat: JsonDoc, old: JsonDoc, page: JsonDoc, root: Slice[u8], more: bo
     return Ok(try JsonDoc.parse(json.as_slice()) else |e| return Err(UiError.Application));
 }
 struct ThreadPosition { offset: f32, node: Option[u32], edge: f32, bottom: bool }
+@derive(std.core.dispose.Dispose)
 linear struct CachedThread {
     chat: StrBuf, root: StrBuf, data: JsonDoc, cursor: StrBuf, depth: usize, offset: Option[ThreadPosition]
-}
-impl CachedThread {
-    pub fn dispose(own self) can(Alloc) {
-        let CachedThread { chat, root, data, cursor, depth: _, offset: _ } = move self;
-        (move chat).dispose(); (move root).dispose(); (move data).dispose(); (move cursor).dispose();
-    }
 }
 fn cached_index(cache: LinearVec[CachedThread], chat: Slice[u8], root: Slice[u8]) -> Option[usize] {
     for i in 0usize..cache.len() {
@@ -114,7 +109,10 @@ impl Threads {
         return Threads { reason: StrBuf.new(), cache: LinearVec::[CachedThread].new(), loaded_chat: StrBuf.new(), loaded_root: StrBuf.new(), staging: JsonDoc.new(), next_cursor: StrBuf.new(), attachments: Attachments.new(), toggle: key(0usize), close: key(1usize), mark_all: key(14usize), share: key(13usize), back: key(2usize), more: key(3usize), search: key(4usize), editor: key(5usize), send: key(6usize), scroll: key(7usize), last: key(8usize), filters: [key(9usize), key(10usize), key(11usize), key(12usize)], root: StrBuf.new(), query: StrBuf.new(), draft: StrBuf.new(), cursor: StrBuf.new(), locate: StrBuf.new(), data: JsonDoc.new(), buttons: Vec::[Target].new(), replies: Replies.new(), mutation: Mutation.new(), reactions: Reactions.new(dictionary() ?? panic("emoji")), delivery: Delivery.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Threads { report:_, reason, cache, loaded_chat, loaded_root, position:_, align_row:_, restoring:_, retry_at:_, retried:_, staging, next_cursor, depth:_, received:_, composing:_, extra:_, mark_all: _, read_job, read_requested: _, unread_on_open: _, attachments, open: _, toggle: _, close: _, share: _, copied: _, back: _, more: _, search: _, editor: _, send: _, scroll: _, last: _, filters: _, filter: _, from_list: _, root, query, draft, cursor, locate, job, adding: _, failed: _, data, buttons, replies, mutation, reactions, delivery } = move self;
+        let Threads {
+            reason, cache, loaded_chat, loaded_root, staging, next_cursor, read_job, attachments, root, query,
+            draft, cursor, locate, job, data, buttons, replies, mutation, reactions, delivery, ..
+        } = move self;
         (move reason).dispose(); (move cache).dispose(); (move loaded_chat).dispose(); (move loaded_root).dispose();
         (move staging).dispose(); (move next_cursor).dispose();
         if let Some(j) = move read_job { (move j).dispose(); }

@@ -24,9 +24,9 @@ import settings.{ Theme };
 import icons.{ Icons, Icon };
 
 struct Recording { start: usize, len: usize, ms: u64 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Stage { batch: Pick, as_file: bool, voice: Option[Recording] }
 impl Stage {
-    pub fn dispose(own self) can(Alloc, Ffi) { let Stage { batch, as_file: _, voice: _ } = move self; (move batch).dispose(); }
     fn visual(self, i: usize) -> bool { return !self.as_file && self.batch.files.with::[bool](i, |item: Item| media(item.path.as_slice())) == Some(true); }
     fn mode(self, i: usize, tg: bool) -> Slice[u8] {
         if self.voice != None { return "voice"; }
@@ -123,7 +123,7 @@ impl Attachments {
         return move files;
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Attachments { editing: _, editor, crop: _, add: _, more: _, clear: _, mode: _, file: _, scroll: _, dismiss: _, remove: _, cards: _, from: _, dest: _, shown: _, hovered: _, recordings, job, stages, queue, error: _, overflow: _ } = move self;
+        let Attachments { editor, recordings, job, stages, queue, .. } = move self;
         (move recordings).dispose(); (move editor).dispose(); if let Some(task) = move job { (move task).dispose(); }
         (move stages).dispose(); (move queue).dispose();
     }

@@ -45,7 +45,9 @@ impl Finder {
             global: false, filters: false, more: false, error: false, due: None, job: None, term: StrBuf.new(), from: StrBuf.new(), to: StrBuf.new(), account: StrBuf.new(), sender: StrBuf.new(), kind: 0usize, bytes: StrBuf.new(), cursor: StrBuf.new(), warning: StrBuf.new(), hits: Vec::[Hit].new() };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Finder { calendar, open: _, toggle: _, input: _, menu: _, keys: _, global: _, filters: _, more: _, error: _, due: _, job, term, from, to, account, sender, kind: _, bytes, cursor, warning, hits } = move self;
+        let Finder {
+            calendar, job, term, from, to, account, sender, bytes, cursor, warning, hits, ..
+        } = move self;
         (move calendar).dispose();
         if let Some(task) = move job { (move task).dispose(); }
         (move term).dispose(); (move from).dispose(); (move to).dispose(); (move account).dispose(); (move sender).dispose(); (move bytes).dispose(); (move cursor).dispose(); (move warning).dispose(); (move hits).dispose();

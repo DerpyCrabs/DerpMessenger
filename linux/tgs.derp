@@ -103,7 +103,7 @@ impl Animation {
         return Some(Animation { lib, instance, release, render, width, count: total, interval: (1000000000.0f64 / (frequency as f64) + 0.5f64) as u64 });
     }
     pub fn dispose(own self) can(Ffi) {
-        let Animation { lib, instance, release, render: _, width: _, count: _, interval: _ } = move self;
+        let Animation { lib, instance, release, .. } = move self;
         release(instance);
         let _ = dlclose(lib);
     }
@@ -173,7 +173,7 @@ linear struct Entry {
 }
 impl Entry {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Entry { url, side: _, used: _, pending, player, image, start: _, last: _ } = move self;
+        let Entry { url, pending, player, image, .. } = move self;
         (move url).dispose();
         if let Some(task) = move pending { (move task).discard(); }
         if let Some(animation) = move player { (move animation).dispose(); }
@@ -213,13 +213,10 @@ fn frame_at(age: u64, interval: u64, count: u32) -> u32 {
     return ((age / interval) % (count as u64)) as u32;
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct Stickers { items: LinearVec[Entry], active: usize, available: Option[bool] = None, animate: bool = true, next_preference: Option[Instant] = None }
 impl Stickers {
     pub fn new() -> Stickers { return Stickers { items: LinearVec::[Entry].new(), active: 0usize, ..default }; }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Stickers { items, active: _, available: _, animate: _, next_preference: _ } = move self;
-        (move items).dispose();
-    }
     pub fn poll(inout self, f: Frame, epoch: u64) -> bool can(Alloc, Ffi, Block) {
         if self.items.is_empty() { return false; }
         let now = try monotonic() else |e| return false;

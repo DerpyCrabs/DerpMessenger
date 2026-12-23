@@ -41,7 +41,7 @@ impl CreatePoll {
         return CreatePoll { keys, room: StrBuf.new(), question: StrBuf.new(), answers: StrBuf.new(), correct: StrBuf.new(), error: StrBuf.new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let CreatePoll { open: _, keys: _, room, root: _, question, answers, correct, multiple: _, voters: _, reset: _, task, error } = move self;
+        let CreatePoll { room, question, answers, correct, task, error, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move room).dispose(); (move question).dispose(); (move answers).dispose(); (move correct).dispose(); (move error).dispose();
     }

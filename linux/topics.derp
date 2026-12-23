@@ -51,7 +51,7 @@ pub linear struct Topics {
 impl Topics {
     pub fn new() -> Topics can(Panic) { return Topics { active: StrBuf.new(), keys: Controls.new(), chat: StrBuf.new(), rows: Vec::[Row].new(), names: StrBuf.new(), cursor: StrBuf.new(), creation: StrBuf.new(), editing: StrBuf.new(), job: None, error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Topics { enabled: _, managing: _, switched: _, compact: _, active, keys: _, chat, rows, names, cursor, creating: _, deleting: _, manager: _, allowed: _, creation, editing, focus_form: _, scroll_reset: _, job, action: _, error } = move self;
+        let Topics { active, chat, rows, names, cursor, creation, editing, job, error, .. } = move self;
         if let Some(task) = move job { (move task).dispose(); }
         (move active).dispose(); (move chat).dispose(); (move rows).dispose(); (move names).dispose(); (move cursor).dispose(); (move creation).dispose(); (move editing).dispose(); (move error).dispose();
     }

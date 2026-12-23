@@ -18,13 +18,10 @@ fn timer(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> 
     return Ok(JsonDoc.new());
 }
 
+@derive(std.core.dispose.Dispose)
 pub linear struct DraftNotice { pub text: StrBuf, due: Option[Instant] = None, pub changed: bool = false }
 impl DraftNotice {
     pub fn new() -> DraftNotice { return DraftNotice { text: StrBuf.new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) {
-        let DraftNotice { text, due: _, changed: _ } = move self;
-        (move text).dispose();
-    }
     pub fn clear(inout self) can(Alloc) { self.text.clear(); self.due = None; }
     pub fn ready(inout self) can(Alloc) { if self.due != None { self.clear(); } }
     pub fn report(inout self, f: Frame, status: u16, reason: Slice[u8], online: bool) can(Alloc,Ffi) {
@@ -55,7 +52,7 @@ fn stop[linear T: Send](inout job: Option[Pending[T]]) can(Alloc, Ffi, Block, T.
 
 impl Draft {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Draft { chat, thread, editing, text, tags, delay, write, dirty: _, failed: _ } = move self;
+        let Draft { chat, thread, editing, text, tags, delay, write, .. } = move self;
         (move thread).dispose(); (move editing).dispose(); (move chat).dispose();
         (move text).dispose(); (move tags).dispose();
         if let Some(task) = move delay { (move task).dispose(); }

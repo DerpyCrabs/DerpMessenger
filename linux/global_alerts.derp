@@ -88,9 +88,9 @@ fn valid_time(text: Slice[u8]) -> bool {
     for i in [0usize, 1usize, 3usize, 4usize] { if text[i] < 48u8 || text[i] > 57u8 { return false; } }
     return text[3usize] <= 53u8 && (text[0usize] < 50u8 || text[0usize] == 50u8 && text[1usize] <= 51u8);
 }
+@derive(std.core.dispose.Dispose)
 linear struct Edit { key: usize, text: StrBuf }
 impl Edit {
-    pub fn dispose(own self) can(Alloc) { let Edit { key: _, text } = move self; (move text).dispose(); }
     fn update(self, inout d: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi) {
         if self.key == 9usize { return Ok(()); }
         let body = try settings_patch(d, self.key, self.text.as_slice()); defer (move body).dispose();
@@ -117,7 +117,7 @@ impl GlobalAlerts {
         return GlobalAlerts { editor: AlertEditor.new(false), log: JsonDoc.new(), committed: StrBuf.new(), draft: StrBuf.new(), queue: LinearVec::[Edit].new(), saving: None, reading: None, testing: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let GlobalAlerts { open: _, editor, log, committed, draft, editing: _, reset: _, failed: _, queue, saving, reading, testing } = move self;
+        let GlobalAlerts { editor, log, committed, draft, queue, saving, reading, testing, .. } = move self;
         if let Some(t) = move saving { (move t).dispose(); } if let Some(t) = move reading { (move t).dispose(); } if let Some(t) = move testing { (move t).dispose(); }
         (move editor).dispose(); (move log).dispose(); (move draft).dispose(); (move committed).dispose(); (move queue).dispose();
     }

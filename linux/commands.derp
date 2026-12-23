@@ -34,7 +34,7 @@ impl Commands {
             cancel: Target.fresh(0usize) ?? panic("command cancel"), scroll: Target.fresh(1usize) ?? panic("command scroll"), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Commands { open: _, chosen, room, task, data, entries, error, cancel: _, scroll: _, reset: _ } = move self;
+        let Commands { chosen, room, task, data, entries, error, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move data).dispose(); (move entries).dispose(); (move chosen).dispose(); (move room).dispose(); (move error).dispose();
     }

@@ -76,7 +76,7 @@ impl RoomCreate {
             task: None, close: key(0usize), cancel: key(1usize), submit: key(2usize), scroll: key(3usize), account_field: key(4usize), name_field: key(5usize), visibility: key(6usize), users: key(7usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let RoomCreate { open: _, created, account, submitted, name, members, error, private_group: _, reset: _, menu: _, task, close: _, cancel: _, submit: _, scroll: _, account_field: _, name_field: _, visibility: _, users: _ } = move self;
+        let RoomCreate { created, account, submitted, name, members, error, task, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move created).dispose(); (move account).dispose(); (move submitted).dispose(); (move name).dispose(); (move members).dispose(); (move error).dispose();
     }

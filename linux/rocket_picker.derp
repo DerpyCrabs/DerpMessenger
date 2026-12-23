@@ -45,7 +45,7 @@ impl Picker {
             close: key(0usize), done: key(1usize), search: key(2usize), scroll: key(3usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Picker { open: _, value, title, path, pointer, query, error, multiple: _, selected, options, rows, task, close: _, done: _, search: _, scroll: _, reset: _ } = move self;
+        let Picker { value, title, path, pointer, query, error, selected, options, rows, task, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move value).dispose(); (move title).dispose(); (move path).dispose(); (move pointer).dispose();
         (move query).dispose(); (move error).dispose(); (move selected).dispose(); (move options).dispose(); (move rows).dispose();

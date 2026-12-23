@@ -32,7 +32,7 @@ pub linear struct Voice {
 impl Voice {
     pub fn new() -> Voice can(Panic) { return Voice { mic: key(0usize), discard: key(1usize), stop: key(2usize), send: key(3usize), to_text: key(4usize), recorder: Recorder.new(), preview: VoicePreview.new(), job: None, chat: StrBuf.new(), root: StrBuf.new(), error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Voice { mic: _, discard: _, stop: _, send: _, to_text: _, recorder, preview, job, chat, root, error, intent: _ } = move self;
+        let Voice { recorder, preview, job, chat, root, error, .. } = move self;
         (move recorder).dispose(); (move preview).dispose(); if let Some(j) = move job { (move j).dispose(); }
         (move chat).dispose(); (move root).dispose(); (move error).dispose();
     }

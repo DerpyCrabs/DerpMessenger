@@ -32,6 +32,7 @@ fn latest(d: JsonDoc) -> Option[u32] {
     }
     return candidate;
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Keys {
     buttons: Vec[Key], rows: Vec[Row], reply_message: Option[u32] = None, reply_id: StrBuf, chat: StrBuf,
     collapsed: bool = false, control: Target
@@ -39,10 +40,6 @@ pub linear struct Keys {
 impl Keys {
     pub fn new() -> Keys can(Panic) {
         return Keys { buttons: Vec::[Key].new(), rows: Vec::[Row].new(), reply_id: StrBuf.new(), chat: StrBuf.new(), control: Target.fresh(0usize) ?? panic("bot keyboard"), ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Keys { buttons, rows, reply_message: _, reply_id, chat, collapsed: _, control: _ } = move self;
-        (move buttons).dispose(); (move rows).dispose(); (move reply_id).dispose(); (move chat).dispose();
     }
     fn add(inout self, d: JsonDoc, m: u32, keyboard: u32) -> Result[(), UiError] can(Alloc) {
         let list = d.obj_get(keyboard, "rows") ?? return Ok(());

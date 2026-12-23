@@ -27,7 +27,7 @@ impl Members {
         return Members { close: key(0usize), retry: key(1usize), scroll: key(2usize), task: None, data: JsonDoc.new(), error: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Members { open: _, close: _, retry: _, scroll: _, reset: _, task, data, error } = move self;
+        let Members { task, data, error, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move data).dispose(); (move error).dispose();
     }

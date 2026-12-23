@@ -66,7 +66,9 @@ impl Interactions {
             approve: key(0usize), dismiss: key(1usize), scroll: key(2usize), link: key(3usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Interactions { join, kit, picker, data, task, view: _, mid, app, body, error, url, title, prompt, yes, no, approve: _, dismiss: _, scroll: _, link: _, confirm: _, finishing: _, from_view: _, choice: _, in_thread: _ } = move self;
+        let Interactions {
+            join, kit, picker, data, task, mid, app, body, error, url, title, prompt, yes, no, ..
+        } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move join).dispose(); (move kit).dispose(); (move picker).dispose(); (move data).dispose();
         (move mid).dispose(); (move app).dispose(); (move body).dispose(); (move error).dispose(); (move url).dispose();

@@ -48,6 +48,7 @@ impl Part {
 
 // Keep the staged preview alive by reference. In particular, never retain a
 // second copy of the encoded photo or open a local file from the draw path.
+@derive(std.core.dispose.Dispose)
 pub linear struct UploadPreview {
     parts: LinearVec[Part], documents: bool = false, caption: bool = false
 }
@@ -58,10 +59,6 @@ impl UploadPreview {
     pub fn count(self) -> usize { return self.parts.len(); }
     pub fn video(self, i: usize) -> bool {
         return self.parts.with::[bool](i, |part: Part| slice_starts_with(mime(part.name.as_slice()), "video/")) ?? false;
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let UploadPreview { parts, documents: _, caption: _ } = move self;
-        (move parts).dispose();
     }
     pub fn collect(items: LinearVec[Item], first: usize, end: usize, as_files: bool, caption: bool) -> Result[UploadPreview, UiError] can(Alloc) {
         var preview = UploadPreview.new(); errdefer (move preview).dispose();

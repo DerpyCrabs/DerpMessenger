@@ -99,7 +99,7 @@ impl Login {
         return Login { keys, url: StrBuf.new(), user: StrBuf.new(), value: StrBuf.new(), flow: StrBuf.new(), error: StrBuf.new(), qr_url: StrBuf.new(), image: Vec::[u8].new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Login { open: _, telegram: _, done: _, oauth: _, step: _, keys: _, url, user, value, flow, error, qr_url, image, due: _, task } = move self;
+        let Login { url, user, value, flow, error, qr_url, image, task, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move url).dispose(); (move user).dispose(); (move value).dispose(); (move flow).dispose(); (move error).dispose(); (move qr_url).dispose(); (move image).dispose();
     }

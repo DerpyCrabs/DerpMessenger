@@ -49,7 +49,7 @@ fn send_payload(inout body: StrBuf, id: Slice[u8], parent: Slice[u8], topic: Sli
 linear struct Page { kind: Query, path: StrBuf, body: StrBuf, job: Option[Pending[JsonDoc]], doc: Option[JsonDoc], until: Option[Instant] }
 impl Page {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Page { kind: _, path, body, job, doc, until: _ } = move self;
+        let Page { path, body, job, doc, .. } = move self;
         (move path).dispose(); (move body).dispose();
         if let Some(p) = move job { (move p).discard(); }
         if let Some(d) = move doc { (move d).dispose(); }
@@ -64,20 +64,15 @@ impl Page {
         return true;
     }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Delivery { job: Pending[JsonDoc], chat: StrBuf, root: StrBuf, reply: StrBuf }
-impl Delivery {
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Delivery { job, chat, root, reply } = move self;
-        (move job).dispose(); (move chat).dispose(); (move root).dispose(); (move reply).dispose();
-    }
-}
 struct Part { a: usize, b: usize }
 struct Cell { target: Target, id: Part, name: Part, cover: Part, video: bool, tgs: bool, ready: bool = false }
 struct Section { target: Target, name: Part, first: usize, end: usize, top: f32, height: f32, kind: Query }
+@derive(std.core.dispose.Dispose)
 linear struct Catalog { bytes: StrBuf, cells: Vec[Cell], sections: Vec[Section], index: StrBuf, has_index: bool = false, height: f32 = 0.0f32, offset: Option[u64] = None }
 impl Catalog {
     fn new() -> Catalog { return Catalog { bytes: StrBuf.new(), cells: Vec::[Cell].new(), sections: Vec::[Section].new(), index: StrBuf.new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) { let Catalog { bytes, cells, sections, index, has_index: _, height: _, offset: _ } = move self; (move bytes).dispose(); (move cells).dispose(); (move sections).dispose(); (move index).dispose(); }
     fn clear(inout self) { self.bytes.clear(); self.cells.clear(); self.sections.clear(); self.height = 0.0f32; self.offset = None; self.index.clear(); }
     fn store(inout self, s: Slice[u8]) -> Part can(Alloc) {
         let a = self.bytes.len(); self.bytes.append(s); return Part { a, b: self.bytes.len() };
@@ -137,6 +132,7 @@ impl Catalog {
         return Ok(true);
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Assets {
     pub tab: Tab = Tab.Emoji, mode: Mode = Mode.Mine, pub telegram: bool = false, chat: StrBuf, account: StrBuf, query: StrBuf, pack: StrBuf, pack_title: StrBuf,
     cache: LinearVec[Page], pending: LinearVec[Page], outbox: LinearVec[Delivery], catalog: Catalog,
@@ -149,11 +145,6 @@ impl Assets {
         return Assets { chat: StrBuf.new(), account: StrBuf.new(), query: StrBuf.new(), pack: StrBuf.new(), pack_title: StrBuf.new(),
             cache: LinearVec::[Page].new(), pending: LinearVec::[Page].new(), outbox: LinearVec::[Delivery].new(), catalog: Catalog.new(),
             scroll: key(0usize), rail: key(1usize), more: key(2usize), back: key(3usize), modes: [key(4usize), key(5usize), key(6usize)], ..default };
-    }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Assets { tab: _, mode: _, telegram: _, chat, account, query, pack, pack_title, cache, pending, outbox, catalog, scroll: _, rail: _, more: _, back: _, modes: _, deadline: _, requested: _, offset: _, rail_offset: _, active_cover: _, error: _ } = move self;
-        (move chat).dispose(); (move account).dispose(); (move query).dispose(); (move pack).dispose(); (move pack_title).dispose();
-        (move cache).dispose(); (move pending).dispose(); (move outbox).dispose(); (move catalog).dispose();
     }
     pub fn current(self, chat: Slice[u8]) -> bool { return self.chat.eq_slice(chat); }
     pub fn open(inout self, f: Frame, chat: Slice[u8], account: Slice[u8], tg: bool, tab: Tab, top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {

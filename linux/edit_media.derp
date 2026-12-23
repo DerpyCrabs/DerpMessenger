@@ -63,6 +63,7 @@ fn tags(inout out: StrBuf, d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc)
 struct Part {
     target: Target, kind: Media, allowed: bool, id: usize, text: usize, refs: usize, name: usize, preview: usize, end: usize
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct EditMedia {
     pub has: bool = false, pub replaceable: bool = false, pub replace: Target, scroll: Target,
     data: StrBuf, parts: Vec[Part], owner: usize = 0usize, chosen: usize = 0usize
@@ -70,10 +71,6 @@ pub linear struct EditMedia {
 impl EditMedia {
     pub fn new() -> EditMedia can(Panic) {
         return EditMedia { replace: Target.fresh(0usize) ?? panic("replace media"), scroll: Target.fresh(1usize) ?? panic("album scroll"), data: StrBuf.new(), parts: Vec::[Part].new(), ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let EditMedia { has: _, replaceable: _, replace: _, scroll: _, data, parts, owner: _, chosen: _ } = move self;
-        (move data).dispose(); (move parts).dispose();
     }
     pub fn take(inout self) -> EditMedia {
         let empty=EditMedia {replace:self.replace,scroll:self.scroll,data:StrBuf.new(),parts:Vec::[Part].new(),..default};

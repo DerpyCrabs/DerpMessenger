@@ -30,7 +30,7 @@ impl Actions {
         return Actions { open: false, search: fresh(0usize), submit: fresh(1usize), query: StrBuf.new(), close: fresh(2usize), cancel: fresh(3usize), clear: fresh(4usize), scroll: fresh(5usize), path: StrBuf.new(), chosen: StrBuf.new(), job: None, last: Instant.at_ns(0u64), offset: 0.0f32, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Actions { choose: _, destination: _, open: _, search: _, submit: _, query, close: _, cancel: _, clear: _, scroll: _, path, chosen, job, last: _, offset: _ } = move self;
+        let Actions { query, path, chosen, job, .. } = move self;
         (move query).dispose(); (move path).dispose(); (move chosen).dispose();
         if let Some(task) = move job { (move task).dispose(); }
     }

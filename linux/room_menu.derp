@@ -92,7 +92,7 @@ fn rollback(inout ws: JsonDoc, node: u32, before: Slice[u8]) -> Result[(), UiErr
 linear struct Job { key: usize, id: StrBuf, previous: StrBuf, manual: bool, request: RoomSettings, read: Option[Pending[JsonDoc]] }
 impl Job {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Job { key: _, id, previous, manual: _, request, read } = move self;
+        let Job { id, previous, request, read, .. } = move self;
         (move id).dispose(); (move previous).dispose(); (move request).dispose(); if let Some(op) = move read { (move op).dispose(); }
     }
     fn result(inout self) -> Option[bool] can(Alloc, Ffi, Block) {
@@ -100,6 +100,7 @@ impl Job {
         return self.request.poll();
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct RoomMenu {
     pub open: bool = false, pub failed: bool = false, keys: [Target; 6], scroll: Target,
     anchor: Anchor, focus: bool = false, id: StrBuf, link: StrBuf, advanced: Advanced,
@@ -109,10 +110,6 @@ impl RoomMenu {
     pub fn new() -> RoomMenu can(Panic) {
         var keys = [target(0usize); 6]; for i in 1usize..6usize { keys[i] = target(i); }
         return RoomMenu { keys, scroll: target(6usize), anchor: Anchor { right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }, id: StrBuf.new(), link: StrBuf.new(), advanced: Advanced.new(), jobs: LinearVec::[Job].new(), marked: LinearVec::[StrBuf].new(), ..default };
-    }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let RoomMenu { open: _, failed: _, keys: _, scroll: _, anchor: _, focus: _, id, link, advanced, jobs, marked } = move self;
-        (move id).dispose(); (move link).dispose(); (move advanced).dispose(); (move jobs).dispose(); (move marked).dispose();
     }
     pub fn hide(inout self) can(Alloc, Ffi, Block) { self.open = false; self.focus = false; self.advanced.hide(); }
     fn index(self, id: Slice[u8]) -> Option[usize] {

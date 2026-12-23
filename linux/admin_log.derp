@@ -25,7 +25,7 @@ impl AdminLog {
             back: key(0usize), close: key(1usize), search: key(2usize), filters: key(3usize), kind: key(4usize), author: key(5usize), scroll: key(6usize), more: key(7usize), next: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let AdminLog { open: _, room, account, query, error, events, actors, back: _, close: _, search: _, filters: _, kind: _, author: _, scroll: _, more: _, online: _, adding: _, visible: _, filter: _, actor: _, menu: _, next, offset: _, due: _, job, admins, reset: _ } = move self;
+        let AdminLog { room, account, query, error, events, actors, next, job, admins, .. } = move self;
         if let Some(t) = move job { (move t).dispose(); } if let Some(t) = move admins { (move t).dispose(); }
         (move room).dispose(); (move account).dispose(); (move query).dispose(); (move error).dispose(); (move events).dispose(); (move actors).dispose(); (move next).dispose();
     }

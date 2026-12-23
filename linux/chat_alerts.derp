@@ -47,7 +47,7 @@ impl ChatAlerts {
         var keys = [target(0usize); 12]; for i in 1usize..12usize { keys[i] = target(i); }
         return ChatAlerts { keys, scroll: [target(12usize), target(13usize), target(14usize)], ..default };
     }
-    pub fn dispose(own self) can(Alloc) { let ChatAlerts { small: _, keys: _, scroll: _ } = move self; }
+    pub fn dispose(own self) can(Alloc) { let ChatAlerts { .. } = move self; }
     pub fn command(self, id: u64, inout body: StrBuf) -> bool can(Alloc, Ffi) {
         let patches = ["{\"notifications\":null}", "{\"notifications\":\"all\"}", "{\"notifications\":\"mentions\"}", "{\"notifications\":\"none\"}",
             "", "", "{\"muted\":true,\"muteUntil\":null}", "{\"muted\":false,\"muteUntil\":null}",

@@ -163,7 +163,7 @@ impl Mutation {
         return Mutation { saved: StrBuf.new(), request:EditRequest.new(), media:EditMedia.new(), files:Attachments.for_edit(),room:StrBuf.new(),editing: false, confirming: false, editor: fresh(0usize), text: StrBuf.new(), cancel: fresh(1usize), attempted_local: false, local: fresh(2usize), everyone: fresh(3usize), message: StrBuf.new(), path: StrBuf.new(), rules: Policy { ..default }, error: None };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Mutation { saved, request, media,files,room,editing: _, confirming: _, editor: _, text, cancel: _, local: _, everyone: _, attempted_local: _, message, path, rules: _, error: _ } = move self;
+        let Mutation { saved, request, media, files, room, text, message, path, .. } = move self;
         (move saved).dispose();
         (move request).dispose();
         (move media).dispose(); (move files).dispose(); (move room).dispose();

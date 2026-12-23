@@ -42,7 +42,7 @@ pub linear struct HistoryRead {
 impl HistoryRead {
     pub fn new() -> HistoryRead { return HistoryRead { task: None, room: StrBuf.new(), head: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let HistoryRead { task, room, head, focused: _, due: _, delay: _ } = move self;
+        let HistoryRead { task, room, head, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move room).dispose(); (move head).dispose();
     }

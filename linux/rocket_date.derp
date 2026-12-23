@@ -59,16 +59,13 @@ impl Keys {
         return Keys { days, input: key(31usize), apply: key(32usize), cancel: key(33usize), scroll: key(36usize), less: key(37usize), more: key(38usize) };
     }
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Picker {
     pub field: Option[usize] = None, pub value: StrBuf, pub accepted: bool = false,
     time: bool = false, keys: Keys, cursor: DateTime, parts: DateFields
 }
 impl Picker {
     pub fn new() -> Picker can(Panic) { return Picker { value: StrBuf.new(), keys: Keys.new(), parts: DateFields.from_value(false,None), cursor: DateTime.from_unix_secs(0i64), ..default }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Picker { field: _, value, accepted: _, time: _, keys: _, cursor: _, parts: _ } = move self;
-        (move value).dispose();
-    }
     pub fn reset(inout self) can(Alloc) { self.field = None; self.accepted = false; self.value.clear(); }
     pub fn editor(self) -> Target { return self.keys.input; }
     pub fn show(inout self, index: usize, time: bool, initial: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {

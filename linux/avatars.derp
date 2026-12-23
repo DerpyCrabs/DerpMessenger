@@ -49,7 +49,7 @@ fn fetch(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) ->
 linear struct Photo { shimmer: Option[Instant] = None, used: u64 = 0u64, url: StrBuf, task: Option[Pending[ImageHandle]], image: Option[ImageHandle] }
 impl Photo {
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Photo { shimmer: _, used: _, url, task, image } = move self;
+        let Photo { url, task, image, .. } = move self;
         (move url).dispose();
         if let Some(p) = move task { (move p).dispose(); }
         if let Some(img) = move image { (move img).dispose(); }
@@ -60,7 +60,7 @@ pub linear struct Avatars { pub names: Names, pub emoji: RocketEmoji, pub clips:
 impl Avatars {
     pub fn new() -> Avatars { return Avatars { names:Names.new(), emoji:RocketEmoji.new(), clips: Clips.new(), entries: LinearVec::[Photo].new(), loading: 0usize, media: LinearVec::[Photo].new(), active: 0usize, frame: 1u64, animating: false, layout: false }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Avatars { names, emoji, clips, entries, loading: _, media, active: _, frame: _, animating: _, layout: _ } = move self; (move names).dispose(); (move emoji).dispose(); (move clips).dispose(); (move media).dispose();
+        let Avatars { names, emoji, clips, entries, media, .. } = move self; (move names).dispose(); (move emoji).dispose(); (move clips).dispose(); (move media).dispose();
         (move entries).dispose();
     }
     pub fn after_layout(inout self, f: Frame) can(Alloc, Ffi) {

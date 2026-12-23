@@ -67,22 +67,14 @@ fn avatar_matches(avatar: Slice[u8], username: Slice[u8]) -> bool can(Alloc) {
 // never resolve to the next user occupying an evicted slot.
 const KNOWN: u64 = 0x10000002u64;
 pub fn known_mention(tag: u64) -> bool { return (tag & 0xfffffffeu64)==KNOWN; }
+@derive(std.core.dispose.Dispose)
 linear struct Person { user: StrBuf, name: StrBuf, serial: u32 }
-impl Person {
-    pub fn dispose(own self) can(Alloc) {
-        let Person { user, name, serial:_ } = move self;
-        (move user).dispose(); (move name).dispose();
-    }
-}
+@derive(std.core.dispose.Dispose)
 pub linear struct Names {
     account: StrBuf, people: LinearVec[Person], serial: u32
 }
 impl Names {
     pub fn new() -> Names { return Names {account:StrBuf.new(),people:LinearVec::[Person].new(),serial:0u32}; }
-    pub fn dispose(own self) can(Alloc) {
-        let Names {account,people,serial:_} = move self;
-        (move account).dispose(); (move people).dispose();
-    }
     pub fn select(inout self, account: Slice[u8]) -> Result[(),UiError] can(Alloc) {
         if self.account.eq_slice(account) {return Ok(());}
         self.people.clear(); self.account.clear(); self.account.append(account);
@@ -176,7 +168,7 @@ impl RocketDm {
             task: None, account: StrBuf.new(), target: StrBuf.new() };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let RocketDm { chat: _, notice, appended: _, stage: _, task, account, target } = move self;
+        let RocketDm { notice, task, account, target, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move notice).dispose(); (move account).dispose(); (move target).dispose();
     }

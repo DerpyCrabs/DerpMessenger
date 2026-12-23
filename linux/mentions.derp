@@ -85,13 +85,10 @@ fn matches(doc: JsonDoc, n: u32, telegram: bool, query: Slice[u8]) -> Result[boo
     }
     return prefix(name[start..], query);
 }
+@derive(std.core.dispose.Dispose)
 linear struct Pages { room: StrBuf, first: JsonDoc, second: JsonDoc }
 struct Match { second: bool, node: u32 }
 impl Pages {
-    pub fn dispose(own self) can(Alloc) {
-        let Pages { room, first, second } = move self;
-        (move room).dispose(); (move first).dispose(); (move second).dispose();
-    }
     fn filter(self, telegram: bool, query: Slice[u8], inout rows: Vec[Match]) -> Result[(), UiError] can(Alloc, Ffi) {
         let q = try folded(query); defer (move q).dispose();
         try collect(self.first, false, telegram, q.as_slice(), inout rows);
@@ -158,7 +155,7 @@ impl Mentions {
             cache: LinearVec::[Pages].new(), task: None, rows: Vec::[Match].new(), keys, scroll: key(200usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Mentions { active: _, changed: _, peer, start: _, length: _, room, account, telegram: _, token, cache, page: _, task, rows, keys: _, scroll: _, selected: _, reveal: _ } = move self;
+        let Mentions { peer, room, account, token, cache, task, rows, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move peer).dispose(); (move room).dispose(); (move account).dispose(); (move token).dispose(); (move cache).dispose(); (move rows).dispose();
     }

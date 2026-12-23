@@ -56,7 +56,7 @@ impl Details {
         return Details { keys, toggle: key(20usize), close: key(21usize), scroll: key(22usize), alerts: ChatAlerts.new(), request: RoomSettings.new(), profile: Profile.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Details { open: _, toggle: _, close: _, scroll: _, manual: _, undo_mark: _, failed: _, copied: _, keys: _, alerts, request, profile } = move self;
+        let Details { alerts, request, profile, .. } = move self;
         (move profile).dispose();
         (move alerts).dispose(); (move request).dispose();
     }

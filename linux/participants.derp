@@ -46,10 +46,10 @@ pub fn ready(f: Frame, inout due: Option[Instant]) -> bool can(Ffi) {
     let end = due ?? return false; if let Ok(now) = monotonic() { if now.before(end) { f.arm(now, due); return false; } } due = None; return true;
 }
 pub struct Row { pub doc: usize, pub node: u32, pub target: Target, pub expanded: bool = false }
+@derive(std.core.dispose.Dispose)
 pub linear struct Rows { pub docs: LinearVec[JsonDoc], pub rows: Vec[Row] }
 impl Rows {
     pub fn new() -> Rows { return Rows { docs: LinearVec::[JsonDoc].new(), rows: Vec::[Row].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Rows { docs, rows } = move self; (move docs).dispose(); (move rows).dispose(); }
     pub fn clear(inout self) can(Alloc) { self.docs.clear(); self.rows.clear(); }
     pub fn add(inout self, own data: JsonDoc, field: Slice[u8], actors: bool) -> Result[(), UiError] can(Alloc) {
         let page = self.docs.len(); try self.docs.push_or_dispose(move data) else |e| return Err(UiError.Native);
@@ -89,7 +89,9 @@ pub linear struct Participants {
 impl Participants {
     pub fn new() -> Participants can(Panic) { return Participants { keys: [key(0usize), key(1usize), key(2usize), key(3usize), key(4usize), key(5usize), key(6usize), key(7usize), key(8usize), key(9usize), key(10usize), key(11usize), key(12usize), key(13usize), key(14usize), key(15usize), key(16usize), key(17usize), key(18usize), key(19usize), key(20usize), key(21usize), key(22usize), key(23usize), key(24usize), key(25usize), key(26usize), key(27usize), key(28usize), key(29usize), key(30usize), key(31usize), key(32usize), key(33usize), key(34usize), key(35usize), key(36usize), key(37usize), key(38usize), key(39usize), key(40usize), key(41usize), key(42usize), key(43usize), key(44usize), key(45usize)], room: StrBuf.new(), account: StrBuf.new(), settings: JsonDoc.new(), data: Rows.new(), found: Rows.new(), query: StrBuf.new(), error: StrBuf.new(), notice: StrBuf.new(), rank: StrBuf.new(), invite: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Participants { open: _, keys: _, room, account, settings, data, found, query, error, notice, rank, invite, page: _, filter: _, selected: _, online: _, group: _, op: _, confirm: _, offset: _, until: _, menu: _, changes: _, due: _, job, reset: _ } = move self;
+        let Participants {
+            room, account, settings, data, found, query, error, notice, rank, invite, job, ..
+        } = move self;
         if let Some(t) = move job { (move t).dispose(); }
         (move room).dispose(); (move account).dispose(); (move settings).dispose(); (move data).dispose(); (move found).dispose(); (move query).dispose(); (move error).dispose(); (move notice).dispose(); (move rank).dispose(); (move invite).dispose();
     }

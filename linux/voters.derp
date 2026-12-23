@@ -54,7 +54,9 @@ pub linear struct Voters {
 impl Voters {
     pub fn new() -> Voters can(Panic) { return Voters { first: StrBuf.new(), last: StrBuf.new(), phone: StrBuf.new(), fields: [key(5usize), key(6usize), key(7usize)], save: key(8usize), remove: key(9usize), close: key(0usize), scroll: key(1usize), more: key(2usize), copy: key(3usize), contact: key(4usize), question: JsonDoc.new(), people: JsonDoc.new(), profile: JsonDoc.new(), chat: StrBuf.new(), cursor: StrBuf.new(), tabs: Vec::[Item].new(), rows: Vec::[Item].new(), error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Voters { kind: _, first, last, phone, fields: _, save: _, remove: _, editing: _, confirm: _, saving: _, open: _, close: _, scroll: _, more: _, copy: _, contact: _, question, people, profile, person: _, chat, cursor, option: _, message: _, tabs, rows, job, error, copied: _ } = move self;
+        let Voters {
+            first, last, phone, question, people, profile, chat, cursor, tabs, rows, job, error, ..
+        } = move self;
         if let Some(task) = move job { (move task).dispose(); }
         (move first).dispose(); (move last).dispose(); (move phone).dispose(); (move question).dispose(); (move people).dispose(); (move profile).dispose(); (move chat).dispose(); (move cursor).dispose(); (move tabs).dispose(); (move rows).dispose(); (move error).dispose();
     }

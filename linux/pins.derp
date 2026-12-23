@@ -54,7 +54,7 @@ impl Pins {
             previous: target(0usize), next: target(1usize), jump: target(2usize) };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Pins { data, job, active, room, loaded: _, previous: _, next: _, jump: _ } = move self;
+        let Pins { data, job, active, room, .. } = move self;
         if let Some(task) = move job { (move task).dispose(); }
         (move data).dispose(); (move active).dispose(); (move room).dispose();
     }

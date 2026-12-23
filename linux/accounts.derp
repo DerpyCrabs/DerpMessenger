@@ -34,7 +34,7 @@ impl Accounts {
             close: key(0usize), cancel: key(1usize), confirm: key(2usize), scroll: key(3usize), rocket: key(4usize), telegram: key(5usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Accounts { open: _, login, tools, native, config, loading, rows, removing, job, error: _, close: _, cancel: _, confirm: _, scroll: _, rocket: _, telegram: _ } = move self;
+        let Accounts { login, tools, native, config, loading, rows, removing, job, .. } = move self;
         (move login).dispose(); (move tools).dispose(); (move native).dispose(); (move config).dispose(); (move rows).dispose(); (move removing).dispose();
         if let Some(t) = move loading { (move t).dispose(); }
         if let Some(t) = move job { (move t).dispose(); }

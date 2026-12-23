@@ -31,6 +31,7 @@ fn low(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn high(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
 fn unit(v: f32) -> f32 { return low(1.0f32, high(0.0f32, v)); }
 struct Mark { pub point: Point, color: u32, size: f32, start: bool }
+@derive(std.core.dispose.Dispose)
 pub linear struct Tools {
     pub count: usize = 0usize, points: Vec[Mark], ends: Vec[usize], painting: bool = false,
     mapping: Mapping, adjust: usize = 0usize, brush: u32 = 12u32, palette: bool = false,
@@ -39,9 +40,6 @@ pub linear struct Tools {
 impl Tools {
     pub fn new() -> Tools can(Panic) {
         return Tools { mapping: Mapping { ..default }, points: Vec::[Mark].new(), ends: Vec::[usize].new(), swatch: key(0usize), thickness: key(1usize), level: key(2usize), choices: [key(3usize), key(4usize), key(5usize)], colors: [key(6usize), key(7usize), key(8usize)], ..default };
-    }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Tools { points, ends, count: _, painting: _, mapping: _, adjust: _, brush: _, palette: _, rgb: _, swatch: _, thickness: _, level: _, choices: _, colors: _ } = move self; (move points).dispose(); (move ends).dispose();
     }
     pub fn clear(inout self) {
         self.points.clear(); self.ends.clear(); self.count = 0usize; self.painting = false; self.adjust = 0usize; self.palette = false; self.brush = 12u32; self.rgb = [255u32, 82u32, 82u32];

@@ -248,6 +248,7 @@ fn earlier(doc:JsonDoc,a:u32,b:u32)->bool {
     return id_before(doc.obj_get_str_slice(a,"id"),doc.obj_get_str_slice(b,"id"));
 }
 enum Collection { Album, Shared, Extend }
+@derive(std.core.dispose.Dispose)
 pub linear struct Gallery { controls: Controls,
     footer:Target, clear_caption:bool=true, shared:bool=false, movie:bool=false, tap:bool=false, stage_pad:f32=0.0f32, stage_side:f32=0.0f32,
     pub open: bool = false, items: JsonDoc, index: usize = 0usize, total: usize = 0usize,
@@ -259,10 +260,6 @@ impl Gallery {
     pub fn new() -> Gallery can(Panic) {
         let zero = Point { x: 0.0f32, y: 0.0f32 };
         return Gallery { footer:target(7usize),controls: Controls.new(), items: JsonDoc.new(), jump: target(4usize), save: target(5usize), magnify: target(6usize), origin: zero, close: target(0usize), prev: target(1usize), next: target(2usize), stage: target(3usize), pan_origin: zero, pointer: zero, click_at: zero, base: Box { w: 0.0f32, h: 0.0f32 }, ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Gallery { footer:_,clear_caption:_,shared:_,movie:_,tap:_,stage_pad:_,stage_side:_,controls: _, items, open: _, index: _, total: _, jump: _, save: _, magnify: _, origin: _, close: _, prev: _, next: _, stage: _, zoom: _, dx: _, dy: _, drag: _, pan_origin: _, panning: _, pointer: _, click: _, click_at: _, base: _, w: _, h: _ } = move self;
-        (move items).dispose();
     }
     fn reset(inout self) can(Ffi) {
         let m=self.items.array_get(self.items.root(),self.index) ?? return;

@@ -100,13 +100,8 @@ fn account(workspace: JsonDoc, chat: u32) -> Slice[u8] {
     return "";
 }
 struct Pill { node: u32, start: usize, end: usize, count: u64, mine: bool, target: Target }
+@derive(std.core.dispose.Dispose)
 linear struct Change { path: StrBuf, key: StrBuf, task: Pending[JsonDoc] }
-impl Change {
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Change { path, key, task } = move self;
-        (move path).dispose(); (move key).dispose(); (move task).dispose();
-    }
-}
 pub linear struct Reactions {
     pub hover: Option[usize], cached: Option[usize], started: Instant, fetch: Option[Pending[JsonDoc]], people: Option[JsonDoc],
     pub book: JsonDoc, pills: Vec[Pill], keys: StrBuf, jobs: LinearVec[Change], buttons: [Target; 16], plus: Target, close: Target,
@@ -120,7 +115,7 @@ impl Reactions {
         return Reactions { hover: None, cached: None, started: Instant.at_ns(0u64), fetch: None, people: None, book: move book, pills: Vec::[Pill].new(), keys: StrBuf.new(), jobs: LinearVec::[Change].new(), buttons, plus: fresh(16usize), close: fresh(17usize), submit: fresh(18usize), input: fresh(19usize), scroll: fresh(20usize), picker: None, custom: StrBuf.new(), failed: false, status: 0u16, dismiss: fresh(21usize), rocket: false };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Reactions { hover: _, cached: _, started: _, fetch, people, book, pills, keys, jobs, buttons: _, plus: _, close: _, submit: _, input: _, scroll: _, picker: _, custom, failed: _, status: _, dismiss: _, rocket: _ } = move self;
+        let Reactions { fetch, people, book, pills, keys, jobs, custom, .. } = move self;
         if let Some(job) = move fetch { (move job).dispose(); }
         if let Some(data) = move people { (move data).dispose(); }
         (move book).dispose(); (move pills).dispose(); (move keys).dispose(); (move jobs).dispose(); (move custom).dispose();

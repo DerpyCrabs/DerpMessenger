@@ -40,7 +40,7 @@ linear struct Reader {
 }
 impl Reader {
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Reader { file, fiber, length: _, offset: _, stopped: _, error: _ } = move self;
+        let Reader { file, fiber, .. } = move self;
         let _ = fiber.interrupt(None); (move fiber).dispose(); let _ = (move file).close();
     }
     fn next(self, dst: MutSlice[u8]) -> Result[usize, Failure] can(Block, Ffi) {

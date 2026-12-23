@@ -43,10 +43,10 @@ fn role(d: JsonDoc, n: u32, button: bool) -> Option[Action] {
     return None;
 }
 struct Playback { node: u32, player: Option[Controls] = None, sound: Option[SoundTargets] = None }
+@derive(std.core.dispose.Dispose)
 pub linear struct RichInline { hits: Vec[Hit], players: Vec[Playback] }
 impl RichInline {
     pub fn new() -> RichInline { return RichInline { hits: Vec::[Hit].new(), players: Vec::[Playback].new() }; }
-    pub fn dispose(own self) can(Alloc) { let RichInline { hits, players } = move self; (move hits).dispose(); (move players).dispose(); }
     pub fn clear(inout self) { self.hits.clear(); self.players.clear(); }
     pub fn add(inout self, d: JsonDoc, node: u32) -> Result[(), UiError] can(Alloc) {
         return self.scan(d, node, node, false, 0usize);

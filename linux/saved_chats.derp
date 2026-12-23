@@ -15,10 +15,10 @@ fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("save
 fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 linear struct Reactions { items: LinearVec[StrBuf] }
 impl Reactions {
     fn new() -> Reactions { return Reactions { items: LinearVec::[StrBuf].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Reactions { items } = move self; (move items).dispose(); }
     fn index(self, id: Slice[u8]) -> Option[usize] {
         for i in 0usize..self.items.len() {
             if self.items.with::[bool](i, |s: StrBuf| s.eq_slice(id)) ?? false { return Some(i); }
@@ -114,7 +114,10 @@ impl SavedChats {
             close: target(0usize), all: target(1usize), tags: target(2usize), save: target(3usize), more: target(4usize), input: target(5usize), scroll: target(6usize), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let SavedChats { open: _, page: _, action: _, message: _, reset: _, job, account, myself, source, filter, cursor, editing, title, error, selected, labels, data, entries, close: _, all: _, tags: _, save: _, more: _, input: _, scroll: _ } = move self;
+        let SavedChats {
+            job, account, myself, source, filter, cursor, editing, title, error, selected, labels, data, entries,
+            ..
+        } = move self;
         if let Some(t) = move job { (move t).dispose(); }
         (move account).dispose(); (move myself).dispose(); (move source).dispose(); (move filter).dispose(); (move cursor).dispose(); (move editing).dispose(); (move title).dispose(); (move error).dispose(); (move selected).dispose(); (move labels).dispose(); (move data).dispose(); (move entries).dispose();
     }

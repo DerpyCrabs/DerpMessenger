@@ -68,7 +68,7 @@ impl AccountTools {
             close: target(0usize), back: target(1usize), nav: [target(2usize), target(3usize), target(4usize)], key: target(5usize), audience: target(6usize), ttl: target(7usize), save: target(8usize), scroll: target(9usize), devices: target(10usize), disconnect: Vec::[Target].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let AccountTools { open: _, account, folders: _, page: _, privacy: _, who: _, menu: _, updating: _, reset: _, loaded: _, days, terminate, error, data, task, close: _, back: _, nav: _, key: _, audience: _, ttl: _, save: _, scroll: _, devices: _, disconnect } = move self;
+        let AccountTools { account, days, terminate, error, data, task, disconnect, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move account).dispose(); (move days).dispose(); (move terminate).dispose(); (move error).dispose(); (move data).dispose(); (move disconnect).dispose();
     }

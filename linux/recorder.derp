@@ -105,7 +105,7 @@ pub linear struct Recorder {
 impl Recorder {
     pub fn new() -> Recorder { return Recorder { stream: None, bytes: Vec::[u8].new(), since: Instant.at_ns(0u64), ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Recorder { status: _, elapsed_ms: _, stream, bytes, since: _ } = move self;
+        let Recorder { stream, bytes, .. } = move self;
         if let Some(s) = move stream { (move s).dispose(); } (move bytes).dispose();
     }
     fn end(inout self, state: Capture) can(Alloc, Ffi, Block) {

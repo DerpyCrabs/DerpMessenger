@@ -88,7 +88,7 @@ impl Appearance {
         return Appearance { scroll: key(0usize), close: key(1usize), restore: key(2usize), room: StrBuf.new(), dir: StrBuf.new(), error: StrBuf.new(), local: JsonDoc.new(), list: JsonDoc.new(), rows: Vec::[Row].new(), images: LinearVec::[ImageHandle].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Appearance { open: _, reset: _, scroll: _, close: _, restore: _, room, dir, error, local, list, rows, images, choices } = move self;
+        let Appearance { room, dir, error, local, list, rows, images, choices, .. } = move self;
         if let Some(t) = move choices { (move t).dispose(); }
         (move room).dispose(); (move dir).dispose(); (move error).dispose(); (move local).dispose(); (move list).dispose(); (move rows).dispose(); (move images).dispose();
     }

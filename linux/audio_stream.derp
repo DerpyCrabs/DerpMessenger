@@ -57,7 +57,7 @@ pub linear struct Stream {
 impl Stream {
     pub fn new() -> Stream { return Stream { job: None, session: None, ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Stream { job, session, status: _, duration: _, at: _, silent: _, rate: _ } = move self;
+        let Stream { job, session, .. } = move self;
         if let Some(p) = move job { (move p).dispose(); } if let Some(s) = move session { (move s).dispose(); }
     }
     pub fn stop(inout self) can(Alloc, Ffi, Block) {

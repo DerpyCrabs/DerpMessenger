@@ -39,7 +39,7 @@ impl Marks {
             close: target(0usize), scroll: target(1usize), retry: target(2usize), room: StrBuf.new(), job: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Marks { open: _, saved: _, data, replies, reactions, delivery, actions, close: _, scroll: _, retry: _, room, job, failed: _, dictionary_loaded: _, reset_reactions: _, pressed: _ } = move self;
+        let Marks { data, replies, reactions, delivery, actions, room, job, .. } = move self;
         if let Some(task) = move job { (move task).dispose(); }
         (move data).dispose(); (move replies).dispose(); (move reactions).dispose(); (move delivery).dispose(); (move actions).dispose(); (move room).dispose();
     }

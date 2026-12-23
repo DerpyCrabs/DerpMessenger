@@ -66,7 +66,7 @@ impl Source {
             stage: Stage.Idle, task: None, account: StrBuf.new(), target: StrBuf.new(), user: StrBuf.new(), title: StrBuf.new() };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Source {topic,comment,direct:_,chat: _, message, notice, url, appended: _, stage: _, task, account, target, user, title } = move self;
+        let Source { topic, comment, message, notice, url, task, account, target, user, title, .. } = move self;
         if let Some(job) = move task { (move job).dispose(); }
         (move topic).dispose(); (move comment).dispose(); (move account).dispose(); (move target).dispose(); (move user).dispose(); (move title).dispose();
         (move message).dispose(); (move notice).dispose(); (move url).dispose();

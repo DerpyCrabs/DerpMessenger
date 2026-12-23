@@ -74,7 +74,9 @@ impl Replies {
         return Replies { chat:StrBuf.new(), parent:StrBuf.new(), saved:LinearVec::[SavedComposer].new(), rich:RichInline.new(), kit:Kit.new(), keys:Keys.new(), spoilers: Spoilers.new(), polls: Polls.new(), anchor: StrBuf.new(), locate: false, pointer: None, last_scroll: 0.0f32, latest: fresh(5usize), far: false, animation: None, offset: None, strength: 0.0f32, rows: Vec::[Row].new(), chosen: StrBuf.new(), tile_id: 0u64, hover: None, cancel: fresh(0usize), reply: fresh(1usize), more: fresh(2usize), copy: fresh(3usize), copy_link: fresh(17usize), dismiss: fresh(18usize), notice_at: None, copied_thread: false, quick_thread: fresh(16usize), menu_thread: fresh(15usize), menu_reply: fresh(4usize), menu: false, context: None, edit: fresh(10usize), delete: fresh(11usize), toggle: fresh(12usize), forward: fresh(6usize), star: fresh(7usize), pin: fresh(8usize), receipts: fresh(20usize), reactors: fresh(21usize), tags: fresh(19usize), expand: fresh(9usize), expanded: false, viewport: Point { x: 0.0f32, y: 0.0f32 } };
     }
     pub fn dispose(own self) can(Alloc,Ffi,Block) {
-        let Replies { chat,parent,saved,rich,kit,keys, spoilers, polls, anchor, locate: _, pointer: _, last_scroll: _, latest: _, far: _, animation: _, strength: _, offset: _, rows, chosen, tile_id: _, hover: _, cancel: _, reply: _, more: _, copy: _, copy_link: _, dismiss: _, notice_at: _, copied_thread: _, quick_thread: _, menu_thread: _, menu_reply: _, menu: _, context: _, edit: _, delete: _, toggle: _, forward: _, star: _, pin: _, receipts: _, reactors: _, tags: _, expand: _, expanded: _, viewport: _ } = move self;
+        let Replies {
+            chat, parent, saved, rich, kit, keys, spoilers, polls, anchor, rows, chosen, ..
+        } = move self;
         (move chat).dispose(); (move parent).dispose(); (move saved).dispose();
         (move rich).dispose(); (move kit).dispose(); (move keys).dispose(); (move spoilers).dispose(); (move polls).dispose(); (move anchor).dispose(); (move rows).dispose(); (move chosen).dispose();
     }

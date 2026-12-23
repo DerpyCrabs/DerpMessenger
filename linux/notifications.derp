@@ -32,7 +32,7 @@ impl Notifications {
         return Notifications { mention: key(0usize), reaction: key(1usize), all: key(2usize), task: None, destination: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
-        let Notifications { online: _, mention: _, reaction: _, all: _, menu: _, task, state: _, destination } = move self;
+        let Notifications { task, destination, .. } = move self;
         if let Some(t) = move task { (move t).dispose(); }
         (move destination).dispose();
     }

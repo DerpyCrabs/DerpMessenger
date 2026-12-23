@@ -122,7 +122,7 @@ pub enum Mode { Animation, GifViewer, Video(u64), Sticker(u32) }
 linear struct Clip { picker:bool, resume:Option[Instant], preview: bool, mute: Option[bool], mode: Mode, ended: bool, waiting: bool, paused: bool, seek: Option[f32], url: StrBuf, job: Option[Pending[Movie]], decoder: Option[Decoder], image: Option[ImageHandle], used: u64 }
 impl Clip {
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Clip { picker:_, resume:_, preview: _, mute: _, mode: _, ended: _, waiting: _, paused: _, seek: _, url, job, decoder, image, used: _ } = move self; (move url).dispose();
+        let Clip { url, job, decoder, image, .. } = move self; (move url).dispose();
         if let Some(p) = move job { (move p).discard(); }
         if let Some(d) = move decoder { (move d).dispose(); }
         if let Some(img) = move image { (move img).dispose(); }
@@ -166,13 +166,8 @@ impl Clip {
 pub fn sticker_mode(size: u32) -> Mode { return Mode.Sticker(size); }
 // Keep only a small still for each immutable, account-scoped picker URL.
 // Never retain a decoder or a full-size movie frame outside the viewport.
+@derive(std.core.dispose.Dispose)
 linear struct Poster { url:StrBuf, image:ImageHandle }
-impl Poster {
-    pub fn dispose(own self) can(Alloc) {
-        let Poster{url,image}=move self;
-        (move url).dispose(); (move image).dispose();
-    }
-}
 fn still(image:ImageHandle)->Option[ImageHandle] can(Alloc) {
     let v=image.view();
     let side=if v.width>v.height {v.width} else {v.height};
@@ -195,11 +190,11 @@ fn remember(inout cache:LinearVec[Poster],url:Slice[u8],image:ImageHandle) can(A
     if cache.len()>=200usize {if let Some(old)=cache.remove(0usize) {(move old).dispose();}}
     let _=cache.push_or_dispose(Poster{url:move key,image:move thumb});
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Clips { posters:LinearVec[Poster], items: LinearVec[Clip], stickers: Stickers }
 impl Clips {
     pub fn sticker_width(self, url: Slice[u8]) -> Option[u32] { return self.stickers.intrinsic_width(url); }
     pub fn new() -> Clips { return Clips { posters:LinearVec::[Poster].new(), items: LinearVec::[Clip].new(), stickers: Stickers.new() }; }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) { let Clips { posters, items, stickers } = move self; (move posters).dispose(); (move items).dispose(); (move stickers).dispose(); }
     pub fn poll(inout self, f: Frame, epoch: u64) -> bool can(Alloc, Ffi, Block) {
         var batch = LinearVec::[Decoder].new();
         var changed = self.stickers.poll(f, epoch); var i = self.items.len();

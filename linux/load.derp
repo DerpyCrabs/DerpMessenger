@@ -14,7 +14,7 @@ import std.linux.posix.{ Rejected };
 linear struct Reply[linear T: Send] { doc: Option[T], failure: Option[Failure], ready: bool }
 impl[linear T: Send] Reply[T] {
     pub fn dispose(own self) can(Alloc, T.dispose) {
-        let Reply { doc, failure: _, ready: _ } = move self;
+        let Reply { doc, .. } = move self;
         if let Some(value) = move doc { (move value).dispose(); }
     }
 }

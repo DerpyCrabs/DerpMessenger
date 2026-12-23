@@ -9,6 +9,7 @@ import std.core.storage.{ replace };
 import std.core.text.{ slice_eq };
 
 fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("bot consent target"); }
+@derive(std.core.dispose.Dispose)
 pub linear struct Consent {
     pub open: bool = false, pub body: StrBuf, answer: JsonDoc,
     message: u64 = 0u64, row: usize = 0usize, col: usize = 0usize,
@@ -18,10 +19,6 @@ pub linear struct Consent {
 impl Consent {
     pub fn new() -> Consent can(Panic) {
         return Consent { body: StrBuf.new(), answer: JsonDoc.new(), write: key(0usize), phone: key(1usize), code: key(2usize), cancel: key(3usize), authorize: key(4usize), scroll: key(5usize), ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let Consent { open: _, body, answer, message: _, row: _, col: _, allow: _, share: _, menu: _, selected: _, reset: _, write: _, phone: _, code: _, cancel: _, authorize: _, scroll: _ } = move self;
-        (move body).dispose(); (move answer).dispose();
     }
     pub fn hide(inout self) can(Alloc) {
         self.open = false; self.body.clear(); self.allow = false; self.share = false; self.menu = false; self.selected = 0usize;

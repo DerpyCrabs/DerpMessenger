@@ -21,10 +21,10 @@ fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 linear struct Values { items: LinearVec[StrBuf] }
 impl Values {
     fn new() -> Values { return Values { items: LinearVec::[StrBuf].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Values { items } = move self; (move items).dispose(); }
     fn index(self, id: Slice[u8]) -> Option[usize] {
         for i in 0usize..self.items.len() {
             if self.items.with::[bool](i, |s: StrBuf| s.eq_slice(id)) ?? false { return Some(i); }
@@ -108,12 +108,11 @@ fn dialog(ws: JsonDoc, n: u32, id: Slice[u8]) -> Slice[u8] {
     if full.len() <= id.len() || !slice_starts_with(full, id) || full[id.len()] != 58u8 { return ""; }
     return full[id.len() + 1usize..]; }
 fn set_doc(inout d: JsonDoc, own value: JsonDoc) can(Alloc) { let old = replace::[JsonDoc](inout d, move value); (move old).dispose(); }
+@derive(std.core.dispose.Dispose)
 linear struct Draft {
     id: u64 = 0u64, saved: bool = false, shared: bool = false, title: StrBuf, emoticon: StrBuf, color: Option[u64], categories: Values, exclusions: Values, pinned: Values, included: Values, excluded: Values }
 impl Draft {
     fn new() -> Draft { return Draft { title: StrBuf.new(), emoticon: StrBuf.new(), color: None, categories: Values.new(), exclusions: Values.new(), pinned: Values.new(), included: Values.new(), excluded: Values.new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) { let Draft { id: _, saved: _, shared: _, title, emoticon, color: _, categories, exclusions, pinned, included, excluded } = move self;
-        (move title).dispose(); (move emoticon).dispose(); (move categories).dispose(); (move exclusions).dispose(); (move pinned).dispose(); (move included).dispose(); (move excluded).dispose(); }
     fn init(inout self, d: JsonDoc, node: Option[u32]) -> Result[(), UiError] can(Alloc) {
         let old = replace::[Draft](inout self, Draft.new()); (move old).dispose();
         if let Some(n) = node {
@@ -159,6 +158,7 @@ impl Job {
         if err.is_empty() { err.append("Could not update folders."); } return None;
 } }
 struct Row { main: Target, extra: Target }
+@derive(std.core.dispose.Dispose)
 pub linear struct TelegramFolders {
     pub open: bool = false, pub online: bool = true, page: Page = Page.List, action: Action = Action.Save, reset: bool = false,
     account: StrBuf, query: StrBuf, link: StrBuf, title: StrBuf, notice: StrBuf, error: StrBuf, draft: Draft, selected: Values, already: Values, data: JsonDoc, links: JsonDoc, invite: JsonDoc, updates: JsonDoc, read: Job, work: Job, check: Job, photos: Avatars, rows: Vec[Row],
@@ -166,10 +166,6 @@ pub linear struct TelegramFolders {
 impl TelegramFolders {
     pub fn new() -> TelegramFolders can(Panic) {
         return TelegramFolders { account: StrBuf.new(), query: StrBuf.new(), link: StrBuf.new(), title: StrBuf.new(), notice: StrBuf.new(), error: StrBuf.new(), draft: Draft.new(), selected: Values.new(), already: Values.new(), data: JsonDoc.new(), links: JsonDoc.new(), invite: JsonDoc.new(), updates: JsonDoc.new(), read: Job.new(), work: Job.new(), check: Job.new(), photos: Avatars.new(), rows: Vec::[Row].new(), close: target(0usize), back: target(1usize), create: target(2usize), join: target(3usize), save: target(4usize), cancel: target(5usize), del: target(6usize), include: target(7usize), exclude: target(8usize), share: target(9usize), new_chats: target(10usize), name: target(11usize), search: target(12usize), link_name: target(13usize), address: target(14usize), scroll: target(15usize), flags: [target(16usize), target(17usize), target(18usize), target(19usize), target(20usize), target(21usize), target(22usize), target(23usize)], ..default };
-    }
-    pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let TelegramFolders { open: _, online: _, page: _, action: _, reset: _, account, query, link, title, notice, error, draft, selected, already, data, links, invite, updates, read, work, check, photos, rows, close: _, back: _, create: _, join: _, save: _, cancel: _, del: _, include: _, exclude: _, share: _, new_chats: _, name: _, search: _, link_name: _, address: _, scroll: _, flags: _ } = move self;
-        (move account).dispose(); (move query).dispose(); (move link).dispose(); (move title).dispose(); (move notice).dispose(); (move error).dispose(); (move draft).dispose(); (move selected).dispose(); (move already).dispose(); (move data).dispose(); (move links).dispose(); (move invite).dispose(); (move updates).dispose(); (move read).dispose(); (move work).dispose(); (move check).dispose(); (move photos).dispose(); (move rows).dispose();
     }
     fn row(inout self, i: usize) -> Result[Row, UiError] can(Alloc) {
         while self.rows.len() <= i { let n = 24usize + self.rows.len() * 2usize;

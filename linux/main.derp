@@ -955,7 +955,7 @@ linear struct RoomHead {
 }
 impl RoomHead {
     pub fn dispose(own self) can(Alloc) {
-        let RoomHead {room, account, source, history, pins, expanded:_, scroll_top:_} = move self;
+        let RoomHead { room, account, source, history, pins, .. } = move self;
         (move room).dispose(); (move account).dispose(); (move source).dispose(); (move history).dispose();
         if let Some(data) = move pins { (move data).dispose(); }
     }
@@ -965,13 +965,10 @@ impl RoomHead {
             self.source.eq_slice(ws.obj_get_str_slice(node,"source"));
     }
 }
+@derive(std.core.dispose.Dispose)
 linear struct RecentRooms { entries: LinearVec[RoomHead], main: bool }
 impl RecentRooms {
     fn new() -> RecentRooms { return RecentRooms { entries:LinearVec::[RoomHead].new(), main:false }; }
-    pub fn dispose(own self) can(Alloc) {
-        let RecentRooms { entries, main:_ } = move self;
-        (move entries).dispose();
-    }
     fn retain(inout self, ws:JsonDoc, chats:u32) can(Alloc) {
         var i=self.entries.len();
         while i>0usize {
@@ -2802,7 +2799,15 @@ fn main() -> i32 can(Alloc, Block, Ffi, Panic) {
         s.rail.save_view(selected_id(s.workspace,if dialogs {s.split.previous} else {s.selected}),s.unread_only,dialogs);
     }
     let drafts_saved = flush_drafts(inout s.drafts);
-    let App { recent, pins, draft_notice, typing, panes:_, dm,card,exiting_card,source,interactions,switch_text,bot, pages, earlier:_, paging:_, expanded:_, topics, topic_button: _, mentions, saved, manage, appearance, commands, room_menu, create_poll, accounts, global_alerts, create_room, folders, rail, shared, marks, advanced, details, members, initial_row: _, notifications, reading, voice, thread_voice, audio, attachments, picker, voters, vote, downloads, gallery, threads, finder, locate, mutation, actions, reactions, replies, delivery, drafts, hydrate: _, settings, stream, refresh, dirty: _, opening: _, split: _, pressed_link: _, link_url, copy_photo, link_pos: _, link_anchor: _, link_open: _, link_copy: _, avatars: photos, engine: fonts, icons: assets, sends, send: _, pending: job, last: _, workspace: d, rooms: r, bundle: b, selected: _, query: q, draft: t, unread: _, unread_only: _, search: _, editor: _, back: _, telegram: _, rocket: _, timeline: _, tg_offset: _, rc_offset: _, width: _, height: _, show_list: _, drawer: _, entry: _, failed: _ } = move s;
+    let App {
+        recent, pins, draft_notice, typing, dm, card, exiting_card, source, interactions, switch_text, bot,
+        pages, topics, mentions, saved, manage, appearance, commands, room_menu, create_poll, accounts,
+        global_alerts, create_room, folders, rail, shared, marks, advanced, details, members, notifications,
+        reading, voice, thread_voice, audio, attachments, picker, voters, vote, downloads, gallery, threads,
+        finder, locate, mutation, actions, reactions, replies, delivery, drafts, settings, stream, refresh,
+        link_url, copy_photo, avatars: photos, engine: fonts, icons: assets, sends, pending: job, workspace: d,
+        rooms: r, bundle: b, query: q, draft: t, ..
+    } = move s;
     if let Some(active) = move job { (move active).dispose(); }
     (move link_url).dispose(); (move copy_photo).dispose();
     (move recent).dispose(); (move pins).dispose(); (move draft_notice).dispose(); (move typing).dispose();

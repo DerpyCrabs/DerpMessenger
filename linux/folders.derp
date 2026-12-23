@@ -36,10 +36,10 @@ fn lookup(ws: JsonDoc, key: Slice[u8], id: Slice[u8]) -> Option[u32] {
 fn put(inout buf: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     buf.clear(); try buf.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 linear struct Values { items: LinearVec[StrBuf] }
 impl Values {
     fn new() -> Values { return Values { items: LinearVec::[StrBuf].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Values { items } = move self; (move items).dispose(); }
     fn index(self, id: Slice[u8]) -> Option[usize] {
         for i in 0usize..self.items.len() {
             if self.items.with::[bool](i, |s: StrBuf| s.eq_slice(id)) ?? false { return Some(i); }
@@ -98,10 +98,10 @@ impl Values {
         }
     }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Rules { types: Values, chats: Values }
 impl Rules {
     fn new() -> Rules { return Rules { types: Values.new(), chats: Values.new() }; }
-    pub fn dispose(own self) can(Alloc) { let Rules { types, chats } = move self; (move types).dispose(); (move chats).dispose(); }
     fn load(inout self, ws: JsonDoc, folder: Option[u32], key: Slice[u8]) -> Result[(), UiError] can(Alloc) {
         let n = if let Some(row) = folder { ws.obj_get(row, key) } else { None };
         try self.types.load(ws, n, "types"); return self.chats.load(ws, n, "chats");
@@ -145,7 +145,9 @@ impl Folders {
         return Folders { member: StrBuf.new(), id: StrBuf.new(), name: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(), include: Rules.new(), exclude: Rules.new(), selection: Rules.new(), alerts: FolderAlerts.new(), close: key(0usize), scroll: key(1usize), back: key(2usize), submit: key(3usize), create: key(4usize), edit_name: key(5usize), search: key(6usize), delete: key(7usize), rules: [key(8usize), key(9usize), key(10usize)], categories: [key(11usize), key(12usize), key(13usize), key(14usize), key(15usize)], rows: Vec::[Target].new(), job: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Folders { open: _, page: _, reset: _, member, id, name, query, error, include, exclude, selection, alerts, close: _, scroll: _, back: _, submit: _, create: _, edit_name: _, search: _, delete: _, rules: _, categories: _, rows, job } = move self;
+        let Folders {
+            member, id, name, query, error, include, exclude, selection, alerts, rows, job, ..
+        } = move self;
         if let Some(task) = move job { (move task).dispose(); }
         (move member).dispose(); (move id).dispose(); (move name).dispose(); (move query).dispose(); (move error).dispose();
         (move include).dispose(); (move exclude).dispose(); (move selection).dispose(); (move alerts).dispose(); (move rows).dispose();

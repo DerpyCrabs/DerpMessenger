@@ -14,6 +14,7 @@ import settings.{ Theme };
 import icons.{ Icons, Icon };
 
 struct Choice { m: u32, answer: u32, target: Target, selected: bool }
+@derive(std.core.dispose.Dispose)
 pub linear struct Polls { choices: Vec[Choice] }
 pub linear struct Vote { job: Option[Pending[JsonDoc]] }
 impl Vote {
@@ -57,7 +58,6 @@ fn score(doc: JsonDoc, poll: u32, answer: u32, inout label: StrBuf) -> u64 can(A
 }
 impl Polls {
     pub fn new() -> Polls { return Polls { choices: Vec::[Choice].new() }; }
-    pub fn dispose(own self) can(Alloc) { let Polls { choices } = move self; (move choices).dispose(); }
     pub fn add(inout self, d: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc) {
         let poll = d.obj_get(m, "poll") ?? return Ok(());
         let list = d.obj_get(poll, "answers") ?? return Ok(());

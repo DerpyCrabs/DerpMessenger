@@ -75,6 +75,7 @@ fn upload_progress(doc: JsonDoc) -> UploadProgress {
         sending: slice_eq(doc.obj_get_str_slice(doc.root(), "stage"), "sending")
     };
 }
+@derive(std.core.dispose.Dispose)
 linear struct Mailbox { deliveries: LinearVec[JsonDoc], people: People, selected: StrBuf, dirty: Changes, online: Option[bool] = None }
 impl Mailbox {
     fn status(inout self, online: bool) -> bool {
@@ -93,20 +94,10 @@ impl Mailbox {
         self.dirty = Changes.new();
         return changes;
     }
-    pub fn dispose(own self) can(Alloc) {
-        let Mailbox { deliveries, people, selected, dirty: _, online: _ } = move self;
-        (move deliveries).dispose();
-        (move people).dispose();
-        (move selected).dispose();
-    }
 }
+@derive(std.core.dispose.Dispose)
 linear struct Reader { mail: Arc[Mutex[Mailbox]], wake: Wake }
 impl Reader {
-    pub fn dispose(own self) can(Alloc, Ffi) {
-        let Reader { mail, wake } = move self;
-        (move mail).dispose();
-        (move wake).dispose();
-    }
     fn status(self, online: bool) can(Block, Ffi) {
         let changed = self.mail.with::[bool](|box: Mutex[Mailbox]| {
                 return box.with::[bool](|inout m| m.status(online));

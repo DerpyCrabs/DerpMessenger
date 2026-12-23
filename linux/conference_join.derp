@@ -51,12 +51,8 @@ fn choose(inout url: StrBuf, candidate: Slice[u8], fallback: Slice[u8]) can(Allo
     else if !host(slice_trim(fallback)).is_empty() { url.append(slice_trim(fallback)); }
 }
 
+@derive(std.core.dispose.Dispose)
 linear struct Outcome { url: StrBuf, error: StrBuf }
-impl Outcome {
-    pub fn dispose(own self) can(Alloc) {
-        let Outcome { url, error } = move self; (move url).dispose(); (move error).dispose();
-    }
-}
 
 fn describe(inout error: StrBuf, failure: Failure) can(Alloc) {
     if let Failure.Status(code) = failure {

@@ -85,6 +85,7 @@ fn initial(d: JsonDoc, n: u32, inout out: StrBuf) -> Result[(), UiError] can(All
     }
     return Ok(());
 }
+@derive(std.core.dispose.Dispose)
 pub linear struct Kit {
     pub calendar:DatePicker,
     tab_back: Option[bool] = None,
@@ -94,10 +95,6 @@ pub linear struct Kit {
 }
 impl Kit {
     pub fn new() -> Kit can(Panic) { return Kit { calendar:DatePicker.new(), value: StrBuf.new(), blocks: Vec::[Block].new(), fields: Vec::[Field].new(), options: Vec::[Choice].new(), values: LinearVec::[JsonDoc].new(), ids: StrBuf.new(), view: StrBuf.new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Kit { calendar, tab_back: _, hover: _, activated: _, value, blocks, fields, options, values, ids, view, expanded: _, due: _, pending: _, pressed: _ } = move self;
-        (move calendar).dispose(); (move value).dispose(); (move blocks).dispose(); (move fields).dispose(); (move options).dispose(); (move values).dispose(); (move ids).dispose(); (move view).dispose();
-    }
     pub fn clear(inout self) can(Alloc) {
         self.calendar.reset(); self.tab_back = None;
         self.activated = None; self.value.clear(); self.hover = 0u64; self.blocks.clear(); self.fields.clear(); self.options.clear(); self.values.clear(); self.ids.clear(); self.view.clear(); self.pressed = 0u64; self.expanded = None; self.due = None; self.pending = None;

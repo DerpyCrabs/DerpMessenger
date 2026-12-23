@@ -95,7 +95,7 @@ impl Settings {
         return Settings { open: false, value, launch: target(16usize), close: target(17usize), scroll: target(18usize), csd, zoom, controls, pending: None, failed: false };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Settings { open: _, value: _, launch: _, close: _, scroll: _, csd: _, zoom: _, controls: _, pending, failed: _ } = move self;
+        let Settings { pending, .. } = move self;
         if let Some(task) = move pending { (move task).dispose(); }
     }
     pub fn poll(inout self) -> bool can(Alloc, Block, Ffi) {

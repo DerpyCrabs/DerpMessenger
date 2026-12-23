@@ -134,6 +134,7 @@ pub fn apply(inout d: JsonDoc, body: Slice[u8]) -> Result[(), UiError] can(Alloc
 linear struct Save { room: StrBuf, body: StrBuf }
 impl Save { pub fn dispose(own self) can(Alloc) { let Save { room, body } = move self; (move room).dispose(); (move body).dispose(); } }
 fn cancel(inout job: Option[Pending[JsonDoc]]) can(Alloc, Ffi, Block) { if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout job, None) { (move old).dispose(); } }
+@derive(std.core.dispose.Dispose)
 pub linear struct AlertEditor {
     pub times: Calendar, pub small:bool = false, pub keys: [Target; 51], pub model: JsonDoc, draft: StrBuf, editing: usize = 0usize, folder: bool
 }
@@ -141,10 +142,6 @@ impl AlertEditor {
     pub fn new(folder: bool) -> AlertEditor can(Panic) {
         var keys = [target(0usize); 51]; for i in 1usize..51usize { keys[i] = target(i); }
         return AlertEditor { times:Calendar.clocks(), keys, model: JsonDoc.new(), draft: StrBuf.new(), folder, ..default };
-    }
-    pub fn dispose(own self) can(Alloc) {
-        let AlertEditor { times, small:_, keys: _, model, draft, editing: _, folder: _ } = move self;
-        (move times).dispose(); (move model).dispose(); (move draft).dispose();
     }
     pub fn sync_times(inout self, small:bool) can(Ffi) {
         self.small = small;
@@ -215,7 +212,7 @@ impl Advanced {
         return Advanced { editor: AlertEditor.new(false), committed: StrBuf.new(), banner: StrBuf.new(), queue: LinearVec::[Save].new(), save: None, explain: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Advanced { open: _, editor, committed, banner, queue, save, explain, failed: _ } = move self;
+        let Advanced { editor, committed, banner, queue, save, explain, .. } = move self;
         (move editor).dispose(); (move committed).dispose(); (move banner).dispose(); (move queue).dispose();
         if let Some(task) = move save { (move task).dispose(); } if let Some(task) = move explain { (move task).dispose(); }
     }

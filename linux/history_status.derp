@@ -7,6 +7,7 @@ import api.{ Failure };
 import std.alloc.str.{ StrBuf };
 
 pub struct ReadingPosition { pub target: Target, pub y: f32, pub bottom: bool }
+@derive(std.core.dispose.Dispose)
 pub linear struct Pages {
     pub retry: Target, pub reason: StrBuf, pub newer: bool = false, pub below: bool = false,
     pub loading: bool = false, due: Option[Instant] = None, pub suppressed: bool = false,
@@ -14,10 +15,6 @@ pub linear struct Pages {
 }
 impl Pages {
     pub fn new(retry: Target) -> Pages { return Pages { retry, reason: StrBuf.new(), ..default }; }
-    pub fn dispose(own self) can(Alloc) {
-        let Pages { retry: _, reason, newer: _, below: _, loading: _, due: _, suppressed: _, position: _ } = move self;
-        (move reason).dispose();
-    }
     pub fn finish(inout self) {
         self.loading = false; self.due = None; self.newer = false;
     }

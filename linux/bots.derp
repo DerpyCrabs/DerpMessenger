@@ -76,7 +76,7 @@ impl Bot {
             notice: StrBuf.new(), url: StrBuf.new(), fallback: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
-        let Bot { consent, start: _, reload: _, action: _, task, dismiss: _, follow: _, message: _, row: _, col: _, notice, url, fallback } = move self;
+        let Bot { consent, task, notice, url, fallback, .. } = move self;
         (move consent).dispose(); (move notice).dispose(); (move url).dispose(); (move fallback).dispose();
         if let Some(t) = move task { (move t).dispose(); }
     }
