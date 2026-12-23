@@ -277,6 +277,18 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
         res.writeHead(503).end(JSON.stringify({ success: false, error: "busy" }));
         return;
       }
+      const params = new URL(url, "http://localhost").searchParams;
+      if (params.get("tmid") === "long") {
+        const offset = Number(params.get("offset"));
+        const count = Number(params.get("count"));
+        const messages = Array.from({ length: 52 }, (_, i) => ({
+          _id: "reply" + i, rid: "r1", tmid: "long", msg: "reply",
+          ts: new Date(1700000000000 + i * 1000).toISOString(),
+          u: { _id: "u2", username: "bob" },
+        })).slice(offset, offset + count);
+        res.end(JSON.stringify({ success: true, messages, count: messages.length, offset, total: 52 }));
+        return;
+      }
       res.end(
         JSON.stringify({
           success: true,
@@ -337,6 +349,16 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
   await provider.read("r1", { threadId: "t-cold" });
   assert.equal(paths.slice(beforeThread).filter((p) => p.includes("chat.readThread")).length, 1);
   await assert.rejects(() => provider.thread("r-other", "t-cold", { count: 10 }), { status: 404 });
+
+  const latest = await provider.thread("r1", "long", { count: 50 });
+  assert.equal(latest.messages.length, 50);
+  assert.equal(latest.messages.at(-1)?.id, "reply51");
+  const older = await provider.thread("r1", "long", { count: 50, cursor: latest.cursor });
+  assert.deepEqual(older.messages.map((m: { id: string }) => m.id), ["reply0", "reply1"]);
+  assert.equal(older.cursor, null);
+  const forward = await provider.thread("r1", "long", { count: 50, offset: 0 });
+  assert.equal(forward.cursor, "50");
+  assert.equal(forward.messages[0]?.id, "reply0");
 
   // Threads list uses subscription tunread (not message read-receipt doc.unread), and read() forwards readThreads.
   const threadsBefore = await provider.threads("r1", { count: 10 });

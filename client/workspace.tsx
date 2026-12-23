@@ -2843,6 +2843,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       threadLoading = true;
       draw();
     }
+    const rowsAtRequest = new Set(threadRows);
     let scheduledRetry = false;
     try {
       for (let page = 0; page < pages; page++) {
@@ -2866,12 +2867,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         }
         cursor = result.cursor;
       }
-      const recentMine =
-        !more && sameThread
-          ? threadRows.filter((m) => m.mine && Date.now() - m.timestamp < 15_000)
-          : [];
+      // Live replies and edits may arrive while the requested pages are in flight.
+      const updates = threadRows.filter(
+        (m) => !rowsAtRequest.has(m) || (!more && sameThread && m.mine && Date.now() - m.timestamp < 15_000),
+      );
       const hadLastId = threadRows.at(-1)?.id;
-      threadRows = mergeMessages([...rows, ...recentMine]);
+      threadRows = mergeMessages([...rows, ...updates]);
       sends.reconcileWithHistory(id, threadRows);
       threadCursor = cursor;
       threadError = "";

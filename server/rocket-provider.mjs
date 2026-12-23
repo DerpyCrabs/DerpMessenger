@@ -842,20 +842,40 @@ export async function connectRocket(account, { logger, store } = {}) {
       const cachedRoom = messageRooms.get(mid);
       if (cachedRoom !== undefined && cachedRoom !== id)
         throw new ApiError(404, "Message not found in chat");
-      const offset=Number(opts.cursor??opts.offset??0);
-      if(!Number.isSafeInteger(offset)||offset<0)throw new ApiError(400,"Invalid thread cursor");
-      const result=await client.thread(mid,{count:opts.count,offset});
-      if (result.messages.length > 0) {
-        if (result.messages.some((m) => m.rid && m.rid !== id))
+      // Rocket.Chat offsets start at the oldest reply. Keep the upper bound fixed
+      // when paging backwards so appended replies cannot shift older pages.
+      const count = opts.count ?? 50;
+      const before = opts.cursor?.startsWith("before:") ? Number(opts.cursor.slice(7)) : undefined;
+      const latest = opts.cursor == null && opts.offset == null;
+      let offset = before === undefined
+        ? Number(opts.cursor ?? opts.offset ?? 0)
+        : Math.max(0, before - count);
+      if (!Number.isSafeInteger(offset) || offset < 0 ||
+          (before !== undefined && (!Number.isSafeInteger(before) || before <= 0))) {
+        throw new ApiError(400, "Invalid thread cursor");
+      }
+      const readPage = async (start, size) => {
+        const page = await client.thread(mid, { count: size, offset: start });
+        if (page.messages.some((m) => m.rid && m.rid !== id))
           throw new ApiError(404, "Message not found in chat");
+        return page;
+      };
+      let result = await readPage(offset, before === undefined ? count : before - offset);
+      if (latest && result.total > count) {
+        offset = result.total - count;
+        result = await readPage(offset, count);
+      }
+      if (result.messages.length > 0) {
         rememberMessage({ _id: mid, rid: id });
       } else if (cachedRoom === undefined) {
         await verifyRoom(id, mid);
       }
-      const next=offset+result.messages.length;
+      const next = offset + result.messages.length;
       return {
         messages: await enrichVideoConfs(result.messages.map(message), id),
-        cursor: next < result.total && next > offset ? String(next) : null,
+        cursor: latest || before !== undefined
+          ? offset > 0 ? "before:" + offset : null
+          : next < result.total && next > offset ? String(next) : null,
       };
     },
     async threads(id, opts = {}) {

@@ -788,7 +788,9 @@ export function apiHandler(ws, options) {
               }),
             );
           if (mid && operation === "thread" && get) {
-            const offset = offsetValue(Number(url.searchParams.get("offset") ?? 0));
+            const offset = url.searchParams.has("offset")
+              ? offsetValue(Number(url.searchParams.get("offset")))
+              : undefined;
             return reply(
               await ws.chat(id, "thread", mid, {
                 count: pageSize(Number(url.searchParams.get("count") ?? 50)),
