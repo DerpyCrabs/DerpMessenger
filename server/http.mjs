@@ -564,6 +564,8 @@ export function apiHandler(ws, options) {
               cursor: url.searchParams.get("cursor") ?? undefined,
             }),
           );
+        if (section === "members" && !mid && get && url.searchParams.get("roles") === "1")
+          return reply(await ws.chat(id, section, { ...page(), includeRoles: true }));
         if (["members", "starred", "pinned"].includes(section) && !mid && get)
           return reply(await ws.chat(id, section, page()));
         if (section === "members" && !mid && post)

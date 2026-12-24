@@ -3,7 +3,9 @@ import { type Content, type Actions } from "../ui/component";
 import { messages } from "effectweb/advanced";
 
 import { Schema } from "effect";
-import { initials, safeLink, telegramAvatar } from "../messages";
+import { formatRocketLocalTime, initials, rocketStatusMeta, rocketUserProfile, safeLink, telegramAvatar } from "../messages";
+import { replaceEmojiShortcodes } from "../emoji-shortcodes";
+import { hasRocketMembers } from "../mention-picker";
 import { buildRocketLink } from "../rocket-links";
 import { button, icon, panelRow, tool } from "../ui/controls";
 import { resizeHandle } from "../ui/pane-sizing";
@@ -437,6 +439,58 @@ export function chatShareLink(
   return undefined;
 }
 
+export type RocketMember = {
+  _id: string;
+  username: string;
+  name?: string;
+  status?: string;
+  roles?: string[];
+  isSelf?: boolean;
+};
+
+function memberRow(m: RocketMember, accountId: string, p: InspectorRenderParams) {
+  const username = m.username || "";
+  const name = m.name || username || m._id;
+  const expanded = !!username && p.memberProfile === username;
+  const profile = expanded ? rocketUserProfile(accountId, username) : undefined;
+  const status = rocketStatusMeta(m.status || profile?.status);
+  const avatar = username && "/api/accounts/" + encodeURIComponent(accountId) +
+    "/rocket-avatar?u=" + encodeURIComponent(username);
+  const roles = (m.roles ?? []).map(role => role.replace(/[-_]/g, " ").replace(/^./, c => c.toUpperCase()));
+  return (
+    <div class="member-item">
+      <div class="member-line">
+        <button type="button" class="member-person" disabled={!username} data-action="member-profile"
+          data-value={username} aria-expanded={expanded} title={"View profile · " + name}>
+          <span class={"user-card-avatar tone" + (name.charCodeAt(0) % 4)}>
+            {initials(name)}{telegramAvatar(avatar)}
+          </span>
+          <span class="member-label">
+            <strong>{name}{m.isSelf && " (you)"}</strong>
+            <span class="member-meta">
+              <span class={"user-card-dot status-" + status.cls} aria-hidden="true" />
+              {status.label}
+              {roles.length > 0 && <span class="member-roles">{roles.join(" · ")}</span>}
+            </span>
+          </span>
+        </button>
+        {username && !m.isSelf && tool("message-circle", "Message " + name, "rocket-open-dm",
+          JSON.stringify([accountId, username]), "member-message")}
+      </div>
+      {expanded && (
+        <div class="member-profile" role="region" aria-label={"Profile of " + name}>
+          <strong>{"@" + username}</strong>
+          {profile?.statusText && <span>{replaceEmojiShortcodes(profile.statusText)}</span>}
+          {profile?.bio && <span>{profile.bio}</span>}
+          {typeof profile?.utcOffset === "number" &&
+            <span>{"Local time: " + formatRocketLocalTime(profile.utcOffset)}</span>}
+          {!profile && <span>{p.memberProfileLoading ? "Loading profile…" : "Profile details unavailable"}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export interface InspectorRenderParams {
   readonly panel: Panel;
   readonly chat?: Chat;
@@ -453,7 +507,10 @@ export interface InspectorRenderParams {
   readonly telegramDetailsView: Content;
   readonly threadTypingStatus: string;
   readonly historyMessages: readonly Message[];
-  readonly memberNames: readonly string[];
+  readonly members: readonly RocketMember[];
+  readonly memberTotal?: number;
+  readonly memberProfile?: string;
+  readonly memberProfileLoading?: boolean;
   readonly collection: readonly Message[];
   readonly loadingCollection: boolean;
   readonly collectionError?: string;
@@ -485,7 +542,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
     thread: "Thread",
     threads: "Threads",
     media: "Attachments",
-    members: "Members",
+    members: p.memberTotal ? "Members (" + p.memberTotal + ")" : "Members",
     starred: "Saved messages",
     pinned: "Pinned messages",
   }[p.panel];
@@ -615,11 +672,7 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
             <div class="inspector-card">
               {c.source === "Rocket.Chat" &&
                 navRow("messages-square", "Threads", "panel", "threads")}
-              {c.source === "Rocket.Chat" &&
-                ["c", "p", "channel", "group", "private", "private room"].includes(
-                  c.type.toLowerCase(),
-                ) &&
-                navRow("users", "Members", "panel", "members")}
+              {hasRocketMembers(c) && navRow("users", "Members", "panel", "members")}
               {c.source === "Rocket.Chat" && navRow("pin", "Pinned messages", "panel", "pinned")}
               {c.source === "Rocket.Chat" &&
                 navRow("bookmark", "Saved messages", "panel", "starred")}
@@ -678,12 +731,10 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
           </div>
         </div>
       )}
-      {p.panel === "members" && (
-        <div class="details choices">
-          {list(sequence(p.memberNames), (name) => (
-            <div class="panel-row">{name}</div>
-          ))}
-          {p.loadingCollection && !p.memberNames.length && (
+      {p.panel === "members" && c && (
+        <div class="details member-list">
+          {list(sequence(p.members), (member) => memberRow(member, c.accountId, p))}
+          {p.loadingCollection && (
             <p class="thread-status" role="status">
               {"Loading members…"}
             </p>
@@ -694,7 +745,9 @@ export function renderInspectorPanel(p: InspectorRenderParams): false | Content 
               {button("Retry", "retry-collection")}
             </div>
           )}
-          {!p.loadingCollection && !p.collectionError && !p.memberNames.length && <p>No members</p>}
+          {!p.loadingCollection && !p.collectionError && !p.members.length && <p>No members</p>}
+          {!p.loadingCollection && !p.collectionError && p.members.length < (p.memberTotal ?? 0) &&
+            button("More members", "members-more")}
         </div>
       )}
       {(p.panel === "pinned" || p.panel === "starred") && (

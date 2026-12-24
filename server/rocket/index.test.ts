@@ -164,7 +164,11 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
     } else if (url.startsWith("/api/v1/rooms.get")) {
       res.end(JSON.stringify({ success: true, update: [{ _id: "r1", t: "c", name: "general" }] }));
     } else if (url.startsWith("/api/v1/channels.members")) {
-      res.end(JSON.stringify({ success: true, members: [{ _id: "u2", username: "bob" }], total: 1 }));
+      res.end(JSON.stringify({ success: true, members: [
+        { _id: "u2", username: "bob", status: "busy" }, { _id: "u1", username: "me" },
+      ], total: 2 }));
+    } else if (url.startsWith("/api/v1/channels.roles")) {
+      res.end(JSON.stringify({ success: true, roles: [{ u: { _id: "u2" }, roles: ["owner"] }] }));
     } else if (url.startsWith("/api/v1/rooms.history")) {
       res.end(
         JSON.stringify({
@@ -326,7 +330,13 @@ test("Rocket.Chat provider caches room types & message room IDs and returns 422 
 
   await provider.rooms();
   const afterRooms = paths.length;
-  await provider.members("r1", { count: 10, offset: 0 });
+  const mentions = await provider.members("r1", { count: 10, offset: 0 });
+  assert.equal(mentions.members[1].isSelf, true);
+  assert.ok(!paths.some(p => p.includes("channels.roles")));
+  const roster = await provider.members("r1", { count: 10, offset: 0, includeRoles: true });
+  assert.deepEqual(roster.members[0].roles, ["owner"]);
+  assert.equal(roster.members[0].status, "busy");
+  assert.deepEqual(roster.members[1].roles, []);
   // roomType must reuse cached type without re-fetching rooms.get / subscriptions.get.
   assert.equal(paths.slice(afterRooms).filter((p) => p.includes("rooms.get")).length, 0);
 

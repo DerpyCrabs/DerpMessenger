@@ -1,5 +1,67 @@
 @reference "../tailwind.css";
 
+.inspector .member-item {
+  border-radius: 12px;
+  margin-bottom: 4px;
+}
+.inspector .member-item:has([aria-expanded="true"]),
+.inspector .member-item:hover {
+  background: var(--raised);
+}
+.inspector .member-line,
+.inspector .member-person,
+.inspector .member-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.inspector .member-line { padding-right: 6px; }
+.inspector .member-person {
+  min-width: 0;
+  flex: 1;
+  padding: 10px 0 10px 8px;
+  text-align: left;
+  gap: 12px;
+}
+.inspector .member-person .user-card-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  font-size: 14px;
+}
+.inspector .member-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.35;
+}
+.inspector .member-meta {
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.inspector .member-meta .user-card-dot { margin: 0; width: 8px; height: 8px; }
+.inspector .member-roles {
+  margin-left: 3px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--pref-focus);
+  background: color-mix(in srgb, var(--pref-focus) 12%, transparent);
+  font-weight: 500;
+}
+.inspector .member-profile {
+  display: grid;
+  gap: 5px;
+  padding: 0 12px 14px 60px;
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.inspector .member-profile strong { color: var(--text); }
+.inspector .member-message { color: var(--pref-focus); }
+
 .inspector .details .inspector-row,
 .inspector .participant-row {
   @apply flex items-start gap-2.5 w-full min-h-9 py-1.5 px-2;

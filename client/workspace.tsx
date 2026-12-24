@@ -101,6 +101,7 @@ import {
   formatMuteUntil,
   chatShareLink,
   renderInspectorPanel,
+  type RocketMember,
   SettingsDialog,
   type ThreadsFilter,
 } from "./workspace/inspector";
@@ -3706,7 +3707,9 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       ),
     });
   };
-  let memberNames: string[] = [];
+  let members: RocketMember[] = [];
+  let memberTotal = 0;
+  let memberProfile = "";
   let collection: Message[] = [];
   let loadingCollection = false;
   let collectionError = "";
@@ -4050,7 +4053,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       telegramDetailsView: panel === "telegram-details" ? telegramDetails.view() : false,
       threadTypingStatus: panel === "thread" ? typingText(thread) : "",
       historyMessages: history.messages,
-      memberNames,
+      members,
+      memberTotal,
+      memberProfile,
+      memberProfileLoading: !!memberProfile && rocketUsersInFlight.has(
+        selected()?.accountId + ":" + memberProfile.toLowerCase(),
+      ),
       collection,
       loadingCollection,
       collectionError,
@@ -4833,7 +4841,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
     if (restoreAccountsFocus) focus('[data-action="panel"][data-value="accounts"]');
     if (restoreDetailsFocus) focus('[data-action="panel"][data-value="details"]');
   }
-  function openPanel(next: Panel) {
+  function openPanel(next: Panel, moreMembers = false) {
     if (panel === "thread" && next !== "thread") {
       saveThreadPosition();
       if (emojiScope === "thread") {
@@ -4866,17 +4874,24 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       return;
     }
     if (next === "members" || next === "starred" || next === "pinned") {
-      memberNames = [];
+      if (!moreMembers) {
+        members = [];
+        memberTotal = 0;
+        memberProfile = "";
+      }
       collection = [];
       collectionError = "";
       loadingCollection = true;
       const id = history.id;
-      void api<{ members?: { name?: string; username: string }[]; messages?: Message[] }>(
-        chatPath(id, "/" + next),
+      void api<{ members?: RocketMember[]; total?: number; messages?: Message[] }>(
+        chatPath(id, next === "members" ? "/members?roles=1&count=100&offset=" + members.length : "/" + next),
       )
         .then((result) => {
           if (generation !== collectionRevision || panel !== next || id !== history.id) return;
-          memberNames = (result.members || []).map((entry) => entry.name || entry.username);
+          if (result.members) {
+            members = members.concat(result.members);
+            memberTotal = result.members.length ? result.total ?? members.length : members.length;
+          }
           collection = result.messages || [];
           collectionError = "";
         })
@@ -6095,12 +6110,22 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       case "rocket-block":
         await rocketInteractions.activate(v, b.dataset.kitValue ?? "");
         return;
+      case "member-profile": {
+        const chat = selected();
+        if (panel !== "members" || !chat || !v) return;
+        memberProfile = memberProfile === v ? "" : v;
+        if (memberProfile) loadRocketUserProfile(chat.accountId, memberProfile);
+        draw();
+        return;
+      }
+      case "members-more":
+        if (panel === "members" && !loadingCollection) openPanel("members", true);
+        return;
       case "rocket-open-dm": {
         let targetAccountId = "",
-          targetUsername = "",
-          targetName = "";
+          targetUsername = "";
         try {
-          [targetAccountId, targetUsername, targetName] = JSON.parse(v) as [string, string, string];
+          [targetAccountId, targetUsername] = JSON.parse(v) as [string, string];
         } catch {
           return;
         }
@@ -6116,7 +6141,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
               } catch {}
             }
           }
-          return Boolean(targetName && chat.name === targetName);
+          return chat.slug?.toLowerCase() === lowerUser;
         });
         if (existing) {
           choose(existing.id);
@@ -6974,7 +6999,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
         return;
       case "retry-collection":
         if (panel === "members" || panel === "starred" || panel === "pinned") {
-          openPanel(panel);
+          openPanel(panel, panel === "members" && members.length > 0);
         }
         return;
       case "thread-more":
@@ -8491,12 +8516,12 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       .then((profile) => {
         if (profile && profile.username) {
           rememberRocketUserProfile(accountId, profile);
-          if (!signal.aborted) draw();
         }
       })
       .catch(() => {})
       .finally(() => {
         rocketUsersInFlight.delete(key);
+        if (!signal.aborted) draw();
       });
   }
   function loadTelegramReactionPeople(rawKey: string) {

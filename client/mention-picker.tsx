@@ -21,6 +21,11 @@ type Member = {
 };
 type MemberPage = { members: Member[]; total?: number; count?: number };
 
+export function hasRocketMembers(room: Pick<Chat, "source" | "type">) {
+  return room.source === "Rocket.Chat" &&
+    ["c", "p", "channel", "group", "private", "private room"].includes(room.type.toLowerCase());
+}
+
 const normalize = (s: string) => s.normalize("NFKD").replace(/\p{M}/gu, "").toLocaleLowerCase();
 
 function memberAvatarUrl(
@@ -75,7 +80,7 @@ export class MentionPicker {
     const text = field.value;
     if (
       !room ||
-      !(room.source === "Telegram" ? /^(Group|Forum)$/i : /group|channel/i).test(room.type)
+      !(room.source === "Telegram" ? /^(Group|Forum)$/i.test(room.type) : hasRocketMembers(room))
     )
       return this.clear();
     const range = findMention(text, field.selectionStart, field.selectionEnd);

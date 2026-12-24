@@ -904,7 +904,7 @@ describe("EffectWeb workspace", () => {
           telegramDetailsView: false,
           threadTypingStatus: "",
           historyMessages: [],
-          memberNames: [],
+          members: [],
           collection: [],
           loadingCollection: false,
           threadCursor: null,
@@ -2307,6 +2307,15 @@ describe("EffectWeb workspace", () => {
     expect(allowed.threadBtns).toBeGreaterThan(0);
   });
 
+  it("enables member lists and @ suggestions in both Rocket.Chat room types", async () => {
+    const { hasRocketMembers } = await import("../mention-picker");
+    for (const type of ["Channel", "Private room", "c", "p"]) {
+      expect(hasRocketMembers({ source: "Rocket.Chat", type })).toBe(true);
+    }
+    expect(hasRocketMembers({ source: "Rocket.Chat", type: "Direct message" })).toBe(false);
+    expect(hasRocketMembers({ source: "Telegram", type: "Channel" })).toBe(false);
+  });
+
   it("renders inspector loading, error, and retry states for members, pinned/starred, and threads", async () => {
     const { renderInspectorPanel } = await import("./inspector");
 
@@ -2332,7 +2341,7 @@ describe("EffectWeb workspace", () => {
             telegramDetailsView: false,
             threadTypingStatus: "",
             historyMessages: [],
-            memberNames: [],
+            members: [],
             collection: [],
             loadingCollection: false,
             threadCursor: null,
@@ -2350,10 +2359,25 @@ describe("EffectWeb workspace", () => {
         return {
           text: root.text(),
           retryCollection: root.all(Locator.attr("data-action", "retry-collection")).length,
+          profiles: root.all(Locator.attr("data-action", "member-profile")).length,
+          directMessages: root.all(Locator.attr("data-action", "rocket-open-dm")).length,
           retryThreads: root.all(Locator.attr("data-action", "retry-threads")).length,
         };
       }).pipe(Effect.scoped, Effect.runPromise);
     };
+
+    const roster = await renderPanel({
+      members: [
+        { _id: "1", username: "alice", name: "Alice", status: "online", roles: ["owner"] },
+        { _id: "2", username: "me", status: "busy", isSelf: true },
+      ],
+      memberProfile: "alice",
+      memberTotal: 104,
+    });
+    expect(roster.profiles).toBe(2);
+    expect(roster.directMessages).toBe(1);
+    for (const label of ["Members (104)", "Online", "Owner", "@alice", "Busy", "More members"])
+      expect(roster.text).toContain(label);
 
     const membersLoading = await renderPanel({ panel: "members", loadingCollection: true });
     expect(membersLoading.text).toContain("Loading members…");
@@ -3341,7 +3365,7 @@ describe("EffectWeb workspace", () => {
             telegramDetailsView: false,
             threadTypingStatus: "",
             historyMessages: [],
-            memberNames: [],
+            members: [],
             collection: [],
             loadingCollection: false,
             threadCursor: null,
@@ -3664,7 +3688,7 @@ describe("EffectWeb workspace", () => {
             telegramDetailsView: false,
             threadTypingStatus: "",
             historyMessages: [],
-            memberNames: [],
+            members: [],
             collection: [],
             loadingCollection: false,
             threadCursor: null,

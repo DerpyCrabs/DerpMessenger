@@ -116,6 +116,7 @@ export type ReactionPerson = {
 };
 
 export type RocketUserProfile = {
+  bio?: string;
   id?: string;
   username: string;
   name: string;
@@ -222,7 +223,11 @@ export function hasFreshRocketUserProfile(accountId: string, username: string) {
   return Boolean(entry && Date.now() - entry.fetchedAt < 60_000);
 }
 
-function rocketStatusMeta(status?: string): { cls: string; label: string } {
+export function rocketUserProfile(accountId: string, username: string) {
+  return cachedRocketUsers.get(accountId + ":" + username.toLowerCase())?.profile;
+}
+
+export function rocketStatusMeta(status?: string): { cls: string; label: string } {
   switch ((status || "").toLowerCase()) {
     case "online":
       return { cls: "online", label: "Online" };
@@ -233,11 +238,11 @@ function rocketStatusMeta(status?: string): { cls: string; label: string } {
     case "offline":
       return { cls: "offline", label: "Offline" };
     default:
-      return { cls: "offline", label: "Offline" };
+      return { cls: "offline", label: "Status unavailable" };
   }
 }
 
-function formatRocketLocalTime(utcOffset: number): string {
+export function formatRocketLocalTime(utcOffset: number): string {
   const shifted = new Date(Date.now() + utcOffset * 3_600_000);
   const hh = String(shifted.getUTCHours()).padStart(2, "0");
   const mm = String(shifted.getUTCMinutes()).padStart(2, "0");

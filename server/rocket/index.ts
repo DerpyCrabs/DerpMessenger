@@ -687,11 +687,16 @@ export class RocketClient {
   }
   members(type: ChannelType, roomId: string, options: Page & { filter?: string } = {}) {
     return this.get<{
-      members: { _id: string; username: string; name?: string }[];
+      members: { _id: string; username: string; name?: string; status?: string; roles?: string[] }[];
       count: number;
       total: number;
       offset: number;
     }>(family(type) + ".members", { roomId, ...options });
+  }
+  roomRoles(type: ChannelType, roomId: string) {
+    return this.get<{ roles: { u: { _id: string }; roles: string[] }[] }>(
+      family(type) + ".roles", { roomId },
+    );
   }
   async invite(type: ChannelType, roomId: string, userId: string) {
     await this.post(family(type) + ".invite", { roomId, userId });

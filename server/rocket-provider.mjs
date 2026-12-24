@@ -550,8 +550,22 @@ export async function connectRocket(account, { logger, store } = {}) {
       }
       return buildAvatarResponse(raced.contentType, raced.bytes);
     },
-    async members(id, opts) {
-      return client.members(await roomType(id), id, opts);
+    async members(id, { includeRoles, ...opts } = {}) {
+      const type = await roomType(id);
+      const page = client.members(type, id, opts);
+      // Some workspaces allow listing members but restrict the roles endpoint.
+      const [result, data] = await Promise.all([
+        page, includeRoles ? client.roomRoles(type, id).catch(() => null) : null,
+      ]);
+      const roles = new Map(data?.roles?.map(entry => [entry.u._id, entry.roles]));
+      return {
+        ...result,
+        members: result.members.map(member => ({
+          ...member,
+          roles: roles.get(member._id) ?? member.roles ?? [],
+          isSelf: member._id === account.session.userId,
+        })),
+      };
     },
     async invite(id, userId) {
       return client.invite(await roomType(id), id, userId);
@@ -729,7 +743,8 @@ export async function connectRocket(account, { logger, store } = {}) {
         id: typeof user._id === "string" ? user._id : "",
         username: resolvedUsername,
         name: typeof user.name === "string" && user.name.trim() ? user.name.trim() : resolvedUsername,
-        status: typeof user.status === "string" ? user.status : "offline",
+        ...(typeof user.bio === "string" && user.bio.trim() ? { bio: user.bio.trim() } : {}),
+        ...(typeof user.status === "string" ? { status: user.status } : {}),
         statusText: typeof user.statusText === "string" ? user.statusText.trim() : "",
         ...(typeof user.utcOffset === "number" && Number.isFinite(user.utcOffset)
           ? { utcOffset: user.utcOffset }
