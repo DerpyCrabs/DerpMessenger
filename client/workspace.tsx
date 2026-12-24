@@ -1445,6 +1445,20 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       topics.active = "";
     }
     if (mid) {
+      const reveal = () => {
+        draw();
+        requestAnimationFrame(() => {
+          if (signal.aborted || history.id !== id) return;
+          const target = findMessageElement(root, mid, true);
+          if (chat.source === "Telegram" && chat.type === "Channel") {
+            // A link may point to a later item in a single album post.
+            const post = target?.closest<HTMLElement>("article[data-album-ids]") ?? target;
+            highlightMessageElement(post, { block: "start" });
+          } else {
+            highlightMessageElement(target);
+          }
+        });
+      };
       if (topicId) {
         if (history.id !== id) return;
         if (!topics.rows.some((m) => m.id === mid)) {
@@ -1452,18 +1466,10 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
           if (history.id !== id) return;
           reconcileAroundWithActiveTopic(mid, topicId);
         }
-        draw();
-        requestAnimationFrame(() =>
-          highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
-        );
-        return;
+        return reveal();
       }
       if (topics.active && topics.rows.some((m) => m.id === mid)) {
-        draw();
-        requestAnimationFrame(() =>
-          highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
-        );
-        return;
+        return reveal();
       }
       const activeTopic = topics.active;
       if (activeTopic || history.anchor || !history.messages.some((m) => m.id === mid)) {
@@ -1473,10 +1479,7 @@ export function createWorkspace(root: HTMLElement, signal: AbortSignal) {
       if (activeTopic && topics.active === activeTopic) {
         reconcileAroundWithActiveTopic(mid, activeTopic);
       }
-      draw();
-      requestAnimationFrame(() =>
-        highlightMessageElement(findMessageElement(root, mid, true), { highlight: true }),
-      );
+      reveal();
     } else draw();
   };
   async function openTelegramLink(href: string): Promise<boolean> {

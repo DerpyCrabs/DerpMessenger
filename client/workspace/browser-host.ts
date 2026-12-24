@@ -530,10 +530,14 @@ export function findMessageElement(
 
 export function highlightMessageElement(
   target: HTMLElement | null,
-  { highlight = true, smooth = false }: { highlight?: boolean; smooth?: boolean } = {},
+  { highlight = true, smooth = false, block = "center" }: {
+    highlight?: boolean;
+    smooth?: boolean;
+    block?: "start" | "center";
+  } = {},
 ): boolean {
   if (!target) return false;
-  target.scrollIntoView({ block: "center", behavior: smooth ? "smooth" : "auto" });
+  target.scrollIntoView({ block, behavior: smooth ? "smooth" : "auto" });
   if (highlight) {
     target.classList.remove("jump-highlight");
     void target.offsetWidth;
