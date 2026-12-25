@@ -4,7 +4,7 @@ import std.linux.reactor.{ Cancellation };
 import api.{ Failure, request_json, segment };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -14,7 +14,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ parse_u64, trim_unicode, slice_eq };
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("forum topic"); }
 fn assign(inout dst: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(value) else |e| return Err(UiError.Native); return Ok(());
 }
@@ -39,8 +38,8 @@ struct Controls {
     input: Target, submit: Target, edit: Target, save: Target, dismiss: Target, close: Target, pin: Target, read: Target, delete: Target, confirm: Target, dialog: Target, retry: Target
 }
 impl Controls {
-    fn new() -> Controls can(Panic) { return Controls { back: target(0usize), all: target(1usize), manage: target(2usize), create: target(3usize), more: target(4usize), scroll: target(5usize),
-            input: target(6usize), submit: target(7usize), edit: target(8usize), save: target(9usize), dismiss: target(10usize), close: target(11usize), pin: target(12usize), read: target(13usize), delete: target(14usize), confirm: target(15usize), dialog: target(16usize), retry: target(17usize) }; }
+    fn new() -> Controls { return Controls { back: target_id(0u64), all: target_id(1u64), manage: target_id(2u64), create: target_id(3u64), more: target_id(4u64), scroll: target_id(5u64),
+            input: target_id(6u64), submit: target_id(7u64), edit: target_id(8u64), save: target_id(9u64), dismiss: target_id(10u64), close: target_id(11u64), pin: target_id(12u64), read: target_id(13u64), delete: target_id(14u64), confirm: target_id(15u64), dialog: target_id(16u64), retry: target_id(17u64) }; }
 }
 pub linear struct Topics {
     pub enabled: bool = false, pub managing: bool = false, pub switched: bool = false, pub compact: bool = false, pub active: StrBuf,
@@ -49,7 +48,7 @@ pub linear struct Topics {
     job: Option[Pending[JsonDoc]], action: Action = Action.List, error: StrBuf
 }
 impl Topics {
-    pub fn new() -> Topics can(Panic) { return Topics { active: StrBuf.new(), keys: Controls.new(), chat: StrBuf.new(), rows: Vec::[Row].new(), names: StrBuf.new(), cursor: StrBuf.new(), creation: StrBuf.new(), editing: StrBuf.new(), job: None, error: StrBuf.new(), ..default }; }
+    pub fn new() -> Topics { return Topics { active: StrBuf.new(), keys: Controls.new(), chat: StrBuf.new(), rows: Vec::[Row].new(), names: StrBuf.new(), cursor: StrBuf.new(), creation: StrBuf.new(), editing: StrBuf.new(), job: None, error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Topics { active, chat, rows, names, cursor, creation, editing, job, error, .. } = move self;
         if let Some(task) = move job { (move task).dispose(); }
@@ -125,7 +124,7 @@ impl Topics {
             next = d.node_next_sibling(n);
             let id = d.obj_get_u64(n, "id") ?? continue;
             let index = self.index(id);
-            let key = if let Some(i) = index { self.rows.as_slice()[i].key } else { Target.fresh(self.rows.len()) ?? return Err(UiError.Native) };
+            let key = if let Some(i) = index { self.rows.as_slice()[i].key } else { target_id(self.rows.len() as u64) };
             let start = self.names.len();
             try self.names.push_slice(d.obj_get_str_slice(n, "title")) else |e| return Err(UiError.Native);
             let row = Row { key, id, start, end: self.names.len(), unread: d.obj_get_u64(n, "unreadCount") ?? 0u64, last: d.obj_get_u64(n, "topMessageId") ?? 0u64, closed: d.obj_get_bool(n, "closed") == Some(true), pinned: d.obj_get_bool(n, "pinned") == Some(true), own_topic: d.obj_get_bool(n, "own") == Some(true) };

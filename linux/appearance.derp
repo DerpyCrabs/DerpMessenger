@@ -2,7 +2,7 @@ import api.{ Failure, request_json, segment };
 import http_client.{ HttpPool };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, ImageHandle, UiError, UiStyle };
+import rune.{ Event, Frame, ImageHandle, UiError, UiStyle, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -15,7 +15,6 @@ import std.linux.fs.{ remove_dir, temp_dir };
 import local_config.{ config_dir, read_local, persist };
 import std.linux.reactor.{ Cancellation };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("appearance target"); }
 
 fn color(s: Slice[u8]) -> Option[u32] {
     if s.len() != 7usize || s[0usize] != 35u8 || s[2usize] == 120u8 || s[2usize] == 88u8 { return None; }
@@ -84,8 +83,8 @@ fn cancel(inout slot: Option[Pending[JsonDoc]]) can(Alloc, Ffi, Block) {
     if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout slot, None) { (move t).dispose(); }
 }
 impl Appearance {
-    pub fn new() -> Appearance can(Panic) {
-        return Appearance { scroll: key(0usize), close: key(1usize), restore: key(2usize), room: StrBuf.new(), dir: StrBuf.new(), error: StrBuf.new(), local: JsonDoc.new(), list: JsonDoc.new(), rows: Vec::[Row].new(), images: LinearVec::[ImageHandle].new(), ..default };
+    pub fn new() -> Appearance {
+        return Appearance { scroll: target_id(0u64), close: target_id(1u64), restore: target_id(2u64), room: StrBuf.new(), dir: StrBuf.new(), error: StrBuf.new(), local: JsonDoc.new(), list: JsonDoc.new(), rows: Vec::[Row].new(), images: LinearVec::[ImageHandle].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Appearance { room, dir, error, local, list, rows, images, choices, .. } = move self;
@@ -126,7 +125,7 @@ impl Appearance {
         var next = self.list.array_first_child(list);
         var stops = Vec::[u32].new(); defer (move stops).dispose();
         while let Some(node) = next {
-            let target = Target.fresh(self.rows.len()) ?? return Err(UiError.Native);
+            let target = target_id(self.rows.len() as u64);
             try shades(self.list, node, inout stops);
             var preview: Option[usize] = None;
             if !stops.is_empty() {

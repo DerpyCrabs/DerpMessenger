@@ -7,7 +7,7 @@ import icons.{ Icons };
 import bot_keys.{ Button };
 import links.{ explicit_url };
 import settings.{ Theme, Preferences };
-import rune.{ Frame, UiStyle, UiError, Event, TextSpan };
+import rune.{ Frame, UiStyle, UiError, Event, TextSpan, target_id };
 import rune.scene.{ Size, TextWidth, TextRequest, TextStyle, FontWeight, Edges, CornerRadii };
 import rune.text.{ TextEngine };
 import std.core.registration.{ Target };
@@ -63,7 +63,7 @@ impl RichInline {
             for key in ["image_url","video_url","audio_url","title_link","author_link"] {
                 let node=d.obj_get(a,key) ?? continue;
                 if d.kind(node)!=JSON_STR || document_url(d,node).is_empty() {continue;}
-                let target=Target.fresh(self.hits.len()) ?? return Err(UiError.Native);
+                let target=target_id(self.hits.len() as u64);
                 let playback=try self.add_player(d,node);
                 try self.hits.push(Hit{root,card:Some(a),node,target,action:Action.Media,playback,..default}) else |e| return Err(UiError.Native);
             }
@@ -84,7 +84,7 @@ impl RichInline {
             }
         } else if d.kind(n) == JSON_OBJECT {
             if let Some(action) = role(d, n, button) {
-                let target = Target.fresh(self.hits.len()) ?? return Err(UiError.Native);
+                let target = target_id(self.hits.len() as u64);
                 let playback = if action == Action.Media { try self.add_player(d, n) } else { None };
                 try self.hits.push(Hit { root, node: n, target, action, playback, ..default }) else |err| return Err(UiError.Native);
             }
@@ -567,9 +567,9 @@ impl RichInline {
         let k = media_kind(d,node);
         var entry = Playback { node, ..default };
         if slice_eq(k, "video") {
-            entry.player = Some(Controls.inline_player() ?? return Err(UiError.Native));
+            entry.player = Some(Controls.inline_player());
         } else if slice_eq(k, "audio") {
-            entry.sound = Some(SoundTargets.new() ?? return Err(UiError.Native));
+            entry.sound = Some(SoundTargets.new());
         } else { return Ok(None); }
         let index = self.players.len();
         try self.players.push(entry) else |err| return Err(UiError.Native);

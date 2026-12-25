@@ -1,7 +1,7 @@
 import avatars.{ Avatars };
 import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ LinearVec };
-import rune.{ ImageHandle };
+import rune.{ ImageHandle, target_id };
 import links.{ boundary };
 import std.core.text.{ slice_eq };
 import std.core.registration.{ Target };
@@ -31,7 +31,7 @@ impl Spoilers {
             let start = boundary(text, off) ?? continue;
             let end = boundary(text, off + n) ?? continue;
             if end <= start { continue; }
-            let key = Target.fresh(self.items.len()) ?? return Err(UiError.Native);
+            let key = target_id(self.items.len() as u64);
             try self.items.push(Fold { node, start, end, key, open: false }) else |e| return Err(UiError.Native);
         }
         return Ok(());

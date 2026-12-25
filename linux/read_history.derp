@@ -4,7 +4,7 @@ import std.alloc.str.{ StrBuf };
 import std.core.storage.{ replace };
 import std.core.text.{ parse_u64, slice_eq };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.codec.json_dom.{ JsonDoc };
 import rune.{ Frame, UiError };
 
@@ -50,7 +50,7 @@ impl HistoryRead {
         let result = match self.task { Some(t) => t.take(), None => None };
         if let Some(response) = move result {
             if let Some(old) = replace::[Option[Pending[JsonDoc]]](inout self.task, None) { (move old).dispose(); }
-            let now = try monotonic() else |e| { if let Some(doc) = move response { (move doc).dispose(); return true; } return false; };
+            let now = Instant.at_ns(monotonic_ns());
             if let Some(doc) = move response {
                 (move doc).dispose(); self.delay = 2u64; self.due = now.after(Duration.from_ns(2000000000u64)); return true;
             }
@@ -66,7 +66,7 @@ impl HistoryRead {
         let id = ws.obj_get_str_slice(chat, "id");
         if self.room.eq_slice(id) && self.head.eq_slice(head) {
             if let Some(d) = self.due {
-                let now = try monotonic() else |e| return Ok(());
+                let now = Instant.at_ns(monotonic_ns());
                 if now.before(d) { f.arm(now, self.due); return Ok(()); }
             }
         } else { self.delay = 2u64; }

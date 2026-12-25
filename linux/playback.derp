@@ -1,10 +1,9 @@
 import api.{ playback_file, spool, Failure, MediaLoad, PlaybackFile, local_origin, public_url, playback_media };
 import http_client.{ HttpPool, StreamingResponse };
 import std.linux.reactor.{ Cancellation };
-import std.linux.ffi.{ CString };
 import std.alloc.str.{ StrBuf };
 import std.core.text.{ slice_starts_with, slice_contains, parse_u64 };
-import gstreamer.{ init, gst_element_factory_make, gst_parse_launch, gst_bin_get_by_name, gst_object_unref, gst_util_set_object_arg };
+import gstreamer.{ init, GstPipeline, GstElement };
 
 import std.linux.fs.{ File };
 import std.linux.time.{ sleep };
@@ -14,7 +13,7 @@ import std.alloc.mem.{ alloc_typed, free_typed };
 import std.linux.effect_runtime.{ Program, RunOptions, Runtime, Children };
 import std.linux.task.{ Fiber };
 import std.linux.posix.{ Rejected };
-import gstreamer.{ GST_STATE_READY, gst_element_set_state, g_signal_connect_data, gst_buffer_new_allocate, GstMiniObject, GstMappedBuffer, gst_app_src_set_size, gst_app_src_end_of_stream };
+import gstreamer.{ GST_STATE_READY, g_signal_connect_data, gst_buffer_new_allocate, GstMiniObject, GstMappedBuffer, gst_app_src_set_size, gst_app_src_end_of_stream };
 
 linear struct Download { body: StreamingResponse, file: File }
 impl Download {
@@ -122,17 +121,17 @@ impl Input {
     }
     // Some demuxers cache that a chunked stream has no duration. At EOS a
     // READY transition lets them rediscover the now complete local stream.
-    pub fn rewind_cached(self, pipe: *mut u8) -> bool can(Ffi, RawPtr) {
-        return !ptr_is_null(self.reader as *mut u8) && (*self.reader).fiber.is_done() &&
-            gst_element_set_state(pipe, GST_STATE_READY) != 0i32;
+    pub fn rewind_cached(self, pipe: GstPipeline) -> bool can(Ffi) {
+        return !ptr_is_null(self.reader as *mut u8) && (trust(RawPtr) { (*self.reader).fiber.is_done() }) &&
+            pipe.set_state(GST_STATE_READY) != 0i32;
     }
     pub fn partial(self) -> bool {
         if let Some(file) = self.file { return file.partial; }
         return false;
     }
     // Never interpolate a URL into GStreamer's pipeline description.
-    pub fn pipeline(self, downstream: Slice[u8]) -> *mut u8 can(Alloc, Ffi, RawPtr) {
-        if !init() { return null_mut::[u8](); }
+    pub fn pipeline(self, downstream: Slice[u8]) -> Option[GstPipeline] can(Alloc, Ffi) {
+        if !init() { return None; }
         var spec = StrBuf.new(); defer (move spec).dispose();
         let progressive = !ptr_is_null(self.reader as *mut u8);
         if progressive {
@@ -145,19 +144,18 @@ impl Input {
             if self.local { spec.append(" automatic-redirect=false"); }
         }
         spec.append(downstream);
-        if spec.failed() { return null_mut::[u8](); }
-        let c = try CString.from_slice(spec.as_slice()) else |e| return null_mut::[u8]();
-        defer (move c).dispose();
-        let pipe = gst_parse_launch(c.as_ptr(), null_mut::[u8]());
-        if ptr_is_null(pipe) || (!progressive && self.location.is_empty()) { return pipe; }
-        let src = gst_bin_get_by_name(pipe, c_literal("media_source"));
-        if ptr_is_null(src) { gst_object_unref(pipe); return null_mut::[u8](); }
-        defer gst_object_unref(src);
+        if spec.failed() { return None; }
+        let pipe = GstPipeline.parse_launch(spec.as_slice()) ?? return None;
+        if !progressive && self.location.is_empty() { return Some(move pipe); }
+        let src = pipe.by_name("media_source") ?? { (move pipe).dispose(); return None; };
+        defer (move src).dispose();
         if progressive {
-            let _ = g_signal_connect_data(src, c_literal("seek-data"), seek_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
-            let _ = g_signal_connect_data(src, c_literal("need-data"), need_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
-        } else { gst_util_set_object_arg(src, c_literal("location"), self.location.as_ptr()); }
-        return pipe;
+            trust(RawPtr) {
+                let _ = g_signal_connect_data(src.raw(), c_literal("seek-data"), seek_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
+                let _ = g_signal_connect_data(src.raw(), c_literal("need-data"), need_data as usize, self.reader as *mut u8, null_ptr::[u8](), 0u32);
+            }
+        } else { let _ = src.set_arg("location", self.location.as_slice()); }
+        return Some(move pipe);
     }
 }
 
@@ -177,13 +175,10 @@ pub fn warm_registry() can(Alloc, Block, Ffi) {
     (move fiber).dispose();
 }
 
-fn available() -> bool can(Ffi) {
-    trust(RawPtr) {
-        let src = gst_element_factory_make(c_literal("souphttpsrc"), null_ptr::[u8]());
-        if ptr_is_null(src) { return false; }
-        gst_object_unref(src);
-        return true;
-    }
+fn available() -> bool can(Alloc, Ffi) {
+    let src = GstElement.make("souphttpsrc", "") ?? return false;
+    (move src).dispose();
+    return true;
 }
 
 fn address(url: Slice[u8]) -> Result[Input, Failure] can(Alloc, Ffi) {

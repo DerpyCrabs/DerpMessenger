@@ -2,7 +2,7 @@ import api.{ Failure, local_origin, segment };
 import http_client.{ HttpPool, HttpFailure, Request, Header };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ByteRange, ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -13,7 +13,6 @@ import std.core.storage.{ replace };
 import std.core.text.{ trim_unicode, slice_eq };
 import std.linux.reactor.{ Cancellation };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("create room target"); }
 fn assign(inout dst: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(text) else |e| return Err(UiError.Native); return Ok(());
 }
@@ -71,9 +70,9 @@ pub linear struct RoomCreate {
     close: Target, cancel: Target, submit: Target, scroll: Target, account_field: Target, name_field: Target, visibility: Target, users: Target,
 }
 impl RoomCreate {
-    pub fn new() -> RoomCreate can(Panic) {
+    pub fn new() -> RoomCreate {
         return RoomCreate { created: StrBuf.new(), account: StrBuf.new(), submitted: StrBuf.new(), name: StrBuf.new(), members: StrBuf.new(), error: StrBuf.new(),
-            task: None, close: key(0usize), cancel: key(1usize), submit: key(2usize), scroll: key(3usize), account_field: key(4usize), name_field: key(5usize), visibility: key(6usize), users: key(7usize), ..default };
+            task: None, close: target_id(0u64), cancel: target_id(1u64), submit: target_id(2u64), scroll: target_id(3u64), account_field: target_id(4u64), name_field: target_id(5u64), visibility: target_id(6u64), users: target_id(7u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let RoomCreate { created, account, submitted, name, members, error, task, .. } = move self;

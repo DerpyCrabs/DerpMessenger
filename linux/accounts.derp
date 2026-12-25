@@ -5,7 +5,7 @@ import load.{ Pending, launch };
 import login.{ Login };
 import account_tools.{ AccountTools };
 import mutations.{ Confirmation, Policy };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.text.{ TextEngine };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
@@ -16,7 +16,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("account control"); }
 pub fn onboarding(ws: JsonDoc) -> bool {
     let list = ws.obj_get(ws.root(), "accounts") ?? return false;
     return ws.array_len(list) == 0usize;
@@ -29,9 +28,9 @@ pub linear struct Accounts {
     close: Target, cancel: Target, confirm: Target, scroll: Target, rocket: Target, telegram: Target
 }
 impl Accounts {
-    pub fn new() -> Accounts can(Panic) {
+    pub fn new() -> Accounts {
         return Accounts { login: Login.new(), tools: AccountTools.new(), native: TelegramFolders.new(), config: JsonDoc.new(), rows: Vec::[Row].new(), removing: StrBuf.new(),
-            close: key(0usize), cancel: key(1usize), confirm: key(2usize), scroll: key(3usize), rocket: key(4usize), telegram: key(5usize), ..default };
+            close: target_id(0u64), cancel: target_id(1u64), confirm: target_id(2u64), scroll: target_id(3u64), rocket: target_id(4u64), telegram: target_id(5u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Accounts { login, tools, native, config, loading, rows, removing, job, .. } = move self;
@@ -224,9 +223,9 @@ impl Accounts{
     fn row(inout self,i:usize)->Result[Row,UiError] can(Alloc){
         while self.rows.len()<=i{
             let slot=self.rows.len()*3usize+6usize;
-            let action=Target.fresh(slot)??return Err(UiError.Native);
-            let remove=Target.fresh(slot+1usize)??return Err(UiError.Native);
-            let reconnect=Target.fresh(slot+2usize)??return Err(UiError.Native);
+            let action=target_id(slot as u64);
+            let remove=target_id((slot+1usize) as u64);
+            let reconnect=target_id((slot+2usize) as u64);
             try self.rows.push(Row{action,remove,reconnect}) else |e| return Err(UiError.Native);
         }
         return Ok(self.rows.as_slice()[i]);

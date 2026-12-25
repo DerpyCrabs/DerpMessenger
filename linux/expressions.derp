@@ -6,16 +6,15 @@ import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ Vec };
 import std.codec.json_dom.{ JsonDoc, JsonWriter };
 import local_config.{ config_dir, read_local, persist };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.core.time.{ Instant, Duration };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_contains_ascii_ci, slice_trim, slice_eq };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ Point, ShadowSpec, ColorRgba, FontWeight };
 import icons.{ Icons, Icon };
 import settings.{ Theme };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("expression target"); }
 fn title(n: usize) -> Slice[u8] {
     let names = ["Smileys", "People", "Hearts", "Animals", "Nature", "Food", "Sports", "Travel", "Objects", "Symbols", "Custom emoji"];
     return names[n];
@@ -55,18 +54,18 @@ impl History {
 struct Cell { node: Symbol, target: Target }
 pub linear struct Picker { deadline: Option[Instant] = None, restore: bool = false, pub chosen: StrBuf, codes: StrBuf, catalog: Vec[Symbol], offset: f32 = 0.0f32, assets: Assets,
     pub main: Target, pub thread: Target, pub search: Target, pub clear: Target, scroll: Target, area: Target,
-    pub active: Option[Target], keys: Vec[Target], cells: Vec[Cell], accounts: StrBuf, history: Vec[History], index: usize, query: StrBuf, top: usize
+    pub active: Option[Target], keys: [Target; 13], cells: Vec[Cell], accounts: StrBuf, history: Vec[History], index: usize, query: StrBuf, top: usize
 }
 impl Picker {
-    pub fn new() -> Picker can(Panic, Alloc) {
-        var keys = Vec::[Target].new();
-        for i in 0usize..13usize { try keys.push(key(i)) else |e| panic("expression buttons"); }
-        return Picker { deadline: None, restore: false, chosen: StrBuf.new(), codes: StrBuf.new(), catalog: Vec::[Symbol].new(), offset: 0.0f32, assets: Assets.new(), main: key(13usize), thread: key(14usize), search: key(15usize), clear: key(16usize), scroll: key(17usize), area: key(18usize), active: None, keys: move keys, cells: Vec::[Cell].new(), accounts: StrBuf.new(), history: Vec::[History].new(), index: 0usize, query: StrBuf.new(), top: 0usize };
+    pub fn new() -> Picker {
+        var keys = [target_id(0u64); 13];
+        for i in 1usize..13usize { keys[i] = target_id(i as u64); }
+        return Picker { deadline: None, restore: false, chosen: StrBuf.new(), codes: StrBuf.new(), catalog: Vec::[Symbol].new(), offset: 0.0f32, assets: Assets.new(), main: target_id(13u64), thread: target_id(14u64), search: target_id(15u64), clear: target_id(16u64), scroll: target_id(17u64), area: target_id(18u64), active: None, keys, cells: Vec::[Cell].new(), accounts: StrBuf.new(), history: Vec::[History].new(), index: 0usize, query: StrBuf.new(), top: 0usize };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         if self.deadline != None { let h = self.history.as_slice()[self.index]; h.save(self.accounts.as_slice()[h.start..h.end]); }
-        let Picker { chosen, codes, catalog, assets, keys, cells, accounts, history, query, .. } = move self;
-        (move chosen).dispose(); (move codes).dispose(); (move catalog).dispose(); (move assets).dispose(); (move keys).dispose(); (move cells).dispose(); (move accounts).dispose(); (move history).dispose(); (move query).dispose();
+        let Picker { chosen, codes, catalog, assets, cells, accounts, history, query, .. } = move self;
+        (move chosen).dispose(); (move codes).dispose(); (move catalog).dispose(); (move assets).dispose(); (move cells).dispose(); (move accounts).dispose(); (move history).dispose(); (move query).dispose();
     }
     fn flush(inout self) can(Alloc, Ffi, Block) {
         if self.deadline == None { return; }
@@ -76,7 +75,7 @@ impl Picker {
     }
     fn dirty(inout self, f: Frame) can(Ffi) {
         if self.deadline != None { return; }
-        if let Ok(now) = monotonic() { self.deadline = now.after(Duration.from_ns(250000000u64)); f.arm(now, self.deadline); }
+        { let now = Instant.at_ns(monotonic_ns()); self.deadline = now.after(Duration.from_ns(250000000u64)); f.arm(now, self.deadline); }
     }
     fn account(inout self, id: Slice[u8]) -> Result[(), UiError] can(Alloc) {
         for i in 0usize..self.history.len() { let h = self.history.as_slice()[i]; if slice_eq(id, self.accounts.as_slice()[h.start..h.end]) { self.index = i; return Ok(()); } }
@@ -85,7 +84,7 @@ impl Picker {
         return Ok(());
     }
     fn add(inout self, node: Symbol) -> Result[(), UiError] can(Alloc) {
-        let target = Target.fresh(self.cells.len()) ?? return Err(UiError.Native);
+        let target = target_id(self.cells.len() as u64);
         try self.cells.push(Cell { target, node }) else |e| return Err(UiError.Native); return Ok(());
     }
     fn code(self, node: Symbol) -> Slice[u8] {
@@ -168,7 +167,7 @@ impl Picker {
     }
     pub fn change(inout self, f: Frame, text: Slice[u8], d: JsonDoc) -> Result[(), UiError] can(Alloc, Ffi, Block) {
         self.query.clear(); try self.query.push_slice(text) else |e| return Err(UiError.Native);
-        if self.assets.tab != Tab.Emoji { let h = self.history.as_slice()[self.index]; return self.assets.change(f, text, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); } try self.fill(d); self.restore = slice_trim(text).is_empty(); self.scroll = Target.fresh(17usize) ?? return Err(UiError.Native); return Ok(());
+        if self.assets.tab != Tab.Emoji { let h = self.history.as_slice()[self.index]; return self.assets.change(f, text, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); } try self.fill(d); self.restore = slice_trim(text).is_empty(); self.scroll = target_id(17u64); return Ok(());
     }
     pub fn send(inout self, f: Frame, id: u64, root: Slice[u8], inout reply: StrBuf) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
         if try self.assets.send(f, id, root, inout reply) { self.active = None; return Ok(true); } return Ok(false);
@@ -186,7 +185,7 @@ impl Picker {
             }
         }
         if let Some(deadline) = self.deadline {
-            if let Ok(now) = monotonic() {
+            { let now = Instant.at_ns(monotonic_ns());
                 if self.active == None || !now.before(deadline) { self.flush(); } else { f.arm(now, self.deadline); }
             }
         }
@@ -197,13 +196,13 @@ impl Picker {
         var h = self.history.as_slice()[self.index];
         if self.assets.telegram {
             let tabs = [Tab.Emoji, Tab.Stickers, Tab.Gifs];
-            for i in 0usize..3usize { if self.keys.as_slice()[10usize + i].id() == id {
+            for i in 0usize..3usize { if self.keys[10usize + i].id() == id {
                     if h.tab != tabs[i] { self.dirty(f); h.tab = tabs[i]; let _ = self.history.set(self.index, h); self.query.clear();
                         if !small { f.focus(self.search); } try self.assets.select(f, h.tab, if h.tab == Tab.Gifs { h.gifs } else { h.stickers }); if h.tab == Tab.Emoji { self.restore = true; try self.fill(d); } }
                     return Ok(None); } }
         }
         if self.assets.tab != Tab.Emoji { try self.assets.press(f, id); return Ok(None); }
-        for i in 0usize..categories(h) { if self.keys.as_slice()[i].id() == id { self.dirty(f); h.category = i; let _ = self.history.set(self.index, h); try self.change(f, "", d); if !small { f.focus(self.search); } return Ok(None); } }
+        for i in 0usize..categories(h) { if self.keys[i].id() == id { self.dirty(f); h.category = i; let _ = self.history.set(self.index, h); try self.change(f, "", d); if !small { f.focus(self.search); } return Ok(None); } }
         return self.pick(id, d);
     }
     fn pick(inout self, id: u64, d: JsonDoc) -> Result[Option[Symbol], UiError] can(Alloc) {
@@ -287,7 +286,7 @@ impl Picker {
                 for i in 0usize..count {
                     var symbol: Slice[u8] = "✦";
                     if i < 10usize { let group = d.array_get(groups, i) ?? return Err(UiError.Application); symbol = d.str_slice(d.array_first_child(group) ?? return Err(UiError.Application)); }
-                    try f.hover_button_begin(self.keys.as_slice()[i], title(i), UiStyle { width: (inner + 3.0f32) / (count as f32) - 3.0f32, height: 32.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if hst.category == i { p.active } else { 0u32 }, ..default }, p.hover, p.active);
+                    try f.hover_button_begin(self.keys[i], title(i), UiStyle { width: (inner + 3.0f32) / (count as f32) - 3.0f32, height: 32.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, bg_rgba: if hst.category == i { p.active } else { 0u32 }, ..default }, p.hover, p.active);
                     try f.label_styled(symbol, UiStyle { font_size: 17.0f32, line_height: 24.0f32, fg_rgba: if hst.category == i { p.accent } else { p.ink }, ..default }); try f.end();
                 } try f.end(); try f.end(); }
         } if !self.assets.telegram { return f.end(); }
@@ -295,7 +294,7 @@ impl Picker {
         let labels = ["Emoji", "Stickers", "GIFs"]; let glyphs = [if hst.tab == Tab.Emoji { Icon.EmojiAccent } else { Icon.Emoji }, if hst.tab == Tab.Stickers { Icon.StickerAccent } else { Icon.Sticker }, if hst.tab == Tab.Gifs { Icon.MediaAccent } else { Icon.Media }]; let tabs = [Tab.Emoji, Tab.Stickers, Tab.Gifs];
         for i in 0usize..3usize {
             let selected = tabs[i] == hst.tab;
-            try f.hover_button_begin(self.keys.as_slice()[10usize + i], labels[i], UiStyle { width: (inner - 12.0f32) / 3.0f32, height: 32.0f32, dir: 1u8, align: 1u8, justify: 1u8, gap: 5.0f32, radius: 8.0f32, bg_rgba: if selected { p.panel } else { 0u32 }, shadow: if selected { Some(ShadowSpec {offset: Point {x: 0.0f32,y: 1.0f32},blur: 3.0f32,spread: 0.0f32,inset: false,color: ColorRgba.from_srgb(0x00000022u32)}) } else { None }, ..default }, if selected { p.panel } else { p.hover }, p.active);
+            try f.hover_button_begin(self.keys[10usize + i], labels[i], UiStyle { width: (inner - 12.0f32) / 3.0f32, height: 32.0f32, dir: 1u8, align: 1u8, justify: 1u8, gap: 5.0f32, radius: 8.0f32, bg_rgba: if selected { p.panel } else { 0u32 }, shadow: if selected { Some(ShadowSpec {offset: Point {x: 0.0f32,y: 1.0f32},blur: 3.0f32,spread: 0.0f32,inset: false,color: ColorRgba.from_srgb(0x00000022u32)}) } else { None }, ..default }, if selected { p.panel } else { p.hover }, p.active);
             try icons.draw(f, glyphs[i], 16.0f32); try f.label_styled(labels[i], UiStyle { font_size: 13.0f32, font_weight: if selected { Some(FontWeight.SemiBold) } else { None }, fg_rgba: if selected { p.accent } else { p.muted }, ..default }); try f.end(); }
         try f.end(); return f.end();
     }

@@ -10,7 +10,7 @@ import load.{ Pending, launch };
 import message_preview.{ summarize };
 import replies.{ is_pinned, Replies };
 import icons.{ Icons, Icon };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 
@@ -43,15 +43,14 @@ fn fetch(pool: HttpPool, room: Slice[u8], unused: Slice[u8], stop: Cancellation)
     return Ok(move doc);
 }
 
-fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("pinned message"); }
 pub linear struct Pins {
     data: JsonDoc, job: Option[Pending[JsonDoc]], active: StrBuf, room: StrBuf,
     loaded: bool, previous: Target, next: Target, jump: Target
 }
 impl Pins {
-    pub fn new() -> Pins can(Panic) {
+    pub fn new() -> Pins {
         return Pins { data: JsonDoc.new(), job: None, active: StrBuf.new(), room: StrBuf.new(), loaded: false,
-            previous: target(0usize), next: target(1usize), jump: target(2usize) };
+            previous: target_id(0u64), next: target_id(1u64), jump: target_id(2u64) };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Pins { data, job, active, room, .. } = move self;

@@ -3,7 +3,7 @@ import std.alloc.str.{ StrBuf };
 import std.core.text.{ parse_u64 };
 import std.core.math.{ sqrt_f64 };
 import std.core.registration.{ Target };
-import rune.{ Frame, UiStyle, UiError, Event };
+import rune.{ Frame, UiStyle, UiError, Event, target_id };
 import rune.slider.{ Slider };
 import rune.scene.{ Point, FontWeight };
 import attachments_io.{ take };
@@ -26,7 +26,6 @@ impl Mapping {
         return Point { x: (u - self.x) / self.w, y: (b - self.y) / self.h };
     }
 }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("image tools"); }
 fn low(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn high(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
 fn unit(v: f32) -> f32 { return low(1.0f32, high(0.0f32, v)); }
@@ -38,8 +37,8 @@ pub linear struct Tools {
     rgb: [u32; 3] = [255u32, 82u32, 82u32], swatch: Target, thickness: Target, level: Target, choices: [Target; 3], colors: [Target; 3]
 }
 impl Tools {
-    pub fn new() -> Tools can(Panic) {
-        return Tools { mapping: Mapping { ..default }, points: Vec::[Mark].new(), ends: Vec::[usize].new(), swatch: key(0usize), thickness: key(1usize), level: key(2usize), choices: [key(3usize), key(4usize), key(5usize)], colors: [key(6usize), key(7usize), key(8usize)], ..default };
+    pub fn new() -> Tools {
+        return Tools { mapping: Mapping { ..default }, points: Vec::[Mark].new(), ends: Vec::[usize].new(), swatch: target_id(0u64), thickness: target_id(1u64), level: target_id(2u64), choices: [target_id(3u64), target_id(4u64), target_id(5u64)], colors: [target_id(6u64), target_id(7u64), target_id(8u64)], ..default };
     }
     pub fn clear(inout self) {
         self.points.clear(); self.ends.clear(); self.count = 0usize; self.painting = false; self.adjust = 0usize; self.palette = false; self.brush = 12u32; self.rgb = [255u32, 82u32, 82u32];

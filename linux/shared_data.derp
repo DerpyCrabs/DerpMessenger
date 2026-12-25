@@ -9,7 +9,7 @@ import std.codec.url.{ form_encode };
 import std.core.storage.{ replace };
 import std.core.text.{ trim_unicode, slice_eq };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
 fn name(i: usize) -> Slice[u8] {
     return ["photos", "videos", "files", "audio", "links", "voice", "gifs"][i];
@@ -178,7 +178,7 @@ impl SharedData {
     }
     fn start(inout self, f: Frame, fresh: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
         if trim_unicode(self.query.as_slice()).len() == 0usize {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if self.restore(now, fresh) { return Ok(()); }
         }
         return self.fetch(f);
@@ -201,7 +201,7 @@ impl SharedData {
         if self.chat.len() == 0usize { return Ok(()); }
         self.cancel(); self.query.clear(); try self.query.push_slice(q) else |e| return Err(UiError.Native);
         if trim_unicode(q).len() == 0usize { self.clear_rows(true); return self.start(f, false); }
-        let now = try monotonic() else |e| return Err(UiError.Native);
+        let now = Instant.at_ns(monotonic_ns());
         self.due = now.after(Duration.from_ns(280000000u64)); f.arm(now, self.due); return Ok(());
     }
     pub fn load_more(inout self, f: Frame) -> Result[(), UiError] can(Alloc, Ffi, Block) {
@@ -244,7 +244,7 @@ impl SharedData {
             if let Some(doc) = move reply { self.read_counts(doc); (move doc).dispose(); changed = true; }
         }
         if let Some(d) = self.due {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if now.before(d) { f.arm(now, self.due); return Ok(changed); }
             self.due = None; self.clear_rows(true); try self.fetch(f); return Ok(true);
         }
@@ -258,7 +258,7 @@ impl SharedData {
         }
         if let Some(doc) = move answer {
             defer (move doc).dispose();
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if try self.consume(doc, now) { try self.fetch(f); return Ok(changed); }
         } else if self.error.len() == 0usize { self.error.append("Failed to fetch"); }
         self.cancel(); return Ok(true);

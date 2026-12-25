@@ -5,7 +5,7 @@ import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ LinearVec };
 import std.codec.json_dom.{ JsonDoc, JsonWriter };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
 fn typing_body(active: bool, thread: Slice[u8]) -> Result[StrBuf, UiError] can(Alloc) {
     var json = JsonWriter.new();
@@ -61,7 +61,7 @@ impl Typing {
     }
     pub fn input(inout self, f: Frame, chat: Slice[u8], thread: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
         if chat.is_empty() { return self.stop(f); }
-        let now = try monotonic() else |e| return Ok(());
+        let now = Instant.at_ns(monotonic_ns());
         if !self.chat.eq_slice(chat) || !self.thread.eq_slice(thread) || self.timer.expired(now) {
             try self.stop(f);
             self.chat.append(chat); self.thread.append(thread);
@@ -85,7 +85,7 @@ impl Typing {
             }
         }
         if self.timer.idle == None { return Ok(()); }
-        let now = try monotonic() else |e| return Ok(());
+        let now = Instant.at_ns(monotonic_ns());
         if self.timer.expired(now) { return self.stop(f); }
         f.arm(now, self.timer.idle);
         return Ok(());

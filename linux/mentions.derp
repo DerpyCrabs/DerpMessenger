@@ -2,7 +2,7 @@ import api.{ Failure, request_json, segment };
 import avatars.{ Avatars };
 import http_client.{ HttpPool };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ Point, FontWeight };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -14,7 +14,6 @@ import std.core.text.{ Utf8, trim_unicode, slice_eq, slice_eq_ascii_ci, slice_co
 import std.linux.reactor.{ Cancellation };
 import unicode.{ Normalization, normalize, next_scalar, category, to_lowercase, to_uppercase };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("mention target"); }
 fn eligible(telegram: bool, kind: Slice[u8]) -> bool {
     if telegram { return slice_eq_ascii_ci(kind, "Group") || slice_eq_ascii_ci(kind, "Forum"); }
     return slice_contains_ascii_ci(kind, "group") || slice_contains_ascii_ci(kind, "channel");
@@ -148,11 +147,11 @@ pub linear struct Mentions {
     task: Option[Pending[Pages]], rows: Vec[Match], keys: [Target; 200], scroll: Target, selected: usize = 0usize, reveal: bool = false
 }
 impl Mentions {
-    pub fn new() -> Mentions can(Panic) {
-        var keys = [key(0usize); 200];
-        for i in 1usize..200usize { keys[i] = key(i); }
+    pub fn new() -> Mentions {
+        var keys = [target_id(0u64); 200];
+        for i in 1usize..200usize { keys[i] = target_id(i as u64); }
         return Mentions { active: None, peer: StrBuf.new(), room: StrBuf.new(), account: StrBuf.new(), token: StrBuf.new(),
-            cache: LinearVec::[Pages].new(), task: None, rows: Vec::[Match].new(), keys, scroll: key(200usize), ..default };
+            cache: LinearVec::[Pages].new(), task: None, rows: Vec::[Match].new(), keys, scroll: target_id(200u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Mentions { peer, room, account, token, cache, task, rows, .. } = move self;

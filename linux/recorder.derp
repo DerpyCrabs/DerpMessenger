@@ -3,10 +3,10 @@ import std.alloc.str.{ StrBuf };
 import std.core.storage.{ replace };
 import std.core.time.{ Instant, Duration };
 import std.core.text.{ slice_contains, slice_starts_with };
-import std.linux.time.{ monotonic, sleep };
+import std.linux.time.{ monotonic_ns, sleep };
 import std.linux.ffi.{ CString };
 import rune.{ Frame };
-import gstreamer.{ init, gst_parse_launch, gst_bin_get_by_name, gst_element_get_bus, gst_element_set_state, gst_object_unref, gst_mini_object_unref, gst_bus_pop_filtered, message_type, gst_app_sink_try_pull_sample, gst_sample_get_buffer, gst_buffer_map, gst_buffer_unmap, GstMapInfo, GST_STATE_PLAYING, GST_STATE_NULL, GST_MAP_READ, GST_MESSAGE_ERROR, GST_MESSAGE_EOS };
+import gstreamer.{ init, GstPipeline, GstElement, GstBus, gst_parse_launch, gst_object_unref, GST_STATE_PLAYING, GST_STATE_NULL, GST_MESSAGE_ERROR, GST_MESSAGE_EOS };
 
 @extern("C") fn g_error_free(error: *mut u8);
 @extern("C") fn gst_event_new_eos() -> *mut u8;
@@ -16,7 +16,7 @@ pub enum Capture { Idle, Recording, Finishing, Ready, Failed }
 const LIMIT_MS: u64 = 600000u64;
 const FLUSH_MS: u64 = 1500u64;
 
-linear struct Pipeline { pipe: *mut u8, sink: *mut u8, bus: *mut u8 }
+linear struct Pipeline { pipe: GstPipeline, sink: GstElement, bus: GstBus }
 impl Pipeline {
     fn open(audio: Slice[u8]) -> Option[Pipeline] can(Alloc, Ffi, Block) {
         if !init() { return None; }
@@ -27,57 +27,49 @@ impl Pipeline {
         if spec.failed() { return None; }
         let c = try CString.from_slice(spec.as_slice()) else |err| return None; defer (move c).dispose();
         // parse_launch can return an incomplete pipeline when a plugin is missing.
-        trust(RawPtr) {
+        let pipe = trust(RawPtr) {
             var error = null_mut::[u8]();
-            let pipe = gst_parse_launch(c.as_ptr(), raw_mut(inout error) as *mut u8);
+            let raw = gst_parse_launch(c.as_ptr(), raw_mut(inout error) as *mut u8);
             if !ptr_is_null(error) {
-                g_error_free(error); if !ptr_is_null(pipe) { gst_object_unref(pipe); } return None;
+                g_error_free(error); if !ptr_is_null(raw) { gst_object_unref(raw); } return None;
             }
-            if ptr_is_null(pipe) { return None; }
-            let sink = gst_bin_get_by_name(pipe, c_literal("recording")); let bus = gst_element_get_bus(pipe);
-            if ptr_is_null(sink) || ptr_is_null(bus) {
-                if !ptr_is_null(sink) { gst_object_unref(sink); } if !ptr_is_null(bus) { gst_object_unref(bus); }
-                gst_object_unref(pipe); return None;
-            }
-            let pipeline = Pipeline { pipe, sink, bus };
-            if gst_element_set_state(pipe, GST_STATE_PLAYING) == 0i32 { (move pipeline).dispose(); return None; }
-            return Some(move pipeline);
-        }
+            GstPipeline.adopt(raw)
+        } ?? return None;
+        let sink = pipe.by_name("recording") ?? { (move pipe).dispose(); return None; };
+        let bus = pipe.bus() ?? { (move sink).dispose(); (move pipe).dispose(); return None; };
+        let pipeline = Pipeline { pipe: move pipe, sink: move sink, bus: move bus };
+        if pipeline.pipe.set_state(GST_STATE_PLAYING) == 0i32 { (move pipeline).dispose(); return None; }
+        return Some(move pipeline);
     }
     pub fn dispose(own self) can(Ffi, Block) {
         let Pipeline { pipe, bus, sink } = move self;
-        trust(RawPtr) {
-            let _ = gst_element_set_state(pipe, GST_STATE_NULL);
-            gst_object_unref(bus); gst_object_unref(sink); gst_object_unref(pipe);
-        }
+        let _ = pipe.set_state(GST_STATE_NULL);
+        (move bus).dispose();
+        (move sink).dispose();
+        (move pipe).dispose();
     }
     fn finish(self) -> bool can(Ffi, Block) {
         trust(RawPtr) {
             let event = gst_event_new_eos(); if ptr_is_null(event) { return false; }
             // send_event takes ownership even if the source cannot finish.
-            return gst_element_send_event(self.pipe, event) != 0i32;
+            return gst_element_send_event(self.pipe.raw(), event) != 0i32;
         }
     }
     fn drain(self, inout bytes: Vec[u8], limit: usize) -> Capture can(Alloc, Ffi) {
         var result = Capture.Recording;
-        trust(RawPtr) {
-            let msg = gst_bus_pop_filtered(self.bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
-            if !ptr_is_null(msg) {
-                defer gst_mini_object_unref(msg);
-                if message_type(msg) == GST_MESSAGE_ERROR { return Capture.Failed; }
-                result = Capture.Ready;
-            }
-            // Only finalize once the EOS message and every queued buffer have arrived.
-            loop {
-                let sample = gst_app_sink_try_pull_sample(self.sink, 0u64); if ptr_is_null(sample) { break; }
-                defer gst_mini_object_unref(sample);
-                let buffer = gst_sample_get_buffer(sample); if ptr_is_null(buffer) { return Capture.Failed; }
-                var map = GstMapInfo { memory: null_mut::[u8](), flags: 0u32, data: null_mut::[u8](), size: 0usize, maxsize: 0usize, user: [0usize; 4], reserved: [0usize; 4] };
-                if gst_buffer_map(buffer, raw_mut(inout map), GST_MAP_READ) == 0i32 { return Capture.Failed; }
-                defer gst_buffer_unmap(buffer, raw_mut(inout map));
-                if ptr_is_null(map.data) || map.size > limit - bytes.len() { return Capture.Failed; }
-                try bytes.extend_from_slice(slice_from_raw(map.data as *u8, map.size)) else |err| return Capture.Failed;
-            }
+        if let Some(kind) = self.bus.pop_filtered_type(GST_MESSAGE_ERROR | GST_MESSAGE_EOS) {
+            if kind == GST_MESSAGE_ERROR { return Capture.Failed; }
+            result = Capture.Ready;
+        }
+        // Only finalize once the EOS message and every queued buffer have arrived.
+        loop {
+            let sample = self.sink.try_pull_sample(0u64) ?? break;
+            defer (move sample).dispose();
+            let ok = sample.with_bytes::[bool](|data| {
+                if data.len() > limit - bytes.len() { return false; }
+                return bytes.extend_from_slice(data) == Ok(());
+            }) ?? false;
+            if !ok { return Capture.Failed; }
         }
         return result;
     }
@@ -116,14 +108,15 @@ impl Recorder {
     pub fn cancel(inout self) can(Alloc, Ffi, Block) { self.end(Capture.Idle); }
     fn begin(inout self, audio: Slice[u8]) -> bool can(Alloc, Ffi, Block) {
         self.cancel(); self.status = Capture.Failed;
-        let now = try monotonic() else |e| return false;
+        let now = Instant.at_ns(monotonic_ns());
         let stream = Pipeline.open(audio) ?? return false;
         if let Some(old) = replace::[Option[Pipeline]](inout self.stream, Some(move stream)) { (move old).dispose(); }
         self.since = now; self.status = Capture.Recording; return true;
     }
     fn arm(self, f: Frame) can(Ffi) {
         if self.status == Capture.Recording || self.status == Capture.Finishing {
-            if let Ok(now) = monotonic() { f.arm(now, now.after(Duration.from_ns(if self.status == Capture.Recording { 100000000u64 } else { 10000000u64 }))); }
+            let now = Instant.at_ns(monotonic_ns());
+            f.arm(now, now.after(Duration.from_ns(if self.status == Capture.Recording { 100000000u64 } else { 10000000u64 })));
         }
     }
     pub fn start(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
@@ -142,7 +135,7 @@ impl Recorder {
     }
     pub fn stop(inout self, f: Frame) can(Alloc, Ffi, Block) {
         if self.status != Capture.Recording { return; }
-        if let Ok(now) = monotonic() { self.finish(now); self.arm(f); } else { self.end(Capture.Failed); }
+        self.finish(Instant.at_ns(monotonic_ns())); self.arm(f);
     }
     fn tick(inout self, now: Instant) -> bool can(Alloc, Ffi, Block) {
         let state = if let Some(s) = self.stream { s.drain(inout self.bytes, 16777216usize) } else { return false; };
@@ -159,8 +152,7 @@ impl Recorder {
     }
     pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
         if self.status != Capture.Recording && self.status != Capture.Finishing { return false; }
-        let now = try monotonic() else |e| { self.end(Capture.Failed); return true; };
-        let changed = self.tick(now); self.arm(f); return changed;
+        let changed = self.tick(Instant.at_ns(monotonic_ns())); self.arm(f); return changed;
     }
     pub fn take(inout self) -> Option[Vec[u8]] {
         if self.status != Capture.Ready { return None; }
@@ -173,11 +165,11 @@ fn recorder_synthetic_ogg() can(Alloc, Ffi, Block, Panic) {
     var r = Recorder.new(); defer (move r).dispose();
     assert(r.begin("audiotestsrc is-live=true wave=silence")); assert(r.status == Capture.Recording);
     let _ = sleep(Duration.from_ns(250000000u64));
-    let end = try monotonic() else |e| panic("clock");
+    let end = Instant.at_ns(monotonic_ns());
     r.finish(end); assert(r.status == Capture.Finishing);
     for i in 0usize..150usize {
         let _ = sleep(Duration.from_ns(10000000u64));
-        let _ = r.tick(try monotonic() else |e| panic("clock")); if r.status != Capture.Finishing { break; }
+        let _ = r.tick(Instant.at_ns(monotonic_ns())); if r.status != Capture.Finishing { break; }
     }
     assert(r.status == Capture.Ready);
     let bytes = r.take() ?? panic("missing Ogg"); defer (move bytes).dispose();

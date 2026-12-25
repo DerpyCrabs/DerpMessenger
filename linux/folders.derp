@@ -6,7 +6,7 @@ import forward.{ matches_query };
 import http_client.{ HttpPool, HttpFailure, Request, Header };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -132,7 +132,6 @@ fn mutate(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) ->
     if parsed.obj_get_str_slice(parsed.root(), "error").len() > 0usize || parsed.obj_get_str_slice(parsed.root(), "message").len() > 0usize { return Ok(move parsed); }
     (move parsed).dispose(); return Err(Failure.Status(res.status));
 }
-fn key(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("folder target"); }
 pub linear struct Folders {
     pub open: bool = false, page: Page = Page.List, reset: bool = true,
     member: StrBuf, id: StrBuf, name: StrBuf, query: StrBuf, error: StrBuf,
@@ -141,8 +140,8 @@ pub linear struct Folders {
     rules: [Target; 3], categories: [Target; 5], rows: Vec[Target], job: Option[Pending[JsonDoc]]
 }
 impl Folders {
-    pub fn new() -> Folders can(Panic) {
-        return Folders { member: StrBuf.new(), id: StrBuf.new(), name: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(), include: Rules.new(), exclude: Rules.new(), selection: Rules.new(), alerts: FolderAlerts.new(), close: key(0usize), scroll: key(1usize), back: key(2usize), submit: key(3usize), create: key(4usize), edit_name: key(5usize), search: key(6usize), delete: key(7usize), rules: [key(8usize), key(9usize), key(10usize)], categories: [key(11usize), key(12usize), key(13usize), key(14usize), key(15usize)], rows: Vec::[Target].new(), job: None, ..default };
+    pub fn new() -> Folders {
+        return Folders { member: StrBuf.new(), id: StrBuf.new(), name: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(), include: Rules.new(), exclude: Rules.new(), selection: Rules.new(), alerts: FolderAlerts.new(), close: target_id(0u64), scroll: target_id(1u64), back: target_id(2u64), submit: target_id(3u64), create: target_id(4u64), edit_name: target_id(5u64), search: target_id(6u64), delete: target_id(7u64), rules: [target_id(8u64), target_id(9u64), target_id(10u64)], categories: [target_id(11u64), target_id(12u64), target_id(13u64), target_id(14u64), target_id(15u64)], rows: Vec::[Target].new(), job: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Folders {
@@ -317,7 +316,7 @@ fn section(f: Frame, p: Theme, w: f32, title: Slice[u8]) -> Result[(), UiError] 
 impl Folders {
     fn target(inout self, i: usize) -> Result[Target, UiError] can(Alloc) {
         while self.rows.len() <= i {
-            let target = Target.fresh(16usize + self.rows.len()) ?? return Err(UiError.Native);
+            let target = target_id((16usize + self.rows.len()) as u64);
             try self.rows.push(target) else |e| return Err(UiError.Native);
         }
         return Ok(self.rows.as_slice()[i]);

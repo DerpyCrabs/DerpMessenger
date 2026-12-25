@@ -1,6 +1,6 @@
 import api.{ segment, request_json };
 import load.{ Pending, launch };
-import rune.{ Frame, UiError };
+import rune.{ Frame, UiError, target_id };
 import std.core.registration.{ Target };
 import std.alloc.vec.{ Vec };
 import std.alloc.str.{ StrBuf };
@@ -8,7 +8,7 @@ import std.codec.json_dom.{ JsonDoc };
 import std.core.storage.{ replace };
 import std.core.text.{ ascii_to_lower, trim_unicode };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
 fn matches(a: Slice[u8], b: Slice[u8]) -> bool {
     if a.len() != b.len() { return false; }
@@ -49,7 +49,7 @@ impl RocketEmoji {
         if id.is_empty() { return Ok(()); }
         if self.account.eq_slice(id) {
             if let Some(t) = self.job { return Ok(()); }
-            if let Some(due) = self.due { if let Ok(now) = monotonic() { if now.before(due) { return Ok(()); } } }
+            if let Some(due) = self.due { { let now = Instant.at_ns(monotonic_ns()); if now.before(due) { return Ok(()); } } }
         } else {
             if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move t).dispose(); }
             (move replace::[JsonDoc](inout self.items, JsonDoc.new())).dispose();
@@ -65,7 +65,7 @@ impl RocketEmoji {
     pub fn poll(inout self) -> bool can(Alloc, Ffi, Block) {
         let response = match self.job { Some(t) => t.take(), None => None } ?? return false;
         if let Some(t) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move t).dispose(); }
-        if let Ok(now) = monotonic() { self.due = now.after(Duration.from_ns(if let Some(d) = response { 21600000000000u64 } else { 60000000000u64 })); }
+        { let now = Instant.at_ns(monotonic_ns()); self.due = now.after(Duration.from_ns(if let Some(d) = response { 21600000000000u64 } else { 60000000000u64 })); }
         if let Some(items) = move response { (move replace::[JsonDoc](inout self.items, move items)).dispose(); self.index(); return true; }
         return false;
     }
@@ -80,7 +80,7 @@ impl RocketEmoji {
             let start = self.names.len();
             self.names.append(":"); self.names.append(key); self.names.append(":");
             if self.names.failed() { return; }
-            let target = Target.fresh(self.entries.len()) ?? return;
+            let target = target_id(self.entries.len() as u64);
             if let Err(e) = self.entries.push(Entry { start, end: self.names.len(), target }) { return; }
         }
     }

@@ -1,7 +1,7 @@
 import api.{ Failure, request_json, segment };
 import drafts.{ Draft, edit };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, TextSpan, UiError, UiStyle };
+import rune.{ Event, Frame, TextSpan, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -29,9 +29,9 @@ pub linear struct Commands {
 }
 
 impl Commands {
-    pub fn new() -> Commands can(Panic) {
+    pub fn new() -> Commands {
         return Commands { chosen: StrBuf.new(), room: StrBuf.new(), task: None, data: JsonDoc.new(), entries: Vec::[Entry].new(), error: StrBuf.new(),
-            cancel: Target.fresh(0usize) ?? panic("command cancel"), scroll: Target.fresh(1usize) ?? panic("command scroll"), ..default };
+            cancel: target_id(0u64), scroll: target_id(1u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Commands { chosen, room, task, data, entries, error, .. } = move self;
@@ -70,7 +70,7 @@ impl Commands {
         while let Some(node) = next {
             next = self.data.node_next_sibling(node);
             if self.data.obj_get_str_slice(node, "command").is_empty() { continue; }
-            let key = Target.fresh(2usize + self.entries.len()) ?? return Err(UiError.Native);
+            let key = target_id((2usize + self.entries.len()) as u64);
             try self.entries.push(Entry { key, node }) else |e| return Err(UiError.Native);
         }
         self.open = true; self.reset = true; return Ok(());

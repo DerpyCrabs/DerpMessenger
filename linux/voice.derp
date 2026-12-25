@@ -3,7 +3,7 @@ import voice_preview.{ VoicePreview, duration };
 import attachments.{ Attachments };
 import attachments_io.{ transcribe };
 import load.{ Pending, launch };
-import rune.{ Frame, Event, UiStyle, UiError };
+import rune.{ Frame, Event, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight, ByteRange };
 import settings.{ Theme };
 import icons.{ Icons, Icon };
@@ -15,7 +15,6 @@ import std.codec.json_dom.{ JsonDoc };
 
 enum Intent { Preview, Send, Text }
 pub enum Update { None, Changed, Send, Inserted }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("voice"); }
 fn clock(inout text: StrBuf, ms: u64) can(Alloc) {
     let s = ms / 1000u64;
     text.write_u64(s / 60u64); text.append(":"); if s % 60u64 < 10u64 { text.append("0"); } text.write_u64(s % 60u64);
@@ -30,7 +29,7 @@ pub linear struct Voice {
     recorder: Recorder, preview: VoicePreview, job: Option[Pending[JsonDoc]], chat: StrBuf, root: StrBuf, error: StrBuf, intent: Intent = Intent.Preview
 }
 impl Voice {
-    pub fn new() -> Voice can(Panic) { return Voice { mic: key(0usize), discard: key(1usize), stop: key(2usize), send: key(3usize), to_text: key(4usize), recorder: Recorder.new(), preview: VoicePreview.new(), job: None, chat: StrBuf.new(), root: StrBuf.new(), error: StrBuf.new(), ..default }; }
+    pub fn new() -> Voice { return Voice { mic: target_id(0u64), discard: target_id(1u64), stop: target_id(2u64), send: target_id(3u64), to_text: target_id(4u64), recorder: Recorder.new(), preview: VoicePreview.new(), job: None, chat: StrBuf.new(), root: StrBuf.new(), error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Voice { recorder, preview, job, chat, root, error, .. } = move self;
         (move recorder).dispose(); (move preview).dispose(); if let Some(j) = move job { (move j).dispose(); }

@@ -10,10 +10,9 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, slice_trim, slice_starts_with };
 import std.linux.time.{ wall_clock };
-import rune.{ Frame, Event, UiStyle, UiError };
+import rune.{ Frame, Event, UiStyle, UiError, target_id };
 import rune.scene.{ CornerRadii, FontWeight, Edges, Point, ShadowSpec, ColorRgba };
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("notification editor"); }
 fn now() -> i64 can(Ffi) { let t = try wall_clock() else |e| return 0i64; return t.unix_ms() ?? 0i64; }
 fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
@@ -139,8 +138,8 @@ pub linear struct AlertEditor {
     pub times: Calendar, pub small:bool = false, pub keys: [Target; 51], pub model: JsonDoc, draft: StrBuf, editing: usize = 0usize, folder: bool
 }
 impl AlertEditor {
-    pub fn new(folder: bool) -> AlertEditor can(Panic) {
-        var keys = [target(0usize); 51]; for i in 1usize..51usize { keys[i] = target(i); }
+    pub fn new(folder: bool) -> AlertEditor {
+        var keys = [target_id(0u64); 51]; for i in 1usize..51usize { keys[i] = target_id(i as u64); }
         return AlertEditor { times:Calendar.clocks(), keys, model: JsonDoc.new(), draft: StrBuf.new(), folder, ..default };
     }
     pub fn sync_times(inout self, small:bool) can(Ffi) {
@@ -208,7 +207,7 @@ pub linear struct Advanced {
     queue: LinearVec[Save], save: Option[Pending[JsonDoc]], explain: Option[Pending[JsonDoc]], failed: bool = false
 }
 impl Advanced {
-    pub fn new() -> Advanced can(Panic) {
+    pub fn new() -> Advanced {
         return Advanced { editor: AlertEditor.new(false), committed: StrBuf.new(), banner: StrBuf.new(), queue: LinearVec::[Save].new(), save: None, explain: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {

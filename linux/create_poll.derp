@@ -1,7 +1,7 @@
 import api.{ Failure, telegram };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -12,7 +12,6 @@ import std.core.text.{ trim_unicode, parse_u64 };
 
 const INVALID: Slice[u8] = "Enter 2–12 answers and choose a valid answer number.";
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("create poll target"); }
 fn set(inout s: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     s.clear(); try s.push_slice(text) else |e| return Err(UiError.Native); return Ok(());
 }
@@ -36,8 +35,8 @@ pub linear struct CreatePoll {
     multiple: bool = false, voters: bool = false, reset: bool = false, task: Option[Pending[JsonDoc]]
 }
 impl CreatePoll {
-    pub fn new() -> CreatePoll can(Panic) {
-        let keys = Keys { cancel: key(0usize), submit: key(1usize), question: key(2usize), answers: key(3usize), correct: key(4usize), multiple: key(5usize), voters: key(6usize), scroll: key(7usize) };
+    pub fn new() -> CreatePoll {
+        let keys = Keys { cancel: target_id(0u64), submit: target_id(1u64), question: target_id(2u64), answers: target_id(3u64), correct: target_id(4u64), multiple: target_id(5u64), voters: target_id(6u64), scroll: target_id(7u64) };
         return CreatePoll { keys, room: StrBuf.new(), question: StrBuf.new(), answers: StrBuf.new(), correct: StrBuf.new(), error: StrBuf.new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {

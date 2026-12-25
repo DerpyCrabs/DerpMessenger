@@ -1,6 +1,6 @@
 import std.core.math.{sqrt_f64};
 import std.core.time.{Instant,Duration};
-import std.linux.time.{monotonic};
+import std.linux.time.{monotonic_ns};
 import std.core.registration.{Target};
 import rune.{Frame,UiStyle,UiError};
 import rune.kit.{hover_color};
@@ -87,7 +87,7 @@ impl Split {
         let prev=self.click;
         self.click=None;
         if !d.moved {
-            if let Ok(now)=monotonic() {
+            { let now = Instant.at_ns(monotonic_ns());
                 self.click=Some((now,x,y));
                 if let Some(last)=prev {
                     if let Some(age)=now.since(last.0) {
@@ -113,11 +113,11 @@ impl Split {
             self.width=width;self.color=color;self.goal=width;self.target_color=color;self.anim=None;
         }
         if width!=self.goal || color!=self.target_color {
-            self.anim=Some(try monotonic() else |e| return Err(UiError.Native));
+            self.anim=Some(Instant.at_ns(monotonic_ns()));
             self.from=self.width;self.goal=width;self.start_color=self.color;self.target_color=color;
         }
         if let Some(start)=self.anim {
-            let now=try monotonic() else |e| return Err(UiError.Native);
+            let now=Instant.at_ns(monotonic_ns());
             let elapsed=now.since(start) ?? Duration.from_ns(0u64);
             let t=elapsed.as_secs_f64()/0.12;
             if t>=1.0 {self.anim=None;self.width=width;self.color=color;}

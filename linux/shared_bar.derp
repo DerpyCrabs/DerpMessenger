@@ -1,10 +1,10 @@
 import avatars.{ Avatars };
 import icons.{ Icons, Icon };
 import messages.{ avatar };
-import rune.{ Frame, UiStyle, UiError, HorizontalWheel };
+import rune.{ Frame, UiStyle, UiError, HorizontalWheel, target_id };
 import rune.motion.{ Easing, sample };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import tgs.{ desktop_motion };
 import rune.scene.{ ColorRgba, CornerRadii, Edges, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
@@ -13,7 +13,6 @@ import std.codec.json_dom.{ JsonDoc };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_eq };
 
-fn fresh(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("shared media"); }
 fn compact(inout text: StrBuf, count: u64) can(Alloc) {
     if count < 1000u64 { text.write_u64(count); return; }
     if count < 10000u64 {
@@ -74,16 +73,16 @@ pub struct SharedBar {
     pub tabs: [Target; 7], pub input: Target, pub close: Target, pub clear: Target, rail: Target, transition: FocusTransition
 }
 impl SharedBar {
-    pub fn new() -> SharedBar can(Panic) {
-        var tabs = [fresh(0usize); 7]; for i in 1usize..7usize { tabs[i] = fresh(i); }
-        return SharedBar { tabs, input: fresh(7usize), close: fresh(8usize), clear: fresh(9usize), rail: fresh(10usize), transition: FocusTransition { ..default } };
+    pub fn new() -> SharedBar {
+        var tabs = [target_id(0u64); 7]; for i in 1usize..7usize { tabs[i] = target_id(i as u64); }
+        return SharedBar { tabs, input: target_id(7u64), close: target_id(8u64), clear: target_id(9u64), rail: target_id(10u64), transition: FocusTransition { ..default } };
     }
     pub fn reset_focus(inout self) { self.transition = FocusTransition { ..default }; }
-    pub fn poll_focus(inout self, f: Frame) -> Result[bool, UiError] can(Ffi) {
+    pub fn poll_focus(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
         let focus = f.focused_id() == Some(self.input.id()) || f.focused_id() == Some(self.clear.id());
         var state = self.transition;
         if state.focused == focus && state.start == None { return Ok(false); }
-        let now = try monotonic() else |e| return Err(UiError.Native);
+        let now = Instant.at_ns(monotonic_ns());
         let target = if focus { 1.0f32 } else { 0.0f32 };
         if state.focused != focus {
             state.focused = focus;

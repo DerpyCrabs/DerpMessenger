@@ -2,7 +2,7 @@ import api.{ Failure, room_members };
 import avatars.{ Avatars };
 import icons.{ Icon, Icons };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -11,7 +11,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("members target"); }
 fn display_name(doc: JsonDoc, node: u32) -> Slice[u8] {
     let name = doc.obj_get_str_slice(node, "name");
     if name.len() > 0usize { return name; }
@@ -23,8 +22,8 @@ pub linear struct Members {
     task: Option[Pending[JsonDoc]], data: JsonDoc, error: StrBuf
 }
 impl Members {
-    pub fn new() -> Members can(Panic) {
-        return Members { close: key(0usize), retry: key(1usize), scroll: key(2usize), task: None, data: JsonDoc.new(), error: StrBuf.new(), ..default };
+    pub fn new() -> Members {
+        return Members { close: target_id(0u64), retry: target_id(1u64), scroll: target_id(2u64), task: None, data: JsonDoc.new(), error: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Members { task, data, error, .. } = move self;

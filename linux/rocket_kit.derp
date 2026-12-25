@@ -1,6 +1,6 @@
 import rocket_date.{Picker as DatePicker, segments, key_edit, inline_field, segment_at, civil};
 import rune.date_fields.{DateFields, Edit as DateEdit};
-import rune.{option_id};
+import rune.{option_id, target_id};
 import rune.scene.{ByteRange};
 import conference.{ Call, width as conference_width, draw as conference_draw };
 import conference_join.{ Join, host };
@@ -13,7 +13,7 @@ import std.codec.json_dom.{ JsonDoc, json_quote, JSON_STR, JSON_INT, JSON_ARRAY,
 import std.core.text.{ slice_eq };
 import std.core.registration.{ Target };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import rune.{ Frame, UiStyle, UiError, Event, TextSpan };
 import rune.text.{ TextEngine };
 import rune.scene.{ FontWeight, TextRequest, TextStyle, TextWidth };
@@ -94,7 +94,7 @@ pub linear struct Kit {
     expanded: Option[usize] = None, due: Option[Instant] = None, pending: Option[usize] = None, pressed: u64 = 0u64
 }
 impl Kit {
-    pub fn new() -> Kit can(Panic) { return Kit { calendar:DatePicker.new(), value: StrBuf.new(), blocks: Vec::[Block].new(), fields: Vec::[Field].new(), options: Vec::[Choice].new(), values: LinearVec::[JsonDoc].new(), ids: StrBuf.new(), view: StrBuf.new(), ..default }; }
+    pub fn new() -> Kit { return Kit { calendar:DatePicker.new(), value: StrBuf.new(), blocks: Vec::[Block].new(), fields: Vec::[Field].new(), options: Vec::[Choice].new(), values: LinearVec::[JsonDoc].new(), ids: StrBuf.new(), view: StrBuf.new(), ..default }; }
     pub fn clear(inout self) can(Alloc) {
         self.calendar.reset(); self.tab_back = None;
         self.activated = None; self.value.clear(); self.hover = 0u64; self.blocks.clear(); self.fields.clear(); self.options.clear(); self.values.clear(); self.ids.clear(); self.view.clear(); self.pressed = 0u64; self.expanded = None; self.due = None; self.pending = None;
@@ -133,7 +133,7 @@ impl Kit {
             next = d.node_next_sibling(n);
             let name = d.obj_get(n, "text") ?? continue;
             if d.obj_get_str(name, "text") == None || d.obj_get_str(n, "value") == None { continue; }
-            let target = Target.fresh(self.options.len()) ?? return Err(UiError.Native);
+            let target = target_id(self.options.len() as u64);
             try self.options.push(Choice { target, node: Some(n), ..default }) else |e| return Err(UiError.Native);
         }
         return Ok(());
@@ -150,7 +150,7 @@ impl Kit {
             if is(d, e, "linear_scale") {
                 var n = d.obj_get_i64(e, "minValue") ?? 0i64; let high = d.obj_get_i64(e, "maxValue") ?? 10i64;
                 while n <= high && self.options.len() - begin < 100usize {
-                    let target = Target.fresh(self.options.len()) ?? return Err(UiError.Native);
+                    let target = target_id(self.options.len() as u64);
                     try self.options.push(Choice { target, node: None, number: n }) else |err| return Err(UiError.Native);
                     if n == high { break; } n += 1i64;
                 }
@@ -168,7 +168,7 @@ impl Kit {
         if buf.is_empty() { try initial(d, e, inout buf); }
         let stored = c.input && k != Kind.Label && !buf.is_empty();
         if buf.is_empty() { buf.append(if k == Kind.Check || k == Kind.Multi || k == Kind.Picker { "[]" } else { "\"\"" }); }
-        let target = Target.fresh(self.fields.len()) ?? return Err(UiError.Native);
+        let target = target_id(self.fields.len() as u64);
         let v = try JsonDoc.parse(buf.as_slice()) else |err| return Err(UiError.Native);
         let date = if k == Kind.Date { Some(segments(v.str_slice(v.root()),is(d,e,"time_picker"))) } else { None };
         try self.values.push_or_dispose(move v) else |err| return Err(UiError.Native);
@@ -431,7 +431,7 @@ impl Kit {
                     var json = StrBuf.new(); defer (move json).dispose(); try quote(edit.value, inout json);
                     try self.save(i, json.as_slice());
                     if a.kind == Kind.Text && dispatch(d, a.control, "on_character_entered") {
-                        let now = try monotonic() else |err| return Err(UiError.Native);
+                        let now = Instant.at_ns(monotonic_ns());
                         self.pending = Some(i); self.due = now.after(Duration.from_ns(700000000u64)); f.arm(now, self.due);
                     }
                     return Ok(true);
@@ -443,7 +443,7 @@ impl Kit {
                 }
             },
             Event.Poll => {
-                let due = self.due ?? return Ok(false); let now = try monotonic() else |err| return Err(UiError.Native);
+                let due = self.due ?? return Ok(false); let now = Instant.at_ns(monotonic_ns());
                 if now.before(due) { f.arm(now, self.due); return Ok(false); }
                 self.due = None; let i = self.pending ?? return Ok(false); self.pending = None; try self.emit(d, i); return Ok(true);
             },

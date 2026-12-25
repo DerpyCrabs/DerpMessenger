@@ -12,14 +12,14 @@ import files.{image_message, attachment, attachment_url, thumbnail_url };
 import avatars.{ Avatars };
 import settings.{ Theme };
 import icons.{ Icons, Icon };
-import rune.{ Frame, UiStyle, UiError, ImageHandle, Event };
+import rune.{ Frame, UiStyle, UiError, ImageHandle, Event, target_id };
 import rune.scene.{ CursorShape, Point, FontWeight, CornerRadii, Edges };
 import std.core.math.{ exp_f64 };
 import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_contains, slice_starts_with };
 import std.core.time.{ Instant };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.alloc.str.{ StrBuf };
 import std.codec.json_dom.{ JsonDoc, JsonWriter };
 import api.{ public_url };
@@ -219,7 +219,6 @@ fn status(f: Frame, icons: Icons, badge: Option[Icon], available: f32, h: f32) -
     }
     return Ok(());
 }
-fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("gallery target"); }
 // Compare numeric runs as numbers, including IDs larger than u64.
 fn id_before(a:Slice[u8],b:Slice[u8])->bool {
     var i=0usize;var j=0usize;
@@ -257,9 +256,9 @@ pub linear struct Gallery { controls: Controls,
     pan_origin: Point, panning: bool = false, pointer: Point, click: Option[Instant] = None, click_at: Point, base: Box, w: f32 = 0.0f32, h: f32 = 0.0f32
 }
 impl Gallery {
-    pub fn new() -> Gallery can(Panic) {
+    pub fn new() -> Gallery {
         let zero = Point { x: 0.0f32, y: 0.0f32 };
-        return Gallery { footer:target(7usize),controls: Controls.new(), items: JsonDoc.new(), jump: target(4usize), save: target(5usize), magnify: target(6usize), origin: zero, close: target(0usize), prev: target(1usize), next: target(2usize), stage: target(3usize), pan_origin: zero, pointer: zero, click_at: zero, base: Box { w: 0.0f32, h: 0.0f32 }, ..default };
+        return Gallery { footer:target_id(7u64),controls: Controls.new(), items: JsonDoc.new(), jump: target_id(4u64), save: target_id(5u64), magnify: target_id(6u64), origin: zero, close: target_id(0u64), prev: target_id(1u64), next: target_id(2u64), stage: target_id(3u64), pan_origin: zero, pointer: zero, click_at: zero, base: Box { w: 0.0f32, h: 0.0f32 }, ..default };
     }
     fn reset(inout self) can(Ffi) {
         let m=self.items.array_get(self.items.root(),self.index) ?? return;
@@ -449,7 +448,7 @@ impl Gallery {
             Event.PointerDown(id, b, x, y) => {
                 if self.movie || b != 0u32 || y < self.origin.y || id == self.prev.id() || id == self.next.id() { return true; }
                 let previous=self.click_at;self.start_pan(x,y);
-                if let Ok(now) = monotonic() {
+                { let now = Instant.at_ns(monotonic_ns());
                     if let Some(then) = self.click {
                         if let Some(delta) = now.since(then) {
                             let dx = x - previous.x; let dy = y - previous.y;

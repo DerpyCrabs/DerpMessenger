@@ -1,6 +1,6 @@
 import attachments_io.{ upload, take, media, receipt_at };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import local_config.{ config_dir, read_local, persist };
 import api.{ local_origin, WriteResult, send_message, read_queued, retry_queued, cancel_queued, cancel_upload, upload_receipt, Failure };
 import events.{ Changes };
@@ -22,7 +22,7 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.codec.json_dom.{ JsonDoc, JSON_ARRAY, json_quote };
 import std.linux.rand.{ UuidFormat, uuid_v4 };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 
 pub linear struct Entry {
     pub confirmed: StrBuf, pub unread: Option[bool] = None, pub timestamp: i64 = 0i64, settled: Option[Instant] = None,
@@ -44,8 +44,8 @@ impl Entry {
 }
 
 pub fn enqueue(inout queue: LinearVec[Entry], chat: Slice[u8], text: Slice[u8], reply: Slice[u8], telegram: bool, thread: Slice[u8], mentions: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
-    let retry = Target.fresh(queue.len()) ?? return Err(UiError.Application);
-    let cancel = Target.fresh(queue.len()) ?? return Err(UiError.Application);
+    let retry = target_id(queue.len() as u64);
+    let cancel = target_id(queue.len() as u64);
     var body = StrBuf.new();
     let _ = body.push_slice("{\"id\":\"");
     let key_start = body.len();
@@ -71,8 +71,8 @@ pub fn enqueue_upload(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Sl
     return enqueue_preview(inout queue, chat, thread, text, move body, key_end, UploadPreview.new());
 }
 pub fn enqueue_preview(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], text: Slice[u8], own body: StrBuf, key_end: usize, own preview: UploadPreview) -> Result[(), UiError] can(Alloc, Ffi, Block) {
-    let retry = Target.fresh(queue.len()) ?? { (move preview).dispose(); (move body).dispose(); return Err(UiError.Application); };
-    let cancel = Target.fresh(queue.len()) ?? { (move preview).dispose(); (move body).dispose(); return Err(UiError.Application); };
+    let retry = target_id(queue.len() as u64);
+    let cancel = target_id(queue.len() as u64);
     return append_entry(inout queue, chat, thread, text, move body, 0usize, key_end, retry, cancel, true, move preview);
 }
 fn append_entry(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8], text: Slice[u8], own body: StrBuf, key_start: usize, key_end: usize, retry: Target, cancel: Target, uploading: bool, own preview: UploadPreview) -> Result[(), UiError] can(Alloc, Ffi, Block) {
@@ -80,9 +80,7 @@ fn append_entry(inout queue: LinearVec[Entry], chat: Slice[u8], thread: Slice[u8
     let id = try StrBuf.from_slice(chat) else |e| { (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native); };
     let scope = try StrBuf.from_slice(thread) else |e| { (move id).dispose(); (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native); };
     let started = match wall_clock() { Ok(t) => t.unix_ms() ?? 0i64, Err(_) => 0i64 };
-    let quote = Target.fresh(queue.len()) ?? {
-        (move scope).dispose(); (move id).dispose(); (move saved).dispose(); (move preview).dispose(); (move body).dispose(); return Err(UiError.Native);
-    };
+    let quote = target_id(queue.len() as u64);
     let entry = Entry { confirmed: StrBuf.new(), quote, started, uploading, thread: move scope, chat: move id, text: move saved, body: move body, key_start, key_end, retry, cancel, request: None, failed: false, reason: StrBuf.new(), deletion: None, preview: move preview, ..default };
     try queue.push_or_dispose(move entry) else |e| return Err(UiError.Application);
     return Ok(());
@@ -220,7 +218,7 @@ impl Entry {
                     let root = data.response.root();
                     let id = data.response.obj_get_str_slice(root,"id");
                     if !self.uploading && !id.is_empty() && !slice_starts_with(id,"outbox:") && data.response.obj_get_str_slice(root,"delivery").is_empty() {
-                        if let Ok(now) = monotonic() {
+                        { let now = Instant.at_ns(monotonic_ns());
                             self.accept(data.response,Some(root),now);
                             return Step.Accepted;
                         }
@@ -236,7 +234,7 @@ impl Entry {
             }
             if let Some(old) = replace::[Option[Pending[WriteResult]]](inout self.request, None) { (move old).dispose(); }
             if !self.uploading && retryable {
-                if let Ok(now) = monotonic() {
+                { let now = Instant.at_ns(monotonic_ns());
                     self.retry_at = now.after(Duration.from_ns(2500000000u64));
                     f.arm(now,self.retry_at);
                     return Step.Waiting;
@@ -269,7 +267,7 @@ pub fn advance(inout queue: LinearVec[Entry], f: Frame, selected: Slice[u8], ino
     while i < queue.len() {
         let ready = queue.with::[bool](i, |item: Entry| {
             if let Some(deadline) = item.settled {
-                if let Ok(now) = monotonic() {
+                { let now = Instant.at_ns(monotonic_ns());
                     if now.before(deadline) { f.arm(now,item.settled); return false; }
                 }
                 return true;
@@ -277,7 +275,7 @@ pub fn advance(inout queue: LinearVec[Entry], f: Frame, selected: Slice[u8], ino
             if item.failed { return false; }
             if let Some(task) = item.request { return true; }
             if let Some(deadline) = item.retry_at {
-                if let Ok(now) = monotonic() {
+                { let now = Instant.at_ns(monotonic_ns());
                     if now.before(deadline) { f.arm(now,item.retry_at); return false; }
                 }
             }
@@ -535,7 +533,7 @@ impl Delivery {
                 if try queue_changed(doc, data) { return Ok(true); }
             }
         }
-        let now = try monotonic() else |e| return Ok(false);
+        let now = Instant.at_ns(monotonic_ns());
         if self.due == None { self.due = now.after(Duration.from_ns(2000000000u64)); }
         let deadline = self.due ?? return Ok(false);
         if now.before(deadline) { f.arm(now, self.due); return Ok(false); }
@@ -556,8 +554,8 @@ impl Delivery {
             next = doc.node_next_sibling(node);
             if !slice_eq(doc.obj_get_str_slice(node, "delivery"), "failed") { self.active = true; continue; }
             if doc.obj_get_str_slice(node, "requestId").is_empty() { continue; }
-            let retry = Target.fresh(self.buttons.len() * 2usize) ?? return Err(UiError.Application);
-            let cancel = Target.fresh(self.buttons.len() * 2usize + 1usize) ?? return Err(UiError.Application);
+            let retry = target_id((self.buttons.len() * 2usize) as u64);
+            let cancel = target_id((self.buttons.len() * 2usize + 1usize) as u64);
             try self.buttons.push(Actions { node, retry, cancel }) else |e| return Err(UiError.Application);
         }
         return Ok(());
@@ -889,8 +887,8 @@ fn decode_sends(inout queue: LinearVec[Entry], workspace: JsonDoc, saved: JsonDo
         if duplicate { continue; }
         let thread = if slice_eq(workspace.obj_get_str_slice(room,"source"),"Telegram") { "" } else { d.obj_get_str_slice(d.root(),"threadId") };
         let index = queue.len();
-        let retry = Target.fresh(index) ?? return Err(UiError.Native);
-        let cancel = Target.fresh(index) ?? return Err(UiError.Native);
+        let retry = target_id(index as u64);
+        let cancel = target_id(index as u64);
         let body = try StrBuf.from_slice(raw) else |e| return Err(UiError.Native);
         try append_entry(inout queue,chat,thread,text,move body,head.len(),head.len()+id.len(),retry,cancel,false,UploadPreview.new());
         let _ = queue.with_mut::[()](index,|inout entry: Entry| { entry.started = timestamp; });

@@ -18,7 +18,7 @@ import std.core.registration.{ Target };
 import std.core.text.{ slice_eq, slice_find_byte, slice_trim, slice_starts_with };
 import std.core.storage.{ replace };
 import std.linux.rand.{ UuidFormat, uuid_v4 };
-import rune.{ Frame, UiStyle, UiError, Event };
+import rune.{ Frame, UiStyle, UiError, Event, target_id };
 import rune.scene.{ ClipboardFile, FontWeight, Point };
 import settings.{ Theme };
 import icons.{ Icons, Icon };
@@ -103,7 +103,6 @@ fn dropped_batch(pool: HttpPool, chat: Slice[u8], spec: Slice[u8], stop: Cancell
     }
     return Ok(move batch);
 }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("attachment"); }
 pub linear struct Attachments {
     editing: bool = false,
     pub editor: Editor, crop: [Target; 10], pub add: Target, more: Target, clear: Target, mode: Target, file: Target, scroll: Target, dismiss: Target,
@@ -112,12 +111,12 @@ pub linear struct Attachments {
     recordings: Vec[u8], job: Option[Pending[Pick]], stages: LinearVec[Stage], queue: LinearVec[Entry], error: bool = false, overflow: bool = false
 }
 impl Attachments {
-    pub fn new() -> Attachments can(Panic) {
-        var crop = [key(0usize); 10]; var remove = [key(0usize); 10]; var cards = [key(1usize); 10];
-        for i in 1usize..10usize { crop[i] = key(i); remove[i] = key(i); cards[i] = key(i); }
-        return Attachments { editor: Editor.new(), crop, add: key(0usize), more: key(1usize), clear: key(2usize), mode: key(3usize), file: key(4usize), scroll: key(5usize), dismiss: key(6usize), remove, cards, recordings: Vec::[u8].new(), job: None, stages: LinearVec::[Stage].new(), queue: LinearVec::[Entry].new(), ..default };
+    pub fn new() -> Attachments {
+        var crop = [target_id(0u64); 10]; var remove = [target_id(0u64); 10]; var cards = [target_id(1u64); 10];
+        for i in 1usize..10usize { crop[i] = target_id(i as u64); remove[i] = target_id(i as u64); cards[i] = target_id(i as u64); }
+        return Attachments { editor: Editor.new(), crop, add: target_id(0u64), more: target_id(1u64), clear: target_id(2u64), mode: target_id(3u64), file: target_id(4u64), scroll: target_id(5u64), dismiss: target_id(6u64), remove, cards, recordings: Vec::[u8].new(), job: None, stages: LinearVec::[Stage].new(), queue: LinearVec::[Entry].new(), ..default };
     }
-    pub fn for_edit() -> Attachments can(Panic) {
+    pub fn for_edit() -> Attachments {
         var files = Attachments.new();
         files.editing = true;
         return move files;

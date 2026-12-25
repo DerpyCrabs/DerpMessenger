@@ -3,7 +3,7 @@ import rune.scene.{ Edges };
 import rocket_emoji.{ RocketEmoji };
 import std.core.storage.{ replace };
 import std.core.text.{ parse_u64 };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.core.time.{ Instant };
 import avatars.{ Avatars };
 import messages.{ avatar };
@@ -17,7 +17,7 @@ import std.core.text.{ slice_eq, slice_trim };
 import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ Vec, LinearVec };
 import std.codec.json_dom.{ JsonDoc, json_quote };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight, Point, ShadowSpec, ColorRgba };
 import settings.{ Theme };
 import icons.{ Icons, Icon };
@@ -107,12 +107,11 @@ pub linear struct Reactions {
     pub book: JsonDoc, pills: Vec[Pill], keys: StrBuf, jobs: LinearVec[Change], buttons: [Target; 16], plus: Target, close: Target,
     pub picker: Option[u32], pub input: Target, pub submit: Target, pub custom: StrBuf, pub failed: bool, pub status: u16, pub dismiss: Target, rocket: bool, scroll: Target
 }
-fn fresh(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("reaction target"); }
 impl Reactions {
-    pub fn new(own book: JsonDoc) -> Reactions can(Panic) {
-        var buttons = [fresh(0usize); 16];
-        for i in 0usize..16usize { buttons[i] = fresh(i); }
-        return Reactions { hover: None, cached: None, started: Instant.at_ns(0u64), fetch: None, people: None, book: move book, pills: Vec::[Pill].new(), keys: StrBuf.new(), jobs: LinearVec::[Change].new(), buttons, plus: fresh(16usize), close: fresh(17usize), submit: fresh(18usize), input: fresh(19usize), scroll: fresh(20usize), picker: None, custom: StrBuf.new(), failed: false, status: 0u16, dismiss: fresh(21usize), rocket: false };
+    pub fn new(own book: JsonDoc) -> Reactions {
+        var buttons = [target_id(0u64); 16];
+        for i in 0usize..16usize { buttons[i] = target_id(i as u64); }
+        return Reactions { hover: None, cached: None, started: Instant.at_ns(0u64), fetch: None, people: None, book: move book, pills: Vec::[Pill].new(), keys: StrBuf.new(), jobs: LinearVec::[Change].new(), buttons, plus: target_id(16u64), close: target_id(17u64), submit: target_id(18u64), input: target_id(19u64), scroll: target_id(20u64), picker: None, custom: StrBuf.new(), failed: false, status: 0u16, dismiss: target_id(21u64), rocket: false };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Reactions { fetch, people, book, pills, keys, jobs, custom, .. } = move self;
@@ -124,7 +123,7 @@ impl Reactions {
         let i = self.pills.len();
         let start = self.keys.len();
         try self.keys.push_slice(key) else |err| return Err(UiError.Application);
-        let target = Target.fresh(i) ?? return Err(UiError.Application);
+        let target = target_id(i as u64);
         try self.pills.push(Pill { node, start, end: self.keys.len(), count, mine, target }) else |err| return Err(UiError.Application);
         return Ok(i);
     }
@@ -403,7 +402,7 @@ impl Reactions {
             if self.hover == old || self.rocket { break; }
             let n = parse_u64(doc.obj_get_str_slice(pill.node, "id")) ?? break;
             if n == 0u64 { break; }
-            let now = try monotonic() else |e| return Err(UiError.Application);
+            let now = Instant.at_ns(monotonic_ns());
             if self.cached == Some(i) {
                 if let Some(age) = now.since(self.started) { if age.as_ms() < 60000u64 { break; } }
             }

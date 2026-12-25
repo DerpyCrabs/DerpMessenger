@@ -6,7 +6,7 @@ import icons.{ Icons };
 import load.{ Pending, launch };
 import room_links.{ room_link };
 import room_settings.{ RoomSettings };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -15,7 +15,6 @@ import std.codec.json_dom.{ JsonDoc };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_eq };
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("room menu"); }
 fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
 fn find(ws: JsonDoc, rooms: Slice[Room], id: Slice[u8]) -> Option[Room] {
@@ -107,9 +106,9 @@ pub linear struct RoomMenu {
     jobs: LinearVec[Job], marked: LinearVec[StrBuf]
 }
 impl RoomMenu {
-    pub fn new() -> RoomMenu can(Panic) {
-        var keys = [target(0usize); 6]; for i in 1usize..6usize { keys[i] = target(i); }
-        return RoomMenu { keys, scroll: target(6usize), anchor: Anchor { right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }, id: StrBuf.new(), link: StrBuf.new(), advanced: Advanced.new(), jobs: LinearVec::[Job].new(), marked: LinearVec::[StrBuf].new(), ..default };
+    pub fn new() -> RoomMenu {
+        var keys = [target_id(0u64); 6]; for i in 1usize..6usize { keys[i] = target_id(i as u64); }
+        return RoomMenu { keys, scroll: target_id(6u64), anchor: Anchor { right: 0.0f32, top: 0.0f32, bottom: 0.0f32 }, id: StrBuf.new(), link: StrBuf.new(), advanced: Advanced.new(), jobs: LinearVec::[Job].new(), marked: LinearVec::[StrBuf].new(), ..default };
     }
     pub fn hide(inout self) can(Alloc, Ffi, Block) { self.open = false; self.focus = false; self.advanced.hide(); }
     fn index(self, id: Slice[u8]) -> Option[usize] {

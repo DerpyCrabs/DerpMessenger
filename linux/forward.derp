@@ -5,7 +5,7 @@ import api.{ message_path, flag_message, request_json, Failure };
 import messages.{ avatar };
 import icons.{ Icons, Icon };
 import settings.{ Theme };
-import rune.{ Frame, UiStyle, UiError, visible_range };
+import rune.{ Frame, UiStyle, UiError, visible_range, target_id };
 import rune.scene.{ FontWeight, Point };
 import std.core.registration.{ Target };
 import std.core.storage.{ replace };
@@ -13,21 +13,20 @@ import std.core.text.{ slice_eq, slice_trim, Utf8, slice_contains };
 import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ Vec };
 import std.codec.json_dom.{ JsonDoc, json_quote };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.core.time.{ Instant };
 import unicode.{ to_lowercase };
 import load.{ Pending, launch };
 
 pub struct Room { pub node: u32, pub target: Target, pub pick: Target }
-fn fresh(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("forward target"); }
 pub linear struct Actions {
     pub choose: bool = false, pub destination: Option[u32] = None,
     pub open: bool, pub search: Target, pub submit: Target, pub query: StrBuf, close: Target, cancel: Target, clear: Target, scroll: Target,
     path: StrBuf, chosen: StrBuf, job: Option[Pending[JsonDoc]], last: Instant, offset: f32
 }
 impl Actions {
-    pub fn new() -> Actions can(Panic) {
-        return Actions { open: false, search: fresh(0usize), submit: fresh(1usize), query: StrBuf.new(), close: fresh(2usize), cancel: fresh(3usize), clear: fresh(4usize), scroll: fresh(5usize), path: StrBuf.new(), chosen: StrBuf.new(), job: None, last: Instant.at_ns(0u64), offset: 0.0f32, ..default };
+    pub fn new() -> Actions {
+        return Actions { open: false, search: target_id(0u64), submit: target_id(1u64), query: StrBuf.new(), close: target_id(2u64), cancel: target_id(3u64), clear: target_id(4u64), scroll: target_id(5u64), path: StrBuf.new(), chosen: StrBuf.new(), job: None, last: Instant.at_ns(0u64), offset: 0.0f32, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Actions { query, path, chosen, job, .. } = move self;
@@ -87,7 +86,7 @@ impl Actions {
             for r in visible.as_slice() {
                 if r.pick.id() != id { continue; }
                 let key = ws.obj_get_str_slice(r.node, "id");
-                if let Ok(now) = monotonic() {
+                { let now = Instant.at_ns(monotonic_ns());
                     if let Some(age) = now.since(self.last) { double = self.chosen.eq_slice(key) && age.as_ms() < 400u64; }
                     self.last = now;
                 }
@@ -227,7 +226,7 @@ fn forward_targets() can(Alloc, Ffi, Panic, Block) {
     let ws = try JsonDoc.parse("[{\"id\":\"tg:1\",\"name\":\"Аня\",\"accountId\":\"tg\",\"archived\":true},{\"name\":\"Notes\",\"username\":\"Alex\",\"accountId\":\"tg\"},{\"name\":\"Notes\",\"accountId\":\"rc\"},{\"id\":\"tg:2\",\"name\":\"News\",\"accountId\":\"tg\",\"permissions\":{\"canSendMessages\":false}}]") else |e| panic("workspace");
     defer (move ws).dispose();
     var rooms = Vec::[Room].new(); defer (move rooms).dispose();
-    for i in 0usize..4usize { try rooms.push(Room { node: ws.array_get(ws.root(), i) ?? panic("room"), target: fresh(i), pick: fresh(i) }) else |e| panic("room"); }
+    for i in 0usize..4usize { try rooms.push(Room { node: ws.array_get(ws.root(), i) ?? panic("room"), target: target_id(i as u64), pick: target_id(i as u64) }) else |e| panic("room"); }
     let chat = rooms.as_slice()[1usize].node;
     for q in ["", " Аня ", "aLeX"] {
         let found = try filter(ws, chat, rooms.as_slice(), q) else |e| panic("filter");

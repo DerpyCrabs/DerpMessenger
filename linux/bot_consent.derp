@@ -1,4 +1,4 @@
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ByteRange, ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -8,7 +8,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("bot consent target"); }
 @derive(std.core.dispose.Dispose)
 pub linear struct Consent {
     pub open: bool = false, pub body: StrBuf, answer: JsonDoc,
@@ -17,8 +16,8 @@ pub linear struct Consent {
     write: Target, phone: Target, code: Target, cancel: Target, authorize: Target, scroll: Target
 }
 impl Consent {
-    pub fn new() -> Consent can(Panic) {
-        return Consent { body: StrBuf.new(), answer: JsonDoc.new(), write: key(0usize), phone: key(1usize), code: key(2usize), cancel: key(3usize), authorize: key(4usize), scroll: key(5usize), ..default };
+    pub fn new() -> Consent {
+        return Consent { body: StrBuf.new(), answer: JsonDoc.new(), write: target_id(0u64), phone: target_id(1u64), code: target_id(2u64), cancel: target_id(3u64), authorize: target_id(4u64), scroll: target_id(5u64), ..default };
     }
     pub fn hide(inout self) can(Alloc) {
         self.open = false; self.body.clear(); self.allow = false; self.share = false; self.menu = false; self.selected = 0usize;

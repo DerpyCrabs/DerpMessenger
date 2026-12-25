@@ -2,7 +2,7 @@ import api.{ Failure, local_origin, segment };
 import http_client.{ HttpPool, HttpFailure, Request, Header };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf, append_scalar };
@@ -15,7 +15,6 @@ import std.linux.reactor.{ Cancellation };
 import unicode.{ next_scalar, to_uppercase };
 
 enum Page { Profile, Devices, Privacy }
-fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("account tools"); }
 fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
@@ -63,9 +62,9 @@ pub linear struct AccountTools {
     close: Target, back: Target, nav: [Target; 3], key: Target, audience: Target, ttl: Target, save: Target, scroll: Target, devices: Target, disconnect: Vec[Target]
 }
 impl AccountTools {
-    pub fn new() -> AccountTools can(Panic) {
+    pub fn new() -> AccountTools {
         return AccountTools { account: StrBuf.new(), days: StrBuf.new(), terminate: StrBuf.new(), error: StrBuf.new(), data: JsonDoc.new(), task: None,
-            close: target(0usize), back: target(1usize), nav: [target(2usize), target(3usize), target(4usize)], key: target(5usize), audience: target(6usize), ttl: target(7usize), save: target(8usize), scroll: target(9usize), devices: target(10usize), disconnect: Vec::[Target].new(), ..default };
+            close: target_id(0u64), back: target_id(1u64), nav: [target_id(2u64), target_id(3u64), target_id(4u64)], key: target_id(5u64), audience: target_id(6u64), ttl: target_id(7u64), save: target_id(8u64), scroll: target_id(9u64), devices: target_id(10u64), disconnect: Vec::[Target].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let AccountTools { account, days, terminate, error, data, task, disconnect, .. } = move self;
@@ -295,7 +294,7 @@ impl AccountTools {
             try f.label_styled("Current", UiStyle { fg_rgba: p.accent, font_size: 11.0f32, line_height: 16.5f32, font_weight: Some(FontWeight.Medium), ..default }); try f.end();
         } else {
             while self.disconnect.len() <= i {
-                let key = Target.fresh(11usize + self.disconnect.len()) ?? return Err(UiError.Native);
+                let key = target_id((11usize + self.disconnect.len()) as u64);
                 try self.disconnect.push(key) else |e| return Err(UiError.Native);
             }
             try f.hover_button_begin(self.disconnect.as_slice()[i], "Disconnect", UiStyle { width: side, height: 30.0f32, align: 1u8, justify: 1u8, radius: 8.0f32, border_width: 0.56f32, border_rgba: 0xef444442u32, bg_rgba: 0xef44441au32, ..default }, 0xef44442eu32, 0xef44442eu32);

@@ -2,7 +2,7 @@ import api.{ Failure, telegram, request_json, segment };
 import avatars.{ Avatars };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf, append_scalar };
@@ -12,11 +12,10 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ Utf8, trim_unicode, slice_eq, slice_starts_with };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic, wall_clock, local_time };
+import std.linux.time.{ monotonic_ns, wall_clock, local_time };
 import unicode.{ next_scalar, to_lowercase };
 import forward.{ matches_query };
 
-pub fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("management target"); }
 pub fn assign(inout s: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) { s.clear(); try s.push_slice(value) else |e| return Err(UiError.Native); return Ok(()); }
 pub fn flag(d: JsonDoc, node: u32, name: Slice[u8]) -> bool { return d.obj_get_bool(node, name) == Some(true); }
 pub fn peer(d: JsonDoc, n: u32) -> Slice[u8] { return d.obj_get_str_slice(d.obj_get(n, "peer") ?? return "", "id"); }
@@ -39,11 +38,11 @@ pub fn take(inout slot: Option[Pending[JsonDoc]], inout error: StrBuf) -> Option
     return Some(move result);
 }
 pub fn debounce(f: Frame) -> Option[Instant] can(Ffi) {
-    let now = try monotonic() else |e| return None;
+    let now = Instant.at_ns(monotonic_ns());
     let due = now.after(Duration.from_ns(200000000u64)); f.arm(now, due); return due;
 }
 pub fn ready(f: Frame, inout due: Option[Instant]) -> bool can(Ffi) {
-    let end = due ?? return false; if let Ok(now) = monotonic() { if now.before(end) { f.arm(now, due); return false; } } due = None; return true;
+    let end = due ?? return false; { let now = Instant.at_ns(monotonic_ns()); if now.before(end) { f.arm(now, due); return false; } } due = None; return true;
 }
 pub struct Row { pub doc: usize, pub node: u32, pub target: Target, pub expanded: bool = false }
 @derive(std.core.dispose.Dispose)
@@ -70,7 +69,7 @@ impl Rows {
                 }
             }
             if duplicate { continue; }
-            let target = Target.fresh(self.rows.len()) ?? return Err(UiError.Native);
+            let target = target_id(self.rows.len() as u64);
             try self.rows.push(Row { node, doc: page, target, ..default }) else |e| return Err(UiError.Native);
         }
         return Ok(());
@@ -87,7 +86,7 @@ pub linear struct Participants {
     changes: [bool; 23] = [false; 23], due: Option[Instant] = None, job: Option[Pending[JsonDoc]] = None, reset: bool = false
 }
 impl Participants {
-    pub fn new() -> Participants can(Panic) { return Participants { keys: [key(0usize), key(1usize), key(2usize), key(3usize), key(4usize), key(5usize), key(6usize), key(7usize), key(8usize), key(9usize), key(10usize), key(11usize), key(12usize), key(13usize), key(14usize), key(15usize), key(16usize), key(17usize), key(18usize), key(19usize), key(20usize), key(21usize), key(22usize), key(23usize), key(24usize), key(25usize), key(26usize), key(27usize), key(28usize), key(29usize), key(30usize), key(31usize), key(32usize), key(33usize), key(34usize), key(35usize), key(36usize), key(37usize), key(38usize), key(39usize), key(40usize), key(41usize), key(42usize), key(43usize), key(44usize), key(45usize)], room: StrBuf.new(), account: StrBuf.new(), settings: JsonDoc.new(), data: Rows.new(), found: Rows.new(), query: StrBuf.new(), error: StrBuf.new(), notice: StrBuf.new(), rank: StrBuf.new(), invite: StrBuf.new(), ..default }; }
+    pub fn new() -> Participants { return Participants { keys: [target_id(0u64), target_id(1u64), target_id(2u64), target_id(3u64), target_id(4u64), target_id(5u64), target_id(6u64), target_id(7u64), target_id(8u64), target_id(9u64), target_id(10u64), target_id(11u64), target_id(12u64), target_id(13u64), target_id(14u64), target_id(15u64), target_id(16u64), target_id(17u64), target_id(18u64), target_id(19u64), target_id(20u64), target_id(21u64), target_id(22u64), target_id(23u64), target_id(24u64), target_id(25u64), target_id(26u64), target_id(27u64), target_id(28u64), target_id(29u64), target_id(30u64), target_id(31u64), target_id(32u64), target_id(33u64), target_id(34u64), target_id(35u64), target_id(36u64), target_id(37u64), target_id(38u64), target_id(39u64), target_id(40u64), target_id(41u64), target_id(42u64), target_id(43u64), target_id(44u64), target_id(45u64)], room: StrBuf.new(), account: StrBuf.new(), settings: JsonDoc.new(), data: Rows.new(), found: Rows.new(), query: StrBuf.new(), error: StrBuf.new(), notice: StrBuf.new(), rank: StrBuf.new(), invite: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let Participants {
             room, account, settings, data, found, query, error, notice, rank, invite, job, ..

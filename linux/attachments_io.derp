@@ -1,7 +1,6 @@
 import std.linux.ipc.{ memfd_create_sealed };
 import clips.{ pixels, limit_preview_threads, prefer_vpx };
-import std.linux.ffi.{ CString };
-import gstreamer.{ init, gst_parse_launch, gst_bin_get_by_name, gst_element_factory_make, g_signal_connect_data, gst_object_unref, gst_element_set_state, GST_STATE_PAUSED, GST_STATE_NULL, gst_app_sink_try_pull_preroll, gst_mini_object_unref };
+import gstreamer.{ init, GstPipeline, GstElement, g_signal_connect_data, GST_STATE_PAUSED };
 import api.{ Failure, local_origin, patch_message, segment };
 import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ LinearVec, Vec };
@@ -380,26 +379,24 @@ fn video_thumbnail(file: File) -> Option[ImageHandle] can(Alloc, Ffi, Block) {
     spec.append("filesrc location=/proc/self/fd/"); spec.write_u64(file.raw_fd() as u64);
     spec.append(" ! decodebin name=decoder ! videoscale ! videoconvert ! video/x-raw,format=RGBA,width=(int)[1,384],height=(int)[1,384],pixel-aspect-ratio=(fraction)1/1 ! appsink name=frames sync=false max-buffers=1 drop=true wait-on-eos=false enable-last-sample=false");
     if spec.failed() { return None; }
-    let c = try CString.from_slice(spec.as_slice()) else |e| return None; defer (move c).dispose();
-    trust(RawPtr) {
-        let pipe = gst_parse_launch(c.as_ptr(), null_mut::[u8]()); if ptr_is_null(pipe) { return None; }
-        defer { let _ = gst_element_set_state(pipe, GST_STATE_NULL); gst_object_unref(pipe); }
-        let sink = gst_bin_get_by_name(pipe, c_literal("frames")); if ptr_is_null(sink) { return None; } defer gst_object_unref(sink);
-        let dec = gst_bin_get_by_name(pipe, c_literal("decoder"));
-        if !ptr_is_null(dec) {
-            defer gst_object_unref(dec);
-            limit_preview_threads(dec);
-            let vp = gst_element_factory_make(c_literal("vp9dec"), null_ptr::[u8]());
-            if !ptr_is_null(vp) {
-                gst_object_unref(vp);
-                let _ = g_signal_connect_data(dec, c_literal("autoplug-select"), prefer_vpx as usize, pipe, null_ptr::[u8](), 0u32);
+    let pipe = GstPipeline.parse_launch(spec.as_slice()) ?? return None;
+    defer (move pipe).dispose();
+    let sink = pipe.by_name("frames") ?? return None;
+    defer (move sink).dispose();
+    if let Some(dec) = pipe.by_name("decoder") {
+        defer (move dec).dispose();
+        let has_vpx = if let Some(vp) = GstElement.make("vp9dec", "") { (move vp).dispose(); true } else { false };
+        trust(RawPtr) {
+            limit_preview_threads(dec.raw());
+            if has_vpx {
+                let _ = g_signal_connect_data(dec.raw(), c_literal("autoplug-select"), prefer_vpx as usize, pipe.raw(), null_ptr::[u8](), 0u32);
             }
         }
-        if gst_element_set_state(pipe, GST_STATE_PAUSED) == 0i32 { return None; }
-        let sample = gst_app_sink_try_pull_preroll(sink, 1500000000u64);
-        if ptr_is_null(sample) { return None; } defer gst_mini_object_unref(sample);
-        return pixels(sample);
     }
+    if pipe.set_state(GST_STATE_PAUSED) == 0i32 { return None; }
+    let sample = sink.try_pull_preroll(1500000000u64) ?? return None;
+    defer (move sample).dispose();
+    return pixels(sample);
 }
 
 pub fn source_pixels(spec: Slice[u8]) -> Result[Image, Failure] can(Alloc, Ffi, Block) {

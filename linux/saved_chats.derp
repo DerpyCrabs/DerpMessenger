@@ -1,7 +1,7 @@
 import api.{ Failure, request_json, segment };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -11,7 +11,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, parse_u64 };
 
-fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("saved chats"); }
 fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
 }
@@ -109,9 +108,9 @@ pub linear struct SavedChats {
     pub close: Target, all: Target, tags: Target, save: Target, more: Target, input: Target, scroll: Target
 }
 impl SavedChats {
-    pub fn new() -> SavedChats can(Panic) {
+    pub fn new() -> SavedChats {
         return SavedChats { job: None, account: StrBuf.new(), myself: StrBuf.new(), source: StrBuf.new(), filter: StrBuf.new(), cursor: StrBuf.new(), editing: StrBuf.new(), title: StrBuf.new(), error: StrBuf.new(), selected: Reactions.new(), labels: Reactions.new(), data: JsonDoc.new(), entries: Vec::[Entry].new(),
-            close: target(0usize), all: target(1usize), tags: target(2usize), save: target(3usize), more: target(4usize), input: target(5usize), scroll: target(6usize), ..default };
+            close: target_id(0u64), all: target_id(1u64), tags: target_id(2u64), save: target_id(3u64), more: target_id(4u64), input: target_id(5u64), scroll: target_id(6u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let SavedChats {
@@ -196,7 +195,7 @@ impl SavedChats {
     }
     fn add(inout self, node: Option[u32]) -> Result[(), UiError] can(Alloc) {
         let key = self.entries.len() * 2usize + 7usize;
-        let main = Target.fresh(key) ?? return Err(UiError.Native); let extra = Target.fresh(key + 1usize) ?? return Err(UiError.Native);
+        let main = target_id(key as u64); let extra = target_id((key + 1usize) as u64);
         try self.entries.push(Entry { main, extra, node }) else |e| return Err(UiError.Native); return Ok(());
     }
     fn accept(inout self, own data: JsonDoc) -> Result[(), UiError] can(Alloc) {

@@ -7,7 +7,7 @@ import files.{thumbnail_url, Downloads, attachment };
 import gallery.{ Gallery };
 import links.{ open_link };
 import icons.{ Icons, Icon };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.motion.{ Easing, sample };
 import tgs.{ desktop_motion };
 import rune.scene.{ CornerRadii, GradientSpec, Edges, Point, FontWeight, ShadowSpec, ColorRgba };
@@ -17,7 +17,7 @@ import std.alloc.vec.{ Vec };
 import std.codec.json_dom.{ JsonDoc };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_eq, slice_trim };
-import std.linux.time.{ local_time, monotonic };
+import std.linux.time.{ local_time, monotonic_ns };
 import std.core.time.{Instant, Duration};
 
 struct Progress { zoom:f32 = 0.0f32, caption:f32 = 0.0f32, actions:f32 = 0.0f32, play:f32 = 0.0f32 }
@@ -68,7 +68,6 @@ impl ButtonMotion {
     }
 }
 struct Item { primary: ButtonMotion, save: ButtonMotion, motion:TileMotion, actions:Target, msg: u32, month: i64, open: Target, secondary: Target, jump: Target, download: Target }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("shared media"); }
 fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn max(a: f32, b: f32) -> f32 { return if a > b { a } else { b }; }
 fn month(doc: JsonDoc, m: u32) -> i64 can(Ffi) {
@@ -86,8 +85,8 @@ pub linear struct Shared {
     control: u64 = 0u64, animating:bool = false, items: Vec[Item], hovered: Option[u32] = None, revision: u64 = 0u64
 }
 impl Shared {
-    pub fn new() -> Shared can(Panic) {
-        return Shared { copied:StrBuf.new(), toggle: key(0usize), bar: SharedBar.new(), data: SharedData.new(), scroll: key(1usize), more: key(2usize), again: key(3usize), clear: key(4usize), empty_clear: key(5usize), items: Vec::[Item].new(), ..default };
+    pub fn new() -> Shared {
+        return Shared { copied:StrBuf.new(), toggle: target_id(0u64), bar: SharedBar.new(), data: SharedData.new(), scroll: target_id(1u64), more: target_id(2u64), again: target_id(3u64), clear: target_id(4u64), empty_clear: target_id(5u64), items: Vec::[Item].new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Shared { copied, data, items, .. } = move self;
@@ -166,12 +165,12 @@ impl Shared {
         }
         if try self.bar.poll_focus(f) { changed=true; }
         if let Some(end)=self.tip_due {
-            let now=try monotonic() else |e| return Err(UiError.Native);
+            let now=Instant.at_ns(monotonic_ns());
             if now.before(end) {f.arm(now,Some(end));}
             else {self.tip_due=None; self.show_tip=true;changed=true;}
         }
         if let Some(end)=self.copied_until {
-            let now=try monotonic() else |e| return Err(UiError.Native);
+            let now=Instant.at_ns(monotonic_ns());
             if now.before(end) {f.arm(now,Some(end));}
             else {self.copied.clear();self.copied_until=None;return Ok(true);}
         }
@@ -185,7 +184,7 @@ impl Shared {
                     self.clear_tip();
                     self.tip=id;
                     if let Some(hint)=self.hint(id) {
-                        let now=try monotonic() else |e| return Err(UiError.Native);
+                        let now=Instant.at_ns(monotonic_ns());
                         self.tip_due=now.after(Duration.from_ns(500000000u64));
                         f.arm(now,self.tip_due);
                     }
@@ -262,7 +261,7 @@ impl Shared {
                             let url=primary_url(self.data.data,m);
                             try f.copy(url);
                             self.copied.clear();self.copied.append(url);
-                            let now=try monotonic() else |e| return Err(UiError.Native);
+                            let now=Instant.at_ns(monotonic_ns());
                             self.copied_until=now.after(Duration.from_ns(1800000000u64));
                             f.arm(now,self.copied_until);
                         }
@@ -290,7 +289,7 @@ impl Shared {
         var next = self.data.data.array_first_child(list);
         while let Some(msg) = next {
             let i = self.items.len();
-            try self.items.push(Item { primary: ButtonMotion {..default}, save: ButtonMotion {..default}, motion:TileMotion{from:Progress{..default},value:Progress{..default},..default}, actions:Target.fresh(i) ?? return Err(UiError.Native), msg, month: month(self.data.data, msg), open: Target.fresh(i) ?? return Err(UiError.Native), secondary: Target.fresh(i) ?? return Err(UiError.Native), jump: Target.fresh(i) ?? return Err(UiError.Native), download: Target.fresh(i) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native);
+            try self.items.push(Item { primary: ButtonMotion {..default}, save: ButtonMotion {..default}, motion:TileMotion{from:Progress{..default},value:Progress{..default},..default}, actions:target_id(i as u64), msg, month: month(self.data.data, msg), open: target_id(i as u64), secondary: target_id(i as u64), jump: target_id(i as u64), download: target_id(i as u64) }) else |e| return Err(UiError.Native);
             next = self.data.data.node_next_sibling(msg);
         }
         return Ok(());
@@ -329,7 +328,7 @@ impl Shared {
         }
         if !self.data.error.is_empty() { try banner(f, p, inner, self.data.error.as_slice(), self.again, true); }
         if self.items.len() == 0usize && self.data.loading() && !self.data.adding {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if self.shimmer == None && desktop_motion() { self.shimmer = Some(now); }
             var phase = 0.0f32;
             if let Some(start) = self.shimmer {
@@ -357,7 +356,7 @@ impl Shared {
         self.animating = false;
         let grid = kind < 2usize || kind == 6usize;
         if grid || kind == 3usize || kind == 5usize {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             let reduced = covered || f.motion_reduced();
             for i in 0usize..self.items.len() {
                 var item = self.items.as_slice()[i];

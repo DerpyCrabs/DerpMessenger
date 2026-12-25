@@ -11,7 +11,7 @@ import std.linux.reactor.{ Cancellation };
 import http_client.{ HttpPool };
 import image.{ Image, ImageView, jpeg_encode, png_encode, webp_encode_rgba, resize_rgba, resize_rgba_cover };
 import load.{ Pending, launch };
-import rune.{ Frame, ImageHandle, Event, UiStyle, UiError };
+import rune.{ Frame, ImageHandle, Event, UiStyle, UiError, target_id };
 import rune.scene.{ Point, Edges, CornerRadii, FontWeight };
 import settings.{ Theme };
 import icons.{ Icon, Icons };
@@ -104,7 +104,6 @@ fn render(pool: HttpPool, spec: Slice[u8], args: Slice[u8], stop: Cancellation) 
     return Ok(Preview { name: move name, encoded: None, img: move img, w, h });
 }
 
-fn fresh(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("image editor"); }
 struct Gesture { recorded: bool, start: Point, rect: Crop, left: bool, right: bool, top: bool, bottom: bool }
 fn default_edit() -> Edit { return Edit { rect: Crop { ..default }, ..default }; }
 pub linear struct Editor {
@@ -112,8 +111,8 @@ pub linear struct Editor {
     edit: Edit, keys: [Target; 20], tool: usize = 0usize, saving: bool = false, failed: bool = false, dirty: bool = false, gesture: Option[Gesture] = None, pending_filters: Option[[u32; 3]] = None
 }
 impl Editor {
-    pub fn new() -> Editor can(Panic) {
-        var keys = [fresh(0usize); 20]; for i in 1usize..20usize { keys[i] = fresh(i); }
+    pub fn new() -> Editor {
+        var keys = [target_id(0u64); 20]; for i in 1usize..20usize { keys[i] = target_id(i as u64); }
         return Editor { tools: Tools.new(), source: StrBuf.new(), job: None, result: None, current: None, past: Vec::[Edit].new(), future: Vec::[Edit].new(), edit: default_edit(), keys, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {

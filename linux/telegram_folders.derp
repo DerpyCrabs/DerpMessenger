@@ -2,7 +2,7 @@ import api.{ Failure, local_origin, segment };
 import http_client.{ HttpPool, HttpFailure, Request, Header };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf, append_scalar };
@@ -16,7 +16,6 @@ import unicode.{ next_scalar, to_lowercase };
 
 import avatars.{ Avatars };
 import forward.{ matches_query };
-fn target(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("telegram folders"); }
 fn min(a: f32, b: f32) -> f32 { return if a < b { a } else { b }; }
 fn assign(inout dst: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     dst.clear(); try dst.push_slice(s) else |e| return Err(UiError.Native); return Ok(());
@@ -164,12 +163,12 @@ pub linear struct TelegramFolders {
     account: StrBuf, query: StrBuf, link: StrBuf, title: StrBuf, notice: StrBuf, error: StrBuf, draft: Draft, selected: Values, already: Values, data: JsonDoc, links: JsonDoc, invite: JsonDoc, updates: JsonDoc, read: Job, work: Job, check: Job, photos: Avatars, rows: Vec[Row],
     close: Target, back: Target, create: Target, join: Target, save: Target, cancel: Target, del: Target, include: Target, exclude: Target, share: Target, new_chats: Target, name: Target, search: Target, link_name: Target, address: Target, scroll: Target, flags: [Target; 8] }
 impl TelegramFolders {
-    pub fn new() -> TelegramFolders can(Panic) {
-        return TelegramFolders { account: StrBuf.new(), query: StrBuf.new(), link: StrBuf.new(), title: StrBuf.new(), notice: StrBuf.new(), error: StrBuf.new(), draft: Draft.new(), selected: Values.new(), already: Values.new(), data: JsonDoc.new(), links: JsonDoc.new(), invite: JsonDoc.new(), updates: JsonDoc.new(), read: Job.new(), work: Job.new(), check: Job.new(), photos: Avatars.new(), rows: Vec::[Row].new(), close: target(0usize), back: target(1usize), create: target(2usize), join: target(3usize), save: target(4usize), cancel: target(5usize), del: target(6usize), include: target(7usize), exclude: target(8usize), share: target(9usize), new_chats: target(10usize), name: target(11usize), search: target(12usize), link_name: target(13usize), address: target(14usize), scroll: target(15usize), flags: [target(16usize), target(17usize), target(18usize), target(19usize), target(20usize), target(21usize), target(22usize), target(23usize)], ..default };
+    pub fn new() -> TelegramFolders {
+        return TelegramFolders { account: StrBuf.new(), query: StrBuf.new(), link: StrBuf.new(), title: StrBuf.new(), notice: StrBuf.new(), error: StrBuf.new(), draft: Draft.new(), selected: Values.new(), already: Values.new(), data: JsonDoc.new(), links: JsonDoc.new(), invite: JsonDoc.new(), updates: JsonDoc.new(), read: Job.new(), work: Job.new(), check: Job.new(), photos: Avatars.new(), rows: Vec::[Row].new(), close: target_id(0u64), back: target_id(1u64), create: target_id(2u64), join: target_id(3u64), save: target_id(4u64), cancel: target_id(5u64), del: target_id(6u64), include: target_id(7u64), exclude: target_id(8u64), share: target_id(9u64), new_chats: target_id(10u64), name: target_id(11u64), search: target_id(12u64), link_name: target_id(13u64), address: target_id(14u64), scroll: target_id(15u64), flags: [target_id(16u64), target_id(17u64), target_id(18u64), target_id(19u64), target_id(20u64), target_id(21u64), target_id(22u64), target_id(23u64)], ..default };
     }
     fn row(inout self, i: usize) -> Result[Row, UiError] can(Alloc) {
         while self.rows.len() <= i { let n = 24usize + self.rows.len() * 2usize;
-            let main = Target.fresh(n) ?? return Err(UiError.Native); let extra = Target.fresh(n + 1usize) ?? return Err(UiError.Native); try self.rows.push(Row { main, extra }) else |e| return Err(UiError.Native); }
+            let main = target_id(n as u64); let extra = target_id((n + 1usize) as u64); try self.rows.push(Row { main, extra }) else |e| return Err(UiError.Native); }
         return Ok(self.rows.as_slice()[i]); }
     fn page_to(inout self, p: Page) can(Alloc) { self.page = p; self.query.clear(); self.error.clear(); self.reset = true; }
     pub fn hide(inout self) can(Alloc, Ffi, Block) {

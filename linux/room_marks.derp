@@ -11,7 +11,7 @@ import messages.{ timeline };
 import outbox.{ Delivery };
 import reactions.{ Reactions, dictionary };
 import replies.{ Replies };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ FontWeight };
 import rune.text.{ TextEngine };
 import settings.{ Preferences, Theme };
@@ -20,7 +20,6 @@ import std.codec.json_dom.{ JsonDoc };
 import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("collection target"); }
 fn path(room: Slice[u8], saved: bool, inout out: StrBuf) can(Alloc) {
     out.append("chats/"); segment(inout out, room); out.append(if saved { "/starred" } else { "/pinned" });
 }
@@ -34,9 +33,9 @@ pub linear struct Marks {
     dictionary_loaded: bool = false, reset_reactions: bool = false, pressed: u64 = 0u64
 }
 impl Marks {
-    pub fn new() -> Marks can(Panic) {
+    pub fn new() -> Marks {
         return Marks { data: JsonDoc.new(), replies: Replies.new(), reactions: Reactions.new(JsonDoc.new()), delivery: Delivery.new(), actions: Actions.new(),
-            close: target(0usize), scroll: target(1usize), retry: target(2usize), room: StrBuf.new(), job: None, ..default };
+            close: target_id(0u64), scroll: target_id(1u64), retry: target_id(2u64), room: StrBuf.new(), job: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Marks { data, replies, reactions, delivery, actions, room, job, .. } = move self;

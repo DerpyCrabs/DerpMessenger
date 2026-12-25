@@ -1,7 +1,7 @@
 import api.{ Failure, request_json };
 import http_client.{ HttpPool };
 import load.{ launch, Pending };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -10,13 +10,12 @@ import std.codec.json_dom.{ JsonDoc, JsonWriter, JSON_ARRAY, JSON_STR, json_quot
 import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_trim };
-import std.core.time.{ Duration };
+import std.core.time.{ Duration, Instant };
 import std.linux.reactor.{ Cancellation, wait_until };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("Rocket.Chat picker target"); }
 fn delayed(pool: HttpPool, path: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Ffi, Block) {
-    let now = try monotonic() else |e| return Err(Failure.Transport);
+    let now = Instant.at_ns(monotonic_ns());
     let span = Duration.from_ms(200u64) ?? return Err(Failure.Transport);
     try wait_until(now.after(span), stop) else |e| return Err(Failure.Transport);
     return request_json(pool, path, body, stop);
@@ -39,10 +38,10 @@ pub linear struct Picker {
     task: Option[Pending[JsonDoc]], close: Target, done: Target, search: Target, scroll: Target, reset: bool = false
 }
 impl Picker {
-    pub fn new() -> Picker can(Panic) {
+    pub fn new() -> Picker {
         return Picker { value: StrBuf.new(), title: StrBuf.new(), path: StrBuf.new(), pointer: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(),
             selected: LinearVec::[StrBuf].new(), options: JsonDoc.new(), rows: Vec::[Row].new(), task: None,
-            close: key(0usize), done: key(1usize), search: key(2usize), scroll: key(3usize), ..default };
+            close: target_id(0u64), done: target_id(1u64), search: target_id(2u64), scroll: target_id(3u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Picker { value, title, path, pointer, query, error, selected, options, rows, task, .. } = move self;
@@ -105,7 +104,7 @@ impl Picker {
         while let Some(node) = next {
             next = self.options.node_next_sibling(node);
             if self.options.obj_get_str(node, "value") == None { continue; }
-            let target = Target.fresh(4usize + self.rows.len()) ?? return Err(UiError.Native);
+            let target = target_id((4usize + self.rows.len()) as u64);
             try self.rows.push(Row { target, node }) else |e| return Err(UiError.Native);
         }
         return Ok(());

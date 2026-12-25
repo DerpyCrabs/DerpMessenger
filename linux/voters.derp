@@ -7,16 +7,15 @@ import std.alloc.str.{ StrBuf };
 import std.core.text.{ slice_eq, slice_trim, slice_starts_with, parse_u64 };
 import std.core.registration.{ Target };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.codec.json_dom.{ JsonDoc, json_quote };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 import icons.{ Icons, Icon };
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("voters"); }
 struct Item { node: u32, target: Target }
 fn item(inout list: Vec[Item], node: u32) -> Result[(), UiError] can(Alloc) {
-    try list.push(Item { node, target: Target.fresh(list.len()) ?? return Err(UiError.Native) }) else |e| return Err(UiError.Native); return Ok(());
+    try list.push(Item { node, target: target_id(list.len() as u64) }) else |e| return Err(UiError.Native); return Ok(());
 }
 fn append_people(doc: JsonDoc, list: u32, inout buf: StrBuf) -> Result[(), UiError] can(Alloc) {
     var next = doc.array_first_child(list);
@@ -52,7 +51,7 @@ pub linear struct Voters {
     pub open: bool = false, pub close: Target, scroll: Target, more: Target, copy: Target, contact: Target, question: JsonDoc, people: JsonDoc, profile: JsonDoc, person: Option[u32] = None, chat: StrBuf, cursor: StrBuf, option: usize = 0usize, message: u64 = 0u64, tabs: Vec[Item], rows: Vec[Item], job: Option[Pending[JsonDoc]] = None, error: StrBuf, copied: Option[Instant] = None
 }
 impl Voters {
-    pub fn new() -> Voters can(Panic) { return Voters { first: StrBuf.new(), last: StrBuf.new(), phone: StrBuf.new(), fields: [key(5usize), key(6usize), key(7usize)], save: key(8usize), remove: key(9usize), close: key(0usize), scroll: key(1usize), more: key(2usize), copy: key(3usize), contact: key(4usize), question: JsonDoc.new(), people: JsonDoc.new(), profile: JsonDoc.new(), chat: StrBuf.new(), cursor: StrBuf.new(), tabs: Vec::[Item].new(), rows: Vec::[Item].new(), error: StrBuf.new(), ..default }; }
+    pub fn new() -> Voters { return Voters { first: StrBuf.new(), last: StrBuf.new(), phone: StrBuf.new(), fields: [target_id(5u64), target_id(6u64), target_id(7u64)], save: target_id(8u64), remove: target_id(9u64), close: target_id(0u64), scroll: target_id(1u64), more: target_id(2u64), copy: target_id(3u64), contact: target_id(4u64), question: JsonDoc.new(), people: JsonDoc.new(), profile: JsonDoc.new(), chat: StrBuf.new(), cursor: StrBuf.new(), tabs: Vec::[Item].new(), rows: Vec::[Item].new(), error: StrBuf.new(), ..default }; }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let Voters {
             first, last, phone, question, people, profile, chat, cursor, tabs, rows, job, error, ..
@@ -145,7 +144,7 @@ impl Voters {
     }
     pub fn poll(inout self, f: Frame) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
         if !self.open { return Ok(false); }
-        if let Some(end) = self.copied { if let Ok(now) = monotonic() { if !now.before(end) { self.copied = None; return Ok(true); } f.arm(now, Some(end)); } }
+        if let Some(end) = self.copied { { let now = Instant.at_ns(monotonic_ns()); if !now.before(end) { self.copied = None; return Ok(true); } f.arm(now, Some(end)); } }
         let ready = match self.job { Some(task) => task.take(), None => None } ?? return Ok(false);
         var code = 0u16;
         if let Some(task) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) {
@@ -178,7 +177,7 @@ impl Voters {
                 self.saving = true; try self.load(f, false); return Ok(true); }
             if id == self.copy.id() {
                 var url = StrBuf.new(); defer (move url).dispose(); self.link(inout url); try f.copy(url.as_slice());
-                if let Ok(now) = monotonic() { self.copied = now.after(Duration.from_ns(1800000000u64)); f.arm(now, self.copied); } return Ok(true); }
+                { let now = Instant.at_ns(monotonic_ns()); self.copied = now.after(Duration.from_ns(1800000000u64)); f.arm(now, self.copied); } return Ok(true); }
             return Ok(false);
         }
         for i in 0usize..self.tabs.len() { if self.tabs.as_slice()[i].target.id() == id { self.option = i; try self.load(f, false); return Ok(true); } }

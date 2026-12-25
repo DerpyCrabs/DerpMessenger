@@ -13,11 +13,10 @@ import std.core.registration.{ Target };
 import std.core.text.{ slice_eq };
 import std.codec.json_dom.{ JsonDoc };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
-import rune.{ Frame, UiStyle, UiError };
+import std.linux.time.{ monotonic_ns };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("details"); }
 pub enum Destination { Nothing, Changed, Search, Threads, Members, Pinned, Saved, Advanced, Media, Chats, Appearance, Profile, Commands, Folders, Poll, Manage }
 // IDs survive a workspace refresh, JSON node indices do not.
 linear struct Profile {
@@ -51,9 +50,9 @@ pub linear struct Details {
     keys: [Target; 19], alerts: ChatAlerts, request: RoomSettings, profile: Profile
 }
 impl Details {
-    pub fn new() -> Details can(Panic) {
-        var keys = [key(0usize); 19]; for i in 1usize..19usize { keys[i] = key(i); }
-        return Details { keys, toggle: key(20usize), close: key(21usize), scroll: key(22usize), alerts: ChatAlerts.new(), request: RoomSettings.new(), profile: Profile.new(), ..default };
+    pub fn new() -> Details {
+        var keys = [target_id(0u64); 19]; for i in 1usize..19usize { keys[i] = target_id(i as u64); }
+        return Details { keys, toggle: target_id(20u64), close: target_id(21u64), scroll: target_id(22u64), alerts: ChatAlerts.new(), request: RoomSettings.new(), profile: Profile.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Details { alerts, request, profile, .. } = move self;
@@ -104,7 +103,7 @@ impl Details {
             } }
         }
         if let Some(end) = self.copied {
-            let now = try monotonic() else |e| return Ok(changed);
+            let now = Instant.at_ns(monotonic_ns());
             if now.before(end) { f.arm(now, self.copied); } else { self.copied = None; changed = true; }
         }
         if let Some(success) = self.request.poll() {
@@ -121,7 +120,7 @@ impl Details {
         ensure(!body.failed(), UiError.Native);
         if !body.is_empty() {
             try f.copy(body.as_slice());
-            let now = try monotonic() else |e| return Ok(());
+            let now = Instant.at_ns(monotonic_ns());
             self.copied = now.after(Duration.from_ns(1800000000u64)); f.arm(now, self.copied);
         }
         return Ok(());

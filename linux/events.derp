@@ -16,7 +16,7 @@ import std.linux.effect_runtime.{ Program, Runtime, RunOptions, Children };
 import std.linux.mutex.{ Mutex };
 import std.linux.task.{ Fiber };
 import std.linux.reactor.{ Cancellation, wait_until };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.linux.posix.{ Rejected };
 
 pub struct UploadProgress { pub fraction: f64, pub sending: bool }
@@ -126,7 +126,7 @@ impl Reader {
         defer (move doc).dispose();
         let kind = doc.obj_get_str_slice(doc.root(), "kind");
         if slice_eq(kind, "activity") {
-            let now = try monotonic() else |e| return;
+            let now = Instant.at_ns(monotonic_ns());
             let changed = self.mail.with::[bool](|box: Mutex[Mailbox]| {
                 return box.with::[bool](|inout m| {
                     if !m.people.receive(inout doc,now) { return false; }
@@ -198,7 +198,7 @@ fn run(inout reader: Reader, rt: Runtime, inout children: Children) -> Result[()
     while true {
         let _ = listen(reader, pool, rt.token(), inout delay);
         reader.status(false);
-        let now = try monotonic() else |e| break;
+        let now = Instant.at_ns(monotonic_ns());
         let span = Duration.from_ms(delay) ?? break;
         if let Err(_) = wait_until(now.after(span), rt.token()) { break; }
         delay = if delay >= 5000u64 { 10000u64 } else { delay * 2u64 };
@@ -250,7 +250,7 @@ impl Stream {
     }
     pub fn take(self, f: Frame, inout deliveries: LinearVec[JsonDoc]) -> Changes can(Alloc,Block,Ffi) {
         var due: Option[Instant] = None;
-        let now = try monotonic() else |e| Instant.at_ns(0u64);
+        let now = Instant.at_ns(monotonic_ns());
         let changes = self.mail.with::[Changes](|box: Mutex[Mailbox]| {
             return box.with::[Changes](|inout m| {
                 if m.people.expire(now,inout due) { m.dirty.activity = true; }

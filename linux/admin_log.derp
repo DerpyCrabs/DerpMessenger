@@ -1,7 +1,7 @@
 import avatars.{ Avatars };
 import icons.{ Icons, Icon };
 import load.{ Pending };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ FontWeight, ByteRange };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -10,7 +10,7 @@ import std.codec.json_dom.{ JsonDoc, JsonWriter };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_eq };
 import std.core.time.{ Instant };
-import participants.{ Rows, Row, key, assign, peer, copy, cancel, start, take, debounce, ready };
+import participants.{ Rows, Row, assign, peer, copy, cancel, start, take, debounce, ready };
 import participants.{ minimum, text, header, button, field_style, avatar_row, stamp, paragraph };
 
 pub linear struct AdminLog {
@@ -20,9 +20,9 @@ pub linear struct AdminLog {
     next: StrBuf, offset: Option[u64] = None, due: Option[Instant] = None, job: Option[Pending[JsonDoc]] = None, admins: Option[Pending[JsonDoc]] = None, reset: bool = false
 }
 impl AdminLog {
-    pub fn new() -> AdminLog can(Panic) {
+    pub fn new() -> AdminLog {
         return AdminLog { room: StrBuf.new(), account: StrBuf.new(), query: StrBuf.new(), error: StrBuf.new(), events: Rows.new(), actors: Rows.new(),
-            back: key(0usize), close: key(1usize), search: key(2usize), filters: key(3usize), kind: key(4usize), author: key(5usize), scroll: key(6usize), more: key(7usize), next: StrBuf.new(), ..default };
+            back: target_id(0u64), close: target_id(1u64), search: target_id(2u64), filters: target_id(3u64), kind: target_id(4u64), author: target_id(5u64), scroll: target_id(6u64), more: target_id(7u64), next: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let AdminLog { room, account, query, error, events, actors, next, job, admins, .. } = move self;

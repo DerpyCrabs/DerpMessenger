@@ -1,7 +1,7 @@
 import edit_media.{ EditMedia };
 import attachments.{ Attachments, Stage };
 import attachments_io.{ edit_upload, EditReceipt };
-import rune.{ Event };
+import rune.{ Event, target_id };
 import std.codec.json_dom.{JSON_OBJECT};
 import api.{ Failure, message_path, edit_message, delete_message, WriteResult };
 import drafts.{ DraftNotice };
@@ -78,7 +78,6 @@ pub fn policy(ws: JsonDoc, chat: u32, doc: JsonDoc, m: u32) -> Policy {
     let scope = ws.obj_get(rules, if mine { "own" } else { "incoming" }) ?? return none;
     return Policy { scoped: true, local: ws.obj_get_bool(scope, "self") == Some(true), everyone: ws.obj_get_bool(scope, "everyone") == Some(true) };
 }
-fn fresh(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("message action"); }
 // A request follows its original chat and thread until the server responds.
 linear struct EditRequest {
     job: Option[Pending[WriteResult]], transfer: Option[Pending[EditReceipt]]
@@ -159,8 +158,8 @@ pub linear struct Mutation {
     local: Target, everyone: Target, attempted_local: bool, pub message: StrBuf, path: StrBuf, rules: Policy, error: Option[u16]
 }
 impl Mutation {
-    pub fn new() -> Mutation can(Panic) {
-        return Mutation { saved: StrBuf.new(), request:EditRequest.new(), media:EditMedia.new(), files:Attachments.for_edit(),room:StrBuf.new(),editing: false, confirming: false, editor: fresh(0usize), text: StrBuf.new(), cancel: fresh(1usize), attempted_local: false, local: fresh(2usize), everyone: fresh(3usize), message: StrBuf.new(), path: StrBuf.new(), rules: Policy { ..default }, error: None };
+    pub fn new() -> Mutation {
+        return Mutation { saved: StrBuf.new(), request:EditRequest.new(), media:EditMedia.new(), files:Attachments.for_edit(),room:StrBuf.new(),editing: false, confirming: false, editor: target_id(0u64), text: StrBuf.new(), cancel: target_id(1u64), attempted_local: false, local: target_id(2u64), everyone: target_id(3u64), message: StrBuf.new(), path: StrBuf.new(), rules: Policy { ..default }, error: None };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let Mutation { saved, request, media, files, room, text, message, path, .. } = move self;

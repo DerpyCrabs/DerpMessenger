@@ -1,5 +1,5 @@
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import rocket_dm.{ Names };
 import rocket_emoji.{ RocketEmoji };
 import clips.{ Clips, Mode };
@@ -101,7 +101,7 @@ impl Avatars {
     // Only animate pending photos in the timeline, never a failed request.
     pub fn photo_elapsed(inout self, f: Frame, url: Slice[u8]) -> Option[u64] can(Ffi) {
         if f.motion_reduced() { return None; }
-        let now = try monotonic() else |e| return None;
+        let now = Instant.at_ns(monotonic_ns());
         for i in 0usize..self.media.len() {
             let start = self.media.with_mut::[Option[Instant]](i, |inout entry: Photo| {
                 if !entry.url.eq_slice(url) { return None; }

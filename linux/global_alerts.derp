@@ -113,7 +113,7 @@ pub linear struct GlobalAlerts {
     reset: bool = false, failed: bool = false, queue: LinearVec[Edit], saving: Option[Pending[JsonDoc]], reading: Option[Pending[JsonDoc]], testing: Option[Pending[JsonDoc]]
 }
 impl GlobalAlerts {
-    pub fn new() -> GlobalAlerts can(Panic) {
+    pub fn new() -> GlobalAlerts {
         return GlobalAlerts { editor: AlertEditor.new(false), log: JsonDoc.new(), committed: StrBuf.new(), draft: StrBuf.new(), queue: LinearVec::[Edit].new(), saving: None, reading: None, testing: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {

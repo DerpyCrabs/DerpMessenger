@@ -4,7 +4,7 @@ import icons.{ Icons };
 import image.{ ImageView };
 import links.{ open_link };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -14,10 +14,10 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ trim_unicode, slice_eq };
 import std.core.time.{ Instant, Duration };
+import std.linux.dl.{ DynamicLibrary, RTLD_NOW, RTLD_LOCAL };
 import std.linux.reactor.{ Cancellation };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("login target"); }
 fn clear(inout s: StrBuf) {
     let bytes = s.as_mut_slice();
     for i in 0usize..bytes.len() { bytes[i] = 0u8; }
@@ -28,21 +28,18 @@ fn set(inout s: StrBuf, text: Slice[u8]) -> Result[(), UiError] can(Alloc) {
 }
 
 // Load only for QR sign-in. The login URL stays in memory and is never opened externally.
-@extern("C") fn dlopen(name: *u8, flags: i32) -> *mut u8;
-@extern("C") fn dlsym(lib: *mut u8, name: *u8) -> *mut u8;
-@extern("C") fn dlclose(lib: *mut u8) -> i32;
+fn load_fn[T](lib: DynamicLibrary, name: Slice[u8]) -> Option[T] can(Alloc, Ffi) {
+    let sym = try trust(RawPtr) { lib.symbol_raw(name) } else |e| return None;
+    return Some(trust(Transmute) { transmute::[T](sym) });
+}
 @repr(C)
 struct Symbol { version: i32, width: i32, data: *mut u8 }
-fn qr_pixels(text: Slice[u8]) -> Option[Vec[u8]] can(Alloc, Ffi) {
+fn qr_pixels(text: Slice[u8]) -> Option[Vec[u8]] can(Alloc, Ffi, Block) {
     if text.is_empty() || text.len() > 2331usize { return None; }
-    let lib = dlopen(c_literal("libqrencode.so.4"), 2i32);
-    if ptr_is_null(lib) { return None; }
-    defer { let _ = dlclose(lib); }
-    let enc = dlsym(lib, c_literal("QRcode_encodeData"));
-    let destroy = dlsym(lib, c_literal("QRcode_free"));
-    if ptr_is_null(enc) || ptr_is_null(destroy) { return None; }
-    let encode = trust(Transmute) { transmute::[fn(i32, *u8, i32, i32) -> *mut Symbol](enc) };
-    let release = trust(Transmute) { transmute::[fn(*mut Symbol) -> ()](destroy) };
+    let lib = try DynamicLibrary.open_flags("libqrencode.so.4", RTLD_NOW | RTLD_LOCAL) else |e| return None;
+    defer (move lib).close();
+    let encode = load_fn::[fn(i32, *u8, i32, i32) -> *mut Symbol](lib, "QRcode_encodeData") ?? return None;
+    let release = load_fn::[fn(*mut Symbol) -> ()](lib, "QRcode_free") ?? return None;
     let symbol = trust(RawPtr) { encode(text.len() as i32, raw_ptr(text[0]), 0i32, 1i32) };
     if ptr_is_null(symbol) { return None; }
     defer release(symbol);
@@ -94,8 +91,8 @@ pub linear struct Login {
     qr_url: StrBuf, image: Vec[u8], due: Option[Instant] = None, task: Option[Pending[JsonDoc]]
 }
 impl Login {
-    pub fn new() -> Login can(Panic) {
-        let keys = Keys { back: key(0usize), submit: key(1usize), phone: key(2usize), qr: key(3usize), oauth: key(4usize), url: key(5usize), user: key(6usize), password: key(7usize), number: key(8usize), code: key(9usize), two_step: key(10usize) };
+    pub fn new() -> Login {
+        let keys = Keys { back: target_id(0u64), submit: target_id(1u64), phone: target_id(2u64), qr: target_id(3u64), oauth: target_id(4u64), url: target_id(5u64), user: target_id(6u64), password: target_id(7u64), number: target_id(8u64), code: target_id(9u64), two_step: target_id(10u64) };
         return Login { keys, url: StrBuf.new(), user: StrBuf.new(), value: StrBuf.new(), flow: StrBuf.new(), error: StrBuf.new(), qr_url: StrBuf.new(), image: Vec::[u8].new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
@@ -194,14 +191,14 @@ impl Login {
             (move replace::[Vec[u8]](inout self.image, move pixels)).dispose();
             try set(inout self.qr_url, url);
         }
-        let now = try monotonic() else |e| return Err(UiError.Native);
+        let now = Instant.at_ns(monotonic_ns());
         self.due = now.after(Duration.from_ns(2000000000u64));
         return Ok(());
     }
     pub fn poll(inout self, f: Frame, inout dirty: bool) -> Result[bool, UiError] can(Alloc, Block, Ffi) {
         if !self.open { return Ok(false); }
         if let Some(due) = self.due {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if now.before(due) { f.arm(now, self.due); return Ok(false); }
             try self.send(f); return Ok(false);
         }
@@ -213,7 +210,7 @@ impl Login {
         }
         if let Some(d) = move reply {
             defer (move d).dispose(); try self.accept(d, inout dirty);
-            if let Some(end) = self.due { let now = try monotonic() else |e| return Err(UiError.Native); f.arm(now, Some(end)); }
+            if let Some(end) = self.due { let now = Instant.at_ns(monotonic_ns()); f.arm(now, Some(end)); }
         } else if let Failure.Status(code) = failure {
             try self.failed("Request failed ("); self.error.write_u64(code as u64); self.error.append(")");
         } else { try self.failed(if failure == Failure.InvalidData { "The workspace server returned an unexpected response." } else { "Failed to fetch" }); }

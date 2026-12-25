@@ -9,13 +9,13 @@ import reactions.{ dictionary, display };
 import std.core.storage.{ replace };
 import std.core.registration.{ Target };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic, wall_clock };
+import std.linux.time.{ monotonic_ns, wall_clock };
 import std.alloc.str.{ StrBuf, append_scalar };
 import std.alloc.vec.{ LinearVec };
 import std.codec.json_dom.{ JsonDoc };
 import std.core.text.{ slice_eq, slice_eq_ascii_ci, slice_find_byte, slice_starts_with, trim_unicode, Utf8 };
 import unicode.{ next_scalar, to_uppercase };
-import rune.{ Frame, UiError, UiStyle, TextSpan };
+import rune.{ Frame, UiError, UiStyle, TextSpan, target_id };
 import rune.scene.{ Point, Rect, FontWeight, ColorRgba, ShadowSpec, TextRequest, TextStyle, TextWidth };
 import rune.text.{ TextEngine };
 
@@ -109,9 +109,9 @@ pub linear struct Card {
     status: StrBuf, status_end: usize = 0usize, presence: usize = 0usize, loaded: bool = false, avatar: StrBuf, offset: Option[f64] = None
 }
 impl Card {
-    pub fn new() -> Card can(Panic) {
-        return Card { fade: Fade {..default}, account: StrBuf.new(), user: StrBuf.new(), name: StrBuf.new(), message: Target.fresh(0usize) ?? panic("message"),
-            panel: Target.fresh(1usize) ?? panic("card"), anchor: Anchor { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, thread: false },
+    pub fn new() -> Card {
+        return Card { fade: Fade {..default}, account: StrBuf.new(), user: StrBuf.new(), name: StrBuf.new(), message: target_id(0u64),
+            panel: target_id(1u64), anchor: Anchor { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32, thread: false },
             job: None, cache: LinearVec::[Profile].new(), avatar: StrBuf.new(), status: StrBuf.new(), ..default };
     }
     fn cancel(inout self) can(Alloc, Ffi, Block) {
@@ -134,7 +134,7 @@ impl Card {
     pub fn transition(inout self, f: Frame, opening: bool) can(Ffi) {
         self.open = opening;
         if !f.motion_reduced() {
-            if let Ok(now) = monotonic() {
+            { let now = Instant.at_ns(monotonic_ns());
                 self.fade.begin(now,opening);
                 if self.fade.start != None { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
                 return;
@@ -235,7 +235,7 @@ impl Card {
         if let Some(i) = self.lookup(account, user) {
             if let Some(entry) = self.cache.remove(i) {
                 self.use_profile(entry);
-                let current = if let Some(limit) = entry.until { if let Ok(now) = monotonic() { now.before(limit) } else { false } } else { false };
+                let current = if let Some(limit) = entry.until { Instant.at_ns(monotonic_ns()).before(limit) } else { false };
                 try self.cache.push_or_dispose(move entry) else |e| return Err(UiError.Native);
                 if current { return Ok(()); }
             }
@@ -251,7 +251,7 @@ impl Card {
         let account = try StrBuf.from_slice(self.account.as_slice()) else |e| { (move data).dispose(); return false; };
         let user = try StrBuf.from_slice(self.user.as_slice()) else |e| { (move account).dispose(); (move data).dispose(); return false; };
         var status = StrBuf.new(); describe(inout status, data.obj_get_str_slice(data.root(), "statusText"));
-        let until = if let Ok(now) = monotonic() { now.after(Duration.from_ns(60000000000u64)) } else { None };
+        let until = Instant.at_ns(monotonic_ns()).after(Duration.from_ns(60000000000u64));
         let profile = Profile { account: move account, user: move user, until, data: move data, status: move status };
         if let Some(i) = self.lookup(self.account.as_slice(), self.user.as_slice()) {
             if let Some(prev) = self.cache.remove(i) { (move prev).dispose(); }
@@ -271,10 +271,9 @@ impl Card {
         var changed = false;
         if self.fade.start != None {
             let previous = self.fade.value;
-            if let Ok(now) = monotonic() {
-                self.fade.at(now,self.open);
-                if self.fade.start != None { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
-            } else { self.fade = Fade {value: if self.open {1.0f32} else {0.0f32},..default}; }
+            let now = Instant.at_ns(monotonic_ns());
+            self.fade.at(now,self.open);
+            if self.fade.start != None { f.arm(now,now.after(Duration.from_ns(16000000u64))); }
             changed = previous != self.fade.value || self.fade.start == None;
         }
         let result = match self.job { Some(task) => task.take(), None => None } ?? return changed;

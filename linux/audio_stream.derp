@@ -1,51 +1,46 @@
 import playback.{ Input as Source, prepare };
 import std.linux.ipc.{ memfd_create_sealed };
 import std.linux.fs.{ File };
-import std.linux.ffi.{ CString };
 import std.linux.reactor.{ Cancellation };
-import std.linux.time.{ monotonic };
-import std.core.time.{ Duration };
+import std.linux.time.{ monotonic_ns };
+import std.core.time.{ Duration, Instant };
 import std.core.storage.{ replace };
 import std.alloc.str.{ StrBuf };
 import http_client.{ HttpPool };
 import api.{ PlaybackFile, Failure, MediaLoad };
 import load.{ launch, Pending };
 import rune.{ Frame };
-import gstreamer.{ gst_bin_get_by_name, gst_element_get_bus, gst_element_set_state, gst_element_query_duration, gst_element_query_position, gst_element_seek, gst_bus_pop_filtered, gst_object_unref, gst_mini_object_unref, gst_util_set_object_arg, message_type, GST_MESSAGE_ERROR, GST_MESSAGE_EOS, GST_STATE_NULL, GST_STATE_PAUSED, GST_STATE_PLAYING, GST_FORMAT_TIME, GST_SEEK_TYPE_SET, GST_SEEK_TYPE_NONE, GST_SEEK_FLAG_FLUSH_ACCURATE };
+import gstreamer.{ GstPipeline, GstBus, GstElement, GST_MESSAGE_ERROR, GST_MESSAGE_EOS, GST_STATE_NULL, GST_STATE_PAUSED, GST_STATE_PLAYING, GST_SEEK_TYPE_SET, GST_SEEK_TYPE_NONE, GST_SEEK_FLAG_FLUSH_ACCURATE };
 
 fn fetch(pool: HttpPool, url: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[Source, Failure] can(Alloc, Ffi, Block) {
     return prepare(pool, url, stop, MediaLoad.Play);
 }
-linear struct Session { source: Source, pipe: *mut u8, bus: *mut u8, volume: *mut u8 }
+linear struct Session { source: Source, pipe: GstPipeline, bus: GstBus, volume: GstElement }
 impl Session {
     fn open(own source: Source) -> Option[Session] can(Alloc, Ffi, Block) {
-        trust(RawPtr) {
-            let pipe = source.pipeline(" ! decodebin ! audioconvert ! audioresample ! scaletempo ! volume name=level ! autoaudiosink");
-            if ptr_is_null(pipe) { (move source).dispose(); return None; }
-            let bus = gst_element_get_bus(pipe); let volume = gst_bin_get_by_name(pipe, c_literal("level"));
-            if ptr_is_null(bus) || ptr_is_null(volume) {
-                if !ptr_is_null(bus) { gst_object_unref(bus); } if !ptr_is_null(volume) { gst_object_unref(volume); } gst_object_unref(pipe); (move source).dispose(); return None;
-            }
-            return Some(Session { source: move source, pipe, bus, volume });
-        }
+        let pipe = source.pipeline(" ! decodebin ! audioconvert ! audioresample ! scaletempo ! volume name=level ! autoaudiosink") ?? {
+            (move source).dispose(); return None;
+        };
+        let bus = pipe.bus() ?? { (move pipe).dispose(); (move source).dispose(); return None; };
+        let volume = pipe.by_name("level") ?? { (move bus).dispose(); (move pipe).dispose(); (move source).dispose(); return None; };
+        return Some(Session { source: move source, pipe: move pipe, bus: move bus, volume: move volume });
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Session { source, pipe, bus, volume } = move self;
         source.stop();
-        trust(RawPtr) {
-            let _ = gst_element_set_state(pipe, GST_STATE_NULL); gst_object_unref(volume); gst_object_unref(bus); gst_object_unref(pipe); (move source).dispose();
-        }
+        let _ = pipe.set_state(GST_STATE_NULL);
+        (move volume).dispose();
+        (move bus).dispose();
+        (move pipe).dispose();
+        (move source).dispose();
     }
     fn read(self, duration: bool) -> u64 can(Ffi) {
-        var ns = 0i64;
-        let ok = trust(RawPtr) { if duration { gst_element_query_duration(self.pipe, GST_FORMAT_TIME, raw_mut(inout ns)) } else { gst_element_query_position(self.pipe, GST_FORMAT_TIME, raw_mut(inout ns)) } };
-        if ok == 0i32 || ns < 0i64 { return 0u64; }
+        let ns = (if duration { self.pipe.query_duration() } else { self.pipe.query_position() }) ?? return 0u64;
+        if ns < 0i64 { return 0u64; }
         return (ns as u64) / 1000000u64;
     }
     fn seek(self, at: u64, rate: f64) -> bool can(Ffi) {
-        trust(RawPtr) {
-            return gst_element_seek(self.pipe, rate, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH_ACCURATE, GST_SEEK_TYPE_SET, (at * 1000000u64) as i64, GST_SEEK_TYPE_NONE, -1i64) != 0i32;
-        }
+        return self.pipe.seek(rate, GST_SEEK_FLAG_FLUSH_ACCURATE, GST_SEEK_TYPE_SET, (at * 1000000u64) as i64, GST_SEEK_TYPE_NONE, -1i64);
     }
 }
 
@@ -80,23 +75,18 @@ impl Stream {
     }
     fn play_source(inout self, own source: Source) can(Alloc, Ffi, Block) {
         let session = Session.open(move source) ?? return;
-        trust(RawPtr) {
-            if self.silent { gst_util_set_object_arg(session.volume, c_literal("mute"), c_literal("true")); }
-            if gst_element_set_state(session.pipe, GST_STATE_PLAYING) == 0i32 { (move session).dispose(); return; }
-        }
+        if self.silent { let _ = session.volume.set_arg("mute", "true"); }
+        if session.pipe.set_state(GST_STATE_PLAYING) == 0i32 { (move session).dispose(); return; }
         if let Some(old) = replace::[Option[Session]](inout self.session, Some(move session)) { (move old).dispose(); }
         self.status = Status.Loading;
     }
     pub fn volume(self, level: f32) can(Alloc, Ffi) {
         if let Some(s) = self.session {
             var value = StrBuf.new(); defer (move value).dispose(); value.write_f64(level as f64);
-            let arg = try CString.from_slice(value.as_slice()) else |err| return; defer (move arg).dispose();
-            trust(RawPtr) {
-                gst_util_set_object_arg(s.volume, c_literal("volume"), arg.as_ptr());
-            }
+            let _ = s.volume.set_arg("volume", value.as_slice());
         }
     }
-    pub fn mute(inout self, silent: bool) can(Ffi) { self.silent = silent; if let Some(s) = self.session { trust(RawPtr) { gst_util_set_object_arg(s.volume, c_literal("mute"), if silent { c_literal("true") } else { c_literal("false") }); } } }
+    pub fn mute(inout self, silent: bool) can(Alloc, Ffi) { self.silent = silent; if let Some(s) = self.session { let _ = s.volume.set_arg("mute", if silent { "true" } else { "false" }); } }
     pub fn seek(inout self, at: u64) can(Ffi) {
         if let Some(s) = self.session {
             if s.seek(at, self.rate) { self.at = at; if self.status == Status.Ended { self.status = Status.Paused; } }
@@ -109,16 +99,14 @@ impl Stream {
             self.seek(0u64);
             if self.status == Status.Ended {
                 if let Some(s) = self.session {
-                    if !(trust(RawPtr) { s.source.rewind_cached(s.pipe) }) { return; }
+                    if !s.source.rewind_cached(s.pipe) { return; }
                     self.at = 0u64;
                 }
             }
         }
         if let Some(s) = self.session {
             let playing = self.status == Status.Playing;
-            trust(RawPtr) {
-                if gst_element_set_state(s.pipe, if playing { GST_STATE_PAUSED } else { GST_STATE_PLAYING }) != 0i32 { self.status = if playing { Status.Paused } else { Status.Playing }; } else { self.status = Status.Failed; }
-            }
+            if s.pipe.set_state(if playing { GST_STATE_PAUSED } else { GST_STATE_PLAYING }) != 0i32 { self.status = if playing { Status.Paused } else { Status.Playing }; } else { self.status = Status.Failed; }
         }
     }
     pub fn progress(self) -> f32 {
@@ -136,21 +124,17 @@ impl Stream {
             self.play_source(move source); if self.status == Status.Failed { return true; }
         }
         if let Some(s) = self.session {
-            trust(RawPtr) {
-                let msg = gst_bus_pop_filtered(s.bus, GST_MESSAGE_ERROR | GST_MESSAGE_EOS);
-                if !ptr_is_null(msg) {
-                    defer gst_mini_object_unref(msg);
-                    if message_type(msg) == GST_MESSAGE_ERROR || s.source.failed() {
-                        self.status = Status.Failed;
-                    } else {
-                        // Short clips can finish before the first position poll.
-                        let duration = s.read(true);
-                        if duration > 0u64 { self.duration = duration; }
-                        self.status = Status.Ended;
-                        self.at = self.duration;
-                    }
-                    let _ = gst_element_set_state(s.pipe, GST_STATE_PAUSED); return true;
+            if let Some(kind) = s.bus.pop_filtered_type(GST_MESSAGE_ERROR | GST_MESSAGE_EOS) {
+                if kind == GST_MESSAGE_ERROR || s.source.failed() {
+                    self.status = Status.Failed;
+                } else {
+                    // Short clips can finish before the first position poll.
+                    let duration = s.read(true);
+                    if duration > 0u64 { self.duration = duration; }
+                    self.status = Status.Ended;
+                    self.at = self.duration;
                 }
+                let _ = s.pipe.set_state(GST_STATE_PAUSED); return true;
             }
             let duration = s.read(true); let position = s.read(false);
             if duration > 0u64 { self.duration = duration; }
@@ -158,7 +142,8 @@ impl Stream {
                 self.status = Status.Playing; if self.rate != 1.0 { let _ = s.seek(position, self.rate); }
             }
             self.at = position;
-            if let Ok(now) = monotonic() { f.arm(now, now.after(Duration.from_ns(40000000u64))); }
+            let now = Instant.at_ns(monotonic_ns());
+            f.arm(now, now.after(Duration.from_ns(40000000u64)));
             return true;
         }
         return false;

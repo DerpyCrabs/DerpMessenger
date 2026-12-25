@@ -4,7 +4,7 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq };
 import std.codec.json_dom.{ JsonDoc };
-import rune.{ ScrollFade, TextSpan, Frame, UiStyle, UiError };
+import rune.{ ScrollFade, TextSpan, Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight, Point, ColorRgba, ShadowSpec };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
@@ -80,9 +80,8 @@ pub linear struct Settings {
     pub open: bool, pub value: Preferences, pub launch: Target, pub close: Target, scroll: Target,
     csd: bool, zoom: u64, controls: [Target; 16], pending: Option[Pending[JsonDoc]], failed: bool
 }
-fn target(id: usize) -> Target can(Panic) { return Target.fresh(id) ?? panic("settings target"); }
 impl Settings {
-    pub fn new(doc: JsonDoc) -> Settings can(Panic, Alloc, Block, Ffi) {
+    pub fn new(doc: JsonDoc) -> Settings can(Alloc, Block, Ffi) {
         let value = if let Some(node) = doc.obj_get(doc.root(), "settings") { Preferences.from(doc, node) } else { Preferences { ..default } };
         var dir = StrBuf.new(); defer (move dir).dispose();
         config_dir(inout dir, "layout");
@@ -90,9 +89,9 @@ impl Settings {
         let csd = prefs.obj_get_bool(prefs.root(), "csd") ?? false;
         let saved = prefs.obj_get_u64(prefs.root(), "zoom") ?? 100u64;
         let zoom = if saved >= 75u64 && saved <= 200u64 && saved % 5u64 == 0u64 { saved } else { 100u64 };
-        var controls = [target(0usize); 16];
-        for i in 0usize..16usize { controls[i] = target(i); }
-        return Settings { open: false, value, launch: target(16usize), close: target(17usize), scroll: target(18usize), csd, zoom, controls, pending: None, failed: false };
+        var controls = [target_id(0u64); 16];
+        for i in 0usize..16usize { controls[i] = target_id(i as u64); }
+        return Settings { open: false, value, launch: target_id(16u64), close: target_id(17u64), scroll: target_id(18u64), csd, zoom, controls, pending: None, failed: false };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Settings { pending, .. } = move self;

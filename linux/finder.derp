@@ -1,7 +1,7 @@
 import search_clear.{ clear_button };
 import std.core.storage.{ replace };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic, local_time };
+import std.linux.time.{ monotonic_ns, local_time };
 import rune.text.{ TextEngine };
 import rune.scene.{ TextRequest, TextStyle, TextWidth };
 import calendar.{ Calendar, date_value };
@@ -11,7 +11,7 @@ import std.alloc.vec.{ Vec, LinearVec };
 import std.codec.json_dom.{ JsonDoc };
 import std.core.text.{ slice_eq, slice_trim, slice_rfind_byte, slice_find, parse_u64, Utf8 };
 import unicode.{ to_lowercase };
-import rune.{ Event, Frame, UiStyle, UiError, option_id, TextSpan };
+import rune.{ Event, Frame, UiStyle, UiError, option_id, TextSpan, target_id };
 import rune.scene.{ FontWeight, ByteRange, Edges };
 import api.{ request_json, segment };
 import load.{ Pending, launch };
@@ -22,7 +22,6 @@ import messages.{ placeholder };
 import std.core.datetime.{ month_name };
 import forward.{ Room };
 
-fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("search target"); }
 pub struct Hit { pub chat: ByteRange, pub parent: ByteRange, pub id: ByteRange, author: ByteRange, photo: ByteRange, text: ByteRange, stamp: i64, pub button: Target }
 struct Keys { close: Target, clear: Target, filters: Target, scope: Target, more: Target, list: Target, account: Target, kind: Target, sender: Target, from: Target, to: Target }
 pub linear struct Finder {
@@ -39,9 +38,9 @@ fn assign(inout dst: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc)
     dst.clear(); try dst.push_slice(value) else |e| return Err(UiError.Application); return Ok(());
 }
 impl Finder {
-    pub fn new() -> Finder can(Panic) {
-        return Finder { calendar: Calendar.new(), open: false, toggle: target(0usize), input: target(1usize), menu: 0u64,
-            keys: Keys { close: target(2usize), clear: target(3usize), filters: target(4usize), scope: target(5usize), more: target(6usize), list: target(7usize), account: target(8usize), kind: target(9usize), sender: target(10usize), from: target(11usize), to: target(12usize) },
+    pub fn new() -> Finder {
+        return Finder { calendar: Calendar.new(), open: false, toggle: target_id(0u64), input: target_id(1u64), menu: 0u64,
+            keys: Keys { close: target_id(2u64), clear: target_id(3u64), filters: target_id(4u64), scope: target_id(5u64), more: target_id(6u64), list: target_id(7u64), account: target_id(8u64), kind: target_id(9u64), sender: target_id(10u64), from: target_id(11u64), to: target_id(12u64) },
             global: false, filters: false, more: false, error: false, due: None, job: None, term: StrBuf.new(), from: StrBuf.new(), to: StrBuf.new(), account: StrBuf.new(), sender: StrBuf.new(), kind: 0usize, bytes: StrBuf.new(), cursor: StrBuf.new(), warning: StrBuf.new(), hits: Vec::[Hit].new() };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
@@ -91,7 +90,7 @@ impl Finder {
         if id == self.input.id() {
             self.cancel(); try assign(inout self.term, value);
             if slice_trim(value).len() > 0usize {
-                let now = try monotonic() else |e| return Err(UiError.Native);
+                let now = Instant.at_ns(monotonic_ns());
                 self.due = now.after(Duration.from_ns(220000000u64)); f.arm(now, self.due); return Ok(true);
             }
         } else { return Ok(false); }
@@ -120,7 +119,7 @@ impl Finder {
                 let hit = self.hits.as_slice()[i];
                 if slice_eq(self.value(hit.id), id) && slice_eq(self.value(hit.chat), chat) { dup = Some(i); break; }
             }
-            let key = if let Some(i) = dup { self.hits.as_slice()[i].button } else { Target.fresh(self.hits.len()) ?? return Err(UiError.Application) };
+            let key = if let Some(i) = dup { self.hits.as_slice()[i].button } else { target_id(self.hits.len() as u64) };
             let raw = data.obj_get_str_slice(m, "text");
             let item = Hit { parent: self.keep(data.obj_get_str_slice(m, "parent")), id: self.keep(id), chat: self.keep(chat), author: self.keep(data.obj_get_str_slice(m, "author")), photo: self.keep(data.obj_get_str_slice(m, "avatar")), stamp: data.obj_get_i64(m, "timestamp") ?? 0i64, text: self.keep(if raw.len() > 0usize { raw } else { data.obj_get_str_slice(m, "attachment") }), button: key };
             ensure(!self.bytes.failed(), UiError.Application);
@@ -130,7 +129,7 @@ impl Finder {
     }
     pub fn poll(inout self, f: Frame, chat: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
         if let Some(d) = self.due {
-            let now = try monotonic() else |e| return Err(UiError.Native);
+            let now = Instant.at_ns(monotonic_ns());
             if now.before(d) { f.arm(now, self.due); return Ok(false); }
             try self.submit(f, chat, false); return Ok(true);
         }

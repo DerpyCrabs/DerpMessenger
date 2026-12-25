@@ -39,10 +39,10 @@ pub fn date_value(text: Slice[u8], end: bool) -> Option[i64] can(Ffi) {
     return Some(epoch - actual.gmtoff_secs);
 }
 impl Calendar {
-    pub fn new() -> Calendar can(Panic) {
+    pub fn new() -> Calendar {
         return Calendar { picker: Picker.new(), parts: [segments("",false);2], ..default };
     }
-    pub fn clocks() -> Calendar can(Panic) {
+    pub fn clocks() -> Calendar {
         return Calendar { picker: Picker.new(), parts: [segments("",true);2], time:true, ..default };
     }
     pub fn sync(inout self, index: usize, value: Slice[u8]) {

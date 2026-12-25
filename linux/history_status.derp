@@ -1,8 +1,8 @@
 import std.core.registration.{ Target };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import settings.{ Theme };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import api.{ Failure };
 import std.alloc.str.{ StrBuf };
 
@@ -21,12 +21,12 @@ impl Pages {
     pub fn begin(inout self, f: Frame) can(Ffi) {
         self.reason.clear(); self.below = false; self.suppressed = false; self.position = None;
         self.loading = false;
-        let now = try monotonic() else |e| return;
+        let now = Instant.at_ns(monotonic_ns());
         self.due = now.after(Duration.from_ns(300000000u64)); f.arm(now, self.due);
     }
     pub fn tick(inout self, f: Frame) -> bool can(Ffi) {
         let due = self.due ?? return false;
-        let now = try monotonic() else |e| return false;
+        let now = Instant.at_ns(monotonic_ns());
         if now.before(due) { f.arm(now, self.due); return false; }
         self.due = None; self.loading = true; return true;
     }
@@ -59,7 +59,7 @@ impl Pages {
 }
 @test
 fn timeline_retry_and_access_loss() can(Alloc, Panic) {
-    var state = Pages.new(Target.fresh(0usize) ?? panic("target")); defer (move state).dispose();
+    var state = Pages.new(target_id(0u64)); defer (move state).dispose();
     state.newer = true;
     assert(!state.fail(Failure.Status(503u16), "", true) && state.below && state.reason.eq_slice("Request failed (503)"));
     assert(state.fail(Failure.Status(403u16), "Denied", true) && !state.below && state.reason.eq_slice("Denied"));

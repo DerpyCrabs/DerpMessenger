@@ -9,8 +9,9 @@ import std.codec.json_dom.{ JsonDoc, JSON_ARRAY, JSON_OBJECT };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, slice_starts_with };
 import std.core.time.{ Instant, Duration };
+import std.linux.dl.{ DynamicLibrary, RTLD_NOW, RTLD_LOCAL };
 import std.linux.reactor.{ Cancellation };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 
 // Match client/ui/TgsPlayer.tsx. Run inflation and validation on the HTTP
 // effect's worker, before the document reaches the native renderer.
@@ -52,60 +53,50 @@ fn fetch(pool: HttpPool, url: Slice[u8], payload: Slice[u8], stop: Cancellation)
     return unpack(res.body.as_slice());
 }
 
-@extern("C") fn dlopen(name: *u8, flags: i32) -> *mut u8;
-@extern("C") fn dlsym(lib: *mut u8, name: *u8) -> *mut u8;
-@extern("C") fn dlclose(lib: *mut u8) -> i32;
+const RTLD_NODELETE: i32 = 4096i32;
+
+fn load_fn[T](lib: DynamicLibrary, name: Slice[u8]) -> Option[T] can(Alloc, Ffi) {
+    let sym = try trust(RawPtr) { lib.symbol_raw(name) } else |e| return None;
+    return Some(trust(Transmute) { transmute::[T](sym) });
+}
 
 // A portable build may ship the decoder beside the executable. The dynamic
 // loader expands $ORIGIN independently of the current working directory.
-fn open_tlottie() -> *mut u8 can(Ffi) {
-    let lib = dlopen(c_literal("libtlottie.so"), 2i32);
-    if !ptr_is_null(lib) { return lib; }
-    return dlopen(c_literal("$ORIGIN/lib/libtlottie.so"), 2i32);
+fn open_tlottie() -> Option[DynamicLibrary] can(Alloc, Ffi, Block) {
+    if let Ok(lib) = DynamicLibrary.open_flags("libtlottie.so", RTLD_NOW | RTLD_LOCAL) { return Some(move lib); }
+    if let Ok(lib) = DynamicLibrary.open_flags("$ORIGIN/lib/libtlottie.so", RTLD_NOW | RTLD_LOCAL) { return Some(move lib); }
+    return None;
 }
 
 // Optional Telegram Lottie C API. One renderer per visible URL + target
 // size. Repeated occurrences share a single immutable Rune frame.
 linear struct Animation {
-    lib: *mut u8, instance: *mut u8,
+    lib: DynamicLibrary, instance: *mut u8,
     release: fn(*mut u8) -> (),
     render: fn(*mut u8, f32, u32, u32, *mut u32, usize, u32) -> i32,
     count: u32, interval: u64, width: u32,
 }
 impl Animation {
-    fn open(json: StrBuf) -> Option[Animation] can(Ffi) {
-        let lib = open_tlottie();
-        if ptr_is_null(lib) { return None; }
-        let create = dlsym(lib, c_literal("tlottie_new"));
-        let drop = dlsym(lib, c_literal("tlottie_drop"));
-        let paint = dlsym(lib, c_literal("tlottie_render"));
-        let rate = dlsym(lib, c_literal("tlottie_frame_rate"));
-        let count = dlsym(lib, c_literal("tlottie_frame_count"));
-        if ptr_is_null(create) || ptr_is_null(drop) || ptr_is_null(paint) || ptr_is_null(rate) || ptr_is_null(count) {
-            let _ = dlclose(lib); return None;
-        }
-        let make = trust(Transmute) { transmute::[fn(*u8, usize) -> *mut u8](create) };
-        let release = trust(Transmute) { transmute::[fn(*mut u8) -> ()](drop) };
-        let render = trust(Transmute) { transmute::[fn(*mut u8, f32, u32, u32, *mut u32, usize, u32) -> i32](paint) };
-        let frames = trust(Transmute) { transmute::[fn(*mut u8) -> u32](count) };
-        let fps = trust(Transmute) { transmute::[fn(*mut u8) -> f32](rate) };
+    fn open(json: StrBuf) -> Option[Animation] can(Alloc, Ffi, Block) {
+        let lib = open_tlottie() ?? return None;
+        let make = load_fn::[fn(*u8, usize) -> *mut u8](lib, "tlottie_new") ?? { (move lib).close(); return None; };
+        let release = load_fn::[fn(*mut u8) -> ()](lib, "tlottie_drop") ?? { (move lib).close(); return None; };
+        let render = load_fn::[fn(*mut u8, f32, u32, u32, *mut u32, usize, u32) -> i32](lib, "tlottie_render") ?? { (move lib).close(); return None; };
+        let fps = load_fn::[fn(*mut u8) -> f32](lib, "tlottie_frame_rate") ?? { (move lib).close(); return None; };
+        let frames = load_fn::[fn(*mut u8) -> u32](lib, "tlottie_frame_count") ?? { (move lib).close(); return None; };
         let instance = make(json.as_ptr(), json.len());
-        if ptr_is_null(instance) { let _ = dlclose(lib); return None; }
-        let dimension = dlsym(lib, c_literal("tlottie_width"));
-        let width = if ptr_is_null(dimension) { 0u32 } else {
-            let read = trust(Transmute) { transmute::[fn(*mut u8) -> u32](dimension) };
-            read(instance)
-        };
+        if ptr_is_null(instance) { (move lib).close(); return None; }
+        let width = if let Some(read) = load_fn::[fn(*mut u8) -> u32](lib, "tlottie_width") { read(instance) } else { 0u32 };
         let frequency = fps(instance); let total = frames(instance);
         if !(frequency >= 1.0f32 && frequency <= 120.0f32) || total == 0u32 {
-            release(instance); let _ = dlclose(lib); return None;
+            release(instance); (move lib).close(); return None;
         }
-        return Some(Animation { lib, instance, release, render, width, count: total, interval: (1000000000.0f64 / (frequency as f64) + 0.5f64) as u64 });
+        return Some(Animation { lib: move lib, instance, release, render, width, count: total, interval: (1000000000.0f64 / (frequency as f64) + 0.5f64) as u64 });
     }
-    pub fn dispose(own self) can(Ffi) {
+    pub fn dispose(own self) can(Ffi, Block) {
         let Animation { lib, instance, release, .. } = move self;
         release(instance);
-        let _ = dlclose(lib);
+        (move lib).close();
     }
     fn frame(self, side: u32, index: u32) -> Option[ImageHandle] can(Alloc, Ffi) {
         if side == 0u32 || side > 512u32 || index >= self.count { return None; }
@@ -136,26 +127,17 @@ fn straight(pixels: MutSlice[u8]) {
 // The same desktop animation preference used by GTK. GSettings is optional
 // on bare Wayland sessions. Check the schema before opening it, since
 // GSettings treats a missing schema or key as a fatal application error.
-pub fn desktop_motion() -> bool can(Ffi) {
+pub fn desktop_motion() -> bool can(Alloc, Ffi, Block) {
     // RTLD_NODELETE keeps GLib's registered types valid between reads.
-    let lib = dlopen(c_literal("libgio-2.0.so.0"), 4098i32);
-    if ptr_is_null(lib) { return true; }
-    defer { let _ = dlclose(lib); }
-    let source = dlsym(lib, c_literal("g_settings_schema_source_get_default"));
-    let find = dlsym(lib, c_literal("g_settings_schema_source_lookup"));
-    let has = dlsym(lib, c_literal("g_settings_schema_has_key"));
-    let unref = dlsym(lib, c_literal("g_settings_schema_unref"));
-    let create = dlsym(lib, c_literal("g_settings_new_full"));
-    let read = dlsym(lib, c_literal("g_settings_get_boolean"));
-    let drop = dlsym(lib, c_literal("g_object_unref"));
-    if ptr_is_null(source) || ptr_is_null(find) || ptr_is_null(has) || ptr_is_null(unref) || ptr_is_null(create) || ptr_is_null(read) || ptr_is_null(drop) { return true; }
-    let get_source = trust(Transmute) { transmute::[fn() -> *mut u8](source) };
-    let lookup = trust(Transmute) { transmute::[fn(*mut u8, *u8, i32) -> *mut u8](find) };
-    let contains = trust(Transmute) { transmute::[fn(*mut u8, *u8) -> i32](has) };
-    let release = trust(Transmute) { transmute::[fn(*mut u8) -> ()](unref) };
-    let open = trust(Transmute) { transmute::[fn(*mut u8, *mut u8, *u8) -> *mut u8](create) };
-    let enabled = trust(Transmute) { transmute::[fn(*mut u8, *u8) -> i32](read) };
-    let close = trust(Transmute) { transmute::[fn(*mut u8) -> ()](drop) };
+    let lib = try DynamicLibrary.open_flags("libgio-2.0.so.0", RTLD_NOW | RTLD_NODELETE) else |e| return true;
+    defer (move lib).close();
+    let get_source = load_fn::[fn() -> *mut u8](lib, "g_settings_schema_source_get_default") ?? return true;
+    let lookup = load_fn::[fn(*mut u8, *u8, i32) -> *mut u8](lib, "g_settings_schema_source_lookup") ?? return true;
+    let contains = load_fn::[fn(*mut u8, *u8) -> i32](lib, "g_settings_schema_has_key") ?? return true;
+    let release = load_fn::[fn(*mut u8) -> ()](lib, "g_settings_schema_unref") ?? return true;
+    let open = load_fn::[fn(*mut u8, *mut u8, *u8) -> *mut u8](lib, "g_settings_new_full") ?? return true;
+    let enabled = load_fn::[fn(*mut u8, *u8) -> i32](lib, "g_settings_get_boolean") ?? return true;
+    let close = load_fn::[fn(*mut u8) -> ()](lib, "g_object_unref") ?? return true;
     let root = get_source(); if ptr_is_null(root) { return true; }
     let schema = lookup(root, c_literal("org.gnome.desktop.interface"), 1i32);
     if ptr_is_null(schema) { return true; } defer release(schema);
@@ -219,7 +201,7 @@ impl Stickers {
     pub fn new() -> Stickers { return Stickers { items: LinearVec::[Entry].new(), active: 0usize, ..default }; }
     pub fn poll(inout self, f: Frame, epoch: u64) -> bool can(Alloc, Ffi, Block) {
         if self.items.is_empty() { return false; }
-        let now = try monotonic() else |e| return false;
+        let now = Instant.at_ns(monotonic_ns());
         if !now.before(self.next_preference ?? now) {
             self.animate = desktop_motion();
             self.next_preference = now.after(Duration.from_ns(1000000000u64));
@@ -257,9 +239,12 @@ impl Stickers {
         if !slice_starts_with(url, "/api/") || size == 0u32 { return Ok(None); }
         // Avoid downloading a whole picker when the optional decoder is absent.
         if self.available == None {
-            let lib = open_tlottie();
-            self.available = Some(!ptr_is_null(lib));
-            if !ptr_is_null(lib) { let _ = dlclose(lib); }
+            if let Some(lib) = open_tlottie() {
+                (move lib).close();
+                self.available = Some(true);
+            } else {
+                self.available = Some(false);
+            }
         }
         if self.available == Some(false) { return Ok(None); }
         let side = if size > 512u32 { 512u32 } else { size };
@@ -303,15 +288,14 @@ fn tgs_bounds_and_assets() can(Alloc, Ffi, Panic) {
 }
 
 @test
-fn tgs_frame_rendering() can(Alloc, Ffi, Panic) {
+fn tgs_frame_rendering() can(Alloc, Ffi, Block, Panic) {
     let raw = "{\"v\":\"5.7.4\",\"fr\":30,\"ip\":0,\"op\":30,\"w\":64,\"h\":64,\"assets\":[],\"layers\":[{\"ddd\":0,\"ind\":1,\"ty\":1,\"nm\":\"square\",\"sr\":1,\"sw\":20,\"sh\":20,\"sc\":\"#ff8000\",\"ks\":{\"o\":{\"a\":0,\"k\":50},\"r\":{\"a\":0,\"k\":0},\"p\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0,0,0],\"e\":[40,40,0],\"i\":{\"x\":1,\"y\":1},\"o\":{\"x\":0,\"y\":0}},{\"t\":29,\"s\":[40,40,0]}]},\"a\":{\"a\":0,\"k\":[0,0,0]},\"s\":{\"a\":0,\"k\":[100,100,100]}},\"ao\":0,\"ip\":0,\"op\":30,\"st\":0,\"bm\":0}]}";
     let bytes = try gzip_compress(raw, 3i32) else |e| panic("gzip");
     defer (move bytes).dispose();
     let json = try unpack(bytes.as_slice()) else |e| panic("unpack");
     defer (move json).dispose();
-    let lib = open_tlottie();
-    if ptr_is_null(lib) { return; }
-    defer { let _ = dlclose(lib); }
+    let lib = open_tlottie() ?? return;
+    (move lib).close();
     let animation = Animation.open(json) ?? panic("parse"); defer (move animation).dispose();
     assert(animation.width == 64u32 && animation.count == 30u32 && animation.interval == 33333333u64);
     let first = animation.frame(64u32, 0u32) ?? panic("render"); defer (move first).dispose();

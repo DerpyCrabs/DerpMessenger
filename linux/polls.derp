@@ -7,7 +7,7 @@ import std.alloc.str.{ StrBuf };
 import std.core.text.{ slice_eq };
 import std.core.registration.{ Target };
 import std.codec.json_dom.{ JsonDoc, json_quote };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ GradientSpec, ColorRgba, Point, FontWeight, TextRequest, TextStyle, TextWidth };
 import rune.text.{ TextEngine };
 import settings.{ Theme };
@@ -65,10 +65,10 @@ impl Polls {
         while let Some(a) = next {
             let r = outcome(d, poll, a);
             let selected = if let Some(row) = r { d.obj_get_bool(row, "chosen") == Some(true) } else { false };
-            try self.choices.push(Choice { m, answer: a, target: Target.fresh(self.choices.len()) ?? return Err(UiError.Native), selected }) else |e| return Err(UiError.Native);
+            try self.choices.push(Choice { m, answer: a, target: target_id(self.choices.len() as u64), selected }) else |e| return Err(UiError.Native);
             next = d.node_next_sibling(a);
         }
-        try self.choices.push(Choice { m, answer: poll, target: Target.fresh(self.choices.len()) ?? return Err(UiError.Native), selected: false }) else |e| return Err(UiError.Native);
+        try self.choices.push(Choice { m, answer: poll, target: target_id(self.choices.len() as u64), selected: false }) else |e| return Err(UiError.Native);
         return Ok(());
     }
     pub fn clear(inout self) { self.choices.clear(); }

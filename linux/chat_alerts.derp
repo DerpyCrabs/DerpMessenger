@@ -1,5 +1,5 @@
 import icons.{ Icons, Icon };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -8,7 +8,6 @@ import std.core.text.{ slice_eq };
 import std.codec.json_dom.{ JsonDoc };
 import std.linux.time.{ wall_clock, local_time };
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("chat alerts"); }
 fn now_ms() -> Option[i64] can(Ffi) { let time = try wall_clock() else |e| return None; return time.unix_ms(); }
 fn snooze_label(inout out: StrBuf, muted: bool, until: i64) can(Alloc, Ffi) {
     if until > 0i64 && until > (now_ms() ?? until) {
@@ -43,9 +42,9 @@ fn summary(ws: JsonDoc, chat: u32, inout out: StrBuf) can(Alloc) {
 
 pub linear struct ChatAlerts { pub small: bool = false, keys: [Target; 12], scroll: [Target; 3] }
 impl ChatAlerts {
-    pub fn new() -> ChatAlerts can(Panic) {
-        var keys = [target(0usize); 12]; for i in 1usize..12usize { keys[i] = target(i); }
-        return ChatAlerts { keys, scroll: [target(12usize), target(13usize), target(14usize)], ..default };
+    pub fn new() -> ChatAlerts {
+        var keys = [target_id(0u64); 12]; for i in 1usize..12usize { keys[i] = target_id(i as u64); }
+        return ChatAlerts { keys, scroll: [target_id(12u64), target_id(13u64), target_id(14u64)], ..default };
     }
     pub fn dispose(own self) can(Alloc) { let ChatAlerts { .. } = move self; }
     pub fn command(self, id: u64, inout body: StrBuf) -> bool can(Alloc, Ffi) {

@@ -9,7 +9,7 @@ import bot_keys.{Keys};
 import controls.{ Controls, video };
 import avatars.{ Avatars };
 import files.{ attachment, Downloads };
-import rune.{ Event };
+import rune.{ Event, target_id };
 import rune.scene.{ Edges, CornerRadii };
 import inline.{ Spoilers };
 import std.core.math.{ sqrt_f64 };
@@ -20,7 +20,7 @@ import links.{ message_link };
 import mutations.{ Mutation, SavedEdit, removed, editable, policy };
 import reactions.{ Reactions };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.core.registration.{ Target };
 import std.core.text.{ slice_eq };
 import std.codec.json_dom.{ JsonDoc };
@@ -68,10 +68,9 @@ pub linear struct Replies { pub rich:RichInline, pub kit:Kit, pub keys:Keys, pub
     rows: Vec[Row], pub chosen: StrBuf, pub hover: Option[u32], pub tile_id: u64, pub cancel: Target,
     reply: Target, more: Target, copy: Target, copy_link: Target, notice_at: Option[Instant], copied_thread: bool, dismiss: Target, pub quick_thread: Target, pub menu_thread: Target, menu_reply: Target, pub menu: bool, context: Option[Point], pub edit: Target, pub delete: Target, pub toggle: Target, pub forward: Target, pub star: Target, pub pin: Target, pub receipts: Target, pub reactors: Target, pub tags: Target, pub expand: Target, pub expanded: bool, pub viewport: Point,
 }
-fn fresh(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("reply target"); }
 impl Replies {
-    pub fn new() -> Replies can(Panic) {
-        return Replies { chat:StrBuf.new(), parent:StrBuf.new(), saved:LinearVec::[SavedComposer].new(), rich:RichInline.new(), kit:Kit.new(), keys:Keys.new(), spoilers: Spoilers.new(), polls: Polls.new(), anchor: StrBuf.new(), locate: false, pointer: None, last_scroll: 0.0f32, latest: fresh(5usize), far: false, animation: None, offset: None, strength: 0.0f32, rows: Vec::[Row].new(), chosen: StrBuf.new(), tile_id: 0u64, hover: None, cancel: fresh(0usize), reply: fresh(1usize), more: fresh(2usize), copy: fresh(3usize), copy_link: fresh(17usize), dismiss: fresh(18usize), notice_at: None, copied_thread: false, quick_thread: fresh(16usize), menu_thread: fresh(15usize), menu_reply: fresh(4usize), menu: false, context: None, edit: fresh(10usize), delete: fresh(11usize), toggle: fresh(12usize), forward: fresh(6usize), star: fresh(7usize), pin: fresh(8usize), receipts: fresh(20usize), reactors: fresh(21usize), tags: fresh(19usize), expand: fresh(9usize), expanded: false, viewport: Point { x: 0.0f32, y: 0.0f32 } };
+    pub fn new() -> Replies {
+        return Replies { chat:StrBuf.new(), parent:StrBuf.new(), saved:LinearVec::[SavedComposer].new(), rich:RichInline.new(), kit:Kit.new(), keys:Keys.new(), spoilers: Spoilers.new(), polls: Polls.new(), anchor: StrBuf.new(), locate: false, pointer: None, last_scroll: 0.0f32, latest: target_id(5u64), far: false, animation: None, offset: None, strength: 0.0f32, rows: Vec::[Row].new(), chosen: StrBuf.new(), tile_id: 0u64, hover: None, cancel: target_id(0u64), reply: target_id(1u64), more: target_id(2u64), copy: target_id(3u64), copy_link: target_id(17u64), dismiss: target_id(18u64), notice_at: None, copied_thread: false, quick_thread: target_id(16u64), menu_thread: target_id(15u64), menu_reply: target_id(4u64), menu: false, context: None, edit: target_id(10u64), delete: target_id(11u64), toggle: target_id(12u64), forward: target_id(6u64), star: target_id(7u64), pin: target_id(8u64), receipts: target_id(20u64), reactors: target_id(21u64), tags: target_id(19u64), expand: target_id(9u64), expanded: false, viewport: Point { x: 0.0f32, y: 0.0f32 } };
     }
     pub fn dispose(own self) can(Alloc,Ffi,Block) {
         let Replies {
@@ -177,12 +176,12 @@ impl Replies {
             if let Some(rich)=doc.obj_get(node,"richMessage"){try self.rich.add(doc,rich);}
             else if let Some(raw)=doc.obj_get(node,"raw") {try self.rich.attachments(doc,raw);}
             try self.spoilers.add(doc, node); if let Some(s)=doc.obj_get(node,"story"){try self.spoilers.add(doc,s);} if let Some(source) = doc.obj_get(node, "deletedContent") { try self.spoilers.add(doc, source); } try self.polls.add(doc, node); let slot = self.rows.len() * 4usize;
-            let anchor = Target.fresh(slot) ?? return Err(UiError.Application);
-            let quote = Target.fresh(slot + 1usize) ?? return Err(UiError.Application);
-            let bubble = Target.fresh(slot + 2usize) ?? return Err(UiError.Application);
-            let player = if video(doc, node) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some((if slice_eq(doc.obj_get_str_slice(node,"kind"),"round-video") {Controls.round_player()} else {Controls.inline_player()}) ?? return Err(UiError.Native)) } else { None };
-            let kind = doc.obj_get_str_slice(node, "kind"); let audio_seek = if (slice_eq(kind, "voice") || slice_eq(kind, "audio")) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some(Target.fresh(slot) ?? return Err(UiError.Native)) } else { None };
-            try self.rows.push(Row { pinned:None, reported:false, preview:Target.fresh(slot) ?? return Err(UiError.Native), forwarded:Target.fresh(slot) ?? return Err(UiError.Native), audio_seek, audio_mute: Target.fresh(slot) ?? return Err(UiError.Native), player, download: Target.fresh(slot) ?? return Err(UiError.Native), inline_reply: Target.fresh(slot) ?? return Err(UiError.Native), inline_more: Target.fresh(slot) ?? return Err(UiError.Native), item_menu: Target.fresh(slot) ?? return Err(UiError.Native), photo: Target.fresh(slot) ?? return Err(UiError.Native), node, thread: Target.fresh(slot) ?? return Err(UiError.Native), anchor, quote, bubble, expanded: false, saved: Target.fresh(slot + 3usize) ?? return Err(UiError.Application) }) else |e| return Err(UiError.Application);
+            let anchor = target_id(slot as u64);
+            let quote = target_id((slot + 1usize) as u64);
+            let bubble = target_id((slot + 2usize) as u64);
+            let player = if video(doc, node) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some(if slice_eq(doc.obj_get_str_slice(node,"kind"),"round-video") {Controls.round_player()} else {Controls.inline_player()}) } else { None };
+            let kind = doc.obj_get_str_slice(node, "kind"); let audio_seek = if (slice_eq(kind, "voice") || slice_eq(kind, "audio")) && attachment(doc, node).len() > 0usize && !removed(doc, node) { Some(target_id(slot as u64)) } else { None };
+            try self.rows.push(Row { pinned:None, reported:false, preview:target_id(slot as u64), forwarded:target_id(slot as u64), audio_seek, audio_mute: target_id(slot as u64), player, download: target_id(slot as u64), inline_reply: target_id(slot as u64), inline_more: target_id(slot as u64), item_menu: target_id(slot as u64), photo: target_id(slot as u64), node, thread: target_id(slot as u64), anchor, quote, bubble, expanded: false, saved: target_id((slot + 3usize) as u64) }) else |e| return Err(UiError.Application);
             next = doc.node_next_sibling(node);
         }
         return Ok(());
@@ -313,7 +312,7 @@ impl Replies {
             var url = StrBuf.new(); defer (move url).dispose();
             message_link(ws, chat, if self.copied_thread { mid } else { parent }, mid, inout url);
             if !url.is_empty() && !url.failed() {
-                try f.copy(url.as_slice()); let now = try monotonic() else |e| return Ok(true);
+                try f.copy(url.as_slice()); let now = Instant.at_ns(monotonic_ns());
                 self.notice_at = Some(now); f.arm(now, now.after(Duration.from_ns(2000000000u64)));
             }
             return Ok(true);
@@ -370,31 +369,31 @@ impl Replies {
         let b = bubble ?? f.bounds(origin.anchor) ?? return false;
         // A poll may arrive after the search panel closes but before the new timeline is laid out.
         if area.height <= 0.0f32 || b.height <= 0.0f32 {
-            let now = try monotonic() else |e| return false;
+            let now = Instant.at_ns(monotonic_ns());
             f.arm(now, now.after(Duration.from_ns(16000000u64)));
             return false;
         }
         let y = pos.offset + b.y - area.y + (b.height - area.height) / 2.0f32;
         let to = if y < 0.0f32 { 0.0f32 } else if y > pos.limit { pos.limit } else { y };
-        let now = try monotonic() else |e| return false;
+        let now = Instant.at_ns(monotonic_ns());
         self.hover = None;
         self.animation = Some(Jump { tile: bubble==None, node: Some(origin.node), from: pos.offset, to, start: now });
         return self.tick(f);
     }
     pub fn present(inout self, f: Frame, timeline: Target) -> bool can(Ffi) {
         let pos = f.scroll_position(timeline) ?? return false;
-        let now = try monotonic() else |e| return false;
+        let now = Instant.at_ns(monotonic_ns());
         self.animation = Some(Jump { tile:false, node: None, start: now, from: pos.offset, to: pos.limit });
         return self.tick(f);
     }
     pub fn tick(inout self, f: Frame) -> bool can(Ffi) {
         var expired = false;
         if let Some(start) = self.notice_at {
-            let time = try monotonic() else |e| return false;
+            let time = Instant.at_ns(monotonic_ns());
             if let Some(age) = time.since(start) { if age.as_ms() >= 2000u64 { self.notice_at = None; expired = true; } else { f.arm(time, start.after(Duration.from_ns(2000000000u64))); } }
         }
         let a = self.animation ?? return expired;
-        let now = try monotonic() else |e| { self.stop(); return true; };
+        let now = Instant.at_ns(monotonic_ns());
         let age = now.since(a.start) ?? return false;
         let ms = age.as_ms() as f32;
         if a.node == None {

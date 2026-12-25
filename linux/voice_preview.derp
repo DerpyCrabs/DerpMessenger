@@ -3,7 +3,7 @@ import audio.{ elapsed, range };
 import audio_stream.{ Stream, Status };
 import icons.{ Icons, Icon };
 import settings.{ Theme };
-import rune.{ Frame, Event, UiStyle, UiError };
+import rune.{ Frame, Event, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight };
 import std.alloc.str.{ StrBuf };
 import std.core.registration.{ Target };
@@ -33,14 +33,13 @@ pub fn duration(bytes: Slice[u8]) -> u64 {
     }
     return 0u64;
 }
-fn target(id: usize) -> Target can(Panic) { return Target.fresh(id) ?? panic("voice target"); }
 @derive(std.core.dispose.Dispose)
 pub linear struct VoicePreview {
     stream: Stream, volume: Target, level: f32 = 1.0f32, play: Target, mute: Target, seek: Target, pub discard: Target, pub to_text: Target, pub cancel: Target,
     dragging: bool = false, start_at: Option[u64] = None
 }
 impl VoicePreview {
-    pub fn new() -> VoicePreview can(Panic) { return VoicePreview { stream: Stream.new(), volume: target(6usize), play: target(0usize), mute: target(1usize), seek: target(2usize), discard: target(3usize), to_text: target(4usize), cancel: target(5usize), ..default }; }
+    pub fn new() -> VoicePreview { return VoicePreview { stream: Stream.new(), volume: target_id(6u64), play: target_id(0u64), mute: target_id(1u64), seek: target_id(2u64), discard: target_id(3u64), to_text: target_id(4u64), cancel: target_id(5u64), ..default }; }
     pub fn stop(inout self) can(Alloc, Ffi, Block) { self.stream.stop(); self.level = 1.0f32; self.stream.mute(false); self.dragging = false; self.start_at = None; }
     pub fn poll(inout self, f: Frame) -> bool can(Alloc, Ffi, Block) {
         let changed = self.stream.poll(f);

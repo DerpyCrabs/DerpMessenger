@@ -1,7 +1,7 @@
 import api.{ telegram };
 import load.{ Pending, launch };
 import icons.{ Icons, Icon };
-import rune.{ Frame, UiStyle, UiError, Event };
+import rune.{ Frame, UiStyle, UiError, Event, target_id };
 import rune.scene.{ Point };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -21,15 +21,14 @@ fn earliest(doc: JsonDoc) -> Option[u64] {
     }
     return first;
 }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("notifications"); }
 enum State { Idle, Finding, Jumping, Marking, Both }
 pub linear struct Notifications {
     pub online: bool = true, mention: Target, reaction: Target, pub all: Target, pub menu: Option[Target] = None,
     task: Option[Pending[JsonDoc]], state: State = State.Idle, destination: StrBuf
 }
 impl Notifications {
-    pub fn new() -> Notifications can(Panic) {
-        return Notifications { mention: key(0usize), reaction: key(1usize), all: key(2usize), task: None, destination: StrBuf.new(), ..default };
+    pub fn new() -> Notifications {
+        return Notifications { mention: target_id(0u64), reaction: target_id(1u64), all: target_id(2u64), task: None, destination: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Block, Ffi) {
         let Notifications { task, destination, .. } = move self;

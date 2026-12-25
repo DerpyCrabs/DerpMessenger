@@ -154,7 +154,7 @@ fn save(pool: HttpPool, url: Slice[u8], label: Slice[u8], stop: Cancellation) ->
 @derive(std.core.dispose.Dispose)
 pub linear struct Downloads { jobs: LinearVec[Pending[StrBuf]] }
 impl Downloads {
-    pub fn new() -> Downloads can(Panic) { return Downloads { jobs: LinearVec::[Pending[StrBuf]].new() }; }
+    pub fn new() -> Downloads { return Downloads { jobs: LinearVec::[Pending[StrBuf]].new() }; }
     pub fn start(inout self, f: Frame, doc: JsonDoc, m: u32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
         return self.start_url(f,doc,m,attachment(doc,m));
     }

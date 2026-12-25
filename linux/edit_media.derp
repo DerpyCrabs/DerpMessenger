@@ -3,7 +3,7 @@ import avatars.{ Avatars };
 import files.{ attachment };
 import icons.{ Icons, Icon };
 import mutations.{ editable };
-import rune.{ Frame, UiError, UiStyle };
+import rune.{ Frame, UiError, UiStyle, target_id };
 import rune.scene.{ Edges, FontWeight, Point };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -69,8 +69,8 @@ pub linear struct EditMedia {
     data: StrBuf, parts: Vec[Part], owner: usize = 0usize, chosen: usize = 0usize
 }
 impl EditMedia {
-    pub fn new() -> EditMedia can(Panic) {
-        return EditMedia { replace: Target.fresh(0usize) ?? panic("replace media"), scroll: Target.fresh(1usize) ?? panic("album scroll"), data: StrBuf.new(), parts: Vec::[Part].new(), ..default };
+    pub fn new() -> EditMedia {
+        return EditMedia { replace: target_id(0u64), scroll: target_id(1u64), data: StrBuf.new(), parts: Vec::[Part].new(), ..default };
     }
     pub fn take(inout self) -> EditMedia {
         let empty=EditMedia {replace:self.replace,scroll:self.scroll,data:StrBuf.new(),parts:Vec::[Part].new(),..default};
@@ -84,7 +84,7 @@ impl EditMedia {
         let kind = medium(d, m);
         let allowed = telegram && kind != Media.Text && kind != Media.Other;
         if original { self.owner = self.parts.len(); self.chosen = self.owner; self.has = kind != Media.Text; self.replaceable = allowed; }
-        let target = Target.fresh(self.parts.len() + 2usize) ?? return Err(UiError.Native);
+        let target = target_id((self.parts.len() + 2usize) as u64);
         let id = self.data.len(); self.data.append(d.obj_get_str_slice(m, "id"));
         let text = self.data.len(); self.data.append(d.obj_get_str_slice(m, "text"));
         let refs = self.data.len(); try tags(inout self.data, d, m);

@@ -3,7 +3,7 @@ import std.alloc.vec.{ LinearVec, Vec };
 import std.alloc.str.{ StrBuf };
 import std.core.storage.{ replace };
 import std.core.time.{ Duration, Instant };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.linux.reactor.{ Cancellation, wait_until };
 import std.codec.json_dom.{ JsonDoc, json_quote };
 import http_client.{ HttpPool };
@@ -12,7 +12,7 @@ import api.{ save_draft, WriteResult, Failure };
 import load.{ launch, Pending };
 
 fn timer(pool: HttpPool, id: Slice[u8], body: Slice[u8], stop: Cancellation) -> Result[JsonDoc, Failure] can(Alloc, Block, Ffi) {
-    let now = try monotonic() else |e| return Err(Failure.Transport);
+    let now = Instant.at_ns(monotonic_ns());
     let span = Duration.from_ms(750u64) ?? return Err(Failure.Transport);
     try wait_until(now.after(span), stop) else |e| return Err(Failure.Transport);
     return Ok(JsonDoc.new());
@@ -29,13 +29,13 @@ impl DraftNotice {
         if transient && !online { return; }
         self.clear(); self.text.append(reason); self.changed = true;
         if transient {
-            if let Ok(now) = monotonic() { self.due = now.after(Duration.from_ns(6000000000u64)); f.arm(now,self.due); }
+            { let now = Instant.at_ns(monotonic_ns()); self.due = now.after(Duration.from_ns(6000000000u64)); f.arm(now,self.due); }
         }
     }
     fn tick(inout self, f: Frame) can(Alloc,Ffi) {
         self.changed = false;
         let due = self.due ?? return;
-        let now = try monotonic() else |e| return;
+        let now = Instant.at_ns(monotonic_ns());
         if now.before(due) { f.arm(now,self.due); }
         else { self.clear(); self.changed = true; }
     }

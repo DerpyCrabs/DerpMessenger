@@ -1,6 +1,6 @@
 import audio_queue.{ Queue };
 import audio_stream.{ Stream, Status };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.core.time.{ Instant, Duration };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, parse_u64, slice_starts_with };
@@ -8,7 +8,7 @@ import std.core.registration.{ Target };
 import std.alloc.str.{ StrBuf };
 import std.alloc.vec.{ Vec, LinearVec };
 import std.codec.json_dom.{ JsonDoc };
-import rune.{ Frame, Event, UiStyle, UiError };
+import rune.{ Frame, Event, UiStyle, UiError, target_id };
 import rune.scene.{ FontWeight, Point, Edges, ColorRgba, ShadowSpec };
 import rune.motion.{ sample, Easing };
 import api.{ request_json, segment, public_url };
@@ -121,14 +121,13 @@ impl Notes {
     }
 }
 
-fn target(index: usize) -> Target can(Panic) { return Target.fresh(index) ?? panic("audio control"); }
 pub struct SoundTargets { play: Target, bar: Target, mute: Target }
 impl SoundTargets {
-    pub fn new() -> Option[SoundTargets] {
-        let play = try Target.fresh(0usize);
-        let bar = try Target.fresh(1usize);
-        let mute = try Target.fresh(2usize);
-        return Some(SoundTargets { play, bar, mute });
+    pub fn new() -> SoundTargets {
+        let play = target_id(0u64);
+        let bar = target_id(1u64);
+        let mute = target_id(2u64);
+        return SoundTargets { play, bar, mute };
     }
 }
 @derive(std.core.dispose.Dispose)
@@ -141,7 +140,7 @@ pub linear struct Audio {
     toggle: Target, speed: Target, close: Target, bar: Target,
 }
 impl Audio {
-    pub fn new() -> Audio can(Panic) { return Audio { rich: Stream.new(), rich_src: StrBuf.new(), shared: Stream.new(), shared_id: StrBuf.new(), shared_play: target(4usize), shared_bar: target(5usize), shared_mute: target(6usize), queue: Queue.new(), notes: Notes.new(), speech: Stream.new(), music: Stream.new(), chat: StrBuf.new(), id: StrBuf.new(), url: StrBuf.new(), label: StrBuf.new(), song: StrBuf.new(), toggle: target(0usize), speed: target(1usize), close: target(2usize), bar: target(3usize), ..default }; }
+    pub fn new() -> Audio { return Audio { rich: Stream.new(), rich_src: StrBuf.new(), shared: Stream.new(), shared_id: StrBuf.new(), shared_play: target_id(4u64), shared_bar: target_id(5u64), shared_mute: target_id(6u64), queue: Queue.new(), notes: Notes.new(), speech: Stream.new(), music: Stream.new(), chat: StrBuf.new(), id: StrBuf.new(), url: StrBuf.new(), label: StrBuf.new(), song: StrBuf.new(), toggle: target_id(0u64), speed: target_id(1u64), close: target_id(2u64), bar: target_id(3u64), ..default }; }
     fn active(self, d: JsonDoc, node: u32) -> bool { return self.speech.status != Status.Idle && self.id.eq_slice(d.obj_get_str_slice(node, "id")) && self.chat.eq_slice(d.obj_get_str_slice(node, "chatId")); }
     fn play(inout self, f: Frame, d: JsonDoc, node: u32) can(Alloc, Ffi, Block) {
         self.chat.clear(); self.chat.append(d.obj_get_str_slice(node, "chatId")); self.id.clear(); self.id.append(d.obj_get_str_slice(node, "id")); self.url.clear(); self.url.append(attachment(d, node));
@@ -226,7 +225,7 @@ impl Audio {
             if prev != Status.Ended { self.queue.begin(f, self.chat.as_slice(), self.id.as_slice()); }
             if let Some(next) = self.queue.poll(self.id.as_slice()) { defer (move next).dispose(); self.play(f, next, next.root()); return true; }
             if self.queue.waiting() { return sound || notes || music; }
-            if let Ok(now) = monotonic() {
+            { let now = Instant.at_ns(monotonic_ns());
                 let end = self.ended ?? now; self.ended = Some(end);
                 if let Some(age) = now.since(end) {
                     if age.as_ms() >= 5250u64 { self.speech.stop(); self.slide = 0.0f32; self.ended = None; return true; }
@@ -442,8 +441,8 @@ fn music_player(f: Frame, icons: Icons, stream: Stream, active: bool, toggle: Ta
 }
 @test
 fn rich_audio_scoped_controls() can(Alloc, Block, Ffi, Panic) {
-    let first = SoundTargets.new() ?? panic("audio targets");
-    let second = SoundTargets.new() ?? panic("audio targets");
+    let first = SoundTargets.new();
+    let second = SoundTargets.new();
     assert(first.play.id() != second.play.id() && first.mute.id() != second.mute.id());
     assert(first.bar.id() != second.bar.id() && first.play.id() != first.bar.id());
     var audio = Audio.new(); defer (move audio).dispose();

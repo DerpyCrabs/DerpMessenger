@@ -7,7 +7,7 @@ import rocket_picker.{ Picker };
 import api.{ request_json, message_path };
 import load.{ Pending, launch };
 import links.{ explicit_http_end as url_end, open_link };
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import rune.text.{ TextEngine };
 import settings.{ Theme };
@@ -17,7 +17,6 @@ import std.core.registration.{ Target };
 import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, slice_starts_with, slice_ends_with };
 
-fn key(n: usize) -> Target can(Panic) { return Target.fresh(n) ?? panic("Rocket.Chat action"); }
 fn label(d: JsonDoc, node: u32, field: Slice[u8]) -> Option[Slice[u8]] {
     var value = d.obj_get(node, field) ?? return None;
     for i in 0usize..3usize {
@@ -59,11 +58,11 @@ pub linear struct Interactions {
     confirm: bool = false, finishing: bool = false, from_view: bool = false, choice: Option[Control] = None, in_thread: bool = false
 }
 impl Interactions {
-    pub fn new() -> Interactions can(Panic) {
+    pub fn new() -> Interactions {
         return Interactions { join: Join.new(), kit: Kit.new(), picker: Picker.new(), data: JsonDoc.new(), task: None,
             mid: StrBuf.new(), app: StrBuf.new(), body: StrBuf.new(), error: StrBuf.new(), url: StrBuf.new(),
             title: StrBuf.new(), prompt: StrBuf.new(), yes: StrBuf.new(), no: StrBuf.new(),
-            approve: key(0usize), dismiss: key(1usize), scroll: key(2usize), link: key(3usize), ..default };
+            approve: target_id(0u64), dismiss: target_id(1u64), scroll: target_id(2u64), link: target_id(3u64), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
         let Interactions {

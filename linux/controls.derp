@@ -5,12 +5,12 @@ import avatars.{ Avatars };
 import files.{ Downloads };
 import std.core.time.{ Instant };
 import std.core.text.{ slice_contains, slice_eq, slice_starts_with, slice_eq_ascii_ci };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import std.alloc.str.{ StrBuf };
 import std.core.registration.{ Target };
 import std.codec.json_dom.{ JsonDoc };
 import icons.{ Icons, Icon };
-import rune.{ Frame, UiStyle, UiError, Event };
+import rune.{ Frame, UiStyle, UiError, Event, target_id };
 import rune.scene.{ Point, CornerRadii };
 import clips.{ Playback, Mode };
 
@@ -62,15 +62,15 @@ fn button(f: Frame, icons: Icons, target: Target, icon: Icon, name: Slice[u8]) -
 }
 fn fraction(x: f32, w: f32) -> f32 { return if x < 0.0f32 { 0.0f32 } else if x >= w { 0.999f32 } else { x / w }; }
 impl Controls {
-    pub fn new() -> Controls can(Panic) {
-        var c = Controls.inline_player() ?? panic("video control"); c.started = true; return c;
+    pub fn new() -> Controls {
+        var c = Controls.inline_player(); c.started = true; return c;
     }
-    pub fn inline_player() -> Option[Controls] {
-        return Some(Controls { play: Target.fresh(0usize) ?? return None, mute: Target.fresh(1usize) ?? return None, save: Target.fresh(2usize) ?? return None, expand: Target.fresh(3usize) ?? return None, bar: Target.fresh(4usize) ?? return None, screen: Target.fresh(5usize) ?? return None, started: false, ..default });
+    pub fn inline_player() -> Controls {
+        return Controls { play: target_id(0u64), mute: target_id(1u64), save: target_id(2u64), expand: target_id(3u64), bar: target_id(4u64), screen: target_id(5u64), started: false, ..default };
     }
     pub fn mode(self) -> Mode { return if self.looped { Mode.GifViewer } else { Mode.Video(self.screen.id()) }; }
     pub fn reset(inout self, looped:bool) can(Ffi) {
-        self.looped=looped; self.silent = looped; self.initial_seek=None; self.drag = false; self.last = if let Ok(now) = monotonic() { Some(now) } else { None };
+        self.looped=looped; self.silent = looped; self.initial_seek=None; self.drag = false; self.last = Some(Instant.at_ns(monotonic_ns()));
     }
     pub fn fullscreen(inout self, f: Frame, enabled: bool) can(Ffi) {
         if self.full != enabled { f.set_fullscreen(enabled); self.full = enabled; }
@@ -95,7 +95,7 @@ impl Controls {
         photos.clips.control(url, self.mode(), None, None);
     }
     pub fn event(inout self, f: Frame, e: Event, w: f32, inout photos: Avatars, inout downloads: Downloads, doc: JsonDoc, node: u32, url: Slice[u8]) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
-        if let Ok(now) = monotonic() { self.last = Some(now); }
+        { let now = Instant.at_ns(monotonic_ns()); self.last = Some(now); }
         let left = if let Some(rect) = f.bounds(self.bar) { rect.x } else { 0.0f32 };
         match e {
             Event.Dismiss(_) => { self.fullscreen(f, false); },
@@ -150,7 +150,7 @@ impl Controls {
             try f.end(); try f.end();
         }
         if self.started && !state.failed && !self.drag && (!state.paused || state.duration > 0u64 && state.at >= state.duration) {
-            if let Some(last) = self.last { if let Ok(now) = monotonic() { if let Some(age) = now.since(last) { if age.as_ms() > 2000u64 { return Ok(()); } } } }
+            if let Some(last) = self.last { { let now = Instant.at_ns(monotonic_ns()); if let Some(age) = now.since(last) { if age.as_ms() > 2000u64 { return Ok(()); } } } }
         }
         try f.button_begin(self.bar, "Seek", UiStyle { absolute: Some(Point { x: 0.0f32, y: h - 48.0f32 }), width: w, height: 10.0f32, justify: 1u8, ..default });
         try f.begin_styled(UiStyle { width: w, height: 5.0f32, bg_rgba: 0x777777bbu32, ..default });
@@ -198,9 +198,9 @@ impl Controls {
 }
 
 impl Controls {
-    pub fn round_player()->Option[Controls] {
-        var c=Controls.inline_player() ?? return None;
-        c.silent=false;return Some(c);
+    pub fn round_player()->Controls {
+        var c=Controls.inline_player();
+        c.silent=false;return c;
     }
     pub fn round(self,f:Frame,icons:Icons,photos:Avatars,url:Slice[u8],side:f32,watched:bool)->Result[(),UiError] can(Alloc,Ffi) {
         let state=photos.clips.playback(url,self.mode());

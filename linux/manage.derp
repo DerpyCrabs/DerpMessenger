@@ -1,12 +1,12 @@
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
+import std.linux.time.{ monotonic_ns };
 import participants.{ Participants, permission_box };
 import admin_log.{ AdminLog };
 import avatars.{ Avatars };
 import api.{ Failure, telegram };
 import icons.{ Icons, Icon };
 import load.{ Pending, launch };
-import rune.{ Event, Frame, UiError, UiStyle, option_id };
+import rune.{ Event, Frame, UiError, UiStyle, option_id, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -37,7 +37,6 @@ fn decision(id: Slice[u8], approved: bool, inout body: StrBuf) -> Result[(), UiE
     try json_quote(id, inout body) else |e| return Err(UiError.Native);
     body.append(if approved { ",\"approved\":true}" } else { ",\"approved\":false}" }); return Ok(());
 }
-fn target(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("admin target"); }
 struct Buttons { close: Target, back: Target, scroll: Target, list: Target, title: Target, about: Target, up: Target, down: Target, dismiss: Target, submit: Target, approval: Target, more: Target }
 struct Row { node: u32, first: Target, second: Target }
 pub linear struct Manage {
@@ -47,8 +46,8 @@ pub linear struct Manage {
     task: Option[Pending[JsonDoc]]
 }
 impl Manage {
-    pub fn new() -> Manage can(Panic) {
-        let keys = Buttons { close: target(0usize), back: target(1usize), scroll: target(2usize), list: target(3usize), title: target(4usize), about: target(5usize), up: target(6usize), down: target(7usize), dismiss: target(8usize), submit: target(9usize), approval: target(10usize), more: target(11usize) };
+    pub fn new() -> Manage {
+        let keys = Buttons { close: target_id(0u64), back: target_id(1u64), scroll: target_id(2u64), list: target_id(3u64), title: target_id(4u64), about: target_id(5u64), up: target_id(6u64), down: target_id(7u64), dismiss: target_id(8u64), submit: target_id(9u64), approval: target_id(10u64), more: target_id(11u64) };
         return Manage { keys, room: StrBuf.new(), title: StrBuf.new(), about: StrBuf.new(), error: StrBuf.new(), doc: JsonDoc.new(), rows: Vec::[Row].new(), cursor: StrBuf.new(), selected: StrBuf.new(), edit: Editor.new(), participants: Participants.new(), log: AdminLog.new(), task: None, ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
@@ -119,13 +118,13 @@ impl Manage {
     }
     fn row(inout self, node: u32) -> Result[(), UiError] can(Alloc) {
         let i = self.rows.len() * 2usize;
-        let first = Target.fresh(i) ?? return Err(UiError.Native);
-        let second = Target.fresh(i + 1usize) ?? return Err(UiError.Native);
+        let first = target_id(i as u64);
+        let second = target_id((i + 1usize) as u64);
         try self.rows.push(Row { node, first, second }) else |e| return Err(UiError.Native); return Ok(());
     }
     pub fn poll(inout self, f: Frame, inout refresh: bool) -> Result[bool, UiError] can(Alloc, Ffi, Block) {
         if let Some(end) = self.copied {
-            if let Ok(now) = monotonic() { if !now.before(end) { self.copied = None; return Ok(true); } f.arm(now, Some(end)); }
+            { let now = Instant.at_ns(monotonic_ns()); if !now.before(end) { self.copied = None; return Ok(true); } f.arm(now, Some(end)); }
         }
         if self.participants.open { return self.participants.poll(f, inout refresh); }
         if self.log.open { return self.log.poll(f, inout refresh); }
@@ -210,7 +209,7 @@ impl Manage {
                 for row in self.rows.as_slice() {
                     if id != row.first.id() && id != row.second.id() { continue; }
                     if self.page == Page.Links { try f.copy(self.doc.obj_get_str_slice(row.node, "url"));
-                        if let Ok(now) = monotonic() { self.copied = now.after(Duration.from_ns(2000000000u64)); f.arm(now, self.copied); } return Ok(true); }
+                        { let now = Instant.at_ns(monotonic_ns()); self.copied = now.after(Duration.from_ns(2000000000u64)); f.arm(now, self.copied); } return Ok(true); }
                     if self.page == Page.Requests && !self.busy() {
                         let peer = self.doc.obj_get(row.node, "peer") ?? return Ok(false);
                         let user = self.doc.obj_get_str_slice(peer, "id"); if user.is_empty() { return Ok(false); }
@@ -388,8 +387,8 @@ struct Editor {
     upgrade: bool = false, reload: bool = false, on: bool = false, menu: bool = false, duration: usize = 0usize
 }
 impl Editor {
-    fn new() -> Editor can(Panic) {
-        var targets = [target(0usize); 20]; for i in 1usize..20usize { targets[i] = target(i); }
+    fn new() -> Editor {
+        var targets = [target_id(0u64); 20]; for i in 1usize..20usize { targets[i] = target_id(i as u64); }
         return Editor { targets, restricted: [false; 20], changed: [false; 20], ..default };
     }
     fn reset(inout self) {

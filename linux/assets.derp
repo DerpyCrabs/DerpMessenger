@@ -7,8 +7,8 @@ import std.core.registration.{ Target };
 import std.core.text.{ slice_eq, slice_trim, slice_starts_with, parse_u64 };
 import std.core.storage.{ replace };
 import std.core.time.{ Instant, Duration };
-import std.linux.time.{ monotonic };
-import rune.{ Frame, UiStyle, UiError, HorizontalWheel };
+import std.linux.time.{ monotonic_ns };
+import rune.{ Frame, UiStyle, UiError, HorizontalWheel, target_id };
 import rune.scene.{ FontWeight, Point };
 import avatars.{ Avatars };
 import settings.{ Theme };
@@ -19,7 +19,6 @@ import load.{ Pending, launch };
 pub enum Tab { Emoji, Stickers, Gifs }
 enum Mode { Mine, Telegram, Packs }
 enum Query { Recent, Favorites, Installed, Local, Search, Packs, Pack, Gifs }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("asset button"); }
 fn quote(inout out: StrBuf, s: Slice[u8]) -> Result[(), UiError] can(Alloc) {
     try json_quote(s, inout out) else |e| return Err(UiError.Native); return Ok(());
 }
@@ -59,7 +58,7 @@ impl Page {
             let result = job.take() ?? return false;
             if let Some(old) = replace::[Option[JsonDoc]](inout self.doc, move result) { (move old).dispose(); }
             if let Some(done) = replace::[Option[Pending[JsonDoc]]](inout self.job, None) { (move done).dispose(); }
-            if let Ok(now) = monotonic() { self.until = now.after(Duration.from_ns(60000000000u64)); }
+            { let now = Instant.at_ns(monotonic_ns()); self.until = now.after(Duration.from_ns(60000000000u64)); }
         }
         return true;
     }
@@ -86,7 +85,7 @@ impl Catalog {
         let name = self.store(if title.len() > 0usize { title } else { d.obj_get_str_slice(node, "emoji") });
         let key = self.store(id); let cover = if pack { self.store(d.obj_get_str_slice(asset, "id")) } else { key };
         ensure(!self.bytes.failed(), UiError.Native);
-        let target = Target.fresh(self.cells.len()) ?? return Err(UiError.Native);
+        let target = target_id(self.cells.len() as u64);
         try self.cells.push(Cell { target, id: key, name, cover, video: slice_starts_with(mime, "video/"), tgs: slice_eq(mime, "application/x-tgsticker"), ..default }) else |e| return Err(UiError.Native); return Ok(());
     }
     fn list(inout self, d: JsonDoc, n: u32, key: Slice[u8], pack: bool) -> Result[(), UiError] can(Alloc) {
@@ -99,7 +98,7 @@ impl Catalog {
         if end == first { return Ok(()); }
         let name = self.store(title); ensure(!self.bytes.failed(), UiError.Native);
         let height = 28.0f32 + 80.0f32 * (((end - first + 3usize) / 4usize) as f32);
-        let target = Target.fresh(self.sections.len()) ?? return Err(UiError.Native);
+        let target = target_id(self.sections.len() as u64);
         try self.sections.push(Section { target, name, first, end, top: self.height, height, kind }) else |e| return Err(UiError.Native);
         self.height += height; return Ok(());
     }
@@ -141,10 +140,10 @@ pub linear struct Assets {
 }
 fn set(inout s: StrBuf, value: Slice[u8]) -> Result[(), UiError] can(Alloc) { s.clear(); try s.push_slice(value) else |e| return Err(UiError.Native); return Ok(()); }
 impl Assets {
-    pub fn new() -> Assets can(Panic) {
+    pub fn new() -> Assets {
         return Assets { chat: StrBuf.new(), account: StrBuf.new(), query: StrBuf.new(), pack: StrBuf.new(), pack_title: StrBuf.new(),
             cache: LinearVec::[Page].new(), pending: LinearVec::[Page].new(), outbox: LinearVec::[Delivery].new(), catalog: Catalog.new(),
-            scroll: key(0usize), rail: key(1usize), more: key(2usize), back: key(3usize), modes: [key(4usize), key(5usize), key(6usize)], ..default };
+            scroll: target_id(0u64), rail: target_id(1u64), more: target_id(2u64), back: target_id(3u64), modes: [target_id(4u64), target_id(5u64), target_id(6u64)], ..default };
     }
     pub fn current(self, chat: Slice[u8]) -> bool { return self.chat.eq_slice(chat); }
     pub fn open(inout self, f: Frame, chat: Slice[u8], account: Slice[u8], tg: bool, tab: Tab, top: f32) -> Result[(), UiError] can(Alloc, Ffi, Block) {
@@ -165,8 +164,7 @@ impl Assets {
         try set(inout self.query, slice_trim(query)); self.pack.clear();
         self.reset(if self.query.is_empty() { top } else { 0.0f32 });
         if self.query.is_empty() { self.mode = if self.catalog.has_index { Mode.Mine } else { Mode.Telegram }; try self.load(f, false); }
-        else if let Ok(now) = monotonic() { self.deadline = now.after(Duration.from_ns(220000000u64)); f.arm(now, self.deadline); }
-        else { try self.load(f, false); }
+        else { let now = Instant.at_ns(monotonic_ns()); self.deadline = now.after(Duration.from_ns(220000000u64)); f.arm(now, self.deadline); }
         return Ok(());
     }
     fn queue(inout self, f: Frame, kind: Query, offset: Option[u64]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
@@ -175,7 +173,7 @@ impl Assets {
         page.path.append(if chat { "chats/" } else { "accounts/" }); segment(inout page.path, if chat { self.chat.as_slice() } else { self.account.as_slice() }); page.path.append("/telegram");
         if page.path.failed() { (move page).dispose(); return Err(UiError.Native); }
         try request(kind, self.query.as_slice(), self.pack.as_slice(), offset, inout page.body) else |e| { (move page).dispose(); return Err(e); };
-        if let Ok(now) = monotonic() {
+        { let now = Instant.at_ns(monotonic_ns());
             var i = self.cache.len(); while i > 0usize { i -= 1usize;
                 let hit = self.cache.with::[bool](i, |c: Page| { let until = c.until ?? return false; return now.before(until) && c.path.eq_slice(page.path.as_slice()) && c.body.eq_slice(page.body.as_slice()); }) ?? false;
                 if hit { if let Some(c) = self.cache.remove(i) { (move page).dispose(); try self.pending.push_or_dispose(move c) else |e| return Err(UiError.Native); let wake = f.waker(); wake.signal(); (move wake).dispose(); return Ok(()); } }
@@ -205,7 +203,7 @@ impl Assets {
     pub fn poll(inout self, f: Frame, open: bool, chat: Slice[u8], root: Slice[u8], inout reply: StrBuf, inout thread_reply: StrBuf, inout notice: DraftNotice, inout changed: bool) -> Result[Option[Result[(), Failure]], UiError] can(Alloc, Ffi, Block) {
         if !open { self.deadline = None; self.pending.clear(); }
         if open && self.tab != Tab.Emoji && self.requested == None { if let Some(pos) = f.scroll_position(self.scroll) { if pos.offset != self.offset { changed = true; } } if self.rail_position(f) != self.rail_offset { changed = true; } }
-        if let Some(deadline) = self.deadline { let now = try monotonic() else |e| return Err(UiError.Native); if now.before(deadline) { f.arm(now, Some(deadline)); } else { try self.load(f, false); } }
+        if let Some(deadline) = self.deadline { let now = Instant.at_ns(monotonic_ns()); if now.before(deadline) { f.arm(now, Some(deadline)); } else { try self.load(f, false); } }
         // The three feed requests run in parallel. Publish only a contiguous prefix.
         while self.pending.with_mut::[bool](0usize, |inout page: Page| page.ready()) == Some(true) {
             let page = self.pending.remove(0usize) ?? break;

@@ -1,6 +1,6 @@
 import rune.date_fields.{DateFields, Edit};
 import icons.{Icons, Icon};
-import rune.{ Event, Frame, UiError, UiStyle };
+import rune.{ Event, Frame, UiError, UiStyle, target_id };
 import rune.scene.{ ColorRgba, FontWeight, Point, ShadowSpec };
 import settings.{ Theme };
 import std.alloc.str.{ StrBuf };
@@ -47,16 +47,15 @@ fn write(inout s: StrBuf, t: DateTime, time: bool) can(Alloc) {
         s.append("-"); two(inout s, t.month); s.append("-"); two(inout s, t.day);
     }
 }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("picker target"); }
 struct Keys {
     input: Target, apply: Target, cancel: Target, scroll: Target,
     less: Target, more: Target, days: [Target; 31]
 }
 impl Keys {
-    fn new() -> Keys can(Panic) {
-        var days = [key(0usize); 31];
-        for i in 0usize..31usize { days[i] = key(i); }
-        return Keys { days, input: key(31usize), apply: key(32usize), cancel: key(33usize), scroll: key(36usize), less: key(37usize), more: key(38usize) };
+    fn new() -> Keys {
+        var days = [target_id(0u64); 31];
+        for i in 0usize..31usize { days[i] = target_id(i as u64); }
+        return Keys { days, input: target_id(31u64), apply: target_id(32u64), cancel: target_id(33u64), scroll: target_id(36u64), less: target_id(37u64), more: target_id(38u64) };
     }
 }
 @derive(std.core.dispose.Dispose)
@@ -65,7 +64,7 @@ pub linear struct Picker {
     time: bool = false, keys: Keys, cursor: DateTime, parts: DateFields
 }
 impl Picker {
-    pub fn new() -> Picker can(Panic) { return Picker { value: StrBuf.new(), keys: Keys.new(), parts: DateFields.from_value(false,None), cursor: DateTime.from_unix_secs(0i64), ..default }; }
+    pub fn new() -> Picker { return Picker { value: StrBuf.new(), keys: Keys.new(), parts: DateFields.from_value(false,None), cursor: DateTime.from_unix_secs(0i64), ..default }; }
     pub fn reset(inout self) can(Alloc) { self.field = None; self.accepted = false; self.value.clear(); }
     pub fn editor(self) -> Target { return self.keys.input; }
     pub fn show(inout self, index: usize, time: bool, initial: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {

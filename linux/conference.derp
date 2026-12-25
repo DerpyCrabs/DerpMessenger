@@ -1,7 +1,7 @@
 import std.alloc.str.{ StrBuf };
 import std.codec.json_dom.{ JsonDoc, JSON_STR };
 import std.core.registration.{ Target };
-import rune.{ Frame, UiStyle, UiError };
+import rune.{ Frame, UiStyle, UiError, target_id };
 import rune.text.{ TextEngine };
 import rune.scene.{ FontWeight, TextRequest, TextStyle, TextWidth };
 import settings.{ Theme };
@@ -11,10 +11,10 @@ import conference_join.{ host };
 pub struct Call { pub join: Target, pub link: Target, pub trigger: Target, pub scroll: Target }
 impl Call {
     pub fn new() -> Result[Call, UiError] {
-        let join = Target.fresh(0usize) ?? return Err(UiError.Native);
-        let link = Target.fresh(1usize) ?? return Err(UiError.Native);
-        let trigger = Target.fresh(2usize) ?? return Err(UiError.Native);
-        let scroll = Target.fresh(3usize) ?? return Err(UiError.Native);
+        let join = target_id(0u64);
+        let link = target_id(1u64);
+        let trigger = target_id(2u64);
+        let scroll = target_id(3u64);
         return Ok(Call { join, link, trigger, scroll });
     }
 }

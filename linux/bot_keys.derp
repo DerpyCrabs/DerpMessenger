@@ -1,4 +1,4 @@
-import rune.{ Frame, UiError, UiStyle };
+import rune.{ Frame, UiError, UiStyle, target_id };
 import rune.scene.{ Edges, FontWeight, TextRequest, TextStyle, TextWidth };
 import rune.text.{ TextEngine };
 import settings.{ Theme };
@@ -38,8 +38,8 @@ pub linear struct Keys {
     collapsed: bool = false, control: Target
 }
 impl Keys {
-    pub fn new() -> Keys can(Panic) {
-        return Keys { buttons: Vec::[Key].new(), rows: Vec::[Row].new(), reply_id: StrBuf.new(), chat: StrBuf.new(), control: Target.fresh(0usize) ?? panic("bot keyboard"), ..default };
+    pub fn new() -> Keys {
+        return Keys { buttons: Vec::[Key].new(), rows: Vec::[Row].new(), reply_id: StrBuf.new(), chat: StrBuf.new(), control: target_id(0u64), ..default };
     }
     fn add(inout self, d: JsonDoc, m: u32, keyboard: u32) -> Result[(), UiError] can(Alloc) {
         let list = d.obj_get(keyboard, "rows") ?? return Ok(());
@@ -49,7 +49,7 @@ impl Keys {
             var value = d.array_first_child(r);
             while let Some(node) = value {
                 let button = Button { message: m, node, row, col: self.buttons.len() - start };
-                let target = Target.fresh(self.buttons.len() + 1usize) ?? return Err(UiError.Native);
+                let target = target_id((self.buttons.len() + 1usize) as u64);
                 let enabled = supported(d.obj_get_str_slice(node, "kind"));
                 try self.buttons.push(Key { button, target, enabled }) else |e| return Err(UiError.Native);
                 value = d.node_next_sibling(node);

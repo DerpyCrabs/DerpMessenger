@@ -5,7 +5,7 @@ import bot_consent.{ Consent };
 import icons.{ Icon, Icons };
 import links.{ explicit_http_end as url_end, open_link };
 import load.{ launch, Pending };
-import rune.{ Frame, UiError, UiStyle };
+import rune.{ Frame, UiError, UiStyle, target_id };
 import rune.scene.{ Point, TextRequest, TextStyle, TextWidth, FontWeight };
 import rune.text.{ TextEngine };
 import settings.{ Theme };
@@ -16,7 +16,6 @@ import std.core.storage.{ replace };
 import std.core.text.{ slice_eq, slice_trim, slice_starts_with, ascii_to_lower, parse_u64 };
 
 enum Action { Start, Callback, Auth, Accept }
-fn key(i: usize) -> Target can(Panic) { return Target.fresh(i) ?? panic("bot action"); }
 fn command(kind: Slice[u8], message: u64, row: usize, col: usize) -> Result[StrBuf, UiError] can(Alloc) {
     var j = JsonWriter.new(); j.begin_object(); j.field_str("action", kind); j.field_u64("messageId", message);
     j.field_usize("row", row); j.field_usize("column", col); j.end_object();
@@ -71,8 +70,8 @@ pub linear struct Bot {
     notice: StrBuf, url: StrBuf, fallback: StrBuf
 }
 impl Bot {
-    pub fn new() -> Bot can(Panic) {
-        return Bot { consent: Consent.new(), start: key(0usize), dismiss: key(1usize), follow: key(2usize), action: Action.Start, task: None,
+    pub fn new() -> Bot {
+        return Bot { consent: Consent.new(), start: target_id(0u64), dismiss: target_id(1u64), follow: target_id(2u64), action: Action.Start, task: None,
             notice: StrBuf.new(), url: StrBuf.new(), fallback: StrBuf.new(), ..default };
     }
     pub fn dispose(own self) can(Alloc, Ffi, Block) {
